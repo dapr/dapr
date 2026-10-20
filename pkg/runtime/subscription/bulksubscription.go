@@ -34,17 +34,16 @@ import (
 //     1.A. If any error occurs, send to DLQ if configured, else send back error for all messages
 //  2. Iterate through each message and validate entryId is NOT blank
 //     2.A. If it is a raw payload:
-//     2.A.i. Get route path, if processable
-//     2.A.ii. Check route path is non-blank if protocol used is HTTP; generate base64 encoding of event data
-//     and set contentType, if provided, else set to "application/octet-stream"
+//     2.A.i. Find the route and skip the entry if no rule matches
+//     2.A.ii. Encode the event data as base64 and default an empty contentType to "application/octet-stream"
 //     2.A.iii. Finally, form a child message to be sent to app and add it to the list of messages,
 //     to be sent to app (this list of messages is registered against correct path in an internal map)
 //     2.B. If it is NOT a raw payload (it is considered a cloud event):
 //     2.B.i. Unmarshal it into a map[string]interface{}
 //     2.B.ii. If any error while unmarshalling, register error for this message
 //     2.B.iii. Check if message expired
-//     2.B.iv. Get route path, if processable
-//     2.B.v. Check route path is non-blank if protocol used is HTTP, form a child message to be sent to app and add it to the list of messages,
+//     2.B.iv. Find the route and skip the entry if no rule matches
+//     2.B.v. Add the entry to the batch for the matched path, even if the path is blank
 //  3. Iterate through map prepared for path vs list of messages to be sent on this path
 //     3.A. Prepare envelope for the list of messages to be sent to app on this path
 //     3.B. Send the envelope to app by invoking http/grpc endpoint
@@ -124,9 +123,13 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 
 			entryIdIndexMap[message.EntryId] = i
 			if rawPayload {
-				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, string(message.Event))
+				rPath, processable, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, string(message.Event))
 				if routeErr != nil {
 					hasAnyError = true
+					continue
+				}
+
+				if !processable {
 					continue
 				}
 
@@ -169,9 +172,13 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 					continue
 				}
 
-				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, cloudEvent)
+				rPath, processable, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, cloudEvent)
 				if routeErr != nil {
 					hasAnyError = true
+					continue
+				}
+
+				if !processable {
 					continue
 				}
 
@@ -280,10 +287,11 @@ func (s *Subscription) sendBulkToDLQIfConfigured(ctx context.Context, bulkSubCal
 	return errors.New("failed to send to DLQ as DLQ was not configured")
 }
 
-// getRouteIfProcessable returns the route path if the message is processable.
+// getRouteIfProcessable returns the route path and whether the message matches
+// a route. A matching route can have a blank path.
 func (s *Subscription) getRouteIfProcessable(ctx context.Context, bulkSubCallData *todo.BulkSubscribeCallData, route rtpubsub.Subscription, message *contribpubsub.BulkMessageEntry,
 	i int, matchElem any,
-) (string, error) {
+) (string, bool, error) {
 	bscData := *bulkSubCallData
 
 	rPath, shouldProcess, routeErr := findMatchingRoute(route.Rules, matchElem)
@@ -291,7 +299,7 @@ func (s *Subscription) getRouteIfProcessable(ctx context.Context, bulkSubCallDat
 		log.Errorf("Error finding matching route for event in bulk subscribe %s and topic %s for entry id %s: %s", bscData.PsName, bscData.Topic, message.EntryId, routeErr)
 		todo.SetBulkResponseEntry(bscData.BulkResponses, i, message.EntryId, routeErr)
 
-		return "", routeErr
+		return "", false, routeErr
 	}
 
 	if !shouldProcess {
@@ -310,10 +318,10 @@ func (s *Subscription) getRouteIfProcessable(ctx context.Context, bulkSubCallDat
 
 		todo.SetBulkResponseEntry(bscData.BulkResponses, i, message.EntryId, nil)
 
-		return "", nil
+		return "", false, nil
 	}
 
-	return rPath, nil
+	return rPath, true, nil
 }
 
 // createEnvelopeAndInvokeSubscriber creates the envelope and invokes the subscriber.
