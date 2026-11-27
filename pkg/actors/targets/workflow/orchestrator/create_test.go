@@ -1087,3 +1087,25 @@ func Test_isSameExecutionRetry(t *testing.T) {
 		})
 	}
 }
+
+// A start event without a workflow instance, or naming a parent without one,
+// is refused before anything is stored: running it would crash the engine.
+func Test_createWorkflowInstance_refusesMissingWorkflowInstance(t *testing.T) {
+	const instanceID = "test-missing-instance"
+
+	for name, mutate := range map[string]func(*protos.ExecutionStartedEvent){
+		"no workflow instance": func(es *protos.ExecutionStartedEvent) {
+			es.WorkflowInstance = nil
+		},
+		"parent without a workflow instance": func(es *protos.ExecutionStartedEvent) {
+			es.ParentInstance = &protos.ParentInstanceInfo{TaskScheduledId: 1}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCreateHarness(t, instanceID)
+			err := h.orch.createWorkflowInstance(t.Context(), createRequest(startEventFor(instanceID, time.Now(), mutate)))
+			require.ErrorContains(t, err, "missing workflow instance")
+			assert.Empty(t, h.ops)
+		})
+	}
+}

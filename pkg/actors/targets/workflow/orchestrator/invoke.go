@@ -84,6 +84,9 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 	if err := o.checkAccessPolicy(ctx, method, data, parsedAddEvent, nil, req.GetMetadata()); err != nil {
 		return nil, err
 	}
+	if err := o.checkParentCaller(parsedCreate, req.GetMetadata()); err != nil {
+		return nil, err
+	}
 
 	// Create the InvokeMethodRequest
 	imReq, err := invokev1.FromInternalInvokeRequest(req)

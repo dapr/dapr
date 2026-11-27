@@ -38,6 +38,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, createWorkflo
 	startEvent := createWorkflowInstanceRequest.GetStartEvent()
 	if es := startEvent.GetExecutionStarted(); es == nil {
 		return errors.New("invalid execution start event")
+	} else if es.GetWorkflowInstance() == nil || (es.GetParentInstance() != nil && es.GetParentInstance().GetWorkflowInstance() == nil) {
+		// The workflow engine dereferences both when it runs the instance,
+		// so a start event without them must not be stored.
+		return errors.New("invalid execution start event: missing workflow instance")
 	} else {
 		if es.GetParentInstance() == nil {
 			log.Debugf("Workflow actor '%s': creating workflow '%s' with instanceId '%s'",
@@ -357,8 +361,11 @@ func (o *orchestrator) isSameParentCreation(state *wfenginestate.State, startEve
 		return false, false
 	}
 
+	// A parent on another app is another workflow, even under the same
+	// instance ID and task: its child must not stand in for this one.
 	if existingParent.GetWorkflowInstance().GetInstanceId() != newParent.GetWorkflowInstance().GetInstanceId() ||
-		existingParent.GetTaskScheduledId() != newParent.GetTaskScheduledId() {
+		existingParent.GetTaskScheduledId() != newParent.GetTaskScheduledId() ||
+		cmp.Or(existingParent.GetAppID(), o.appID) != cmp.Or(newParent.GetAppID(), o.appID) {
 		return false, false
 	}
 

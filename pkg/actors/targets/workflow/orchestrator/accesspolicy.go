@@ -14,6 +14,7 @@ limitations under the License.
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 
@@ -22,6 +23,7 @@ import (
 
 	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	wfaclapi "github.com/dapr/dapr/pkg/apis/workflowaccesspolicy/v1alpha1"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -47,20 +49,51 @@ func (o *orchestrator) isLocalSyntheticFailure(e *backend.HistoryEvent) bool {
 	return et == messages.ErrorTypeAccessPolicyDenied || et == messages.ErrorTypeAlreadyExists
 }
 
+// checkParentCaller refuses a create from another app whose start event
+// names a parent workflow that is not the caller's. The created instance
+// delivers its completion to that parent, and a parent on this app receives
+// it as a self-call, so a caller could otherwise pass its output off as the
+// result of a child workflow. A real child creation always stamps the
+// creating app and namespace as the parent's. Applies with or without a
+// policy; same-app callers and calls without a caller identity are exempt.
+func (o *orchestrator) checkParentCaller(create *backend.CreateWorkflowInstanceRequest, md map[string]*internalsv1pb.ListStringValue) error {
+	callerAppID := workflowacl.CallerAppID(md)
+	parent := create.GetStartEvent().GetExecutionStarted().GetParentInstance()
+	if callerAppID == "" || callerAppID == o.appID || parent == nil {
+		return nil
+	}
+
+	parentAppID := cmp.Or(parent.GetAppID(), o.appID)
+	parentNamespace := cmp.Or(parent.GetAppNamespace(), o.namespace)
+	callerNamespace := cmp.Or(workflowacl.CallerNamespace(md), o.namespace)
+	if parentAppID == callerAppID && parentNamespace == callerNamespace {
+		return nil
+	}
+
+	log.Warnf("Workflow actor '%s': denied create from app '%s' naming a parent workflow on app '%s'", o.actorID, callerAppID, parentAppID)
+	diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(wfaclapi.WorkflowOperationSchedule))
+	return status.Errorf(codes.PermissionDenied, "app '%s' cannot create workflow '%s' as a child of a workflow on app '%s'", callerAppID, o.actorID, parentAppID)
+}
+
 // preLoadedMeta lets callers that have already loaded the actor's metadata
 // (e.g. handleStream which needs ometa for the response anyway) skip the
 // state load inside the access check. Pass nil to load on demand.
 func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, data []byte, parsedAddEvent *backend.HistoryEvent, preLoadedMeta *backend.WorkflowMetadata, md map[string]*internalsv1pb.ListStringValue) error {
-	if o.workflowAccessPolicies == nil {
-		return nil
-	}
-	policies := o.workflowAccessPolicies.Load()
-	if policies == nil {
-		return nil
+	var policies *workflowacl.CompiledPolicies
+	if o.workflowAccessPolicies != nil {
+		policies = o.workflowAccessPolicies.Load()
 	}
 
+	// No policy allows every operation to every caller. It does not open the
+	// internal protocol: completions and non-subject methods from another
+	// app are refused below exactly as with a policy loaded. Without mTLS
+	// there is no caller identity to refuse.
 	callerAppID := workflowacl.CallerAppID(md)
-	if policies.SelfCallExempt(o.appID, callerAppID, &o.selfCallerWarned) {
+	if policies == nil {
+		if callerAppID == "" || callerAppID == o.appID {
+			return nil
+		}
+	} else if policies.SelfCallExempt(o.appID, callerAppID, &o.selfCallerWarned) {
 		return nil
 	}
 	if workflowacl.IsCompletionEvent(parsedAddEvent) {
@@ -79,6 +112,10 @@ func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, dat
 		log.Warnf("Workflow actor '%s': workflow access policy denied cross-app call to non-subject method '%s' from app '%s'", o.actorID, method, callerAppID)
 		diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), method)
 		return status.Errorf(codes.PermissionDenied, "%s: app '%s' cannot invoke method '%s'", workflowacl.DeniedMessageBase, callerAppID, method)
+	}
+
+	if policies == nil {
+		return nil
 	}
 
 	if callerAppID == "" {

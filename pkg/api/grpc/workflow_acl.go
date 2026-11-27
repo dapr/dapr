@@ -87,7 +87,9 @@ func (a *api) callActorReminderValidateWorkflowACL(ctx context.Context, in *inte
 
 	policies := a.workflowAccessPolicies.Load()
 	if policies == nil {
-		return nil
+		// Only replicas of this app forward a reminder, with or without a
+		// policy.
+		return a.validateSameAppInternalActor(ctx, in.GetActorType(), "reminder")
 	}
 
 	callerAppID, callerNamespace, err := a.extractCallerIdentity(ctx)
