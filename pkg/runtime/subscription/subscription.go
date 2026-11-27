@@ -295,6 +295,13 @@ func New(opts Options) (*Subscription, error) {
 				return err
 			}
 
+			// A JSON `null` body (e.g. a Kafka tombstone) decodes without
+			// error into a nil map; allocate one so the tracing fallback
+			// below can write into it.
+			if cloudEvent == nil {
+				cloudEvent = make(map[string]any)
+			}
+
 			// fallback to message metadata to propagate the tracing information
 			if _, ok := cloudEvent[contribpubsub.TraceIDField]; !ok {
 				if traceid, ok := msg.Metadata[contribpubsub.TraceIDField]; ok {

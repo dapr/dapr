@@ -544,8 +544,11 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 		return nil, handlerErr
 	}
 
+	// A nil response means the handler streamed the SSE body straight into
+	// the caller's response writer. Without one the handler wrote a regular
+	// response to the recorder, which is returned like any other.
 	statusOK := rw.StatusCode() >= 200 && rw.StatusCode() < 300
-	if isSse && statusOK {
+	if isSse && req.HTTPResponseWriter() != nil && statusOK {
 		pr.Close()
 		return nil, nil
 	}
