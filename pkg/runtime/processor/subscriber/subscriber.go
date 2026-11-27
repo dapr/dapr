@@ -291,7 +291,7 @@ func (s *Subscriber) reloadDeclaredAppSubscription(name, pubsubName string, sub 
 		return nil
 	}
 
-	if !rtpubsub.IsOperationAllowed(sub.Topic, ps, ps.ScopedSubscriptions) {
+	if !rtpubsub.IsSubscriptionAllowed(sub.Topic, sub.Metadata, ps) {
 		return nil
 	}
 
@@ -397,6 +397,12 @@ func (s *Subscriber) StartAppSubscriptions() error {
 }
 
 func (s *Subscriber) retrySubscription(pubsubName string, pubsub *rtpubsub.PubsubItem, sub *compstore.NamedSubscription) {
+	// A refusal does not change until the component is reloaded, which
+	// starts its subscriptions again.
+	if !rtpubsub.IsSubscriptionAllowed(sub.Topic, sub.Metadata, pubsub) {
+		return
+	}
+
 	s.lock.Lock()
 
 	ctx := s.retryCtx[pubsubName]
