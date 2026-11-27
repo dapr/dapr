@@ -36,6 +36,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 	startEvent := createWorkflowInstanceRequest.GetStartEvent()
 	if es := startEvent.GetExecutionStarted(); es == nil {
 		return errors.New("invalid execution start event")
+	} else if es.GetOrchestrationInstance() == nil || (es.GetParentInstance() != nil && es.GetParentInstance().GetOrchestrationInstance() == nil) {
+		// The workflow engine dereferences both when it runs the instance,
+		// so a start event without them must not be stored.
+		return errors.New("invalid execution start event: missing workflow instance")
 	} else {
 		if es.GetParentInstance() == nil {
 			log.Debugf("Workflow actor '%s': creating workflow '%s' with instanceId '%s'",

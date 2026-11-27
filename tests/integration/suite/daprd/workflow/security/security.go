@@ -15,4 +15,5 @@ package security
 
 import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/security/crossns"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/security/forged"
 )
