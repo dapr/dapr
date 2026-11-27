@@ -193,8 +193,31 @@ func (s *Subscriber) ReceiveBulk(t *testing.T, ctx context.Context) *pubsub.Bulk
 	}
 }
 
+// ReceiveBulkEventIDs returns the cloud event IDs of the entries of the next
+// bulk delivery, in the order they were delivered.
+func (s *Subscriber) ReceiveBulkEventIDs(t *testing.T, ctx context.Context) []string {
+	t.Helper()
+
+	env := s.ReceiveBulk(t, ctx)
+	if env == nil {
+		return nil
+	}
+
+	ids := make([]string, len(env.Entries))
+	for i, entry := range env.Entries {
+		ce, ok := entry.Event.(map[string]any)
+		require.True(t, ok, "bulk entry %s is not a cloud event", entry.EntryId)
+		ids[i], _ = ce["id"].(string)
+	}
+	return ids
+}
+
 func (s *Subscriber) AssertEventChanLen(t assert.TestingT, l int) {
 	assert.Len(t, s.inCh, l)
+}
+
+func (s *Subscriber) AssertBulkEventChanLen(t assert.TestingT, l int) {
+	assert.Len(t, s.inBulk, l)
 }
 
 func (s *Subscriber) ExpectPublishReceive(t *testing.T, ctx context.Context, req PublishRequest) {
