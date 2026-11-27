@@ -58,7 +58,12 @@ func (i *injector) getPodPatchOperations(ctx context.Context, ar *admissionv1.Ad
 
 	// Create the sidecar configuration object from the pod
 	sidecar := patcher.NewSidecarConfig(pod)
-	sidecar.GetInjectedComponentContainers = i.getInjectedComponentContainers
+	sidecar.GetInjectedComponentContainers = func(appID, namespace string) ([]corev1.Container, error) {
+		if verr := i.verifyPodController(ctx, namespace, pod); verr != nil {
+			return nil, verr
+		}
+		return i.getInjectedComponentContainers(appID, namespace)
+	}
 	sidecar.Mode = injectorConsts.ModeKubernetes
 	sidecar.Namespace = ar.Request.Namespace
 	sidecar.MTLSEnabled = mTLSEnabled(i.controlPlaneNamespace, i.daprClient)
