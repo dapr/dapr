@@ -309,8 +309,30 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 	return nil
 }
 
+// Actors are scoped to a namespace: the router only dials hosts in its own
+// namespace, so a peer from another namespace is never a legitimate caller of
+// any actor type. Without a peer identity (mTLS off) there is no namespace to
+// check.
+func (a *api) checkActorCallerNamespace(ctx context.Context) error {
+	peer, ok, err := spiffe.FromGRPCContext(ctx)
+	if err != nil {
+		a.logger.Errorf("Failed to extract the caller identity of an actor call: %v", err)
+		return status.Error(codes.Internal, "failed to extract caller identity")
+	}
+	if !ok || peer.Namespace() == a.Namespace() {
+		return nil
+	}
+
+	a.logger.Warnf("Denied actor call from namespace '%s' (this daprd is in '%s')", peer.Namespace(), a.Namespace())
+	return status.Error(codes.PermissionDenied, "actors cannot be called across namespaces")
+}
+
 // CallActor invokes a virtual actor.
 func (a *api) CallActor(ctx context.Context, in *internalv1pb.InternalInvokeRequest) (*internalv1pb.InternalInvokeResponse, error) {
+	if err := a.checkActorCallerNamespace(ctx); err != nil {
+		return nil, err
+	}
+
 	if err := a.setPeerIdentityMetadata(ctx, in, ""); err != nil {
 		return nil, err
 	}
@@ -401,6 +423,10 @@ func (a *api) reminderSourceAppID(ctx context.Context, in *internalv1pb.Reminder
 }
 
 func (a *api) CallActorStream(req *internalv1pb.InternalInvokeRequest, stream internalv1pb.ServiceInvocation_CallActorStreamServer) error {
+	if err := a.checkActorCallerNamespace(stream.Context()); err != nil {
+		return err
+	}
+
 	if err := a.setPeerIdentityMetadata(stream.Context(), req, ""); err != nil {
 		return err
 	}

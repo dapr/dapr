@@ -43,6 +43,7 @@ type daprdOptionConfig struct {
 type options struct {
 	daprds int
 	skipDB bool
+	mtls   bool
 
 	orchestrators     []orchestratorConfig
 	activities        []activityConfig
@@ -122,5 +123,13 @@ func WithSchedulerInstance(sched *scheduler.Scheduler) Option {
 func WithSchedulerAddress(addr string) Option {
 	return func(o *options) {
 		o.schedulerAddress = &addr
+	}
+}
+
+// WithMTLS runs a Sentry and enables mTLS on placement, scheduler and every
+// daprd.
+func WithMTLS(t *testing.T) Option {
+	return func(o *options) {
+		o.mtls = true
 	}
 }

@@ -536,3 +536,29 @@ func TestCallActorReminderSourceAppID(t *testing.T) {
 		})
 	}
 }
+
+func TestCallActorOtherNamespace(t *testing.T) {
+	serverID := spiffeid.RequireFromString("spiffe://example.org/ns/ns1/app1")
+	callerCtx := func(id string) context.Context {
+		return test.GenPKI(t, test.PKIOptions{LeafID: serverID, ClientID: spiffeid.RequireFromString(id)}).ClientGRPCCtx(t)
+	}
+
+	a := &api{
+		logger:    logger.NewLogger("test.api.grpc"),
+		Universal: universal.New(universal.Options{AppID: "app1", Namespace: "ns1"}),
+	}
+
+	err := a.checkActorCallerNamespace(callerCtx("spiffe://example.org/ns/ns2/app2"))
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.ErrorContains(t, err, "actors cannot be called across namespaces")
+
+	err = a.checkActorCallerNamespace(callerCtx("spiffe://example.org/ns/ns2/app1"))
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	require.NoError(t, a.checkActorCallerNamespace(callerCtx("spiffe://example.org/ns/ns1/app2")))
+	require.NoError(t, a.checkActorCallerNamespace(t.Context()))
+
+	req := internalv1pb.NewInternalInvokeRequest("method").WithActor("myactortype", "id")
+	_, err = a.CallActor(callerCtx("spiffe://example.org/ns/ns2/app2"), req)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+}
