@@ -166,3 +166,44 @@ func TestCallActorOtherNamespace(t *testing.T) {
 		require.NoError(t, noPolicy.callActorValidateWorkflowACL(t.Context(), req), actorType)
 	}
 }
+
+func TestCallActorReminderWorkflowActorNoPolicy(t *testing.T) {
+	serverID := spiffeid.RequireFromString("spiffe://example.org/ns/ns1/app1")
+	callerCtx := func(id string) context.Context {
+		return test.GenPKI(t, test.PKIOptions{
+			LeafID:   serverID,
+			ClientID: spiffeid.RequireFromString(id),
+		}).ClientGRPCCtx(t)
+	}
+
+	a := &api{
+		logger: logger.NewLogger("test.api.grpc.workflowacl"),
+		Universal: universal.New(universal.Options{
+			AppID:     "app1",
+			Namespace: "ns1",
+		}),
+	}
+
+	tests := map[string]struct {
+		ctx     context.Context
+		expCode codes.Code
+	}{
+		"same app is allowed":       {ctx: callerCtx("spiffe://example.org/ns/ns1/app1"), expCode: codes.OK},
+		"other app is denied":       {ctx: callerCtx("spiffe://example.org/ns/ns1/app2"), expCode: codes.PermissionDenied},
+		"other namespace is denied": {ctx: callerCtx("spiffe://example.org/ns/ns2/app1"), expCode: codes.PermissionDenied},
+		"no identity is allowed":    {ctx: t.Context(), expCode: codes.OK},
+	}
+
+	for name, tc := range tests {
+		for _, actorType := range []string{"dapr.internal.ns1.app1.workflow", "dapr.internal.ns1.app1.activity"} {
+			t.Run(name+" "+actorType, func(t *testing.T) {
+				err := a.callActorReminderValidateWorkflowACL(tc.ctx, &internalv1pb.Reminder{
+					ActorType: actorType,
+					ActorId:   "id",
+					Name:      "timer-1",
+				})
+				assert.Equal(t, tc.expCode, status.Code(err), "%v", err)
+			})
+		}
+	}
+}

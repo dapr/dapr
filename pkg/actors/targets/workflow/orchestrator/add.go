@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"slices"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
@@ -80,6 +82,15 @@ type admission struct {
 // no I/O and mutates nothing. canFold is the WorkflowsFastPath
 // AddWorkflowEvent entry and alone may yield admitFold.
 func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginestate.State, sender completionSender, canFold bool) admission {
+	// Any app in the namespace can reach AddWorkflowEvent, with or without
+	// an access policy. Only the event types a peer legitimately delivers
+	// are admitted: everything else (ExecutionCompleted, TaskScheduled,
+	// TimerFired, ...) is written by this workflow's own turn, and accepting
+	// one from the wire would let a sender author the instance's history.
+	if !isDeliverableEvent(e) {
+		return admission{err: status.Errorf(codes.InvalidArgument, "workflow actor '%s': event type %T cannot be delivered to a workflow", o.actorID, e.GetEventType())}
+	}
+
 	if state == nil {
 		log.Errorf("Workflow actor '%s': cannot add event to workflow as state has been purged. Ignoring event.", o.actorID)
 		return admission{err: api.ErrInstanceNotFound}
@@ -378,6 +389,25 @@ func (o *orchestrator) verifyAndAbsorbAttestation(ctx context.Context, state *wf
 		return terr
 	}
 	return api.ErrInstanceNotFound
+}
+
+// isDeliverableEvent reports whether e is an event another party may deliver
+// to this workflow: a client operation (raise, terminate, suspend, resume),
+// an activity result or a child workflow result. Every other event type is
+// only ever produced by this workflow's own turn.
+func isDeliverableEvent(e *backend.HistoryEvent) bool {
+	switch e.GetEventType().(type) {
+	case *protos.HistoryEvent_EventRaised,
+		*protos.HistoryEvent_ExecutionTerminated,
+		*protos.HistoryEvent_ExecutionSuspended,
+		*protos.HistoryEvent_ExecutionResumed,
+		*protos.HistoryEvent_TaskCompleted,
+		*protos.HistoryEvent_TaskFailed,
+		*protos.HistoryEvent_ChildWorkflowInstanceCompleted,
+		*protos.HistoryEvent_ChildWorkflowInstanceFailed:
+		return true
+	}
+	return false
 }
 
 // activityResolution returns the task id and TaskExecutionId an activity
