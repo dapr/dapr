@@ -16,6 +16,7 @@ package channels
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -111,7 +112,7 @@ func (c *Channels) Refresh() error {
 
 	log.Debug("Refreshing channels")
 
-	httpEndpChannel, err := channelhttp.CreateHTTPChannel(c.appHTTPChannelConfig())
+	httpEndpChannel, err := channelhttp.CreateHTTPChannel(c.httpEndpointsChannelConfig())
 	if err != nil {
 		return fmt.Errorf("failed to create external HTTP app channel: %w", err)
 	}
@@ -203,6 +204,18 @@ func (c *Channels) appHTTPChannelConfig() channelhttp.ChannelConfiguration {
 	return conf
 }
 
+// httpEndpointsChannelConfig returns the configuration of the channel used to
+// invoke http(s):// URLs and HTTPEndpoint resources that have no dedicated
+// channel. It is the app channel configuration without the app API token: the
+// token authenticates daprd to the local app only and must never be sent to an
+// external host.
+func (c *Channels) httpEndpointsChannelConfig() channelhttp.ChannelConfiguration {
+	conf := c.appHTTPChannelConfig()
+	conf.AppAPIToken = ""
+
+	return conf
+}
+
 func (c *Channels) initEndpointChannels() (map[string]channel.HTTPEndpointAppChannel, error) {
 	// Create dedicated app channels for known app endpoints
 	endpoints := c.compStore.ListHTTPEndpoints()
@@ -287,11 +300,35 @@ func (c *Channels) getHTTPEndpointAppChannel(endpoint httpendpapi.HTTPEndpoint) 
 	tr.DialContext = dialer.DialContext
 
 	conf.Client = &http.Client{
-		Timeout:   0,
-		Transport: tr,
+		Timeout:       0,
+		Transport:     tr,
+		CheckRedirect: httpEndpointCheckRedirect(endpoint),
 	}
 
 	return conf, nil
+}
+
+// httpEndpointCheckRedirect returns the redirect policy for an HTTP endpoint
+// client. The headers configured in the endpoint's spec are credentials for the
+// baseUrl origin only: net/http copies them onto every redirected request (it
+// only drops Authorization and Cookie, and only when the host name changes),
+// so they are removed here whenever a redirect leaves that origin.
+func httpEndpointCheckRedirect(endpoint httpendpapi.HTTPEndpoint) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		// Keep the limit applied by the default policy
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+
+		// via[0] is the original request, whose URL is built from the baseUrl
+		if req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host {
+			for _, hdr := range endpoint.Spec.Headers {
+				req.Header.Del(hdr.Name)
+			}
+		}
+
+		return nil
+	}
 }
 
 // appHTTPClient Initializes the appHTTPClient property.
