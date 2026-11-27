@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
@@ -56,6 +58,14 @@ type completionSender struct {
 
 // addWorkflowEvent appends an inbound event to the inbox and drives it.
 func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryEvent, sender completionSender) error {
+	// Any app in the namespace can reach AddWorkflowEvent. Only the event
+	// types a peer legitimately delivers are admitted: every other type is
+	// written by this workflow's own turn, and accepting one from the wire
+	// would let a sender author the instance's history.
+	if !isDeliverableEvent(e) {
+		return status.Errorf(codes.InvalidArgument, "workflow actor '%s': event type %T cannot be delivered to a workflow", o.actorID, e.GetEventType())
+	}
+
 	fresh := o.state == nil
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil {
@@ -413,4 +423,22 @@ func activityDrop(state *wfenginestate.State, taskID int32, execID string, isRes
 		return "the workflow has completed"
 	}
 	return ""
+}
+
+// isDeliverableEvent reports whether e is an event another party may deliver
+// to this workflow: a client operation (raise, terminate, suspend, resume),
+// an activity result or a child workflow result.
+func isDeliverableEvent(e *backend.HistoryEvent) bool {
+	switch e.GetEventType().(type) {
+	case *protos.HistoryEvent_EventRaised,
+		*protos.HistoryEvent_ExecutionTerminated,
+		*protos.HistoryEvent_ExecutionSuspended,
+		*protos.HistoryEvent_ExecutionResumed,
+		*protos.HistoryEvent_TaskCompleted,
+		*protos.HistoryEvent_TaskFailed,
+		*protos.HistoryEvent_ChildWorkflowInstanceCompleted,
+		*protos.HistoryEvent_ChildWorkflowInstanceFailed:
+		return true
+	}
+	return false
 }

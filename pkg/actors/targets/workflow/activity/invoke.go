@@ -65,6 +65,9 @@ func (a *activity) handleInvoke(ctx context.Context, req *internalsv1pb.Internal
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode activity invocation: %w", err)
 	}
+	if err := a.checkResultDestination(invocation, req.GetMetadata()); err != nil {
+		return nil, err
+	}
 
 	// The actual execution is triggered by a reminder
 	return nil, a.createReminder(ctx, invocation, dueTime, activityName)
@@ -109,6 +112,15 @@ func taskScheduledName(e *backend.HistoryEvent) *string {
 
 func (a *activity) handleReminder(ctx context.Context, reminder *actorapi.Reminder) error {
 	log.Debugf("Activity actor '%s': invoking reminder '%s'", a.actorID, reminder.Name)
+
+	// Only this app creates the run-activity reminder. A reminder another app
+	// forwarded directly carries an invocation that never passed Execute, so
+	// its result destination was never bound to a caller: it is acked and
+	// dropped.
+	if reminder.SourceAppID != "" && reminder.SourceAppID != a.appID {
+		log.Warnf("Activity actor '%s': dropping reminder '%s' from app '%s': only this app may run its activities", a.actorID, reminder.Name, reminder.SourceAppID)
+		return nil
+	}
 
 	// Try the new ActivityInvocation envelope format first. Fall back to
 	// the legacy raw HistoryEvent payload for reminders created by

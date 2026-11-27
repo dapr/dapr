@@ -14,13 +14,16 @@ limitations under the License.
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	wfaclapi "github.com/dapr/dapr/pkg/apis/workflowaccesspolicy/v1alpha1"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -50,20 +53,56 @@ func (o *orchestrator) isLocalSyntheticFailure(e *backend.HistoryEvent) bool {
 	return et == messages.ErrorTypeAccessPolicyDenied || et == messages.ErrorTypeAlreadyExists
 }
 
-func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, data []byte, parsedAddEvent *backend.HistoryEvent, preLoadedMeta *backend.WorkflowMetadata, md map[string]*internalsv1pb.ListStringValue) error {
-	if o.workflowAccessPolicies == nil {
-		return nil
-	}
-	policies := o.workflowAccessPolicies.Load()
-	if policies == nil {
+// checkParentCaller refuses a create from another app whose start event
+// names a parent workflow that is not the caller's. The created instance
+// delivers its completion to that parent, and a parent on this app receives
+// it as a self-call, so a caller could otherwise pass its output off as the
+// result of a child workflow. A real child creation always stamps the
+// creating app and namespace as the parent's. Applies with or without a
+// policy; same-app callers and calls without a caller identity are exempt.
+func (o *orchestrator) checkParentCaller(data []byte, md map[string]*internalsv1pb.ListStringValue) error {
+	callerAppID := workflowacl.CallerAppID(md)
+	if callerAppID == "" || callerAppID == o.appID {
 		return nil
 	}
 
+	// A request which does not parse is rejected by the create itself.
+	var create backend.CreateWorkflowInstanceRequest
+	if proto.Unmarshal(data, &create) != nil {
+		return nil
+	}
+	parent := create.GetStartEvent().GetExecutionStarted().GetParentInstance()
+	if parent == nil {
+		return nil
+	}
+
+	parentAppID := cmp.Or(parent.GetAppID(), o.appID)
+	parentNamespace := cmp.Or(parent.GetAppNamespace(), o.namespace)
+	callerNamespace := cmp.Or(workflowacl.CallerNamespace(md), o.namespace)
+	if parentAppID == callerAppID && parentNamespace == callerNamespace {
+		return nil
+	}
+
+	log.Warnf("Workflow actor '%s': denied create from app '%s' naming a parent workflow on app '%s'", o.actorID, callerAppID, parentAppID)
+	diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(wfaclapi.WorkflowOperationSchedule))
+	return status.Errorf(codes.PermissionDenied, "app '%s' cannot create workflow '%s' as a child of a workflow on app '%s'", callerAppID, o.actorID, parentAppID)
+}
+
+func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, data []byte, parsedAddEvent *backend.HistoryEvent, preLoadedMeta *backend.WorkflowMetadata, md map[string]*internalsv1pb.ListStringValue) error {
 	// Self-calls are exempt: the policy is a cross-app gate.
 	callerAppID := workflowacl.CallerAppID(md)
 	if callerAppID == o.appID {
 		return nil
 	}
+
+	var policies *workflowacl.CompiledPolicies
+	if o.workflowAccessPolicies != nil {
+		policies = o.workflowAccessPolicies.Load()
+	}
+	if policies == nil {
+		return o.checkNoPolicyCaller(ctx, method, callerAppID, parsedAddEvent, md)
+	}
+
 	if workflowacl.IsCompletionEvent(parsedAddEvent) {
 		return o.checkCompletionSender(ctx, callerAppID, parsedAddEvent, md)
 	}
@@ -101,6 +140,26 @@ func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, dat
 	}
 
 	diag.DefaultMonitoring.WorkflowACLActionAllowed(callerAppID, string(workflowacl.OperationTypeWorkflow), string(operation))
+	return nil
+}
+
+// checkNoPolicyCaller applies, with no policy loaded, the checks which do not
+// depend on one. No policy allows every operation to every caller, but it
+// does not open the internal protocol: another app may not deliver the result
+// of a task that was not dispatched to it, nor send the same-app second hop
+// of a rerun. Without mTLS there is no caller identity to refuse.
+func (o *orchestrator) checkNoPolicyCaller(ctx context.Context, method, callerAppID string, parsedAddEvent *backend.HistoryEvent, md map[string]*internalsv1pb.ListStringValue) error {
+	if callerAppID == "" {
+		return nil
+	}
+	if workflowacl.IsCompletionEvent(parsedAddEvent) {
+		return o.checkCompletionSender(ctx, callerAppID, parsedAddEvent, md)
+	}
+	if method == todo.RerunWorkflowInstance {
+		log.Warnf("Workflow actor '%s': denied cross-app call to internal method '%s' from app '%s'", o.actorID, method, callerAppID)
+		diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), method)
+		return status.Errorf(codes.PermissionDenied, "%s: app '%s' cannot invoke method '%s'", workflowACLDeniedMsg, callerAppID, method)
+	}
 	return nil
 }
 
