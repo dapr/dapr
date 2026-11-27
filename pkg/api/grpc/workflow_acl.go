@@ -30,6 +30,10 @@ import (
 // without a TOCTOU race. This handler only authenticates the caller and
 // stamps identity for the in-actor check.
 func (a *api) callActorValidateWorkflowACL(ctx context.Context, in *internalv1pb.InternalInvokeRequest) error {
+	if err := a.checkActorCallerNamespace(ctx); err != nil {
+		return err
+	}
+
 	if _, isWorkflowOrActivityActor := workflowacl.ParseActorType(in.GetActor().GetActorType()); !isWorkflowOrActivityActor {
 		return a.validateSameAppInternalActor(ctx, in.GetActor().GetActorType(), "invoke")
 	}
@@ -49,12 +53,26 @@ func (a *api) callActorValidateWorkflowACL(ctx context.Context, in *internalv1pb
 		return nil
 	}
 
-	if nsErr := a.checkNamespace(callerNamespace); nsErr != nil {
-		return nsErr
-	}
-
 	workflowacl.SetCallerIdentity(in, callerAppID, callerNamespace)
 	return nil
+}
+
+// Actors are scoped to a namespace: the router only dials hosts in its own
+// namespace, so a peer from another namespace is never a legitimate caller of
+// any actor type, whether or not a workflow access policy is loaded. Without
+// a peer identity (mTLS off) there is no namespace to check.
+func (a *api) checkActorCallerNamespace(ctx context.Context) error {
+	peer, ok, err := spiffe.FromGRPCContext(ctx)
+	if err != nil {
+		a.logger.Errorf("Failed to extract the caller identity of an actor call: %v", err)
+		return status.Error(codes.Internal, "failed to extract caller identity")
+	}
+	if !ok || peer.Namespace() == a.Namespace() {
+		return nil
+	}
+
+	a.logger.Warnf("Denied actor call from namespace '%s' (this daprd is in '%s')", peer.Namespace(), a.Namespace())
+	return status.Error(codes.PermissionDenied, "actors cannot be called across namespaces")
 }
 
 // Reminders are scheduled internally by the workflow engine on the same
