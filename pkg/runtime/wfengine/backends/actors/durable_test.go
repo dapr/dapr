@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -293,8 +294,11 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 
 	// newForwarded returns a front door daprd whose completions are
 	// forwarded to an owner daprd, and the owner's Durable for wf1's turn.
-	// Owner and front door have their own pending map and Durables.
-	newForwarded := func(t *testing.T, ownerDurables *todo.Durables) (*Actors, *todo.Durable) {
+	// Owner and front door have their own pending map and Durables. With
+	// loseFirstAnswer, the first forwarded call fails as Unavailable once the
+	// owner took the result, as if the connection dropped while the owner
+	// waited for the save.
+	newForwarded := func(t *testing.T, ownerDurables *todo.Durables, loseFirstAnswer bool) (*Actors, *todo.Durable) {
 		t.Helper()
 		const executorType = "dapr.internal.default.test.executor"
 
@@ -310,7 +314,16 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 		// The owner's engine takes the result and completes the work item,
 		// which was dispatched with token t1.
 		turn := todo.NewDurable()
+		taken := make(chan struct{})
+		var once sync.Once
 		dereg := ownerPending.RegisterCallback(executor.PendingKey(executor.TaskTypeWorkflow, "wf1"), func(res pending.Result) {
+			// The engine takes only the first result for the turn, as its
+			// waiter is gone once a result is accepted.
+			first := false
+			once.Do(func() { first = true })
+			if !first {
+				return
+			}
 			var resp protos.WorkflowResponse
 			if uerr := proto.Unmarshal(res.Data, &resp); uerr != nil {
 				t.Errorf("unmarshal the forwarded result: %v", uerr)
@@ -319,12 +332,22 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 			if ownerDurables != nil {
 				ownerDurables.Fulfil("wf1", "t1", turn)
 			}
+			close(taken)
 		})
 		t.Cleanup(dereg)
 
+		var calls atomic.Int32
 		routerFake := routerfake.New().
 			WithCallFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
-				return owner.GetOrCreate(req.GetActor().GetActorId()).InvokeMethod(ctx, req)
+				invoke := func(ctx context.Context) (*internalsv1pb.InternalInvokeResponse, error) {
+					return owner.GetOrCreate(req.GetActor().GetActorId()).InvokeMethod(ctx, req)
+				}
+				if !loseFirstAnswer || calls.Add(1) > 1 {
+					return invoke(ctx)
+				}
+				go invoke(t.Context()) //nolint:errcheck // its answer is the one lost
+				<-taken
+				return nil, status.Error(codes.Unavailable, "connection lost")
 			})
 		frontDurables := todo.NewDurables()
 		front, err := NewClusterTasksBackend(ClusterTasksBackendOptions{
@@ -348,7 +371,7 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 	for _, token := range []string{"t1", ""} {
 		t.Run("answers once the owner saved the turn, token "+token, func(t *testing.T) {
 			t.Parallel()
-			abe, turn := newForwarded(t, todo.NewDurables())
+			abe, turn := newForwarded(t, todo.NewDurables(), false)
 
 			errCh := completeAsync(abe, t.Context(), &protos.WorkflowResponse{InstanceId: "wf1", CompletionToken: token})
 			requireNoAnswer(t, errCh)
@@ -360,7 +383,7 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 
 	t.Run("answers Aborted when the owner did not save the turn", func(t *testing.T) {
 		t.Parallel()
-		abe, turn := newForwarded(t, todo.NewDurables())
+		abe, turn := newForwarded(t, todo.NewDurables(), false)
 
 		errCh := completeAsync(abe, t.Context(), &protos.WorkflowResponse{InstanceId: "wf1", CompletionToken: "t1"})
 		requireNoAnswer(t, errCh)
@@ -369,9 +392,18 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 		assert.Equal(t, codes.Aborted, status.Code(requireAnswer(t, errCh)))
 	})
 
+	t.Run("answers Aborted when a retry follows an answer lost while the owner saved", func(t *testing.T) {
+		t.Parallel()
+		abe, turn := newForwarded(t, todo.NewDurables(), true)
+		t.Cleanup(func() { turn.Settle(nil) })
+
+		err := abe.CompleteWorkflowTask(t.Context(), &protos.WorkflowResponse{InstanceId: "wf1", CompletionToken: "t1"})
+		assert.Equal(t, codes.Aborted, status.Code(err))
+	})
+
 	t.Run("an owner that does not wait for saves is answered as before", func(t *testing.T) {
 		t.Parallel()
-		abe, _ := newForwarded(t, nil)
+		abe, _ := newForwarded(t, nil, false)
 
 		require.NoError(t, abe.CompleteWorkflowTask(t.Context(), &protos.WorkflowResponse{InstanceId: "wf1", CompletionToken: "t1"}))
 	})

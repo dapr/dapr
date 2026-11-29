@@ -34,14 +34,29 @@ import (
 // result that no work item took is answered at once, as before: it was
 // discarded as stale, fed a workflow that continues as new, or reached a
 // daprd that does not wait for saves.
+//
+// A delivery attempt that failed may still have reached the daprd that owns
+// the task, which took the result before its answer was lost. A retry then
+// finds no work item waiting for it and cannot learn whether that result was
+// saved, so it is answered Aborted rather than as a result no work item took.
 func (abe *Actors) completeDurably(ctx context.Context, key, token string, deliver func() error) error {
 	receipt := abe.durables.Expect(key, token)
-	err := abe.callWithBackoff(ctx, deliver)
+	var failed bool
+	err := abe.callWithBackoff(ctx, func() error {
+		derr := deliver()
+		if derr != nil {
+			failed = true
+		}
+		return derr
+	})
 	durable := receipt.Close()
 	if err != nil {
 		return ignoreUnknownTask(err)
 	}
 	if durable == nil {
+		if failed {
+			return status.Error(codes.Aborted, "result may not have been saved: an earlier attempt to deliver it failed")
+		}
 		return nil
 	}
 	if err := waitDurable(ctx, durable); err != nil {
