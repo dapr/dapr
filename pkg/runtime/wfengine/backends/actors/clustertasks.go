@@ -146,7 +146,9 @@ func (be *ClusterTasksBackend) CancelWorkflowTask(ctx context.Context, id api.In
 // The executor actor answers a forwarded completion once its result is
 // saved, and reports whether it was. That outcome is handed to the
 // completion call through durables, as if the result had been delivered
-// here.
+// here. The call makes one attempt, so that the completion call sees every
+// failed attempt and can tell that a retry may follow a delivery whose
+// answer was lost; see completeDurably.
 func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, token string, data []byte) error {
 	if be.pending.Deliver(executor.PendingKey(taskType, key), data) {
 		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteCompleteLocal)
@@ -168,7 +170,7 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 			executor.MetadataCompletionToken: {token},
 		})
 
-	res, err := router.Call(ctx, req)
+	res, err := router.CallWithoutRetries(ctx, req)
 	if err != nil {
 		return err
 	}
