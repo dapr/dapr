@@ -140,3 +140,26 @@ func (m *Metrics) MatchMetricAndSum(t assert.TestingT, sum float64, substrings .
 
 	return matchSum == sum
 }
+
+// SumWithLabels sums every series of the exactly-named metric whose labels
+// include each of the given name:value pairs.
+func (m *Metrics) SumWithLabels(name string, labelPairs ...string) float64 {
+	var sum float64
+	for k, v := range m.All() {
+		if k != name && !strings.HasPrefix(k, name+"|") {
+			continue
+		}
+		matched := true
+		for _, lp := range labelPairs {
+			tok := "|" + lp
+			if !strings.HasSuffix(k, tok) && !strings.Contains(k, tok+"|") {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			sum += v
+		}
+	}
+	return sum
+}
