@@ -96,6 +96,11 @@ func (f *factory) HaltAll(context.Context) error {
 	return nil
 }
 
+// DeactivateAll is HaltAll: a key's loop starts again on its next call.
+func (f *factory) DeactivateAll(ctx context.Context) error {
+	return f.HaltAll(ctx)
+}
+
 // HaltNonHosted has nothing to stop: a key's loop lives only while it has
 // calls in flight, and finish stops it after the last one.
 func (f *factory) HaltNonHosted(context.Context, func(*actorapi.LookupActorRequest) bool) error {
