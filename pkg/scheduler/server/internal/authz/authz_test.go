@@ -16,12 +16,15 @@ package authz
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
+	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/pkg/security/fake"
 	"github.com/dapr/kit/crypto/test"
@@ -294,6 +297,14 @@ func Test_Job(t *testing.T) {
 	schedule := func(name string, meta *schedulerv1pb.JobMetadata) Request {
 		return &schedulerv1pb.ScheduleJobRequest{Name: name, Metadata: meta}
 	}
+	scheduleJob := func(name string, meta *schedulerv1pb.JobMetadata, job *schedulerv1pb.Job) Request {
+		return &schedulerv1pb.ScheduleJobRequest{Name: name, Metadata: meta, Job: job}
+	}
+	constantRetry := func(interval time.Duration, maxRetries *uint32) *commonv1pb.JobFailurePolicy {
+		return &commonv1pb.JobFailurePolicy{Policy: &commonv1pb.JobFailurePolicy_Constant{
+			Constant: &commonv1pb.JobFailurePolicyConstant{Interval: durationpb.New(interval), MaxRetries: maxRetries},
+		}}
+	}
 	overwrite := func(name string, meta *schedulerv1pb.JobMetadata) Request {
 		return &schedulerv1pb.ScheduleJobRequest{Name: name, Metadata: meta, Overwrite: true}
 	}
@@ -377,6 +388,47 @@ func Test_Job(t *testing.T) {
 		"unnamed request on other app internal type is denied": {
 			req:     schedule("", actorMeta("dapr.internal.ns1.app2.workflow")),
 			expCode: ptr.Of(codes.PermissionDenied),
+		},
+		"one shot activity result with retry forever on other app workflow is allowed": {
+			req: scheduleJob("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow"), &schedulerv1pb.Job{
+				DueTime: ptr.Of("0s"), FailurePolicy: constantRetry(minActivityResultRetryInterval, nil),
+			}),
+		},
+		"one shot activity result with drop policy on other app workflow is allowed": {
+			req: scheduleJob("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow"), &schedulerv1pb.Job{
+				DueTime: ptr.Of("0s"), FailurePolicy: &commonv1pb.JobFailurePolicy{Policy: &commonv1pb.JobFailurePolicy_Drop{
+					Drop: new(commonv1pb.JobFailurePolicyDrop),
+				}},
+			}),
+		},
+		"scheduled activity result on other app workflow is denied": {
+			req: scheduleJob("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow"), &schedulerv1pb.Job{
+				Schedule: ptr.Of("@every 0s"),
+			}),
+			expCode: ptr.Of(codes.PermissionDenied),
+		},
+		"repeated activity result on other app workflow is denied": {
+			req: scheduleJob("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow"), &schedulerv1pb.Job{
+				DueTime: ptr.Of("0s"), Repeats: ptr.Of(uint32(2)),
+			}),
+			expCode: ptr.Of(codes.PermissionDenied),
+		},
+		"activity result retried without interval on other app workflow is denied": {
+			req: scheduleJob("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow"), &schedulerv1pb.Job{
+				DueTime: ptr.Of("0s"), FailurePolicy: constantRetry(0, nil),
+			}),
+			expCode: ptr.Of(codes.PermissionDenied),
+		},
+		"activity result retried below the backoff base on other app workflow is denied": {
+			req: scheduleJob("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow"), &schedulerv1pb.Job{
+				DueTime: ptr.Of("0s"), FailurePolicy: constantRetry(minActivityResultRetryInterval-time.Millisecond, ptr.Of(uint32(3))),
+			}),
+			expCode: ptr.Of(codes.PermissionDenied),
+		},
+		"own activity result is allowed to schedule": {
+			req: scheduleJob("activity-result-abc", actorMeta("dapr.internal.ns1.app1.workflow"), &schedulerv1pb.Job{
+				Schedule: ptr.Of("@every 0s"), FailurePolicy: constantRetry(0, nil),
+			}),
 		},
 	}
 
