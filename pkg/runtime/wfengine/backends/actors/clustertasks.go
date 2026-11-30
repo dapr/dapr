@@ -183,7 +183,7 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 		} else {
 			durable.Settle(errNotSavedByOwner)
 		}
-		be.durables.Fulfil(key, token, durable)
+		be.durables.Fulfil(taskType, key, token, durable)
 	}
 	return nil
 }

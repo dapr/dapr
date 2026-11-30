@@ -45,17 +45,17 @@ func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 // deliverDurably runs run, which hands a completion to its waiter on this
 // daprd, and then waits for the result to be saved when a work item took
 // it. The answer carries MetadataSaved, so the daprd that forwarded the
-// completion answers the worker as if it had delivered it itself. Only a
-// workflow completion waits: no activity work item settles a Durable, and an
-// activity completion without a token could otherwise take the Durable of a
-// workflow whose instance ID equals the activity's actor ID.
+// completion answers the worker as if it had delivered it itself. An
+// activity work item hands over a Durable only when its worker advertised
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, so other activity completions are
+// answered at once.
 func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func()) (*internalsv1pb.InternalInvokeResponse, error) {
-	if e.durables == nil || taskTypeOf(req, e.actorID) != TaskTypeWorkflow {
+	if e.durables == nil {
 		run()
 		return nil, nil
 	}
 
-	receipt := e.durables.Expect(e.actorID, completionTokenOf(req))
+	receipt := e.durables.Expect(taskTypeOf(req, e.actorID), e.actorID, completionTokenOf(req))
 	run()
 	durable := receipt.Close()
 	if durable == nil {
