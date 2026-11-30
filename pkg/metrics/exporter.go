@@ -143,7 +143,14 @@ func (e *exporter) Start(ctx context.Context) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
-	return errors.Join(server.Shutdown(ctx), err, <-errCh)
+	serr := server.Shutdown(ctx)
+	if serr != nil {
+		// Clients control how long their requests stay in flight, so they must
+		// not be able to make shutdown fail. Close what is left and carry on.
+		e.logger.Warnf("metrics server did not shut down gracefully, closing remaining connections: %v", serr)
+		serr = server.Close()
+	}
+	return errors.Join(serr, err, <-errCh)
 }
 
 // promErrorLogger adapts the dapr logger to the promhttp.Logger interface.
