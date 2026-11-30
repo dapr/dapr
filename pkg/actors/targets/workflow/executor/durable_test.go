@@ -46,7 +46,7 @@ func TestCompleteWaitsForSave(t *testing.T) {
 			durables:     durables,
 		}
 		dereg := f.pending.RegisterCallback(PendingKey(taskType, "abc"), func(pending.Result) {
-			durables.Fulfil("abc", "t1", turn)
+			durables.Fulfil(taskType, "abc", "t1", turn)
 		})
 		t.Cleanup(dereg)
 

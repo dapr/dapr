@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/retentioner"
@@ -1331,13 +1332,13 @@ func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.Ac
 		return ignoreUnknownTask(abe.callWithBackoff(ctx, deliver))
 	}
 	key := common.ActivityActorID(response.GetInstanceId(), response.GetTaskId())
-	return abe.completeDurably(ctx, key, response.GetCompletionToken(), deliver)
+	return abe.completeDurably(ctx, executor.TaskTypeActivity, key, response.GetCompletionToken(), deliver)
 }
 
 // CompleteWorkflowTask implements backend.Backend. It answers only once the
 // workflow turn computed from the response is saved; see completeDurably.
 func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
-	return abe.completeDurably(ctx, response.GetInstanceId(), response.GetCompletionToken(), func() error {
+	return abe.completeDurably(ctx, executor.TaskTypeWorkflow, response.GetInstanceId(), response.GetCompletionToken(), func() error {
 		err := abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
 		if err == nil {
 			abe.maybeDuplicateTurnCompletionForTest(response)
@@ -1350,7 +1351,7 @@ func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.Wo
 // the work item ended in.
 func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
 	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
-		abe.durables.Fulfil(string(wi.InstanceID), wi.CompletionToken, durable)
+		abe.durables.Fulfil(executor.TaskTypeWorkflow, string(wi.InstanceID), wi.CompletionToken, durable)
 	}
 }
 
@@ -1359,7 +1360,7 @@ func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
 func (abe *Actors) fulfilActivityDurable(wi *backend.ActivityWorkItem) {
 	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
 		key := common.ActivityActorID(string(wi.InstanceID), wi.NewEvent.GetEventId())
-		abe.durables.Fulfil(key, wi.CompletionToken, durable)
+		abe.durables.Fulfil(executor.TaskTypeActivity, key, wi.CompletionToken, durable)
 	}
 }
 

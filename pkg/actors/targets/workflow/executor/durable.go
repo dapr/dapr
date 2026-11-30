@@ -64,12 +64,13 @@ func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 // workflow completion always waits, and an activity completion only when
 // the worker asked to wait (see awaitsSave).
 func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func()) (*internalsv1pb.InternalInvokeResponse, error) {
-	if e.durables == nil || !awaitsSave(req, taskTypeOf(req, e.actorID)) {
+	taskType := taskTypeOf(req, e.actorID)
+	if e.durables == nil || !awaitsSave(req, taskType) {
 		run()
 		return nil, nil
 	}
 
-	receipt := e.durables.Expect(e.actorID, completionTokenOf(req))
+	receipt := e.durables.Expect(taskType, e.actorID, completionTokenOf(req))
 	run()
 	durable := receipt.Close()
 	if durable == nil {

@@ -330,7 +330,7 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 				return
 			}
 			if ownerDurables != nil {
-				ownerDurables.Fulfil("wf1", "t1", turn)
+				ownerDurables.Fulfil(executor.TaskTypeWorkflow, "wf1", "t1", turn)
 			}
 			close(taken)
 		})

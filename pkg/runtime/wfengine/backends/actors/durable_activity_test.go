@@ -25,6 +25,12 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
+	"github.com/dapr/dapr/pkg/actors/router"
+	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
+	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -152,4 +158,47 @@ func TestCompleteActivityTaskWaitsForPublish(t *testing.T) {
 		default:
 		}
 	})
+}
+
+// A forwarded activity completion asks the owner to wait for the publish only
+// when its own call carries the header, whatever other calls for the same
+// task expect.
+func TestForwardedActivityAwaitsSaveOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+
+	resp := &protos.ActivityResponse{InstanceId: "wf1", TaskId: 3, CompletionToken: "t1"}
+	for name, tc := range map[string]struct {
+		ctx  func(context.Context) context.Context
+		want string
+	}{
+		"without the header": {ctx: func(ctx context.Context) context.Context { return ctx }, want: "false"},
+		"with the header":    {ctx: durableContext, want: "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			awaitCh := make(chan string, 1)
+			routerFake := routerfake.New().
+				WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+					awaitCh <- req.GetMetadata()[executor.MetadataAwaitSaved].GetValues()[0]
+					return &internalsv1pb.InternalInvokeResponse{}, nil
+				})
+			durables := todo.NewDurables()
+			be, err := NewClusterTasksBackend(ClusterTasksBackendOptions{
+				Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+					return routerFake, nil
+				}),
+				ExecutorActorType: "dapr.internal.default.test.executor",
+				Pending:           pending.New(),
+				Durables:          durables,
+			})
+			require.NoError(t, err)
+
+			// Another call for the same task, which asked to wait.
+			other := durables.Expect(executor.TaskTypeActivity, "wf1::3::0", "t1")
+			t.Cleanup(func() { other.Close() })
+
+			require.NoError(t, be.CompleteActivityTask(tc.ctx(t.Context()), resp))
+			assert.Equal(t, tc.want, <-awaitCh)
+		})
+	}
 }
