@@ -34,20 +34,29 @@ import (
 )
 
 func init() {
-	suite.Register(new(activity))
+	suite.Register(&activity{activityCase{durable: true}})
+	suite.Register(&activitynotdurable{activityCase{durable: false}})
 }
 
-// activity holds every activity result publish to the parent workflow. A
-// CompleteActivityTask call without the durable header is answered before
-// the publish, as before. With the header it is answered only once the
-// result is published.
-type activity struct {
+// activity runs an activity on a worker that advertises
+// WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION, while daprd holds every
+// result publish to the parent workflow. Its CompleteActivityTask call is
+// answered only once the result is published.
+type activity struct{ activityCase }
+
+// activitynotdurable runs the same activity on a worker that does not
+// advertise the capability. Its CompleteActivityTask call is answered before
+// the publish, as before.
+type activitynotdurable struct{ activityCase }
+
+type activityCase struct {
+	durable  bool
 	workflow *workflow.Workflow
 }
 
 const activityPublishHold = 3 * time.Second
 
-func (r *activity) Setup(t *testing.T) []framework.Option {
+func (r *activityCase) Setup(t *testing.T) []framework.Option {
 	r.workflow = workflow.New(t,
 		workflow.WithClusteredDeployment(false),
 		workflow.WithDaprdOptions(0, daprd.WithExecOptions(exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_ACTIVITY_PUBLISH_HOLD", activityPublishHold.String()))),
@@ -58,16 +67,20 @@ func (r *activity) Setup(t *testing.T) []framework.Option {
 	}
 }
 
-func (r *activity) Run(t *testing.T, ctx context.Context) {
+func (r *activityCase) Run(t *testing.T, ctx context.Context) {
 	r.workflow.WaitUntilRunning(t, ctx)
-	worker := r.workflow.ConnectRawWorker(t, ctx)
+	var caps []protos.WorkerCapability
+	if r.durable {
+		caps = append(caps, protos.WorkerCapability_WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION)
+	}
+	worker := r.workflow.ConnectRawWorker(t, ctx, caps...)
 	thub := worker.Client()
 	cl := r.workflow.ManagementClient(t, ctx)
 
-	// The workflow schedules two activities and completes once both results
-	// are in its history. Its turns are answered on their own goroutine, so
-	// that a result publish waiting for a turn never waits for this test.
-	activities := make(chan *protos.WorkItem, 2)
+	// The workflow schedules one activity and completes once its result is
+	// in its history. Its turns are answered on their own goroutine, so that
+	// a result publish waiting for a turn never waits for this test.
+	activities := make(chan *protos.WorkItem, 1)
 	go func() {
 		for wi := range worker.Items() {
 			if wi.GetActivityRequest() != nil {
@@ -76,24 +89,17 @@ func (r *activity) Run(t *testing.T, ctx context.Context) {
 			}
 			wr := wi.GetWorkflowRequest()
 			resp := &protos.WorkflowResponse{InstanceId: wr.GetInstanceId(), CompletionToken: wi.GetCompletionToken()}
-			var scheduled, completed int
+			var scheduled, completed bool
 			for _, e := range append(wr.GetPastEvents(), wr.GetNewEvents()...) {
-				if e.GetTaskScheduled() != nil {
-					scheduled++
-				}
-				if e.GetTaskCompleted() != nil {
-					completed++
-				}
+				scheduled = scheduled || e.GetTaskScheduled() != nil
+				completed = completed || e.GetTaskCompleted() != nil
 			}
 			switch {
-			case scheduled == 0:
-				for id := range int32(2) {
-					resp.Actions = append(resp.Actions, &protos.WorkflowAction{
-						Id:                 id,
-						WorkflowActionType: &protos.WorkflowAction_ScheduleTask{ScheduleTask: &protos.ScheduleTaskAction{Name: "act"}},
-					})
-				}
-			case completed == 2:
+			case !scheduled:
+				resp.Actions = append(resp.Actions, &protos.WorkflowAction{
+					WorkflowActionType: &protos.WorkflowAction_ScheduleTask{ScheduleTask: &protos.ScheduleTaskAction{Name: "act"}},
+				})
+			case completed:
 				resp = workflow.CompletedResponse(wi)
 			}
 			//nolint:errcheck
@@ -103,34 +109,30 @@ func (r *activity) Run(t *testing.T, ctx context.Context) {
 
 	id := workflow.StartWorkflow(t, ctx, cl, "durable-activity")
 
-	nextActivity := func() *protos.ActivityResponse {
-		t.Helper()
-		select {
-		case wi := <-activities:
-			ar := wi.GetActivityRequest()
-			return &protos.ActivityResponse{
-				InstanceId:      ar.GetWorkflowInstance().GetInstanceId(),
-				TaskId:          ar.GetTaskId(),
-				Result:          wrapperspb.String(`"ok"`),
-				CompletionToken: wi.GetCompletionToken(),
-			}
-		case <-time.After(30 * time.Second):
-			require.FailNow(t, "timed out waiting for an activity work item")
-			return nil
-		}
+	var wi *protos.WorkItem
+	select {
+	case wi = <-activities:
+	case <-ctx.Done():
+		require.FailNow(t, "no activity work item")
 	}
-
-	start := time.Now()
-	_, err := thub.CompleteActivityTask(ctx, nextActivity())
-	require.NoError(t, err)
-	assert.Less(t, time.Since(start), activityPublishHold, "without the header the answer does not wait for the publish")
+	ar := wi.GetActivityRequest()
 
 	var header metadata.MD
-	start = time.Now()
-	_, err = thub.CompleteActivityTask(metadata.AppendToOutgoingContext(ctx, todo.DurableHeader, "true"), nextActivity(), grpc.Header(&header))
+	start := time.Now()
+	_, err := thub.CompleteActivityTask(ctx, &protos.ActivityResponse{
+		InstanceId:      ar.GetWorkflowInstance().GetInstanceId(),
+		TaskId:          ar.GetTaskId(),
+		Result:          wrapperspb.String(`"ok"`),
+		CompletionToken: wi.GetCompletionToken(),
+	}, grpc.Header(&header))
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, time.Since(start), activityPublishHold, "with the header the answer waits for the publish")
-	assert.Equal(t, []string{"true"}, header.Get(todo.DurableHeader))
+	if r.durable {
+		assert.GreaterOrEqual(t, time.Since(start), activityPublishHold, "the answer waits for the publish")
+		assert.Equal(t, []string{"true"}, header.Get(todo.DurableHeader))
+	} else {
+		assert.Less(t, time.Since(start), activityPublishHold, "the answer does not wait for the publish")
+		assert.Empty(t, header.Get(todo.DurableHeader))
+	}
 
 	meta, err := cl.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)

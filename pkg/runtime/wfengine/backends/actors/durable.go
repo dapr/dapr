@@ -15,7 +15,6 @@ package actors
 
 import (
 	"context"
-	"slices"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -33,7 +32,9 @@ import (
 // owner's answer when it was forwarded to the daprd that owns the task. A
 // result that no work item took is answered at once, as before: it was
 // discarded as stale, fed a workflow that continues as new, or reached a
-// daprd that does not wait for saves.
+// daprd that does not wait for saves. So is an activity result from a worker
+// that did not advertise the durable activity completion capability, whose
+// work item hands over no Durable.
 //
 // A delivery attempt that failed may still have reached the daprd that owns
 // the task, which took the result before its answer was lost. A retry then
@@ -82,15 +83,4 @@ func waitDurable(ctx context.Context, durable *todo.Durable) error {
 		return status.Errorf(codes.Aborted, "result was not saved: %s", err)
 	}
 	return nil
-}
-
-// wantsDurable reports whether the worker sent todo.DurableHeader with the
-// value "true" on the call.
-//
-// Waiting is opt-in for activities: the wait lasts until the parent workflow
-// takes the result, which can be behind a turn that waits for the worker. A
-// worker that runs activities and workflows on one bounded pool of threads
-// can then block every thread on answers that wait for each other.
-func wantsDurable(ctx context.Context) bool {
-	return slices.Contains(metadata.ValueFromIncomingContext(ctx, todo.DurableHeader), "true")
 }

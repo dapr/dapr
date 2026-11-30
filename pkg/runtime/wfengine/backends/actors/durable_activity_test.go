@@ -22,15 +22,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
-	"github.com/dapr/dapr/pkg/actors/router"
-	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
-	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
-	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
-	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -39,8 +32,9 @@ import (
 
 // startActivity hands an activity work item, dispatched with completion
 // token t1, to a stand-in for the engine, as startTurn does for a workflow
-// turn.
-func startActivity(t *testing.T, abe *Actors, instanceID string, taskID int32) *testTurn {
+// turn. durableCompletion is whether the worker it was sent to advertised
+// the durable activity completion capability.
+func startActivity(t *testing.T, abe *Actors, instanceID string, taskID int32, durableCompletion bool) *testTurn {
 	t.Helper()
 
 	execution := &testTurn{durable: todo.NewDurable(), callback: make(chan bool, 1)}
@@ -69,15 +63,12 @@ func startActivity(t *testing.T, abe *Actors, instanceID string, taskID int32) *
 			dereg()
 			lock.Unlock()
 			wi.CompletionToken = "t1"
+			wi.DurableCompletion = durableCompletion
 			assert.NoError(t, abe.CompleteActivityWorkItem(t.Context(), wi))
 		})
 	})
 	lock.Unlock()
 	return execution
-}
-
-func durableContext(ctx context.Context) context.Context {
-	return metadata.NewIncomingContext(ctx, metadata.Pairs(todo.DurableHeader, "true"))
 }
 
 func completeActivityAsync(abe *Actors, ctx context.Context, resp *protos.ActivityResponse) <-chan error {
@@ -91,24 +82,24 @@ func TestCompleteActivityTaskWaitsForPublish(t *testing.T) {
 
 	resp := &protos.ActivityResponse{InstanceId: "wf1", TaskId: 3, CompletionToken: "t1"}
 
-	t.Run("without the header the answer does not wait", func(t *testing.T) {
+	t.Run("a worker without the capability is answered at once", func(t *testing.T) {
 		t.Parallel()
 		abe := newDurableBackend()
-		execution := startActivity(t, abe, "wf1", 3)
+		execution := startActivity(t, abe, "wf1", 3, false)
 
 		require.NoError(t, abe.CompleteActivityTask(t.Context(), resp))
 		assert.True(t, <-execution.callback)
 
-		// Without the header an unknown task is still ignored.
+		// An unknown task is still ignored.
 		require.NoError(t, abe.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "wf1", TaskId: 4, CompletionToken: "t2"}))
 	})
 
-	t.Run("with the header the answer waits for the publish", func(t *testing.T) {
+	t.Run("a worker with the capability is answered after the publish", func(t *testing.T) {
 		t.Parallel()
 		abe := newDurableBackend()
-		execution := startActivity(t, abe, "wf1", 3)
+		execution := startActivity(t, abe, "wf1", 3, true)
 
-		errCh := completeActivityAsync(abe, durableContext(t.Context()), resp)
+		errCh := completeActivityAsync(abe, t.Context(), resp)
 		assert.True(t, <-execution.callback)
 		requireNoAnswer(t, errCh)
 
@@ -119,9 +110,9 @@ func TestCompleteActivityTaskWaitsForPublish(t *testing.T) {
 	t.Run("a result without a completion token waits for the publish", func(t *testing.T) {
 		t.Parallel()
 		abe := newDurableBackend()
-		execution := startActivity(t, abe, "wf1", 3)
+		execution := startActivity(t, abe, "wf1", 3, true)
 
-		errCh := completeActivityAsync(abe, durableContext(t.Context()), &protos.ActivityResponse{InstanceId: "wf1", TaskId: 3})
+		errCh := completeActivityAsync(abe, t.Context(), &protos.ActivityResponse{InstanceId: "wf1", TaskId: 3})
 		assert.True(t, <-execution.callback)
 		requireNoAnswer(t, errCh)
 
@@ -132,9 +123,9 @@ func TestCompleteActivityTaskWaitsForPublish(t *testing.T) {
 	t.Run("a failed publish answers Aborted", func(t *testing.T) {
 		t.Parallel()
 		abe := newDurableBackend()
-		execution := startActivity(t, abe, "wf1", 3)
+		execution := startActivity(t, abe, "wf1", 3, true)
 
-		errCh := completeActivityAsync(abe, durableContext(t.Context()), resp)
+		errCh := completeActivityAsync(abe, t.Context(), resp)
 		<-execution.callback
 		requireNoAnswer(t, errCh)
 
@@ -145,10 +136,10 @@ func TestCompleteActivityTaskWaitsForPublish(t *testing.T) {
 	t.Run("a different task of the same instance is not waited for", func(t *testing.T) {
 		t.Parallel()
 		abe := newDurableBackend()
-		other := startActivity(t, abe, "wf1", 4)
-		execution := startActivity(t, abe, "wf1", 3)
+		other := startActivity(t, abe, "wf1", 4, true)
+		execution := startActivity(t, abe, "wf1", 3, true)
 
-		errCh := completeActivityAsync(abe, durableContext(t.Context()), &protos.ActivityResponse{InstanceId: "wf1", TaskId: 3})
+		errCh := completeActivityAsync(abe, t.Context(), &protos.ActivityResponse{InstanceId: "wf1", TaskId: 3})
 		<-execution.callback
 		execution.durable.Settle(nil)
 		require.NoError(t, requireAnswer(t, errCh))
@@ -158,47 +149,4 @@ func TestCompleteActivityTaskWaitsForPublish(t *testing.T) {
 		default:
 		}
 	})
-}
-
-// A forwarded activity completion asks the owner to wait for the publish only
-// when its own call carries the header, whatever other calls for the same
-// task expect.
-func TestForwardedActivityAwaitsSaveOnlyWhenAsked(t *testing.T) {
-	t.Parallel()
-
-	resp := &protos.ActivityResponse{InstanceId: "wf1", TaskId: 3, CompletionToken: "t1"}
-	for name, tc := range map[string]struct {
-		ctx  func(context.Context) context.Context
-		want string
-	}{
-		"without the header": {ctx: func(ctx context.Context) context.Context { return ctx }, want: "false"},
-		"with the header":    {ctx: durableContext, want: "true"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			awaitCh := make(chan string, 1)
-			routerFake := routerfake.New().
-				WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
-					awaitCh <- req.GetMetadata()[executor.MetadataAwaitSaved].GetValues()[0]
-					return &internalsv1pb.InternalInvokeResponse{}, nil
-				})
-			durables := todo.NewDurables()
-			be, err := NewClusterTasksBackend(ClusterTasksBackendOptions{
-				Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
-					return routerFake, nil
-				}),
-				ExecutorActorType: "dapr.internal.default.test.executor",
-				Pending:           pending.New(),
-				Durables:          durables,
-			})
-			require.NoError(t, err)
-
-			// Another call for the same task, which asked to wait.
-			other := durables.Expect(executor.TaskTypeActivity, "wf1::3::0", "t1")
-			t.Cleanup(func() { other.Close() })
-
-			require.NoError(t, be.CompleteActivityTask(tc.ctx(t.Context()), resp))
-			assert.Equal(t, tc.want, <-awaitCh)
-		})
-	}
 }

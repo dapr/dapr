@@ -28,27 +28,12 @@ const (
 	// item its result ends in.
 	MetadataCompletionToken = "completiontoken"
 
-	// MetadataAwaitSaved asks the daprd that delivers a forwarded activity
-	// completion to wait for its result to be saved, because the worker
-	// asked to wait. A workflow completion is always waited for.
-	MetadataAwaitSaved = "awaitsaved"
-
 	// MetadataSaved is the response header of a Complete call that waited
 	// for the delivered result to be saved: "true" when it was saved, and
 	// "false" when it was not. A call that delivered nothing on this daprd,
 	// or whose result no work item took, does not set it.
 	MetadataSaved = "saved"
 )
-
-// awaitsSave reports whether a Complete call waits for the result it
-// delivers to be saved.
-func awaitsSave(req *internalsv1pb.InternalInvokeRequest, taskType string) bool {
-	if taskType == TaskTypeWorkflow {
-		return true
-	}
-	v, ok := req.GetMetadata()[MetadataAwaitSaved]
-	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == "true"
-}
 
 func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 	if v, ok := req.GetMetadata()[MetadataCompletionToken]; ok && len(v.GetValues()) > 0 {
@@ -60,17 +45,17 @@ func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 // deliverDurably runs run, which hands a completion to its waiter on this
 // daprd, and then waits for the result to be saved when a work item took
 // it. The answer carries MetadataSaved, so the daprd that forwarded the
-// completion answers the worker as if it had delivered it itself. A
-// workflow completion always waits, and an activity completion only when
-// the worker asked to wait (see awaitsSave).
+// completion answers the worker as if it had delivered it itself. An
+// activity work item hands over a Durable only when its worker advertised
+// the durable activity completion capability, so other activity
+// completions are answered at once.
 func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func()) (*internalsv1pb.InternalInvokeResponse, error) {
-	taskType := taskTypeOf(req, e.actorID)
-	if e.durables == nil || !awaitsSave(req, taskType) {
+	if e.durables == nil {
 		run()
 		return nil, nil
 	}
 
-	receipt := e.durables.Expect(taskType, e.actorID, completionTokenOf(req))
+	receipt := e.durables.Expect(taskTypeOf(req, e.actorID), e.actorID, completionTokenOf(req))
 	run()
 	durable := receipt.Close()
 	if durable == nil {

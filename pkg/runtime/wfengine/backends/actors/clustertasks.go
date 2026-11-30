@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -169,7 +168,6 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 		WithMetadata(map[string][]string{
 			executor.MetadataTaskType:        {taskType},
 			executor.MetadataCompletionToken: {token},
-			executor.MetadataAwaitSaved:      {strconv.FormatBool(be.durables != nil && wantsDurable(ctx))},
 		})
 
 	res, err := router.CallWithoutRetries(ctx, req)

@@ -29,14 +29,16 @@ import (
 )
 
 // A completion forwarded to the daprd that owns its task is answered once
-// the result is saved: always for a workflow, and for an activity only when
-// the worker asked to wait.
+// the result is saved, when the work item that took it hands over a
+// Durable: always for a workflow, and for an activity only when its worker
+// advertised the durable activity completion capability.
 func TestCompleteWaitsForSave(t *testing.T) {
 	t.Parallel()
 
 	// complete delivers a forwarded completion of taskType with token t1 to
-	// an executor whose waiter hands over turn, and returns its answer.
-	complete := func(t *testing.T, taskType string, await bool, turn *todo.Durable) <-chan *internalsv1pb.InternalInvokeResponse {
+	// an executor whose waiter hands over turn, or nothing when turn is nil,
+	// and returns its answer.
+	complete := func(t *testing.T, taskType string, turn *todo.Durable) <-chan *internalsv1pb.InternalInvokeResponse {
 		t.Helper()
 		durables := todo.NewDurables()
 		f := &factory{
@@ -46,14 +48,13 @@ func TestCompleteWaitsForSave(t *testing.T) {
 			durables:     durables,
 		}
 		dereg := f.pending.RegisterCallback(PendingKey(taskType, "abc"), func(pending.Result) {
-			durables.Fulfil(taskType, "abc", "t1", turn)
+			if turn != nil {
+				durables.Fulfil(taskType, "abc", "t1", turn)
+			}
 		})
 		t.Cleanup(dereg)
 
 		md := map[string][]string{MetadataTaskType: {taskType}, MetadataCompletionToken: {"t1"}}
-		if await {
-			md[MetadataAwaitSaved] = []string{"true"}
-		}
 		req := internalsv1pb.NewInternalInvokeRequest(MethodComplete).
 			WithActor(f.actorType, "abc").
 			WithData([]byte("result")).
@@ -96,23 +97,23 @@ func TestCompleteWaitsForSave(t *testing.T) {
 	t.Run("a workflow result waits for the save", func(t *testing.T) {
 		t.Parallel()
 		turn := todo.NewDurable()
-		resCh := complete(t, TaskTypeWorkflow, false, turn)
+		resCh := complete(t, TaskTypeWorkflow, turn)
 		requireWaiting(t, resCh)
 
 		turn.Settle(nil)
 		assert.Equal(t, []string{"true"}, saved(requireAnswer(t, resCh)))
 	})
 
-	t.Run("an activity result does not wait unless asked to", func(t *testing.T) {
+	t.Run("an activity result that hands over no Durable does not wait", func(t *testing.T) {
 		t.Parallel()
-		resCh := complete(t, TaskTypeActivity, false, todo.NewDurable())
+		resCh := complete(t, TaskTypeActivity, nil)
 		assert.Empty(t, saved(requireAnswer(t, resCh)))
 	})
 
-	t.Run("an activity result asked to wait reports an unsaved result", func(t *testing.T) {
+	t.Run("an activity result that hands over a Durable reports an unsaved result", func(t *testing.T) {
 		t.Parallel()
 		turn := todo.NewDurable()
-		resCh := complete(t, TaskTypeActivity, true, turn)
+		resCh := complete(t, TaskTypeActivity, turn)
 		requireWaiting(t, resCh)
 
 		turn.Settle(errors.New("parent workflow unreachable"))
