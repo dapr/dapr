@@ -975,6 +975,26 @@ func TestV1DirectMessagingEndpointsWithResiliency(t *testing.T) {
 		assert.Equal(t, "application/json", resp.ContentType)
 	})
 
+	t.Run("Test invoke direct message streams unsuccessful response larger than max body size without retrying", func(t *testing.T) {
+		failingDirectMessaging.SuccessStatusCode = 450
+		testAPI.maxRequestBodySize = 8
+		defer func() {
+			failingDirectMessaging.SuccessStatusCode = 0
+			testAPI.maxRequestBodySize = 0
+		}()
+		apiPath := "v1.0/invoke/failingApp/method/fakeMethod"
+		fakeData := []byte("errorBodyTooLarge")
+
+		// act
+		resp := fakeServer.DoRequest("POST", apiPath, fakeData, nil, "header1", "val1")
+
+		assert.Equal(t, 450, resp.StatusCode)
+		assert.Equal(t, 1, failingDirectMessaging.Failure.CallCount("errorBodyTooLarge"))
+		assert.Equal(t, string(fakeData), string(resp.RawBody))
+		assert.Equal(t, "val1", resp.RawHeader.Get("header1"))
+		assert.Equal(t, "application/json", resp.ContentType)
+	})
+
 	t.Run("Test invoke direct message fails with timeout", func(t *testing.T) {
 		apiPath := "v1.0/invoke/failingApp/method/fakeMethod"
 		fakeData := []byte("timeoutKey")
