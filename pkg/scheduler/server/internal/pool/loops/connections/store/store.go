@@ -76,6 +76,13 @@ func (s *Store) ActorType(actorType string) (loop.Interface[loops.EventStream], 
 	return s.actorTypes.get(actorType)
 }
 
+// ActorOwner returns the address of the host owning the given actor ID per the
+// rendezvous hash over the actor type's reported host addresses, or false
+// when any host did not report an address.
+func (s *Store) ActorOwner(actorType, actorID string) (string, bool) {
+	return s.actorTypes.owner(actorType, actorID)
+}
+
 // ActorHost returns a stream of the host owning the given actor ID per the
 // rendezvous hash over the actor type's reported host addresses. Falls back
 // to round robin when any host did not report an address.

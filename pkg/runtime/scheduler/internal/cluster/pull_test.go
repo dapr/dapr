@@ -92,9 +92,9 @@ func next(t *testing.T, s *streamer) *schedulerv1pb.WatchJobsRequest {
 // release is closed.
 func runBlocked(p *Pull, s *streamer, id uint64, actorID string, status schedulerv1pb.WatchJobsRequestResultStatus) chan struct{} {
 	release := make(chan struct{})
-	p.run(s, id, actorTarget(actorID), "run-activity", func(context.Context) schedulerv1pb.WatchJobsRequestResultStatus {
+	p.run(s, id, actorTarget(actorID), "run-activity", func(context.Context) pullResult {
 		<-release
-		return status
+		return pullResult{status: status}
 	})
 	return release
 }
@@ -105,7 +105,7 @@ func waitHeld(t *testing.T, p *Pull) {
 		p.lock.Lock()
 		defer p.lock.Unlock()
 		for _, job := range p.jobs {
-			assert.NotNil(c, job.status)
+			assert.NotNil(c, job.result)
 		}
 	}, 5*time.Second, time.Millisecond)
 }
@@ -185,11 +185,11 @@ func TestPull_RemindersOutliveTheirStream(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	release := make(chan struct{})
-	p.run(s, 1, actorTarget("wf::1::0"), "run-activity", func(ctx context.Context) schedulerv1pb.WatchJobsRequestResultStatus {
+	p.run(s, 1, actorTarget("wf::1::0"), "run-activity", func(ctx context.Context) pullResult {
 		defer wg.Done()
 		<-release
 		ctxErr = ctx.Err()
-		return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
+		return pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS}
 	})
 
 	close(s.done)
@@ -446,9 +446,9 @@ func TestPull_ShutdownReportsNothing(t *testing.T) {
 	p := NewPull(ctx)
 	s := testStreamer(p, "sched-0")
 	p.attach(s)
-	p.run(s, 1, actorTarget("wf::1::0"), "run-activity", func(ctx context.Context) schedulerv1pb.WatchJobsRequestResultStatus {
+	p.run(s, 1, actorTarget("wf::1::0"), "run-activity", func(ctx context.Context) pullResult {
 		<-ctx.Done()
-		return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
+		return pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_FAILED}
 	})
 
 	cancel()

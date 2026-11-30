@@ -20,6 +20,7 @@ import (
 	"io"
 
 	"github.com/dapr/dapr/pkg/actors"
+	"github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/config"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/pkg/runtime/channels"
@@ -157,6 +158,18 @@ func (c *Cluster) watchJobs(ctx context.Context) error {
 
 	// Accept engine to be nil, and ignore the disabled error.
 	router, _ := c.actors.Router(ctx)
+	var owner func(context.Context, string, string) (*api.LookupActorResponse, error)
+	if placement, err := c.actors.Placement(ctx); err == nil && pull != nil {
+		owner = func(ctx context.Context, actorType, actorID string) (*api.LookupActorResponse, error) {
+			lar, _, cancel, err := placement.LookupActor(ctx, &api.LookupActorRequest{ActorType: actorType, ActorID: actorID})
+			if err != nil {
+				return nil, err
+			}
+			// Only asked, not held: the reminder call takes its own lock.
+			cancel(nil)
+			return lar, nil
+		}
+	}
 	for i := range c.clients {
 		connectors[i] = &connector{
 			req:      req,
@@ -164,6 +177,7 @@ func (c *Cluster) watchJobs(ctx context.Context) error {
 			channels: c.channels,
 			actors:   router,
 			wfengine: c.wfengine,
+			owner:    owner,
 
 			pull:      pull,
 			pullTypes: pullTypes,

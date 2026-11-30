@@ -29,8 +29,12 @@ import (
 // streams in connection order.
 type pool struct {
 	sidecar string
+	addr    string
 	credit  uint32
 	streams []uint64
+	// reports counts the slot reports applied, so a redirect can tell
+	// whether the credit it would give back was already replaced by one.
+	reports uint64
 }
 
 // sidecar is a sidecar's state on this scheduler: its live stream count and
@@ -84,10 +88,12 @@ func (d *Dispatcher) AddStream(streamIDx uint64, req *schedulerv1pb.WatchJobsReq
 		}
 		p := d.poolOf(ps.GetActorType(), id)
 		if p == nil {
-			p = &pool{sidecar: id}
+			p = &pool{sidecar: id, addr: req.GetActorAddress()}
 			d.pools[ps.GetActorType()] = append(d.pools[ps.GetActorType()], p)
+			d.membership++
 		}
 		p.credit = ps.GetFree()
+		p.reports++
 		p.streams = append(p.streams, streamIDx)
 		log.Debugf("Stream %d of sidecar %s offers %d pull slots for actor type %s (%d eligible sidecars)", streamIDx, id, ps.GetFree(), ps.GetActorType(), len(d.pools[ps.GetActorType()]))
 	}
@@ -132,10 +138,14 @@ func (d *Dispatcher) AddStream(streamIDx uint64, req *schedulerv1pb.WatchJobsReq
 // sidecar's last stream, its orphaned flights start their reattach timers.
 func (d *Dispatcher) CloseStream(streamIDx uint64) {
 	for actorType, pools := range d.pools {
+		n := len(pools)
 		pools = slices.DeleteFunc(pools, func(p *pool) bool {
 			p.streams = slices.DeleteFunc(p.streams, func(idx uint64) bool { return idx == streamIDx })
 			return len(p.streams) == 0
 		})
+		if len(pools) < n {
+			d.membership++
+		}
 		if len(pools) == 0 {
 			delete(d.pools, actorType)
 		} else {
@@ -171,6 +181,7 @@ func (d *Dispatcher) HandleSlots(e *loops.PullSlotsUpdate) {
 	}
 	grew := e.Free > p.credit
 	p.credit = e.Free
+	p.reports++
 	if grew {
 		d.Drain()
 	}
@@ -200,20 +211,29 @@ func (d *Dispatcher) HandleResult(e *loops.PullResult) {
 		f.req.ResultFn(api.TriggerResponseResult_SUCCESS)
 	case schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY:
 		f.req.Repark()
+	case schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED:
+		f.req.Redirect(e.ActorOwner)
 	default:
 		f.req.ResultFn(api.TriggerResponseResult_FAILED)
 	}
 }
 
 // claimResult applies a result the sidecar sent for a reminder it claimed. A
-// refusal sends the claimed trigger to another sidecar. Any other result
-// resolves the held trigger, or is kept for when the cron fires the reminder
-// again.
+// refusal, or a redirect from a sidecar that no longer owns the workflow,
+// sends the claimed trigger to another sidecar. Any other result resolves
+// the held trigger, or is kept for when the cron fires the reminder again.
 func (d *Dispatcher) claimResult(key string, c *claim, e *loops.PullResult) {
 	switch {
-	case e.Status == schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY:
-		if p := d.poolOf(e.Reminder.GetActorType(), c.sidecar); p != nil {
+	case e.Status == schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY ||
+		e.Status == schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED:
+		p := d.poolOf(e.Reminder.GetActorType(), c.sidecar)
+		if p != nil && e.Status == schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY {
 			p.credit = 0
+		}
+		// Remembered as for a redirect in flight, so the trigger goes to the owner.
+		if e.Status == schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED &&
+			e.ActorOwner != "" && (p == nil || e.ActorOwner != p.addr) {
+			d.learn(e.Reminder.GetActorType(), e.Reminder.GetActorId(), e.ActorOwner)
 		}
 		d.dropClaim(key, c)
 		if c.req != nil {

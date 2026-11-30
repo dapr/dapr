@@ -52,6 +52,9 @@ type Options struct {
 
 	// PlacementEnabled reports whether this scheduler serves placement.
 	PlacementEnabled bool
+	// PlacementServed reports whether sidecars take placement from the
+	// schedulers right now. Nil means never.
+	PlacementServed func() bool
 }
 
 // connections is a control loop that creates and manages stream connections,
@@ -61,6 +64,7 @@ type connections struct {
 	nsLoop           loop.Interface[loops.EventNS]
 	loop             loop.Interface[loops.EventConn]
 	placementEnabled bool
+	placementServed  func() bool
 
 	// schedulerCount and schedulerIdx are the latest view of cluster
 	// membership, updated by SchedulerInfoUpdate events. Only accessed from
@@ -91,6 +95,7 @@ func New(opts Options) loop.Interface[loops.EventConn] {
 	conns.cron = opts.Cron
 	conns.nsLoop = opts.NamespaceLoop
 	conns.placementEnabled = opts.PlacementEnabled
+	conns.placementServed = opts.PlacementServed
 	conns.streamIDx = 0
 	conns.schedulerCount = 1
 	conns.schedulerIdx = 0
@@ -120,6 +125,7 @@ func (c *connections) newPull() *pull.Dispatcher {
 			c.handleConcurrencyRelease(&loops.ConcurrencyRelease{GateKeys: keys})
 		},
 		Requeue:   c.handleTriggerRequest,
+		Owner:     c.actorOwner,
 		Idle:      c.maybeCloseNamespace,
 		MaxParked: maxPendingPerGate,
 	})
@@ -414,7 +420,7 @@ func (c *connections) handleConcurrencyRelease(rel *loops.ConcurrencyRelease) {
 	// pending is drained first, so behind a shared gate, such as a global
 	// activity limit over activities with mixed dispatch modes, pull work
 	// waits until the hashed queue for that gate is empty.
-	c.pull.Drain()
+	c.pull.DrainReleased()
 }
 
 // drainPending scans the pending queue to find a trigger that can acquire all
@@ -541,6 +547,16 @@ func (c *connections) handleShutdown() {
 	// completion, so a recycled loop could be reused and rewritten while the
 	// closer still reads it (data race, and a lost close signal).
 	connsCache.Put(c)
+}
+
+// actorOwner returns the actor address of the host that owns an actor. It is
+// only known while sidecars take placement from the schedulers: otherwise
+// they place actors by another hash.
+func (c *connections) actorOwner(actorType, actorID string) (string, bool) {
+	if !c.placementEnabled || c.placementServed == nil || !c.placementServed() {
+		return "", false
+	}
+	return c.streamPool.ActorOwner(actorType, actorID)
 }
 
 // getStreamLoop returns a stream loop from the pool based on the metadata.

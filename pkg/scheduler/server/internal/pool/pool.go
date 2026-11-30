@@ -48,6 +48,9 @@ type Options struct {
 	// PlacementEnabled gates the incapable sidecars: on a scheduler
 	// not serving placement every sidecar counts as incapable
 	PlacementEnabled bool
+	// PlacementServed reports whether sidecars take placement from the
+	// schedulers right now.
+	PlacementServed func() bool
 }
 
 // maxAddressesPerReport bounds a client-supplied report, so one client
@@ -77,6 +80,7 @@ type Pool struct {
 	addrs                      map[string]int
 	onPlacementAddressesChange func(added bool)
 	placementEnabled           bool
+	placementServed            func() bool
 }
 
 func New(opts Options) *Pool {
@@ -87,6 +91,7 @@ func New(opts Options) *Pool {
 		addrs:                       make(map[string]int),
 		onPlacementAddressesChange:  opts.OnPlacementAddressesChange,
 		placementEnabled:            opts.PlacementEnabled,
+		placementServed:             opts.PlacementServed,
 	}
 }
 
@@ -96,6 +101,7 @@ func (p *Pool) Run(ctx context.Context) error {
 		Cron:             p.cron,
 		CancelPool:       cancel,
 		PlacementEnabled: p.placementEnabled,
+		PlacementServed:  p.placementServed,
 	})
 
 	close(p.readyCh)

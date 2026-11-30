@@ -66,11 +66,19 @@ spec:
 `
 	r.sched = scheduler.New(t)
 	for i := range 2 {
-		r.proxies[i] = proxy.New(t, r.sched, proxy.WithWatchJobsResponseFn(func(resp *schedulerv1pb.WatchJobsResponse) {
-			if resp.GetMetadata().GetTarget().GetActor().GetId() == "hold" && strings.Contains(resp.GetName(), "timer-") {
-				r.delivered[i].Add(1)
-			}
-		}))
+		r.proxies[i] = proxy.New(t, r.sched,
+			proxy.WithWatchJobsResponseFn(func(resp *schedulerv1pb.WatchJobsResponse) {
+				if resp.GetMetadata().GetTarget().GetActor().GetId() == "hold" && strings.Contains(resp.GetName(), "timer-") {
+					r.delivered[i].Add(1)
+				}
+			}),
+			// A delivery a non-owner hands back does not count.
+			proxy.WithWatchJobsRedirectedFn(func(resp *schedulerv1pb.WatchJobsResponse) {
+				if resp.GetMetadata().GetTarget().GetActor().GetId() == "hold" && strings.Contains(resp.GetName(), "timer-") {
+					r.delivered[i].Add(-1)
+				}
+			}),
+		)
 	}
 	// A proxy per daprd shows which sidecar a workflow turn is delivered to.
 	r.workflow = workflow.New(t,

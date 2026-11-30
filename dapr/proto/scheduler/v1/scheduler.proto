@@ -287,6 +287,13 @@ enum WatchJobsRequestResultStatus {
   // queues it again without applying the failure policy. Only sent to
   // schedulers advertising Host.supports_pull_slots.
   NO_CAPACITY = 2;
+
+  // REDIRECTED is sent for a pull-dispatched workflow turn delivered to a
+  // sidecar that does not own the workflow. The job was not executed and no
+  // slot was taken: the scheduler delivers it to the owner named in
+  // WatchJobsRequestResult.actor_owner. Only sent to schedulers advertising
+  // Host.supports_pull_slots.
+  REDIRECTED = 3;
 }
 
 // WatchJobsRequestResult is the result of a job execution to allow the job to
@@ -302,6 +309,10 @@ message WatchJobsRequestResult {
   // pull-dispatched reminder delivered on an earlier stream (see
   // WatchJobsRequestInitial.inflight_reminders). id is 0 when it is set.
   optional ActorReminderRef reminder = 3;
+
+  // actor_owner is the actor address of the sidecar that owns the reminder's
+  // actor, as this sidecar's placement table has it. Set with REDIRECTED.
+  optional string actor_owner = 4;
 }
 
 // WatchJobsResponse is the response message to convey the details of a job.

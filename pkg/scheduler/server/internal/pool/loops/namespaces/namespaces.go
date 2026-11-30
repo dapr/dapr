@@ -33,6 +33,7 @@ type Options struct {
 	Cron             api.Interface
 	CancelPool       context.CancelCauseFunc
 	PlacementEnabled bool
+	PlacementServed  func() bool
 }
 
 type connectionLoop struct {
@@ -46,6 +47,7 @@ type namespaces struct {
 	cron             api.Interface
 	cancelPool       context.CancelCauseFunc
 	placementEnabled bool
+	placementServed  func() bool
 
 	// connections holds the active namespace connections.
 	connections map[string]*connectionLoop
@@ -67,6 +69,7 @@ func New(opts Options) loop.Interface[loops.EventNS] {
 		cron:             opts.Cron,
 		cancelPool:       opts.CancelPool,
 		placementEnabled: opts.PlacementEnabled,
+		placementServed:  opts.PlacementServed,
 		connections:      make(map[string]*connectionLoop),
 		schedulerCount:   1,
 		schedulerIdx:     0,
@@ -109,6 +112,7 @@ func (n *namespaces) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 			Cron:             n.cron,
 			NamespaceLoop:    n.loop,
 			PlacementEnabled: n.placementEnabled,
+			PlacementServed:  n.placementServed,
 		})
 
 		n.wg.Go(func() {

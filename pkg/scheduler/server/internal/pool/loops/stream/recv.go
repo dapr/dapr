@@ -82,6 +82,7 @@ func (s *stream) recv() error {
 			ActorAddress: s.address,
 			Reminder:     ref,
 			Status:       result.GetStatus(),
+			ActorOwner:   result.GetActorOwner(),
 		})
 		return nil
 	}
@@ -106,6 +107,12 @@ func (s *stream) recv() error {
 	case schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY:
 		if req.Repark != nil {
 			req.Repark()
+		} else {
+			req.ResultFn(api.TriggerResponseResult_FAILED)
+		}
+	case schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED:
+		if req.Redirect != nil {
+			req.Redirect(result.GetActorOwner())
 		} else {
 			req.ResultFn(api.TriggerResponseResult_FAILED)
 		}

@@ -138,6 +138,25 @@ func (i *instance) get(name string) (loop.Interface[loops.EventStream], bool) {
 	return en.roundRobin(), true
 }
 
+// owner returns the address of the host owning key per the rendezvous hash
+// over the entry's host addresses, or false when any stream is addressless.
+func (i *instance) owner(name, key string) (string, bool) {
+	en, ok := i.entries[name]
+	if !ok {
+		return "", false
+	}
+	return en.owner(key)
+}
+
+// owner returns the address of the host owning key per the rendezvous hash
+// over this entry's host addresses, or false when any stream is addressless.
+func (e *entry) owner(key string) (string, bool) {
+	if e.addrless > 0 || len(e.hosts) == 0 {
+		return "", false
+	}
+	return e.table.Lookup(key)
+}
+
 // getByKey returns a stream of the host owning the given key per the
 // rendezvous hash over the entry's host addresses, round robining over that
 // host's streams. Falls back to round robin over every stream when any
@@ -148,11 +167,7 @@ func (i *instance) getByKey(name, key string) (loop.Interface[loops.EventStream]
 		return nil, false
 	}
 
-	if en.addrless > 0 || len(en.hosts) == 0 {
-		return en.roundRobin(), true
-	}
-
-	owner, ok := en.table.Lookup(key)
+	owner, ok := en.owner(key)
 	if !ok {
 		return en.roundRobin(), true
 	}

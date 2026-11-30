@@ -71,3 +71,45 @@ func TestGetStreamLoopActorRouting(t *testing.T) {
 		assert.Len(t, seen, 3)
 	})
 }
+
+func TestActorOwner(t *testing.T) {
+	t.Parallel()
+
+	newConns := func(placementEnabled bool, served func() bool) *connections {
+		pool := store.New()
+		for _, addr := range []string{"127.0.0.1:1", "127.0.0.1:2"} {
+			pool.Add(store.Options{
+				ActorTypes:   []string{"mytype"},
+				ActorAddress: ptr.Of(addr),
+				Loop:         loop.New[loops.EventStream](1).NewLoop(nil),
+			})
+		}
+		return &connections{streamPool: pool, placementEnabled: placementEnabled, placementServed: served}
+	}
+	served := func(v bool) func() bool { return func() bool { return v } }
+
+	t.Run("known while sidecars take placement from the schedulers", func(t *testing.T) {
+		t.Parallel()
+		addr, ok := newConns(true, served(true)).actorOwner("mytype", "myid")
+		require.True(t, ok)
+		assert.Contains(t, []string{"127.0.0.1:1", "127.0.0.1:2"}, addr)
+	})
+
+	t.Run("unknown when this scheduler does not serve placement", func(t *testing.T) {
+		t.Parallel()
+		_, ok := newConns(false, served(true)).actorOwner("mytype", "myid")
+		assert.False(t, ok)
+	})
+
+	t.Run("unknown while sidecars use a placement service or no leader is advertised", func(t *testing.T) {
+		t.Parallel()
+		_, ok := newConns(true, served(false)).actorOwner("mytype", "myid")
+		assert.False(t, ok)
+	})
+
+	t.Run("unknown without a served check", func(t *testing.T) {
+		t.Parallel()
+		_, ok := newConns(true, nil).actorOwner("mytype", "myid")
+		assert.False(t, ok)
+	})
+}

@@ -55,6 +55,8 @@ type flight struct {
 	req       *loops.TriggerRequest
 	gateKeys  []string
 	done      atomic.Bool
+	// reports is the pool's report count when the flight took its credit.
+	reports uint64
 
 	// orphaned: the stream that delivered it closed. confirmed: a later
 	// stream of the sidecar listed it as still running. An orphaned flight
@@ -66,10 +68,11 @@ type flight struct {
 
 // repark queues a trigger the sidecar refused for lack of a slot again,
 // without resolving it to the cron. The sidecar was full, so its credit is
-// zero until it reports otherwise.
+// zero until it reports otherwise, unless it already has: a report sent
+// after the refusal can arrive first on another stream, and is fresher.
 func (d *Dispatcher) repark(f *flight, cronFn func(api.TriggerResponseResult), gateKeys []string) {
 	d.endFlight(f)
-	if p := d.poolOf(f.actorType, f.sidecar); p != nil {
+	if p := d.poolOf(f.actorType, f.sidecar); p != nil && p.reports == f.reports {
 		p.credit = 0
 	}
 	d.opts.ReleaseGates(gateKeys)
@@ -86,7 +89,64 @@ func (d *Dispatcher) repark(f *flight, cronFn func(api.TriggerResponseResult), g
 		d.opts.Requeue(req)
 		return
 	}
-	if dispatched, throttledKey := d.tryDispatch(req); !dispatched {
+	dispatched, throttledKey, regular := d.tryDispatch(req)
+	if regular {
+		d.opts.Requeue(req)
+		return
+	}
+	if !dispatched {
+		d.park(req, throttledKey, true)
+	}
+}
+
+// maxRedirects bounds how many sidecars may answer REDIRECTED for one trigger
+// while placement tables disagree. Past it the fire fails, and the failure
+// policy fires it again once they agree.
+const maxRedirects = 3
+
+// redirect sends a workflow turn a sidecar did not own to the owner it named,
+// without resolving it to the cron. The sidecar took no slot, so its credit
+// is given back, and the owner is remembered for the workflow's later turns.
+func (d *Dispatcher) redirect(f *flight, cronFn func(api.TriggerResponseResult), gateKeys []string, owner string) {
+	d.endFlight(f)
+	var self string
+	var returned bool
+	if p := d.poolOf(f.actorType, f.sidecar); p != nil {
+		// The credit goes back unless the sidecar reported since. That report
+		// already says what is free.
+		if p.reports == f.reports {
+			p.credit++
+			returned = true
+		}
+		self = p.addr
+	}
+	// A slot came back without a report, so offer it to the turns parked for
+	// this sidecar.
+	if returned {
+		defer d.Drain()
+	}
+	d.opts.ReleaseGates(gateKeys)
+	actor := f.req.Job.GetMetadata().GetTarget().GetActor()
+	meta := f.req.Job.GetMetadata()
+	monitoring.RecordWorkflowRedirected(meta.GetNamespace(), meta.GetAppId(), meta.GetConcurrencyKey())
+	req := &loops.TriggerRequest{Job: f.req.Job, ResultFn: cronFn, Redirects: f.req.Redirects + 1}
+	if owner == "" || owner == self || req.Redirects > maxRedirects {
+		log.Debugf("Pull trigger %s for actor %s was redirected %d times, last by %s to %q: failing the fire for the failure policy to retry", f.key, actor.GetId(), req.Redirects, f.sidecar, owner)
+		d.forget(actor.GetType(), actor.GetId())
+		cronFn(api.TriggerResponseResult_FAILED)
+		return
+	}
+	d.learn(actor.GetType(), actor.GetId(), owner)
+	if len(d.pools[f.actorType]) == 0 {
+		d.opts.Requeue(req)
+		return
+	}
+	dispatched, throttledKey, regular := d.tryDispatch(req)
+	if regular {
+		d.opts.Requeue(req)
+		return
+	}
+	if !dispatched {
 		d.park(req, throttledKey, true)
 	}
 }

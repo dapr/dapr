@@ -25,9 +25,9 @@ import (
 
 // HandleTrigger dispatches a pull-flagged actor reminder trigger to a sidecar
 // with a free slot, or parks it until one frees. It returns false when pull
-// dispatch does not apply (not a pull trigger, not an actor target, or no
-// connected sidecar reports slots for the actor type), in which case the
-// caller routes the trigger as usual.
+// dispatch does not apply, and the caller routes the trigger as usual. That is
+// a trigger that is not a pull actor reminder, an actor type no sidecar reports
+// slots for, or a workflow turn whose owner reports none.
 func (d *Dispatcher) HandleTrigger(req *loops.TriggerRequest) bool {
 	meta := req.Job.GetMetadata()
 	if !meta.GetPull() {
@@ -45,8 +45,12 @@ func (d *Dispatcher) HandleTrigger(req *loops.TriggerRequest) bool {
 		log.Debugf("Pull trigger %s has no eligible sidecar for its actor type; using regular routing", req.Job.GetName())
 		return false
 	}
-
-	if dispatched, throttledKey := d.tryDispatch(req); !dispatched {
+	dispatched, throttledKey, regular := d.tryDispatch(req)
+	if regular {
+		log.Debugf("Pull trigger %s: the owner of actor %s offers no slots; using regular routing", req.Job.GetName(), actor.GetId())
+		return false
+	}
+	if !dispatched {
 		d.park(req, throttledKey, false)
 	}
 	return true
@@ -65,6 +69,8 @@ func (d *Dispatcher) park(req *loops.TriggerRequest, throttledKey string, admitt
 		q = newQueue(d.opts.MaxParked)
 		d.pending[actor.GetType()] = q
 	}
+	// A new arrival may be able to go where the parked ones could not.
+	delete(d.ownerBound, actor.GetType())
 	evicted, ok := q.enqueue(req, admitted)
 	if !ok {
 		req.ResultFn(api.TriggerResponseResult_FAILED)
@@ -75,7 +81,8 @@ func (d *Dispatcher) park(req *loops.TriggerRequest, throttledKey string, admitt
 		d.backlog.add(evicted, -1)
 		evicted.ResultFn(api.TriggerResponseResult_FAILED)
 	}
-	log.Debugf("Parked pull trigger %s for actor %s: no free slot on %d eligible sidecars (%d waiting)", req.Job.GetName(), actor.GetId(), len(d.pools[actor.GetType()]), q.len())
+	// A workflow turn with a known owner can only take that owner's slot.
+	log.Debugf("Parked pull trigger %s for actor %s: no free slot it can take on %d eligible sidecars (%d waiting)", req.Job.GetName(), actor.GetId(), len(d.pools[actor.GetType()]), q.len())
 	// Waiting for a sidecar slot is the backlog gauge's job; only a shared
 	// type or per-name gate counts as a concurrency throttle.
 	if throttledKey != "" {
@@ -84,16 +91,107 @@ func (d *Dispatcher) park(req *loops.TriggerRequest, throttledKey string, admitt
 	d.backlog.add(req, 1)
 }
 
-// tryDispatch hands req to the eligible sidecar with the most free slots once
-// the trigger's type and per-name gates are acquired. When it does not
-// dispatch it leaves no gate held and returns the gate key that was full, or
-// "" when no sidecar had a free slot.
-func (d *Dispatcher) tryDispatch(req *loops.TriggerRequest) (dispatched bool, throttledKey string) {
-	p, ok := d.pickPool(req.Job.GetMetadata().GetTarget().GetActor().GetType())
-	if !ok {
-		return false, ""
+// tryDispatch hands req to the eligible sidecar with the most free slots, or a
+// workflow turn to its owner's sidecar, once its gates are acquired. When it
+// does not dispatch it holds no gate and returns the full gate key, or "" when
+// no sidecar had a free slot. regular is set when the turn's owner offers no
+// slots.
+func (d *Dispatcher) tryDispatch(req *loops.TriggerRequest) (dispatched bool, throttledKey string, regular bool) {
+	owner, routed := d.ownerOf(req)
+	var p *pool
+	var ok bool
+	switch {
+	case routed && owner == nil:
+		return false, "", true
+	case routed:
+		p, ok = owner, len(owner.streams) > 0 && owner.credit > 0
+	default:
+		p, ok = d.pickPool(req.Job.GetMetadata().GetTarget().GetActor().GetType())
 	}
-	return d.dispatch(req, p, true)
+	if !ok {
+		return false, "", false
+	}
+	dispatched, throttledKey = d.dispatch(req, p, true)
+	return dispatched, throttledKey, false
+}
+
+// ownerOf returns the pool of the sidecar that owns req's workflow, and whether
+// req must go there. An owner a sidecar named in a REDIRECTED answer comes
+// before the one placement tells, since the sidecar runs by its own table. The
+// pool is nil when a told owner offers no slots, and a learned one that offers
+// none is forgotten, since it may have left.
+func (d *Dispatcher) ownerOf(req *loops.TriggerRequest) (*pool, bool) {
+	meta := req.Job.GetMetadata()
+	actor := meta.GetTarget().GetActor()
+	if !isWorkflowType(actor.GetType()) {
+		return nil, false
+	}
+	key := ownerKey{actorType: actor.GetType(), actorID: actor.GetId()}
+	hit, cached := d.owners[key]
+	if !cached {
+		if lo, ok := d.learned[key]; ok {
+			hit.addr, hit.ok, hit.learned = lo.addr, true, true
+			hit.stale = lo.membership != d.membership
+		} else if d.opts.Owner != nil {
+			hit.addr, hit.ok = d.opts.Owner(actor.GetType(), actor.GetId())
+		}
+		if d.owners != nil {
+			d.owners[key] = hit
+		}
+	}
+	if !hit.ok {
+		return nil, false
+	}
+	for _, p := range d.pools[actor.GetType()] {
+		if p.addr != hit.addr {
+			continue
+		}
+		// Placement may have moved the workflow. A full owner cannot say so, so
+		// the turn goes to a free sidecar to ask.
+		if hit.stale && p.credit == 0 && d.hasCredit(actor.GetType()) {
+			d.forget(actor.GetType(), actor.GetId())
+			return nil, false
+		}
+		return p, true
+	}
+	if hit.learned {
+		d.forget(actor.GetType(), actor.GetId())
+		return nil, false
+	}
+	return nil, true
+}
+
+// maxLearned bounds the owners learned from REDIRECTED answers. At the bound
+// they are all forgotten, costing each workflow one more redirect.
+const maxLearned = 100_000
+
+// learn remembers the owner a sidecar named for a workflow. If placement moves
+// the workflow, the old owner redirects the next turn and the new owner
+// replaces this one.
+func (d *Dispatcher) learn(actorType, actorID, owner string) {
+	if len(d.learned) >= maxLearned {
+		d.learned = make(map[ownerKey]learnedOwner)
+	}
+	d.learned[ownerKey{actorType: actorType, actorID: actorID}] = learnedOwner{addr: owner, membership: d.membership}
+}
+
+func (d *Dispatcher) forget(actorType, actorID string) {
+	key := ownerKey{actorType: actorType, actorID: actorID}
+	delete(d.learned, key)
+	delete(d.owners, key)
+}
+
+type ownerKey struct {
+	actorType string
+	actorID   string
+}
+
+type ownerHit struct {
+	addr    string
+	ok      bool
+	learned bool
+	// stale: learned before the last sidecar joined or left.
+	stale bool
 }
 
 // takeClaimed resolves the trigger of a claimed reminder with the result its
@@ -161,6 +259,7 @@ func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, takeSlot bool)
 		key:       req.Job.GetKey(),
 		req:       req,
 		gateKeys:  gateKeys,
+		reports:   p.reports,
 	}
 	d.sidecarFor(p.sidecar).flights[f.key] = f
 	d.inflight.add(req, 1)
@@ -184,6 +283,14 @@ func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, takeSlot bool)
 		}
 		d.opts.Loop.Enqueue(&loops.ConnRun{Fn: func() {
 			d.repark(f, cronFn, gateKeys)
+		}})
+	}
+	req.Redirect = func(owner string) {
+		if !f.done.CompareAndSwap(false, true) {
+			return
+		}
+		d.opts.Loop.Enqueue(&loops.ConnRun{Fn: func() {
+			d.redirect(f, cronFn, gateKeys, owner)
 		}})
 	}
 	req.Orphan = func() {
@@ -241,12 +348,30 @@ func (d *Dispatcher) poolOf(actorType, id string) *pool {
 // every release retries the head of each parked group, O(groups) per
 // release; index parked triggers by the gate blocking them if that shows up.
 func (d *Dispatcher) Drain() {
+	d.drain(false)
+}
+
+// DrainReleased is Drain after gates were released. It skips an actor type
+// whose parked triggers all wait for their owner's slot, which a gate release
+// does not free.
+func (d *Dispatcher) DrainReleased() {
+	d.drain(true)
+}
+
+func (d *Dispatcher) drain(released bool) {
+	d.owners = make(map[ownerKey]ownerHit)
+	defer func() { d.owners = nil }()
+
 	for key, c := range d.claims {
 		if c.req != nil {
 			d.takeClaimed(key, c, c.req)
 		}
 	}
 	for actorType, q := range d.pending {
+		if released && d.ownerBound[actorType] {
+			continue
+		}
+		delete(d.ownerBound, actorType)
 		if q.len() == 0 {
 			delete(d.pending, actorType)
 			continue
@@ -261,23 +386,58 @@ func (d *Dispatcher) Drain() {
 			delete(d.pending, actorType)
 			continue
 		}
+		gateBlocked := d.drainType(actorType, q)
+		if q.len() == 0 {
+			delete(d.pending, actorType)
+		} else if !gateBlocked && d.hasCredit(actorType) {
+			d.ownerBound[actorType] = true
+		}
+	}
+}
+
+// drainType dispatches q's triggers while a sidecar has a free slot, and hands
+// workflow turns whose owner offers no slots to regular routing. It reports
+// whether a gate held a trigger back.
+func (d *Dispatcher) drainType(actorType string, q *queue) (gateBlocked bool) {
+	for {
 		typeFull := false
+		// Keyed by job: a head refused in one rotation is offered again in
+		// the next.
+		var requeue map[string]struct{}
 		for d.hasCredit(actorType) && !typeFull && q.tryDispatchOne(func(req *loops.TriggerRequest) bool {
 			if typeFull {
 				return false
 			}
-			dispatched, full := d.tryDispatch(req)
+			dispatched, full, regular := d.tryDispatch(req)
+			// Removed below rather than here, so its name is not charged a
+			// dispatch.
+			if regular {
+				if requeue == nil {
+					requeue = make(map[string]struct{})
+				}
+				requeue[req.Job.GetKey()] = struct{}{}
+				return false
+			}
 			if dispatched {
 				d.backlog.add(req, -1)
 			}
+			gateBlocked = gateBlocked || full != ""
 			// Every group needs the actor type gate, so once it is full
 			// the rest of the rotation cannot dispatch either.
 			typeFull = full == actorType
 			return dispatched
 		}) {
 		}
-		if q.len() == 0 {
-			delete(d.pending, actorType)
+		gateBlocked = gateBlocked || typeFull
+		if len(requeue) == 0 {
+			return gateBlocked
 		}
+		for key := range requeue {
+			if req := q.remove(key); req != nil {
+				d.backlog.add(req, -1)
+				d.opts.Requeue(req)
+			}
+		}
+		// A requeued workflow's next workflow turn is now at its head.
 	}
 }

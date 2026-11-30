@@ -76,6 +76,12 @@ spec:
 				r.delivered.Add(1)
 			}
 		}),
+		// A delivery a non-owner hands back does not count.
+		proxy.WithWatchJobsRedirectedFn(func(resp *schedulerv1pb.WatchJobsResponse) {
+			if resp.GetMetadata().GetTarget().GetActor().GetId() == "hold" && strings.Contains(resp.GetName(), "timer-") {
+				r.delivered.Add(-1)
+			}
+		}),
 	)
 	r.workflow = workflow.New(t,
 		workflow.WithSchedulerInstance(r.sched),

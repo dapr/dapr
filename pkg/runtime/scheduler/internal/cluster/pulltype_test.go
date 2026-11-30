@@ -199,7 +199,7 @@ func TestStreamer_WorkflowTurnHoldsASlot(t *testing.T) {
 	other := turnJob("new-event-1")
 	other.Metadata.Target.Type.(*schedulerv1pb.JobTargetMetadata_Actor).Actor.Id = "wf-2"
 
-	first := make(chan schedulerv1pb.WatchJobsRequestResultStatus, 1)
+	first := make(chan pullResult, 1)
 	go func() { first <- s.handlePullJob(t.Context(), turnJob("new-event-1"), pt) }()
 	rem := <-started
 	assert.False(t, rem.ExecuteLocally, "a turn goes to the placement owner")
@@ -207,19 +207,53 @@ func TestStreamer_WorkflowTurnHoldsASlot(t *testing.T) {
 	free, _ := wf.free()
 	assert.Equal(t, uint32(0), free, "the running turn holds the slot")
 
-	assert.Equal(t, schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY, s.handlePullJob(t.Context(), other, pt))
+	assert.Equal(t, pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY}, s.handlePullJob(t.Context(), other, pt))
 	assert.Equal(t, int32(1), calls.Load(), "a refused turn runs nothing")
 
 	// Another turn of the same workflow shares its slot.
-	second := make(chan schedulerv1pb.WatchJobsRequestResultStatus, 1)
+	second := make(chan pullResult, 1)
 	go func() { second <- s.handlePullJob(t.Context(), turnJob("timer-1"), pt) }()
 	<-started
 
 	close(release)
-	assert.Equal(t, schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS, <-first)
-	assert.Equal(t, schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS, <-second)
+	assert.Equal(t, pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS}, <-first)
+	assert.Equal(t, pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS}, <-second)
 	free, _ = wf.free()
 	assert.Equal(t, uint32(1), free, "a finished turn gives its slot back")
+}
+
+func TestStreamer_TurnNotOwnedIsRedirected(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	actors := routerfake.New().WithCallReminderFn(func(context.Context, *actorapi.Reminder) error {
+		calls.Add(1)
+		return nil
+	})
+	wf := newWorkflowSlots(1)
+	owner := "127.0.0.1:50001"
+	s := &streamer{
+		actors:    actors,
+		wfengine:  wfenginefake.New().WithActorTypes(testWorkflowType, testActivityType),
+		pull:      NewPull(t.Context()),
+		pullTypes: map[string]pullType{testWorkflowType: {workflow: wf}},
+		owner: func(_ context.Context, actorType, actorID string) (*actorapi.LookupActorResponse, error) {
+			return &actorapi.LookupActorResponse{Address: owner, Local: actorID == "wf-local"}, nil
+		},
+	}
+	pt, ok := s.pullTypeOf(turnJob("new-event-1"))
+	require.True(t, ok)
+
+	assert.Equal(t, pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED, owner: owner},
+		s.handlePullJob(t.Context(), turnJob("new-event-1"), pt))
+	assert.Equal(t, int32(0), calls.Load(), "a redirected turn runs nothing")
+	free, _ := wf.free()
+	assert.Equal(t, uint32(1), free, "a redirected turn takes no slot")
+
+	local := turnJob("new-event-1")
+	local.Metadata.Target.Type.(*schedulerv1pb.JobTargetMetadata_Actor).Actor.Id = "wf-local"
+	assert.Equal(t, pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS}, s.handlePullJob(t.Context(), local, pt))
+	assert.Equal(t, int32(1), calls.Load(), "an owned turn runs here")
 }
 
 func TestStreamer_ReportPullReportsEveryType(t *testing.T) {

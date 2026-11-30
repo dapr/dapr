@@ -79,11 +79,19 @@ spec:
 	// must not hold it either: its death would cancel the workflow turn on the owner,
 	// which then waits the scheduler's reattach grace.
 	for i := range 3 {
-		s.proxies[i] = proxy.New(t, s.sched, proxy.WithWatchJobsResponseFn(func(resp *schedulerv1pb.WatchJobsResponse) {
-			if counts, ok := s.delivered[resp.GetMetadata().GetTarget().GetActor().GetId()]; ok && strings.Contains(resp.GetName(), "timer-") {
-				counts[i].Add(1)
-			}
-		}))
+		s.proxies[i] = proxy.New(t, s.sched,
+			proxy.WithWatchJobsResponseFn(func(resp *schedulerv1pb.WatchJobsResponse) {
+				if counts, ok := s.delivered[resp.GetMetadata().GetTarget().GetActor().GetId()]; ok && strings.Contains(resp.GetName(), "timer-") {
+					counts[i].Add(1)
+				}
+			}),
+			// A delivery a non-owner hands back does not count.
+			proxy.WithWatchJobsRedirectedFn(func(resp *schedulerv1pb.WatchJobsResponse) {
+				if counts, ok := s.delivered[resp.GetMetadata().GetTarget().GetActor().GetId()]; ok && strings.Contains(resp.GetName(), "timer-") {
+					counts[i].Add(-1)
+				}
+			}),
+		)
 		opts = append(opts, workflow.WithDaprdOptions(i, daprd.WithConfigManifests(t, cfg), daprd.WithAppID(scaledownAppID),
 			daprd.WithSchedulerAddressesReset(s.proxies[i].Address())))
 	}

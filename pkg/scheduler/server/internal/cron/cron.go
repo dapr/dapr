@@ -168,6 +168,9 @@ func (c *cron) Run(ctx context.Context) error {
 	c.connectionPool = pool.New(pool.Options{
 		Cron:             c.etcdcron,
 		PlacementEnabled: c.host.GetSchedulerPlacementEnabled(),
+		PlacementServed: func() bool {
+			return c.handoff.Advertised() && !c.handoff.PlacementPresent()
+		},
 		// A nil event re-broadcasts the last leadership table with its
 		// placement fields recomputed under the new capability state.
 		OnSchedulerPlacementCapabilityChange: func() {

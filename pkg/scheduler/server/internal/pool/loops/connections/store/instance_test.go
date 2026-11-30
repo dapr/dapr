@@ -30,6 +30,11 @@ func fakeLoop() loop.Interface[loops.EventStream] {
 	return loopfake.New[loops.EventStream]()
 }
 
+const (
+	testAddrA = "10.0.0.1:50002"
+	testAddrB = "10.0.0.2:50002"
+)
+
 func TestGetByKey(t *testing.T) {
 	t.Parallel()
 
@@ -37,7 +42,7 @@ func TestGetByKey(t *testing.T) {
 		t.Parallel()
 		i := newInstance()
 
-		addrA, addrB := "10.0.0.1:50002", "10.0.0.2:50002"
+		addrA, addrB := testAddrA, testAddrB
 		connA1, connA2, connB := fakeLoop(), fakeLoop(), fakeLoop()
 		i.add("t1", connA1, &addrA)
 		i.add("t1", connA2, &addrA)
@@ -64,7 +69,7 @@ func TestGetByKey(t *testing.T) {
 		t.Parallel()
 		i := newInstance()
 
-		addrA := "10.0.0.1:50002"
+		addrA := testAddrA
 		connA, connOld := fakeLoop(), fakeLoop()
 		i.add("t1", connA, &addrA)
 		cancel := i.add("t1", connOld, nil)
@@ -98,7 +103,7 @@ func TestGetByKey(t *testing.T) {
 		t.Parallel()
 		i := newInstance()
 
-		addrA, addrB := "10.0.0.1:50002", "10.0.0.2:50002"
+		addrA, addrB := testAddrA, testAddrB
 		connA, connB := fakeLoop(), fakeLoop()
 		cancelA := i.add("t1", connA, &addrA)
 		i.add("t1", connB, &addrB)
@@ -109,5 +114,47 @@ func TestGetByKey(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, connB, got)
 		}
+	})
+}
+
+func TestOwner(t *testing.T) {
+	t.Parallel()
+
+	t.Run("the rendezvous owner of each key", func(t *testing.T) {
+		t.Parallel()
+		i := newInstance()
+		addrA, addrB := testAddrA, testAddrB
+		i.add("t1", fakeLoop(), &addrA)
+		i.add("t1", fakeLoop(), &addrB)
+		table := rendezvous.New([]string{addrA, addrB})
+		for k := range 100 {
+			key := "actor-" + strconv.Itoa(k)
+			want, ok := table.Lookup(key)
+			require.True(t, ok)
+			got, ok := i.owner("t1", key)
+			require.True(t, ok)
+			assert.Equal(t, want, got)
+		}
+	})
+
+	t.Run("unknown when a stream has no address", func(t *testing.T) {
+		t.Parallel()
+		i := newInstance()
+		addrA := testAddrA
+		i.add("t1", fakeLoop(), &addrA)
+		cancel := i.add("t1", fakeLoop(), nil)
+		_, ok := i.owner("t1", "actor-1")
+		assert.False(t, ok)
+
+		cancel()
+		got, ok := i.owner("t1", "actor-1")
+		require.True(t, ok)
+		assert.Equal(t, addrA, got)
+	})
+
+	t.Run("unknown for a type no stream hosts", func(t *testing.T) {
+		t.Parallel()
+		_, ok := newInstance().owner("t1", "actor-1")
+		assert.False(t, ok)
 	})
 }

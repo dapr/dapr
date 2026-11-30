@@ -55,9 +55,23 @@ type pullJob struct {
 	key pullJobKey
 	s   *streamer
 	id  uint64
-	// status is set when the reminder finished while no stream to its
+	// result is set when the reminder finished while no stream to its
 	// scheduler was connected.
-	status *schedulerv1pb.WatchJobsRequestResultStatus
+	result *pullResult
+}
+
+// pullResult is a delivery's status and, when redirected, the owner's address.
+type pullResult struct {
+	status schedulerv1pb.WatchJobsRequestResultStatus
+	owner  string
+}
+
+func (r pullResult) message() *schedulerv1pb.WatchJobsRequestResult {
+	m := &schedulerv1pb.WatchJobsRequestResult{Status: r.status}
+	if r.owner != "" {
+		m.ActorOwner = &r.owner
+	}
+	return m
 }
 
 // NewPull returns the pull state of a sidecar. Pull reminders run under ctx.
@@ -131,7 +145,7 @@ func (p *Pull) reporter(s *streamer) (bool, <-chan struct{}) {
 
 // run executes the pull reminder delivered on s as id under the Pull's
 // context and returns its result to the scheduler that delivered it.
-func (p *Pull) run(s *streamer, id uint64, actor *schedulerv1pb.TargetActorReminder, name string, fn func(context.Context) schedulerv1pb.WatchJobsRequestResultStatus) {
+func (p *Pull) run(s *streamer, id uint64, actor *schedulerv1pb.TargetActorReminder, name string, fn func(context.Context) pullResult) {
 	job := &pullJob{
 		key: pullJobKey{addr: s.addr, actorType: actor.GetType(), actorID: actor.GetId(), name: name},
 		s:   s,
@@ -144,26 +158,26 @@ func (p *Pull) run(s *streamer, id uint64, actor *schedulerv1pb.TargetActorRemin
 	p.lock.Unlock()
 
 	go func() {
-		status := fn(p.ctx)
+		res := fn(p.ctx)
 		if p.ctx.Err() != nil {
 			// Cut short by shutdown: like a push job, it reports nothing,
 			// and the scheduler delivers it again after the reattach window.
 			p.remove(job)
 			return
 		}
-		p.finish(job, status)
+		p.finish(job, res)
 	}()
 }
 
 // finish sends job's result to a live stream of its scheduler, or keeps it
 // until one connects.
-func (p *Pull) finish(job *pullJob, status schedulerv1pb.WatchJobsRequestResultStatus) {
+func (p *Pull) finish(job *pullJob, res pullResult) {
 	for {
 		p.lock.Lock()
 		current := p.jobs[job.key] == job
 		streams := p.streams[job.key.addr]
 		var target *streamer
-		result := &schedulerv1pb.WatchJobsRequestResult{Status: status}
+		result := res.message()
 		switch {
 		case slices.Contains(streams, job.s):
 			target = job.s
@@ -172,7 +186,7 @@ func (p *Pull) finish(job *pullJob, status schedulerv1pb.WatchJobsRequestResultS
 			target = streams[0]
 			result.Reminder = job.ref()
 		case current && (p.retained == nil || p.retained[job.key.addr]):
-			job.status = &status
+			job.result = &res
 		case current:
 			log.Infof("Dropping the result of pull reminder %s: scheduler %s is no longer retained, it will deliver the reminder again", job.key.reminder(), job.key.addr)
 			delete(p.jobs, job.key)
@@ -196,33 +210,32 @@ func (p *Pull) finish(job *pullJob, status schedulerv1pb.WatchJobsRequestResultS
 // while no stream to it was connected.
 func (p *Pull) flush(s *streamer) bool {
 	type held struct {
-		job    *pullJob
-		status schedulerv1pb.WatchJobsRequestResultStatus
+		job *pullJob
+		res pullResult
 	}
 	// Taken under the lock, so the other streams to the same scheduler,
 	// flushing at the same time, do not send them too.
 	p.lock.Lock()
 	var pending []held
 	for _, job := range p.jobs {
-		if job.key.addr == s.addr && job.status != nil {
-			pending = append(pending, held{job: job, status: *job.status})
-			job.status = nil
+		if job.key.addr == s.addr && job.result != nil {
+			pending = append(pending, held{job: job, res: *job.result})
+			job.result = nil
 		}
 	}
 	p.lock.Unlock()
 
 	for i, h := range pending {
+		result := h.res.message()
+		result.Reminder = h.job.ref()
 		if !s.send(&schedulerv1pb.WatchJobsRequest{
-			WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_Result{Result: &schedulerv1pb.WatchJobsRequestResult{
-				Status:   h.status,
-				Reminder: h.job.ref(),
-			}},
+			WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_Result{Result: result},
 		}) {
 			// Held again for the next stream to this scheduler.
 			p.lock.Lock()
 			for _, r := range pending[i:] {
 				if p.jobs[r.job.key] == r.job {
-					r.job.status = &r.status
+					r.job.result = &r.res
 				}
 			}
 			p.lock.Unlock()
@@ -244,7 +257,7 @@ func (p *Pull) Retain(addrs []string) {
 		p.retained[addr] = true
 	}
 	for key, job := range p.jobs {
-		if job.status != nil && !p.retained[key.addr] {
+		if job.result != nil && !p.retained[key.addr] {
 			log.Infof("Dropping the held result of pull reminder %s: scheduler %s left, it will deliver the reminder again", key.reminder(), key.addr)
 			delete(p.jobs, key)
 		}

@@ -89,6 +89,9 @@ type Proxy struct {
 	respFn func(*schedulerv1pb.WatchJobsResponse)
 	// reqFn, when set, sees every WatchJobsRequest a sidecar sends.
 	reqFn func(*schedulerv1pb.WatchJobsRequest)
+	// redirectFn, when set, sees every delivery the sidecar handed back with
+	// REDIRECTED on the same stream.
+	redirectFn func(*schedulerv1pb.WatchJobsResponse)
 	// hostsFn, when set, rewrites every WatchHostsResponse bound for the
 	// sidecar.
 	hostsFn func(*schedulerv1pb.WatchHostsResponse)
@@ -142,6 +145,13 @@ func WithWatchJobsResponseFn(fn func(*schedulerv1pb.WatchJobsResponse)) Option {
 // sends.
 func WithWatchJobsRequestFn(fn func(*schedulerv1pb.WatchJobsRequest)) Option {
 	return func(p *Proxy) { p.reqFn = fn }
+}
+
+// WithWatchJobsRedirectedFn calls fn with the delivery a sidecar handed back
+// with REDIRECTED, so a test counting deliveries can leave out the ones the
+// sidecar did not keep.
+func WithWatchJobsRedirectedFn(fn func(*schedulerv1pb.WatchJobsResponse)) Option {
+	return func(p *Proxy) { p.redirectFn = fn }
 }
 
 // WithWatchHostsResponseFn calls fn on every WatchHostsResponse before it is
@@ -372,6 +382,11 @@ func (p *Proxy) WatchJobs(stream schedulerv1pb.Scheduler_WatchJobsServer) error 
 
 	errCh := make(chan error, 2)
 
+	// The deliveries on this stream by id, so a REDIRECTED result can be
+	// matched to the delivery it hands back.
+	var deliveredMu sync.Mutex
+	delivered := make(map[uint64]*schedulerv1pb.WatchJobsResponse)
+
 	go func() {
 		for {
 			msg, rerr := stream.Recv()
@@ -381,6 +396,15 @@ func (p *Proxy) WatchJobs(stream schedulerv1pb.Scheduler_WatchJobsServer) error 
 			}
 			if p.reqFn != nil {
 				p.reqFn(msg)
+			}
+			if res := msg.GetResult(); res != nil && res.GetId() != 0 {
+				deliveredMu.Lock()
+				job := delivered[res.GetId()]
+				delete(delivered, res.GetId())
+				deliveredMu.Unlock()
+				if p.redirectFn != nil && job != nil && res.GetStatus() == schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED {
+					p.redirectFn(job)
+				}
 			}
 			if serr := upstream.Send(msg); serr != nil {
 				errCh <- serr
@@ -400,6 +424,11 @@ func (p *Proxy) WatchJobs(stream schedulerv1pb.Scheduler_WatchJobsServer) error 
 			}
 			if p.respFn != nil {
 				p.respFn(msg)
+			}
+			if p.redirectFn != nil && msg.GetId() != 0 {
+				deliveredMu.Lock()
+				delivered[msg.GetId()] = msg
+				deliveredMu.Unlock()
 			}
 			if serr := stream.Send(msg); serr != nil {
 				errCh <- serr

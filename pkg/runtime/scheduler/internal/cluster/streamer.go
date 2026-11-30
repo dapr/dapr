@@ -43,6 +43,8 @@ type streamer struct {
 	actors   router.Interface
 	channels *channels.Channels
 	wfengine wfengine.Interface
+	// owner looks up the placement owner of an actor.
+	owner func(ctx context.Context, actorType, actorID string) (*api.LookupActorResponse, error)
 
 	// addr is the address of the scheduler this stream is connected to.
 	addr string
@@ -196,7 +198,7 @@ func (s *streamer) receive(ctx context.Context) error {
 		// A pull reminder outlives this stream: it keeps running and its
 		// result goes back on whichever stream to this scheduler is live.
 		if pt, ok := s.pullTypeOf(resp); ok {
-			s.pull.run(s, resp.GetId(), resp.GetMetadata().GetTarget().GetActor(), resp.GetName(), func(ctx context.Context) schedulerv1pb.WatchJobsRequestResultStatus {
+			s.pull.run(s, resp.GetId(), resp.GetMetadata().GetTarget().GetActor(), resp.GetName(), func(ctx context.Context) pullResult {
 				return s.handlePullJob(ctx, resp, pt)
 			})
 			continue
@@ -257,19 +259,27 @@ func (s *streamer) outgoing(ctx context.Context) error {
 	}
 }
 
-// handlePullJob runs a pull delivery. A workflow turn holds a workflow slot
+// handlePullJob runs a pull delivery. A workflow turn another sidecar owns
+// goes back with the owner's address. One this sidecar owns holds a slot
 // until it finishes, and is refused when none is free.
-func (s *streamer) handlePullJob(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, pt pullType) schedulerv1pb.WatchJobsRequestResultStatus {
+func (s *streamer) handlePullJob(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, pt pullType) pullResult {
 	if pt.workflow != nil {
-		// Turns of one workflow run one at a time on its owner, so they share a slot.
-		key := job.GetMetadata().GetTarget().GetActor().GetId()
-		if !pt.workflow.reserve(key) {
-			log.Debugf("Refused pull reminder %s for actor %s: every workflow slot is held", job.GetName(), job.GetMetadata().GetTarget().GetActor().GetId())
-			return schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY
+		actor := job.GetMetadata().GetTarget().GetActor()
+		if s.owner != nil {
+			lar, err := s.owner(ctx, actor.GetType(), actor.GetId())
+			if err == nil && !lar.Local {
+				log.Debugf("Redirected pull reminder %s for actor %s to its owner %s", job.GetName(), actor.GetId(), lar.Address)
+				return pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED, owner: lar.Address}
+			}
 		}
-		defer pt.workflow.release(key)
+		// Turns of one workflow run one at a time on its owner, so they share a slot.
+		if !pt.workflow.reserve(actor.GetId()) {
+			log.Debugf("Refused pull reminder %s for actor %s: every workflow slot is held", job.GetName(), actor.GetId())
+			return pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY}
+		}
+		defer pt.workflow.release(actor.GetId())
 	}
-	return s.handleJob(ctx, job)
+	return pullResult{status: s.handleJob(ctx, job)}
 }
 
 // handleJob invokes the appropriate app or actor reminder based on the job metadata.

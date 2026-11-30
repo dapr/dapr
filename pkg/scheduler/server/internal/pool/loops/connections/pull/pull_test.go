@@ -126,7 +126,7 @@ func (h *harness) release(keys []string) {
 			g.current--
 		}
 	}
-	h.d.Drain()
+	h.d.DrainReleased()
 }
 
 // handle routes a trigger as connections does: pull first, otherwise the
@@ -193,7 +193,9 @@ func (h *harness) addStreamFor(t *testing.T, i int, actorAddress string, req *sc
 
 	req.AppId = testAppID
 	req.Namespace = "default"
-	req.ActorTypes = []string{testActorType}
+	if len(req.GetActorTypes()) == 0 {
+		req.ActorTypes = []string{testActorType}
+	}
 	req.ActorAddress = &actorAddress
 	h.streams[idx] = loopfake.New[loops.EventStream]().WithEnqueue(func(e loops.EventStream) {
 		h.dispatched[i] = append(h.dispatched[i], e.(*loops.TriggerRequest))

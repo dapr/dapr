@@ -90,6 +90,10 @@ var (
 		"scheduler/workflow_refused_total",
 		"Total number of pull-dispatched workflow turns a sidecar refused with NO_CAPACITY, by namespace, app_id and workflow_name.",
 		stats.UnitDimensionless)
+	workflowRedirectedTotal = stats.Int64(
+		"scheduler/workflow_redirected_total",
+		"Total number of pull-dispatched workflow turns a sidecar handed back with REDIRECTED because another sidecar owns the workflow, by namespace, app_id and workflow_name.",
+		stats.UnitDimensionless)
 	jobsDeletedTotal = stats.Int64(
 		"scheduler/jobs_deleted_total",
 		"The total number of deleted jobs.",
@@ -399,6 +403,12 @@ func RecordWorkflowRefused(namespace, appID, workflowName string) {
 	recordPull(workflowRefusedTotal, tagWorkflowName, namespace, appID, workflowName, 1)
 }
 
+// RecordWorkflowRedirected counts a pull-dispatched workflow turn a sidecar
+// handed back with REDIRECTED because another sidecar owns the workflow.
+func RecordWorkflowRedirected(namespace, appID, workflowName string) {
+	recordPull(workflowRedirectedTotal, tagWorkflowName, namespace, appID, workflowName, 1)
+}
+
 func recordPull(measure *stats.Int64Measure, nameTag tag.Key, namespace, appID, name string, count int64) {
 	stats.RecordWithTags(context.Background(),
 		utils.WithTags(measure.Name(),
@@ -498,6 +508,7 @@ func InitMetrics() error {
 		utils.NewMeasureView(workflowBacklogGauge, []tag.Key{tagNamespace, tagAppID, tagWorkflowName, tagPriorityLevel}, view.LastValue()),
 		utils.NewMeasureView(workflowInflightGauge, []tag.Key{tagNamespace, tagAppID, tagWorkflowName, tagPriorityLevel}, view.LastValue()),
 		utils.NewMeasureView(workflowRefusedTotal, []tag.Key{tagNamespace, tagAppID, tagWorkflowName}, view.Count()),
+		utils.NewMeasureView(workflowRedirectedTotal, []tag.Key{tagNamespace, tagAppID, tagWorkflowName}, view.Count()),
 		utils.NewMeasureView(jobsDeletedTotal, []tag.Key{tagType}, view.Count()),
 		utils.NewMeasureView(jobsBulkDeletedTotal, []tag.Key{}, view.Count()),
 		utils.NewMeasureView(jobsCreatedFailedTotal, []tag.Key{tagType}, view.Count()),

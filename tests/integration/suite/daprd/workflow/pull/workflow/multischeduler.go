@@ -15,7 +15,7 @@ package workflow
 
 import (
 	"context"
-	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dapr/dapr/pkg/actors/hashing/rendezvous"
+	"github.com/dapr/dapr/pkg/placement/hashing"
 	rtv1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
@@ -135,11 +137,27 @@ func (m *multischeduler) Run(t *testing.T, ctx context.Context) {
 		return sum
 	}
 
+	// A workflow turn runs only on the replica that owns the workflow, so
+	// three workflows are picked per replica: whichever one finishes, its
+	// replica has waiting workflows to take the freed slot.
+	replicas := make([]*daprd.Daprd, 3)
+	for i := range 3 {
+		replicas[i] = m.workflow.DaprN(i)
+	}
+	ownerOf := m.ownerOf(t, replicas)
+	ids := make([]api.InstanceID, 0, 9)
+	for _, d := range replicas {
+		for n, picked := 0, 0; picked < 3; n++ {
+			if id := "hold-" + strconv.Itoa(n); ownerOf(id) == d.InternalGRPCAddress() {
+				ids = append(ids, api.InstanceID(id))
+				picked++
+			}
+		}
+	}
+
 	// A start blocks until its first workflow turn runs, so the starts run in the background.
-	ids := make([]api.InstanceID, 9)
 	errCh := make(chan error, len(ids))
 	for i := range ids {
-		ids[i] = api.InstanceID(fmt.Sprintf("hold-%d", i))
 		go func() {
 			_, err := client.ScheduleNewWorkflow(ctx, "hold",
 				api.WithInstanceID(ids[i]))
@@ -186,4 +204,32 @@ func (m *multischeduler) Run(t *testing.T, ctx context.Context) {
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
 		assert.InDelta(col, 0.0, gauge(col, "backlog"), 0)
 	}, time.Second*10, time.Millisecond*10)
+}
+
+// ownerOf returns, for the given replicas, the internal gRPC address of the
+// replica that owns an actor ID: by the rendezvous hash when the scheduler
+// serves placement, and by the placement service's ring otherwise.
+func (m *multischeduler) ownerOf(t *testing.T, replicas []*daprd.Daprd) func(id string) string {
+	t.Helper()
+	if m.workflow.SchedulerPlacement() {
+		addrs := make([]string, len(replicas))
+		for i, d := range replicas {
+			addrs[i] = d.InternalGRPCAddress()
+		}
+		table := rendezvous.New(addrs)
+		return func(id string) string {
+			host, _ := table.Lookup(id)
+			return host
+		}
+	}
+	hosts := make(map[string]*hashing.Host, len(replicas))
+	for _, d := range replicas {
+		hosts[d.InternalGRPCAddress()] = hashing.NewHost(d.InternalGRPCAddress(), multischedulerAppID, 0, int64(d.InternalGRPCPort()))
+	}
+	ring := hashing.NewFromExisting(hosts, 100, hashing.NewVirtualNodesCache())
+	return func(id string) string {
+		host, err := ring.Get(id)
+		require.NoError(t, err)
+		return host
+	}
 }

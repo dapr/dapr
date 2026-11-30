@@ -19,6 +19,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/router"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/pkg/retry"
@@ -32,6 +33,7 @@ type connector struct {
 	channels *channels.Channels
 	actors   router.Interface
 	wfengine wfengine.Interface
+	owner    func(ctx context.Context, actorType, actorID string) (*api.LookupActorResponse, error)
 
 	addr      string
 	pull      *Pull
@@ -94,6 +96,7 @@ func (c *connector) run(ctx context.Context) error {
 			channels: c.channels,
 			actors:   c.actors,
 			wfengine: c.wfengine,
+			owner:    c.owner,
 
 			addr:      c.addr,
 			pull:      c.pull,

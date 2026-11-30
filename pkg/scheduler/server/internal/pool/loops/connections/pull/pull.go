@@ -53,6 +53,11 @@ type Options struct {
 	// Requeue routes a trigger again from the start.
 	Requeue func(req *loops.TriggerRequest)
 
+	// Owner returns the actor address of the host that owns an actor, or
+	// false when it cannot be told. A workflow turn runs only on its owner,
+	// so when the owner is known it goes only to the owner's sidecar.
+	Owner func(actorType, actorID string) (string, bool)
+
 	// Idle is called when the last unresolved pull trigger has resolved.
 	Idle func()
 
@@ -82,19 +87,36 @@ type Dispatcher struct {
 	backlog  *gauge
 	inflight *gauge
 	rotate   int
+
+	// ownerBound marks actor types whose last drain left triggers parked only
+	// for their owner's slot. owners caches owner lookups during a drain.
+	// learned holds the owners named in REDIRECTED answers. membership counts
+	// sidecars joining and leaving, so a full learned owner from before the
+	// last change is asked again through a free sidecar.
+	ownerBound map[string]bool
+	owners     map[ownerKey]ownerHit
+	learned    map[ownerKey]learnedOwner
+	membership uint64
+}
+
+type learnedOwner struct {
+	addr       string
+	membership uint64
 }
 
 func New(opts Options) *Dispatcher {
 	return &Dispatcher{
-		opts:     opts,
-		grace:    defaultReattachGrace,
-		streams:  make(map[uint64]string),
-		pools:    make(map[string][]*pool),
-		pending:  make(map[string]*queue),
-		claims:   make(map[string]*claim),
-		sidecars: make(map[string]*sidecar),
-		backlog:  newGauge(monitoring.RecordWorkflowActivityBacklog, monitoring.RecordWorkflowBacklog),
-		inflight: newGauge(monitoring.RecordWorkflowActivityInflight, monitoring.RecordWorkflowInflight),
+		opts:       opts,
+		grace:      defaultReattachGrace,
+		streams:    make(map[uint64]string),
+		pools:      make(map[string][]*pool),
+		pending:    make(map[string]*queue),
+		claims:     make(map[string]*claim),
+		sidecars:   make(map[string]*sidecar),
+		ownerBound: make(map[string]bool),
+		learned:    make(map[ownerKey]learnedOwner),
+		backlog:    newGauge(monitoring.RecordWorkflowActivityBacklog, monitoring.RecordWorkflowBacklog),
+		inflight:   newGauge(monitoring.RecordWorkflowActivityInflight, monitoring.RecordWorkflowInflight),
 	}
 }
 

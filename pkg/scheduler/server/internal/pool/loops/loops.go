@@ -48,12 +48,17 @@ type TriggerRequest struct {
 	Job      *internalsv1pb.JobEvent
 	ResultFn func(api.TriggerResponseResult)
 
-	// Repark and Orphan are set on a pull-dispatched trigger. The stream calls
-	// Repark instead of ResultFn when the sidecar answers NO_CAPACITY, and
-	// Orphan instead of resolving the trigger UNDELIVERABLE when the stream
-	// closes with it in flight, so the sidecar can reattach to it.
-	Repark func()
-	Orphan func()
+	// Repark, Redirect and Orphan are set on a pull-dispatched trigger. The
+	// stream calls them instead of ResultFn: Repark on NO_CAPACITY, Redirect
+	// with the owner's address on REDIRECTED, and Orphan when the stream closes
+	// with the trigger in flight, so the sidecar can reattach to it.
+	Repark   func()
+	Redirect func(owner string)
+	Orphan   func()
+
+	// Redirects counts the sidecars that answered REDIRECTED for this trigger.
+	// Past maxRedirects the fire fails.
+	Redirects int
 }
 
 // StreamShutdown is the event for shutting down the scheduler stream.
@@ -120,6 +125,8 @@ type PullResult struct {
 	ActorAddress string
 	Reminder     *schedulerv1pb.ActorReminderRef
 	Status       schedulerv1pb.WatchJobsRequestResultStatus
+	// ActorOwner is the owner's address sent with REDIRECTED.
+	ActorOwner string
 }
 
 // ConnRun runs Fn on the connections loop. Used by the hooks the loop
