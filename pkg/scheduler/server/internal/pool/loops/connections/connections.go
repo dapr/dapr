@@ -27,8 +27,11 @@ import (
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops/connections/store"
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops/stream"
 	"github.com/dapr/kit/events/loop"
+	"github.com/dapr/kit/logger"
 	"github.com/dapr/kit/ptr"
 )
+
+var log = logger.NewLogger("dapr.scheduler.server.pool.loops.connections")
 
 var (
 	loopFactory = loop.New[loops.Event](1024)
@@ -98,7 +101,21 @@ func (c *connections) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 		NamespaceLoop: c.nsLoop,
 	})
 	if err != nil {
-		return err
+		// A stream that fails to register must never take down this loop:
+		// that tears down every stream in the namespace and, through the
+		// namespaces loop, the whole pool. Cancel just this stream so its
+		// WatchJobs handler returns, and close it through the namespaces loop
+		// like any other stream so the connection it already counted for this
+		// add is released (and the namespace deleted if it was the last). The
+		// placeholder lets the forwarded close take the known-stream path.
+		log.Errorf("Failed to add stream connection %s/%s: %v", add.Request.GetNamespace(), add.Request.GetAppId(), err)
+		add.Cancel(err)
+		c.streams[streamIDx] = func() {}
+		c.nsLoop.Enqueue(&loops.ConnCloseStream{
+			StreamIDx: streamIDx,
+			Namespace: add.Request.GetNamespace(),
+		})
+		return nil
 	}
 
 	c.wg.Add(1)

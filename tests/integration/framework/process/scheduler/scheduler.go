@@ -270,6 +270,16 @@ func (s *Scheduler) WaitUntilLeadership(t *testing.T, ctx context.Context, leade
 	}, 10*time.Second, 10*time.Millisecond)
 }
 
+// WaitUntilSidecarsConnected waits until the scheduler reports want connected
+// WatchJobs streams.
+func (s *Scheduler) WaitUntilSidecarsConnected(t *testing.T, ctx context.Context, want int) {
+	t.Helper()
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, want, int(s.Metrics(c, ctx).All()["dapr_scheduler_sidecars_connected"]))
+	}, 20*time.Second, 10*time.Millisecond)
+}
+
 func (s *Scheduler) ID() string {
 	return s.id
 }
