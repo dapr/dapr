@@ -17,6 +17,15 @@ package logline
 type options struct {
 	stdoutContains []string
 	stderrContains []string
+	captureAll     bool
+}
+
+// WithCaptureAll keeps capturing output when no expected lines are
+// configured, for tests which inspect the log with Contains or Count.
+func WithCaptureAll() func(*options) {
+	return func(o *options) {
+		o.captureAll = true
+	}
 }
 
 func WithStdoutLineContains(lines ...string) func(*options) {
