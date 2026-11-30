@@ -19,7 +19,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/dapr/dapr/pkg/healthz"
 	"github.com/dapr/kit/logger"
@@ -123,7 +122,8 @@ func (s *Server) Start(ctx context.Context) error {
 		// nop
 	}
 	s.log.Info("Healthz server is shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-	defer cancel()
-	return errors.Join(srv.Shutdown(shutdownCtx), <-serveErr)
+	// Health checks have nothing worth draining, and clients control how long
+	// their requests stay in flight, so close instead of waiting on them.
+	err = srv.Close()
+	return errors.Join(err, <-serveErr)
 }
