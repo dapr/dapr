@@ -15,7 +15,6 @@ package disseminator
 
 import (
 	"github.com/dapr/dapr/pkg/placement/internal/loops"
-	"github.com/dapr/dapr/pkg/placement/internal/loops/stream"
 	"github.com/dapr/dapr/pkg/placement/monitoring"
 	v1pb "github.com/dapr/dapr/pkg/proto/placement/v1"
 )
@@ -42,10 +41,7 @@ func (d *disseminator) handleCloseStream(closeStream *loops.ConnCloseStream) {
 	}
 
 	delete(d.streams, closeStream.StreamIDx)
-	s.loop.Close(&loops.StreamShutdown{
-		Error: closeStream.Error,
-	})
-	stream.StreamLoopFactory.CacheLoop(s.loop)
+	shutdownStream(s, closeStream.Error)
 
 	if len(d.streams) == 0 {
 		return
