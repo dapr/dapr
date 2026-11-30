@@ -564,4 +564,4 @@ replace (
 // Then, run `make modtidy-all` in this repository.
 // This ensures that go.mod and go.sum are up-to-date for each go.mod file.
 
-replace github.com/dapr/durabletask-go => github.com/jjcollinge/durabletask-go v0.16.1-0.20261130160640-1433e5d19fa6
+replace github.com/dapr/durabletask-go => github.com/jjcollinge/durabletask-go v0.16.1-0.20261130165818-f120a45ce7f3

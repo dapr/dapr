@@ -32,9 +32,9 @@ import (
 
 // startActivity hands an activity work item, dispatched with completion
 // token t1, to a stand-in for the engine, as startTurn does for a workflow
-// turn. durableCompletion is whether the worker it was sent to advertised
-// the durable activity completion capability.
-func startActivity(t *testing.T, abe *Actors, instanceID string, taskID int32, durableCompletion bool) *testTurn {
+// turn. waitsForSave is whether the worker it was sent to advertised
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+func startActivity(t *testing.T, abe *Actors, instanceID string, taskID int32, waitsForSave bool) *testTurn {
 	t.Helper()
 
 	execution := &testTurn{durable: todo.NewDurable(), callback: make(chan bool, 1)}
@@ -63,7 +63,7 @@ func startActivity(t *testing.T, abe *Actors, instanceID string, taskID int32, d
 			dereg()
 			lock.Unlock()
 			wi.CompletionToken = "t1"
-			wi.DurableCompletion = durableCompletion
+			wi.CompletionWaitsForSave = waitsForSave
 			assert.NoError(t, abe.CompleteActivityWorkItem(t.Context(), wi))
 		})
 	})

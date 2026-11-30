@@ -47,8 +47,8 @@ func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 // it. The answer carries MetadataSaved, so the daprd that forwarded the
 // completion answers the worker as if it had delivered it itself. An
 // activity work item hands over a Durable only when its worker advertised
-// the durable activity completion capability, so other activity
-// completions are answered at once.
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, so other activity completions are
+// answered at once.
 func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func()) (*internalsv1pb.InternalInvokeResponse, error) {
 	if e.durables == nil {
 		run()

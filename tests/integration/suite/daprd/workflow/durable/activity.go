@@ -34,24 +34,24 @@ import (
 )
 
 func init() {
-	suite.Register(&activity{activityCase{durable: true}})
-	suite.Register(&activitynotdurable{activityCase{durable: false}})
+	suite.Register(&activity{activityCase{waitsForSave: true}})
+	suite.Register(&activitynowait{activityCase{waitsForSave: false}})
 }
 
 // activity runs an activity on a worker that advertises
-// WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION, while daprd holds every
-// result publish to the parent workflow. Its CompleteActivityTask call is
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, while daprd holds
+// every result publish to the parent workflow. Its CompleteActivityTask call is
 // answered only once the result is published.
 type activity struct{ activityCase }
 
-// activitynotdurable runs the same activity on a worker that does not
+// activitynowait runs the same activity on a worker that does not
 // advertise the capability. Its CompleteActivityTask call is answered before
 // the publish, as before.
-type activitynotdurable struct{ activityCase }
+type activitynowait struct{ activityCase }
 
 type activityCase struct {
-	durable  bool
-	workflow *workflow.Workflow
+	waitsForSave bool
+	workflow     *workflow.Workflow
 }
 
 const activityPublishHold = 3 * time.Second
@@ -70,8 +70,8 @@ func (r *activityCase) Setup(t *testing.T) []framework.Option {
 func (r *activityCase) Run(t *testing.T, ctx context.Context) {
 	r.workflow.WaitUntilRunning(t, ctx)
 	var caps []protos.WorkerCapability
-	if r.durable {
-		caps = append(caps, protos.WorkerCapability_WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION)
+	if r.waitsForSave {
+		caps = append(caps, protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE)
 	}
 	worker := r.workflow.ConnectRawWorker(t, ctx, caps...)
 	thub := worker.Client()
@@ -126,7 +126,7 @@ func (r *activityCase) Run(t *testing.T, ctx context.Context) {
 		CompletionToken: wi.GetCompletionToken(),
 	}, grpc.Header(&header))
 	require.NoError(t, err)
-	if r.durable {
+	if r.waitsForSave {
 		assert.GreaterOrEqual(t, time.Since(start), activityPublishHold, "the answer waits for the publish")
 		assert.Equal(t, []string{"true"}, header.Get(todo.DurableHeader))
 	} else {

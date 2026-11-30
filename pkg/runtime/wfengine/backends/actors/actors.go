@@ -1322,9 +1322,10 @@ func (abe *Actors) CancelWorkflowTask(ctx context.Context, instanceID api.Instan
 }
 
 // CompleteActivityTask implements backend.Backend. When the activity was
-// sent to a worker that advertised the durable activity completion
-// capability, it answers only once the result is published to the parent
-// workflow; see completeDurably and fulfilActivityDurable.
+// sent to a worker that advertised
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, it answers only once the
+// result is published to the parent workflow; see completeDurably and
+// fulfilActivityDurable.
 func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.ActivityResponse) error {
 	key := common.ActivityActorID(response.GetInstanceId(), response.GetTaskId())
 	return abe.completeDurably(ctx, executor.TaskTypeActivity, key, response.GetCompletionToken(), func() error {
@@ -1354,7 +1355,7 @@ func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
 
 // fulfilActivityDurable hands the activity execution's Durable to the
 // completion call whose result the work item ended in, when the worker
-// advertised WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION on the stream the
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE on the stream the
 // activity was sent on.
 //
 // Without it the call is answered at once: the wait lasts until the parent
@@ -1362,7 +1363,7 @@ func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
 // worker. A worker that runs activities and workflows on one bounded pool of
 // threads could then block every thread on answers that wait for each other.
 func (abe *Actors) fulfilActivityDurable(wi *backend.ActivityWorkItem) {
-	if !wi.DurableCompletion {
+	if !wi.CompletionWaitsForSave {
 		return
 	}
 	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {

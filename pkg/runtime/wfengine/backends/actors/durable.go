@@ -33,8 +33,8 @@ import (
 // result that no work item took is answered at once, as before: it was
 // discarded as stale, fed a workflow that continues as new, or reached a
 // daprd that does not wait for saves. So is an activity result from a worker
-// that did not advertise the durable activity completion capability, whose
-// work item hands over no Durable.
+// that did not advertise WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE,
+// whose work item hands over no Durable.
 //
 // A delivery attempt that failed may still have reached the daprd that owns
 // the task, which took the result before its answer was lost. A retry then

@@ -31,7 +31,7 @@ import (
 // A completion forwarded to the daprd that owns its task is answered once
 // the result is saved, when the work item that took it hands over a
 // Durable: always for a workflow, and for an activity only when its worker
-// advertised the durable activity completion capability.
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
 func TestCompleteWaitsForSave(t *testing.T) {
 	t.Parallel()
 
