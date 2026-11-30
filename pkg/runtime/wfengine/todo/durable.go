@@ -24,8 +24,9 @@ const (
 
 	// DurableHeader is the response header daprd sets on a completion call
 	// it answered only after the result was saved. CompleteWorkflowTask
-	// always waits. A worker asks CompleteActivityTask to wait by sending
-	// the header with the value "true".
+	// always waits. CompleteActivityTask waits when the activity was sent on
+	// a stream whose worker advertised
+	// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
 	DurableHeader = "dapr-workflow-durable"
 )
 
