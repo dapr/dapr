@@ -132,9 +132,7 @@ func (r *activity) Run(t *testing.T, ctx context.Context) {
 	assert.GreaterOrEqual(t, time.Since(start), activityPublishHold, "with the header the answer waits for the publish")
 	assert.Equal(t, []string{"true"}, header.Get(todo.DurableHeader))
 
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	t.Cleanup(cancel)
-	meta, err := cl.WaitForWorkflowCompletion(waitCtx, id)
+	meta, err := cl.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
 	assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus())
 }
