@@ -36,14 +36,14 @@ type RawWorker struct {
 	items  chan *protos.WorkItem
 }
 
-// OpenRawWorker opens a GetWorkItems stream on conn. The stream ends with
-// ctx.
-func OpenRawWorker(ctx context.Context, conn grpc.ClientConnInterface) (*RawWorker, error) {
+// OpenRawWorker opens a GetWorkItems stream on conn that advertises caps.
+// The stream ends with ctx.
+func OpenRawWorker(ctx context.Context, conn grpc.ClientConnInterface, caps ...protos.WorkerCapability) (*RawWorker, error) {
 	cl := protos.NewTaskHubSidecarServiceClient(conn)
 	if _, err := cl.Hello(ctx, new(emptypb.Empty)); err != nil {
 		return nil, err
 	}
-	stream, err := cl.GetWorkItems(ctx, new(protos.GetWorkItemsRequest))
+	stream, err := cl.GetWorkItems(ctx, &protos.GetWorkItemsRequest{Capabilities: caps})
 	if err != nil {
 		return nil, err
 	}
@@ -69,17 +69,18 @@ func OpenRawWorker(ctx context.Context, conn grpc.ClientConnInterface) (*RawWork
 	return w, nil
 }
 
-// ConnectRawWorker opens a RawWorker on daprd index 0.
-func (w *Workflow) ConnectRawWorker(t *testing.T, ctx context.Context) *RawWorker {
+// ConnectRawWorker opens a RawWorker that advertises caps on daprd index 0.
+func (w *Workflow) ConnectRawWorker(t *testing.T, ctx context.Context, caps ...protos.WorkerCapability) *RawWorker {
 	t.Helper()
-	return w.ConnectRawWorkerN(t, ctx, 0)
+	return w.ConnectRawWorkerN(t, ctx, 0, caps...)
 }
 
-// ConnectRawWorkerN opens a RawWorker on the daprd at the given index.
-func (w *Workflow) ConnectRawWorkerN(t *testing.T, ctx context.Context, index int) *RawWorker {
+// ConnectRawWorkerN opens a RawWorker that advertises caps on the daprd at
+// the given index.
+func (w *Workflow) ConnectRawWorkerN(t *testing.T, ctx context.Context, index int, caps ...protos.WorkerCapability) *RawWorker {
 	t.Helper()
 	require.Less(t, index, len(w.daprds), "index out of range")
-	rw, err := OpenRawWorker(ctx, w.daprds[index].GRPCConn(t, ctx))
+	rw, err := OpenRawWorker(ctx, w.daprds[index].GRPCConn(t, ctx), caps...)
 	require.NoError(t, err)
 	return rw
 }
