@@ -29,6 +29,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/task"
 )
 
@@ -137,7 +138,7 @@ func (c *continueasnew) Run(t *testing.T, ctx context.Context) {
 	_, err = client.ScheduleNewWorkflow(ctx, "looper",
 		api.WithInstanceID("start"),
 		api.WithInput(3),
-		api.WithPriority("low", 4))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 4))
 	require.NoError(t, err)
 	_, err = client.ScheduleNewWorkflow(ctx, "looper",
 		api.WithInstanceID("default"),

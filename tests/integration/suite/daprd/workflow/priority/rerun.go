@@ -29,6 +29,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/task"
 )
 
@@ -121,7 +122,7 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("start"),
 		api.WithInput("start-child"),
-		api.WithPriority("low", 4)) // used bc no config entry for plain wf
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 4)) // used bc no config entry for plain wf
 	require.NoError(t, err)
 
 	for _, id := range []api.InstanceID{"entry", "start"} {

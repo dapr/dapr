@@ -27,6 +27,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/task"
 )
 
@@ -81,7 +82,7 @@ func (s *weightonly) Run(t *testing.T, ctx context.Context) {
 
 	client := s.workflow.BackendClient(t, ctx)
 	id, err := client.ScheduleNewWorkflow(ctx, "wf",
-		api.WithPriority("", 4))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, 4))
 	require.NoError(t, err)
 
 	sched := s.workflow.SchedulerClientN(t, ctx, 0)

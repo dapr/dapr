@@ -26,6 +26,7 @@ import (
 
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -42,13 +43,20 @@ func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *pro
 		}
 		return proto.Clone(es.GetPriority()).(*protos.Priority)
 	}
-	level, weight := o.workflowPriority(es.GetName(), es.GetPriority().GetPriorityLevel(), es.GetPriority().GetFairnessWeight())
+	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
+	level, weight := o.workflowPriority(es.GetName(), startLevel, es.GetPriority().GetFairnessWeight())
+	return priorityOf(level, weight)
+}
+
+// priorityOf is the durabletask form of a resolved level name and weight,
+// nil when both are unset.
+func priorityOf(level string, weight uint32) *protos.Priority {
 	if level == "" && weight == 0 {
 		return nil
 	}
 	p := new(protos.Priority)
 	if level != "" {
-		p.PriorityLevel = &level
+		p.PriorityLevel = config.PriorityLevelEnum(level).Enum()
 	}
 	if weight > 0 {
 		p.FairnessWeight = &weight

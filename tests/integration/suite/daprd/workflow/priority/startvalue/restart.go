@@ -29,6 +29,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/task"
 )
 
@@ -99,7 +100,7 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 
 	_, err := client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("same"),
-		api.WithPriority("low", 4))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 4))
 	require.NoError(t, err)
 
 	meta, err := client.WaitForWorkflowCompletion(ctx, "same")
@@ -109,7 +110,7 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 	shut()
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("same"),
-		api.WithPriority("background", 5))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND, 5))
 	require.NoError(t, err)
 
 	sched0 := r.workflow.SchedulerClientN(t, ctx, 0)

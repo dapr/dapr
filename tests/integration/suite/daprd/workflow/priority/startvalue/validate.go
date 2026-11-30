@@ -31,6 +31,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/task"
 )
 
@@ -99,27 +100,27 @@ func (s *validate) Run(t *testing.T, ctx context.Context) {
 	}))
 
 	client := s.workflow.BackendClient(t, ctx)
-	// An unknown level name or a weight above 1000 fails the start.
+	// A level the enum does not have or a weight above 1000 fails the start.
 	_, err := client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("bad"),
-		api.WithPriority("urgent", 0))
+		api.WithPriority(protos.PriorityLevel(42), 0))
 	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("bad"),
-		api.WithPriority("low", 1001))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 1001))
 	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 	_, err = client.FetchWorkflowMetadata(ctx, "bad")
 	require.Error(t, err, "a rejected start stores nothing")
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("upper"),
-		api.WithPriority("CRITICAL", 3))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL, 3))
 	require.NoError(t, err)
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("mixed"),
-		api.WithPriority("Background", 0))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND, 0))
 	require.NoError(t, err)
 	ids := []api.InstanceID{"upper", "mixed"}
 

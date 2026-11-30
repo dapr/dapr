@@ -26,6 +26,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/dedup"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -138,7 +139,8 @@ func (o *orchestrator) callActivity(ctx context.Context, e *backend.HistoryEvent
 		meta[todo.MetadataParentExecutionID] = []string{executionID}
 	}
 	if o.activityPriority != nil {
-		level, weight := o.activityPriority(workflowName, ts.GetName(), start.GetPriorityLevel(), start.GetFairnessWeight())
+		startLevel, _ := config.PriorityLevelOf(start.GetPriorityLevel())
+		level, weight := o.activityPriority(workflowName, ts.GetName(), startLevel, start.GetFairnessWeight())
 		if level != "" {
 			meta[todo.MetadataActivityPriorityLevel] = []string{level}
 		}
