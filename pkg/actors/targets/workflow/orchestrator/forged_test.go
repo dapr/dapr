@@ -102,6 +102,27 @@ func Test_handleReminder_activityResultDropsNonResultPayloads(t *testing.T) {
 			})
 		}
 	}
+
+	// A payload that never decodes cannot be helped by a retry: failing it
+	// would have the creator's retry-forever policy refire it indefinitely.
+	for _, sender := range []string{"other", "testapp", ""} {
+		t.Run("undecodable payload from '"+sender+"'", func(t *testing.T) {
+			t.Parallel()
+			h := newWakeHarness(t, "test-forged-undecodable", true)
+			h.primeRunning(t, "test-forged-undecodable", 7)
+			h.saved = true
+
+			require.NoError(t, h.orch.handleReminder(t.Context(), &actorapi.Reminder{
+				Name:        "activity-result-forged",
+				ActorType:   h.orch.actorType,
+				ActorID:     h.orch.actorID,
+				Data:        &anypb.Any{Value: []byte{0xff, 0xff, 0xff}},
+				SourceAppID: sender,
+			}), "the reminder is acked so the one-shot job is deleted")
+			assert.Empty(t, h.orch.state.Inbox)
+			assert.NotContains(t, h.snapshotOps(), "save")
+		})
+	}
 }
 
 // A result from another app for a task the history has not scheduled yet is
