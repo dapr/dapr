@@ -33,9 +33,10 @@ type connector struct {
 	actors   router.Interface
 	wfengine wfengine.Interface
 
-	addr      string
-	pull      *Pull
-	pullTypes map[string]pullType
+	addr              string
+	pull              *Pull
+	pullTypes         map[string]pullType
+	supportsPullSlots bool
 }
 
 // run starts the scheduler connector, retrying on failures so that a single
@@ -95,9 +96,10 @@ func (c *connector) run(ctx context.Context) error {
 			actors:   c.actors,
 			wfengine: c.wfengine,
 
-			addr:      c.addr,
-			pull:      c.pull,
-			pullTypes: c.pullTypes,
+			addr:              c.addr,
+			pull:              c.pull,
+			pullTypes:         c.pullTypes,
+			supportsPullSlots: c.supportsPullSlots,
 		}).run(ctx)
 		if err == nil {
 			log.Infof("Scheduler stream disconnected")

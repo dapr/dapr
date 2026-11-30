@@ -165,8 +165,9 @@ func (c *Cluster) watchJobs(ctx context.Context) error {
 			actors:   router,
 			wfengine: c.wfengine,
 
-			pull:      pull,
-			pullTypes: pullTypes,
+			pull:              pull,
+			pullTypes:         pullTypes,
+			supportsPullSlots: c.supportsPullSlots,
 		}
 		if i < len(c.addresses) {
 			connectors[i].addr = c.addresses[i]

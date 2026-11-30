@@ -62,7 +62,6 @@ import (
 	staterrors "github.com/dapr/dapr/pkg/runtime/wfengine/state/errors"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/state/list"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
-	"github.com/dapr/dapr/utils"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
@@ -171,6 +170,10 @@ type Actors struct {
 	workflowPriority                func(workflowName string) (string, uint32)
 	pendingCompletions              *pending.Pending
 
+	// durables hands a completion call the Durable of the work item its
+	// result ended in; see completeDurably.
+	durables *todo.Durables
+
 	// activityCommitted counts activity work items handed to the engine and
 	// not yet completed or abandoned, against activityCap. See credits.go.
 	activityCap       int64
@@ -265,15 +268,19 @@ func (abe *Actors) redriveOverduePendingStart(id api.InstanceID) {
 }
 
 func New(opts Options) (*Actors, error) {
+	actorTypes := NewActorTypes(opts.Namespace, opts.AppID)
+
 	var pendingTasksBackend PendingTasksBackend
 	var pendingCompletions *pending.Pending
+	durables := todo.NewDurables()
 	if opts.EnableClusteredDeployment {
 		pendingCompletions = pending.New()
 		var err error
 		pendingTasksBackend, err = NewClusterTasksBackend(ClusterTasksBackendOptions{
 			Actors:            opts.Actors,
-			ExecutorActorType: todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + ExecutorNameLabelKey,
+			ExecutorActorType: actorTypes.Executor,
 			Pending:           pendingCompletions,
+			Durables:          durables,
 		})
 		if err != nil {
 			return nil, err
@@ -294,14 +301,15 @@ func New(opts Options) (*Actors, error) {
 	return &Actors{
 		appID:                     opts.AppID,
 		namespace:                 opts.Namespace,
-		workflowActorType:         todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + WorkflowNameLabelKey,
-		activityActorType:         todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + ActivityNameLabelKey,
-		executorActorType:         todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + ExecutorNameLabelKey,
-		retentionerActorType:      todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + RetentionerNameLabelKey,
+		workflowActorType:         actorTypes.Workflow,
+		activityActorType:         actorTypes.Activity,
+		executorActorType:         actorTypes.Executor,
+		retentionerActorType:      actorTypes.Retentioner,
 		actors:                    opts.Actors,
 		resiliency:                opts.Resiliency,
 		pendingTasksBackend:       trackedPendingTasksBackend,
 		activityExecs:             newActivityExecutions(),
+		durables:                  durables,
 		compStore:                 opts.ComponentStore,
 		orchestrationWorkItemChan: make(chan *backend.WorkflowWorkItem, 1),
 		activityWorkItemChan:      make(chan *backend.ActivityWorkItem, 1),
@@ -511,10 +519,21 @@ func (abe *Actors) swapRegCancel(cancel context.CancelFunc) {
 // configured the workflow actor types are not advertised to placement, so
 // routing would retry indefinitely instead of surfacing an error; fail fast
 // with the same error the state-reading paths return. The actor state store
-// can be hot reloaded, so this is evaluated per call.
-func (abe *Actors) requireActorStateStore() error {
+// can be hot reloaded, so this is evaluated per call. When
+// spec.workflow.stateStore binds this app's workflow actor types to another
+// state store, an operation on this app's workflows requires that store too,
+// so it fails with an error naming it before reaching the workflow actor. An
+// operation on another app's workflow (targetAppID) uses that app's store,
+// which its own sidecar resolves.
+func (abe *Actors) requireActorStateStore(targetAppID string) error {
 	if _, _, ok := abe.compStore.GetStateStoreActor(); !ok {
 		return messages.ErrActorRuntimeNotFound
+	}
+	if targetAppID != "" && targetAppID != abe.appID {
+		return nil
+	}
+	if _, _, err := abe.actors.StateStoreResolver().Resolve(abe.workflowActorType); err != nil {
+		return err
 	}
 	return nil
 }
@@ -532,7 +551,7 @@ func (abe *Actors) noWorkerError(err error, targetAppID string) error {
 	if terr != nil || (!isActorNotRegisteredError(err, actorType) && !isActorNoAddressError(err, actorType) && !isReminderNotHostedError(err)) {
 		return err
 	}
-	if serr := abe.requireActorStateStore(); serr != nil {
+	if serr := abe.requireActorStateStore(targetAppID); serr != nil {
 		return serr
 	}
 	if targetAppID == "" {
@@ -583,7 +602,7 @@ func (abe *Actors) targetWorkflowActorType(target string) (string, error) {
 // RerunWorkflowFromEvent implements backend.Backend and reruns a workflow from
 // a specific event ID.
 func (abe *Actors) RerunWorkflowFromEvent(ctx context.Context, req *backend.RerunWorkflowFromEventRequest) (api.InstanceID, error) {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(req.GetRouter().GetTargetAppID()); err != nil {
 		return "", err
 	}
 
@@ -647,7 +666,7 @@ func (abe *Actors) RerunWorkflowFromEvent(ctx context.Context, req *backend.Reru
 // request is saved into the actor's "inbox" and then executed via a reminder thread. If the app is
 // scaled out across multiple replicas, the actor might get assigned to a replicas other than this one.
 func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.CreateWorkflowInstanceRequest) error {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(req.GetStartEvent().GetRouter().GetTargetAppID()); err != nil {
 		return err
 	}
 
@@ -864,8 +883,13 @@ func (abe *Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.Acti
 
 // AbandonWorkflowWorkItem implements backend.Backend. It gets called by durabletask-go when there is
 // an unexpected failure in the workflow orchestration execution pipeline.
-func (*Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+func (abe *Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 	log.Warnf("%s: aborting workflow execution", wi.InstanceID)
+
+	// A result whose processing failed ends here rather than in
+	// CompleteWorkflowWorkItem; the completion call then waits to see the
+	// turn settle unsaved.
+	abe.fulfilDurable(wi)
 
 	// Sending false signals the waiting workflow actor to abort the workflow execution.
 	// TODO: @joshvanl: remove
@@ -878,7 +902,7 @@ func (*Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.Workflow
 
 // AddNewWorkflowEvent implements backend.Backend and sends the event e to the workflow actor identified by id.
 func (abe *Actors) AddNewWorkflowEvent(ctx context.Context, id api.InstanceID, e *backend.HistoryEvent) error {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(e.GetRouter().GetTargetAppID()); err != nil {
 		return err
 	}
 
@@ -966,7 +990,8 @@ func (abe *Actors) CompleteActivityWorkItem(ctx context.Context, wi *backend.Act
 }
 
 // CompleteWorkflowWorkItem implements backend.Backend
-func (*Actors) CompleteWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+func (abe *Actors) CompleteWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+	abe.fulfilDurable(wi)
 	// Sending true signals the waiting workflow actor to complete the execution normally.
 	wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
 	return nil
@@ -1084,7 +1109,7 @@ func (abe *Actors) WatchWorkflowRuntimeStatus(ctx context.Context, id api.Instan
 // driver walks local descendants itself), so the remote delegation path
 // above already covers it and it needs no separate handling here.
 func (abe *Actors) PurgeWorkflowState(ctx context.Context, id api.InstanceID, router *protos.TaskRouter, recursive bool, force bool) (int, error) {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(router.GetTargetAppID()); err != nil {
 		return 0, err
 	}
 
@@ -1288,36 +1313,59 @@ func (abe *Actors) StartSweep() (settled func()) {
 
 // CancelActivityTask implements backend.Backend.
 func (abe *Actors) CancelActivityTask(ctx context.Context, instanceID api.InstanceID, taskID int32) error {
-	return abe.callWithBackoff(ctx, func() error {
+	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
 		return abe.pendingTasksBackend.CancelActivityTask(ctx, instanceID, taskID)
-	})
+	}))
 }
 
 // CancelWorkflowTask implements backend.Backend.
 func (abe *Actors) CancelWorkflowTask(ctx context.Context, instanceID api.InstanceID) error {
-	return abe.callWithBackoff(ctx, func() error {
+	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
 		return abe.pendingTasksBackend.CancelWorkflowTask(ctx, instanceID)
-	})
+	}))
 }
 
 // CompleteActivityTask implements backend.Backend.
 func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.ActivityResponse) error {
-	return abe.callWithBackoff(ctx, func() error {
+	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
 		return abe.pendingTasksBackend.CompleteActivityTask(ctx, response)
+	}))
+}
+
+// CompleteWorkflowTask implements backend.Backend. It answers only once the
+// workflow turn computed from the response is saved; see completeDurably.
+func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
+	return abe.completeDurably(ctx, response.GetInstanceId(), response.GetCompletionToken(), func() error {
+		err := abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
+		if err == nil {
+			abe.maybeDuplicateTurnCompletionForTest(response)
+		}
+		return err
 	})
 }
 
-// CompleteWorkflowTask implements backend.Backend.
-func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
-	err := abe.callWithBackoff(ctx, func() error {
-		return abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
-	})
-	if err == nil {
-		abe.maybeDuplicateTurnCompletionForTest(response)
+// fulfilDurable hands the turn's Durable to the completion call whose result
+// the work item ended in.
+func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
+	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
+		abe.durables.Fulfil(string(wi.InstanceID), wi.CompletionToken, durable)
+	}
+}
+
+func isUnknownTask(err error) bool {
+	return api.IsUnknownTaskIDError(err) || api.IsUnknownInstanceIDError(err)
+}
+
+func ignoreUnknownTask(err error) error {
+	if isUnknownTask(err) {
+		log.Warnf("Ignoring complete task which no longer exists: %s", err)
+		return nil
 	}
 	return err
 }
 
+// callWithBackoff retries fn until it succeeds, or fails with an error that
+// a retry cannot fix. An unknown task is returned as is.
 func (abe *Actors) callWithBackoff(ctx context.Context, fn func() error) error {
 	return backoff.Retry(func() error {
 		err := fn()
@@ -1326,11 +1374,7 @@ func (abe *Actors) callWithBackoff(ctx context.Context, fn func() error) error {
 		case err == nil:
 			return nil
 
-		case api.IsUnknownTaskIDError(err), api.IsUnknownInstanceIDError(err):
-			log.Warnf("Ignoring complete task which no longer exists: %s", err)
-			return nil
-
-		case errors.Is(err, local.ErrAmbiguousCompletion):
+		case isUnknownTask(err), errors.Is(err, local.ErrAmbiguousCompletion):
 			return backoff.Permanent(err)
 
 		case abe.stopped.Load():
@@ -1437,9 +1481,13 @@ func (abe *Actors) OnWorkflowTaskCompletion(request *protos.WorkflowRequest, cb 
 }
 
 func (abe *Actors) ListInstanceIDs(ctx context.Context, req *protos.ListInstanceIDsRequest) (*protos.ListInstanceIDsResponse, error) {
+	if err := abe.requireActorStateStore(abe.appID); err != nil {
+		return nil, err
+	}
+
 	resp, err := list.ListInstanceIDs(ctx, list.ListOptions{
-		ComponentStore:    abe.compStore,
-		Namespace:         abe.namespace,
+		StoreResolver:     abe.actors.StateStoreResolver(),
+		WorkflowActorType: abe.workflowActorType,
 		AppID:             abe.appID,
 		PageSize:          req.PageSize,
 		ContinuationToken: req.ContinuationToken,
