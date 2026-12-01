@@ -23,7 +23,10 @@ const (
 	DurableProperty = "dapr.durable"
 
 	// DurableHeader is the response header daprd sets on a completion call
-	// it answered only after the result was saved.
+	// it answered only after the result was saved. CompleteWorkflowTask
+	// always waits. CompleteActivityTask waits when the activity was sent on
+	// a stream whose worker advertised
+	// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
 	DurableHeader = "dapr-workflow-durable"
 )
 
@@ -74,7 +77,8 @@ func (d *Durable) Err() error {
 // A call is matched to a work item by the completion token of the work
 // item's dispatch, which the worker echoes. A call whose result has no token
 // is matched by its task key instead, so a work item is handed to the calls
-// expecting either. That is exact because a result without a token only
+// expecting either. Keys are namespaced by task type, because a workflow
+// instance ID can equal an activity's task key. That is exact because a result without a token only
 // ever reaches a single pending execution of its task: the backends either
 // keep one waiter per task or refuse the result while several are pending.
 type Durables struct {
@@ -94,26 +98,27 @@ type Receipt struct {
 	durable *Durable
 }
 
-func durableKey(key, token string) string {
+func durableKey(taskType, key, token string) string {
 	if token != "" {
-		return "token/" + token
+		return taskType + "|token/" + token
 	}
-	return "key/" + key
+	return taskType + "|key/" + key
 }
 
-// Expect registers a completion call for the result of task key with the
-// given completion token.
-func (d *Durables) Expect(key, token string) *Receipt {
-	r := &Receipt{durables: d, key: durableKey(key, token)}
+// Expect registers a completion call for the result of the task of
+// taskType with key, with the given completion token.
+func (d *Durables) Expect(taskType, key, token string) *Receipt {
+	r := &Receipt{durables: d, key: durableKey(taskType, key, token)}
 	d.lock.Lock()
 	d.waiting[r.key] = append(d.waiting[r.key], r)
 	d.lock.Unlock()
 	return r
 }
 
-// Fulfil hands durable to the calls that expect the result of task key,
-// with the completion token of its dispatch or without a token.
-func (d *Durables) Fulfil(key, token string, durable *Durable) {
+// Fulfil hands durable to the calls that expect the result of the task of
+// taskType with key, with the completion token of its dispatch or without a
+// token.
+func (d *Durables) Fulfil(taskType, key, token string, durable *Durable) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	fill := func(rs []*Receipt) {
@@ -123,9 +128,9 @@ func (d *Durables) Fulfil(key, token string, durable *Durable) {
 			}
 		}
 	}
-	fill(d.waiting[durableKey(key, "")])
+	fill(d.waiting[durableKey(taskType, key, "")])
 	if token != "" {
-		fill(d.waiting[durableKey(key, token)])
+		fill(d.waiting[durableKey(taskType, key, token)])
 	}
 }
 
