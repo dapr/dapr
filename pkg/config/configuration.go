@@ -617,11 +617,10 @@ func (p *WorkflowPriority) validate() error {
 	return nil
 }
 
-// PriorityLevelName returns the level name in lower case, and false when it
-// is not one of PriorityLevels.
-func PriorityLevelName(level string) (string, bool) {
-	level = strings.ToLower(level)
-	return level, slices.Contains(PriorityLevels, level)
+// IsPriorityLevel reports whether level is exactly one of PriorityLevels. The
+// match is case sensitive, as the CRD enum is.
+func IsPriorityLevel(level string) bool {
+	return slices.Contains(PriorityLevels, level)
 }
 
 // priorityLevelEnums pairs each level name with its durabletask value.
@@ -647,12 +646,12 @@ func PriorityLevelOf(level protos.PriorityLevel) (string, bool) {
 // PriorityLevelEnum returns the durabletask level for a name, unspecified
 // when the name is not one of PriorityLevels.
 func PriorityLevelEnum(name string) protos.PriorityLevel {
-	return priorityLevelEnums[strings.ToLower(name)]
+	return priorityLevelEnums[name]
 }
 
 func validatePriorityValues(where string, level *string, weight *uint32) error {
 	if level != nil {
-		if _, ok := PriorityLevelName(*level); !ok {
+		if !IsPriorityLevel(*level) {
 			return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
 		}
 	}
@@ -682,7 +681,7 @@ func (w *WorkflowSpec) ActivityReceivedPriority(activityName, sentLevel string, 
 func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel string, startWeight uint32) (level string, weight uint32) {
 	take := func(l *string, wt *uint32) {
 		if level == "" && l != nil {
-			level, _ = PriorityLevelName(*l)
+			level = *l
 		}
 		if weight == 0 && wt != nil {
 			weight = *wt
@@ -702,9 +701,7 @@ func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel st
 			take(e.PriorityLevel, e.FairnessWeight)
 		}
 	}
-	if l, ok := PriorityLevelName(startLevel); ok {
-		startLevel = l
-	} else {
+	if !IsPriorityLevel(startLevel) {
 		startLevel = ""
 	}
 	if startWeight > MaxFairnessWeight {

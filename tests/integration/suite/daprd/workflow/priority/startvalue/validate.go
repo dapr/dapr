@@ -39,8 +39,8 @@ func init() {
 	suite.Register(new(validate))
 }
 
-// validate checks the start request's level name in any case, and that an
-// unknown name or a weight above 1000 fails the start.
+// validate checks that a level the enum lacks or a weight above 1000 fails
+// the start, and that a start value's level and weight each apply on their own.
 type validate struct {
 	workflow *workflow.Workflow
 }
@@ -54,8 +54,10 @@ metadata:
   name: priority
 spec:
   workflow:
+    maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
+    dispatchMode: pull
     priority:
       default:
         priorityLevel: high
@@ -114,15 +116,15 @@ func (s *validate) Run(t *testing.T, ctx context.Context) {
 	require.Error(t, err, "a rejected start stores nothing")
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
-		api.WithInstanceID("upper"),
+		api.WithInstanceID("both"),
 		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL, 3))
 	require.NoError(t, err)
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
-		api.WithInstanceID("mixed"),
+		api.WithInstanceID("levelonly"),
 		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND, 0))
 	require.NoError(t, err)
-	ids := []api.InstanceID{"upper", "mixed"}
+	ids := []api.InstanceID{"both", "levelonly"}
 
 	sched0 := s.workflow.SchedulerClientN(t, ctx, 0)
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
@@ -137,10 +139,10 @@ func (s *validate) Run(t *testing.T, ctx context.Context) {
 			got[id] = fmt.Sprintf("%s %d", strings.TrimPrefix(meta.GetPriority().GetLevel().String(), "PRIORITY_LEVEL_"), meta.GetPriority().GetFairnessWeight())
 		}
 		assert.Equal(col, map[string]string{
-			// CRITICAL is matched in any case, and the start value's weight 3 applies.
-			"upper": "CRITICAL 3",
-			// Background is matched in any case, and the default's weight 2 applies.
-			"mixed": "BACKGROUND 2",
+			// The start value's level and weight both apply.
+			"both": "CRITICAL 3",
+			// The start value's level applies, and the default's weight 2 fills in.
+			"levelonly": "BACKGROUND 2",
 		}, got)
 	}, time.Second*10, time.Millisecond*10)
 

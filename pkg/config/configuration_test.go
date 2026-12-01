@@ -16,6 +16,7 @@ package config
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -1541,7 +1542,7 @@ func TestPriorityIgnoresInvalidStartValues(t *testing.T) {
 	spec := &WorkflowSpec{Priority: &WorkflowPriority{
 		Default: &PriorityValues{PriorityLevel: new(PriorityLevelHigh), FairnessWeight: new(uint32(2))},
 	}}
-	for _, l := range []string{"urgent", " high", "lo"} {
+	for _, l := range []string{"urgent", " high", "lo", "Critical", "CRITICAL"} {
 		level, _ := spec.WorkflowPriority("wf", l, 0)
 		require.Equal(t, PriorityLevelHigh, level, l)
 		level, _ = spec.ActivityPriority("wf", "act", l, 0)
@@ -1549,18 +1550,12 @@ func TestPriorityIgnoresInvalidStartValues(t *testing.T) {
 		level, _ = spec.ActivityReceivedPriority("act", l, 0)
 		require.Equal(t, PriorityLevelHigh, level, l)
 	}
-	for _, l := range []string{"Critical", "CRITICAL", "critical"} {
-		level, _ := spec.WorkflowPriority("wf", l, 0)
-		require.Equal(t, PriorityLevelCritical, level, "any case: %s", l)
-		level, _ = spec.ActivityPriority("wf", "act", l, 0)
-		require.Equal(t, PriorityLevelCritical, level, l)
-		level, _ = spec.ActivityReceivedPriority("act", l, 0)
-		require.Equal(t, PriorityLevelCritical, level, l)
-	}
-	level, _ := (&WorkflowSpec{Priority: &WorkflowPriority{
-		Workflows: []NamedPriorityValues{{Name: new("wf"), PriorityLevel: new("Low")}},
-	}}).WorkflowPriority("wf", "", 0)
-	require.Equal(t, PriorityLevelLow, level, "an entry in any case is lowered")
+	level, _ := spec.WorkflowPriority("wf", PriorityLevelCritical, 0)
+	require.Equal(t, PriorityLevelCritical, level, "an exact name applies")
+	level, _ = spec.ActivityPriority("wf", "act", PriorityLevelCritical, 0)
+	require.Equal(t, PriorityLevelCritical, level)
+	level, _ = spec.ActivityReceivedPriority("act", PriorityLevelCritical, 0)
+	require.Equal(t, PriorityLevelCritical, level)
 	for _, w := range []uint32{1001, 5000, 4294967295} {
 		_, weight := spec.WorkflowPriority("wf", "", w)
 		require.Equal(t, uint32(2), weight, w)
@@ -1612,7 +1607,7 @@ func TestPriorityLevelEnums(t *testing.T) {
 		require.True(t, ok, name)
 		require.Equal(t, name, got, "every name round trips through its enum")
 	}
-	require.Equal(t, protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL, PriorityLevelEnum("CRITICAL"), "names are case insensitive")
+	require.Equal(t, protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, PriorityLevelEnum("CRITICAL"), "names are case sensitive")
 	require.Equal(t, protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, PriorityLevelEnum("urgent"), "an unknown name is unspecified")
 	_, ok := PriorityLevelOf(protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED)
 	require.False(t, ok, "unspecified has no name")
@@ -1650,10 +1645,10 @@ func TestValidateWorkflowPriority(t *testing.T) {
 	require.ErrorContains(t, err, `invalid priorityLevel "urgent" in workflow priority workflows entry "a"`)
 
 	for _, level := range []string{"Critical", "HIGH", "Background"} {
-		require.NoError(t, conf(&WorkflowPriority{
-			Default:   &PriorityValues{PriorityLevel: new(level)},
-			Workflows: []NamedPriorityValues{{Name: new("a"), PriorityLevel: new(level)}},
-		}).validateWorkflowSpec(), "any case: %s", level)
+		err = conf(&WorkflowPriority{Default: &PriorityValues{PriorityLevel: new(level)}}).validateWorkflowSpec()
+		require.ErrorContains(t, err, fmt.Sprintf("invalid priorityLevel %q in workflow priority default", level), "names are case sensitive, as the CRD enum is")
+		err = conf(&WorkflowPriority{Workflows: []NamedPriorityValues{{Name: new("a"), PriorityLevel: new(level)}}}).validateWorkflowSpec()
+		require.ErrorContains(t, err, fmt.Sprintf(`invalid priorityLevel %q in workflow priority workflows entry "a"`, level))
 	}
 
 	err = conf(&WorkflowPriority{Default: &PriorityValues{FairnessWeight: new(uint32(0))}}).validateWorkflowSpec()

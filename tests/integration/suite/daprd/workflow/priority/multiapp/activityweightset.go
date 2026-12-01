@@ -50,8 +50,10 @@ metadata:
   name: caller
 spec:
   workflow:
+    maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
+    dispatchMode: pull
     priority:
       workflows:
         - name: parent
@@ -68,8 +70,10 @@ metadata:
   name: callee
 spec:
   workflow:
+    maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
+    dispatchMode: pull
     priority:
       default:
         priorityLevel: low

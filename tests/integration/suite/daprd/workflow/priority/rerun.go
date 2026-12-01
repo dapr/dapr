@@ -52,8 +52,10 @@ metadata:
   name: priority
 spec:
   workflow:
+    maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
+    dispatchMode: pull
     priority:
       default:
         priorityLevel: high
