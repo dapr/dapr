@@ -1721,8 +1721,9 @@ func (a *api) onQueryStateHandler() nethttp.HandlerFunc {
 				return in, nil
 			},
 			OutModifier: func(out *runtimev1pb.QueryStateResponse) (any, error) {
-				// If the response is empty, return nil
-				if out == nil || len(out.GetResults()) == 0 {
+				// If the response is empty, return nil. A page whose rows were
+				// all filtered out still carries the token of the next page.
+				if out == nil || (len(out.GetResults()) == 0 && out.GetToken() == "") {
 					return nil, nil
 				}
 

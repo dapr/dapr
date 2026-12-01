@@ -196,6 +196,15 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 
 		// Construct response if not HTTP
 		resStatus := rResp.Status()
+		// The status is set by the invoked app or its sidecar. WriteHeader
+		// panics on a code it cannot write. A code under 100 is never an HTTP
+		// response (see IsHTTPResponse): it is mapped as a gRPC code below.
+		if resStatus == nil || resStatus.GetCode() > 999 {
+			return rResp, invokeError{
+				statusCode: http.StatusInternalServerError,
+				msg:        NewErrorResponse(errorcodes.CommonMalformedResponse, fmt.Sprintf("invoked app returned an invalid status code: %d", resStatus.GetCode())).JSONErrorValue(),
+			}
+		}
 		// Body forwarded to the caller, and whether it is a non-2xx body that
 		// was too large to buffer and is therefore streamed without a retry.
 		var (
