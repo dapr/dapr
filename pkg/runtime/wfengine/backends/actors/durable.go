@@ -32,14 +32,16 @@ import (
 // owner's answer when it was forwarded to the daprd that owns the task. A
 // result that no work item took is answered at once, as before: it was
 // discarded as stale, fed a workflow that continues as new, or reached a
-// daprd that does not wait for saves.
+// daprd that does not wait for saves. So is an activity result from a worker
+// that did not advertise WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE,
+// whose work item hands over no Durable.
 //
 // A delivery attempt that failed may still have reached the daprd that owns
 // the task, which took the result before its answer was lost. A retry then
 // finds no work item waiting for it and cannot learn whether that result was
 // saved, so it is answered Aborted rather than as a result no work item took.
-func (abe *Actors) completeDurably(ctx context.Context, key, token string, deliver func() error) error {
-	receipt := abe.durables.Expect(key, token)
+func (abe *Actors) completeDurably(ctx context.Context, taskType, key, token string, deliver func() error) error {
+	receipt := abe.durables.Expect(taskType, key, token)
 	var failed bool
 	err := abe.callWithBackoff(ctx, func() error {
 		derr := deliver()
