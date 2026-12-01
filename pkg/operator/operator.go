@@ -234,6 +234,7 @@ func (o *operator) syncSubscription(ctx context.Context, eventType operatorv1pb.
 		}
 	}
 }
+
 // maxConversionBodyBytes is the largest ConversionReview the conversion
 // webhook reads, the same limit as the sidecar injector's admission webhook.
 const maxConversionBodyBytes = 7 << 20
