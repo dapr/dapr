@@ -347,6 +347,34 @@ func Test_claimGuard_lifecycle(t *testing.T) {
 		call.Finish(nil)
 	})
 
+	t.Run("only the moved actors' claims are guarded", func(t *testing.T) {
+		t.Parallel()
+		f, store, _ := newClaimHarness(t)
+
+		// The hosted actor's ID extends the moved one's, so a prefix match
+		// on the bare ID would wrongly pair its claim with the moved actor.
+		const hostedID = actorID + "::2::0"
+		hostedKey := inflight.KeyPrefix(hostedID) + "gen1"
+		call, owner := f.inflight.Acquire(key)
+		require.True(t, owner)
+		hostedCall, owner := f.inflight.Acquire(hostedKey)
+		require.True(t, owner)
+		f.GetOrCreate(actorID)
+		f.GetOrCreate(hostedID)
+		require.NoError(t, f.HaltNonHosted(t.Context(), func(r *actorsapi.LookupActorRequest) bool {
+			return r.ActorID == hostedID
+		}))
+
+		rec, ok := store.get(t, actorID)
+		require.True(t, ok)
+		assert.Equal(t, key, rec.TaskKey)
+		assert.Zero(t, store.upsertCount(hostedID), "an actor still hosted here keeps executing without a guard")
+		_, ok = store.get(t, hostedID)
+		assert.False(t, ok)
+		call.Finish(nil)
+		hostedCall.Finish(nil)
+	})
+
 	t.Run("retention delete spares a newer generation's record", func(t *testing.T) {
 		t.Parallel()
 		f, store, _ := newClaimHarness(t)
