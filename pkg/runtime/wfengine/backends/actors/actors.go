@@ -120,6 +120,8 @@ type Options struct {
 	// ActivityPriority and WorkflowPriority resolve a level and weight.
 	ActivityPriority func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
 	WorkflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	// ActivityReceivedPriority resolves an activity from what the calling app sent.
+	ActivityReceivedPriority func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 
 	// MaxConcurrentActivityInvocations is the per-sidecar activity cap, the
 	// same value the engine's activity worker is limited to. 0 means no cap.
@@ -168,6 +170,7 @@ type Actors struct {
 	activityDispatchPull            func(activityName string) bool
 	activityPriority                func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
 	workflowPriority                func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	activityReceivedPriority        func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 	pendingCompletions              *pending.Pending
 	workflowDispatchPull            bool
 
@@ -328,6 +331,7 @@ func New(opts Options) (*Actors, error) {
 		activityDispatchPull:            opts.ActivityDispatchPull,
 		activityPriority:                opts.ActivityPriority,
 		workflowPriority:                opts.WorkflowPriority,
+		activityReceivedPriority:        opts.ActivityReceivedPriority,
 		pendingCompletions:              pendingCompletions,
 		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
 		workflowDispatchPull:            opts.WorkflowDispatchPull,
@@ -452,6 +456,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Fallback:                        abe.fallbackFunc(),
 		GracefulShutdownDuration:        abe.gracefulShutdownDuration,
 		DispatchPull:                    abe.activityDispatchPull,
+		ReceivedPriority:                abe.activityReceivedPriority,
 		ExecutionHeld:                   abe.ActivityExecutionHeld,
 		RegisterResolver:                abe.RegisterActivityResolver,
 	}
@@ -683,6 +688,12 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 		workflowInstanceID = oi.GetInstanceId()
 		if err := schedule.CheckCreate(ctx, es.GetName(), workflowInstanceID); err != nil {
 			return err
+		}
+		// An explicit unspecified level is the same as no level.
+		if p := es.GetPriority(); p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+			if _, ok := config.PriorityLevelOf(p.GetPriorityLevel()); !ok {
+				return status.Errorf(codes.InvalidArgument, "unknown priority level %d: must be one of %s", p.GetPriorityLevel(), strings.Join(config.PriorityLevels, ", "))
+			}
 		}
 	}
 
