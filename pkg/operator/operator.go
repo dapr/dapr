@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/conversion"
 
 	componentsapi "github.com/dapr/dapr/pkg/apis/components/v1alpha1"
 	configurationapi "github.com/dapr/dapr/pkg/apis/configuration/v1alpha1"
@@ -232,6 +234,9 @@ func (o *operator) syncSubscription(ctx context.Context, eventType operatorv1pb.
 		}
 	}
 }
+// maxConversionBodyBytes is the largest ConversionReview the conversion
+// webhook reads, the same limit as the sidecar injector's admission webhook.
+const maxConversionBodyBytes = 7 << 20
 
 func (o *operator) Start(ctx context.Context) error {
 	log.Info("Dapr Operator is starting")
@@ -241,6 +246,11 @@ func (o *operator) Start(ctx context.Context) error {
 	*/
 	enableConversionWebhooks := !strings.EqualFold(os.Getenv("ENABLE_WEBHOOKS"), "false")
 	if enableConversionWebhooks {
+		// The webhook takes requests without client authentication. Registered
+		// here, before the builders below would register it without a limit on
+		// the request body.
+		o.mgr.GetWebhookServer().Register("/convert", http.MaxBytesHandler(conversion.NewWebhookHandler(o.mgr.GetScheme()), maxConversionBodyBytes))
+
 		err := ctrl.NewWebhookManagedBy(o.mgr).
 			For(&subscriptionsapiV1alpha1.Subscription{}).
 			Complete()
