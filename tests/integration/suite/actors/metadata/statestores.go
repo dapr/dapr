@@ -114,7 +114,7 @@ func (s *statestores) Run(t *testing.T, ctx context.Context) {
 			balance,
 			{Name: "wallet-transactions", ActorTypes: []string{"AuditActor", "TransactionActor"}, Usable: true},
 			{Name: "wallet-workflows", ActorTypes: []string{
-				wfType + "activity", wfType + "executor", wfType + "retentioner", wfType + "workflow",
+				wfType + "activity", wfType + "executor", wfType + "ordering", wfType + "retentioner", wfType + "workflow",
 			}, Usable: true},
 		}
 	}
