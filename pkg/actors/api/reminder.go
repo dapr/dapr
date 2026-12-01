@@ -49,6 +49,8 @@ type Reminder struct {
 	// has already chosen this host by its free slots and the placement owner is
 	// irrelevant.
 	ExecuteLocally bool `json:"-"`
+	// NoForward answers ActorMovedError instead of forwarding to the owner.
+	NoForward bool `json:"-"`
 	// SkipRetries opts this call out of the router's built-in
 	// actor-not-found retry wrapper (constant 1s backoff): a transient
 	// resolution failure surfaces to the caller immediately. For callers

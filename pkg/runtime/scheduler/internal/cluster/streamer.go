@@ -265,7 +265,8 @@ func (s *streamer) outgoing(ctx context.Context) error {
 
 // handlePullJob runs a pull delivery. A workflow turn another sidecar owns
 // goes back with the owner's address. One this sidecar owns holds a slot
-// until it finishes, and is refused when none is free.
+// until it finishes, and is refused when none is free. A turn is never
+// forwarded: moved after the check, it goes back with the new owner.
 func (s *streamer) handlePullJob(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, pt pullType) pullResult {
 	if pt.workflow != nil {
 		actor := job.GetMetadata().GetTarget().GetActor()
@@ -283,7 +284,17 @@ func (s *streamer) handlePullJob(ctx context.Context, job *schedulerv1pb.WatchJo
 		}
 		defer pt.workflow.release(actor.GetId())
 	}
-	return pullResult{status: s.handleJob(ctx, job)}
+	if pt.workflow == nil {
+		return pullResult{status: s.handleJob(ctx, job)}
+	}
+	actor := job.GetMetadata().GetTarget().GetActor()
+	err := s.invokeActorReminder(ctx, job, actor, true)
+	var moved *actorerrors.ActorMovedError
+	if errors.As(err, &moved) {
+		log.Debugf("Redirected pull reminder %s for actor %s to its new owner %s", job.GetName(), actor.GetId(), moved.Address)
+		return pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED, owner: moved.Address}
+	}
+	return pullResult{status: s.reminderStatus(job, actor, err)}
 }
 
 // handleJob invokes the appropriate app or actor reminder based on the job metadata.
@@ -311,55 +322,56 @@ func (s *streamer) handleJob(ctx context.Context, job *schedulerv1pb.WatchJobsRe
 			return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
 		}
 
-		actorType := t.Actor.GetType()
-
-		err := s.invokeActorReminder(ctx, job, t.Actor)
-		if err == nil {
-			return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
-		}
-
-		if s.supportsPullSlots && errors.Is(err, actorerrors.ErrNoCapacity) {
-			log.Debugf("Refused pull reminder %s for actor %s: %s", job.GetName(), t.Actor.GetId(), err)
-			return schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY
-		}
-
-		if errors.Is(err, context.Canceled) {
-			return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
-		}
-
-		if errors.Is(err, actorerrors.ErrReminderCanceled) {
-			// TODO: @joshvanl add support for cancelling a job with a new
-			// WatchJobsRequestResultStatus_CANCELED.
-			return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
-		}
-
-		// If the actor was hosted on another instance, the error will be a gRPC status error,
-		// so we need to unwrap it and match on the error message.
-		if st, ok := status.FromError(err); ok {
-			if st.Code() == codes.FailedPrecondition {
-				return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
-			}
-
-			// Recognise the user-app "cancel this reminder" signal that crossed a
-			// daprd-to-daprd boundary: app.go raises ErrReminderCanceled when the
-			// app responded with the X-Daprremindercancel header, and gRPC strips
-			// the sentinel wrapping so we only see the message text on this side.
-			// Map it to SUCCESS so the scheduler deletes the recurring job rather
-			// than retrying forever.
-			_, isInternalActor := workflowacl.ParseActorType(actorType)
-			if !isInternalActor && st.Message() == actorerrors.ErrReminderCanceled.Error() {
-				return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
-			}
-		}
-
-		log.Errorf("failed to invoke scheduled actor reminder named: %s due to: %s", job.GetName(), err)
-
-		return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
-
+		return s.reminderStatus(job, t.Actor, s.invokeActorReminder(ctx, job, t.Actor, false))
 	default:
 		log.Errorf("Unknown job metadata type: %+v", t)
 		return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
 	}
+}
+
+// reminderStatus maps the outcome of an actor reminder call to a result.
+func (s *streamer) reminderStatus(job *schedulerv1pb.WatchJobsResponse, actor *schedulerv1pb.TargetActorReminder, err error) schedulerv1pb.WatchJobsRequestResultStatus {
+	if err == nil {
+		return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
+	}
+
+	if s.supportsPullSlots && errors.Is(err, actorerrors.ErrNoCapacity) {
+		log.Debugf("Refused pull reminder %s for actor %s: %s", job.GetName(), actor.GetId(), err)
+		return schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
+	}
+
+	if errors.Is(err, actorerrors.ErrReminderCanceled) {
+		// TODO: @joshvanl add support for cancelling a job with a new
+		// WatchJobsRequestResultStatus_CANCELED.
+		return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
+	}
+
+	// If the actor was hosted on another instance, the error will be a gRPC status error,
+	// so we need to unwrap it and match on the error message.
+	if st, ok := status.FromError(err); ok {
+		if st.Code() == codes.FailedPrecondition {
+			return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
+		}
+
+		// Recognise the user-app "cancel this reminder" signal that crossed a
+		// daprd-to-daprd boundary: app.go raises ErrReminderCanceled when the
+		// app responded with the X-Daprremindercancel header, and gRPC strips
+		// the sentinel wrapping so we only see the message text on this side.
+		// Map it to SUCCESS so the scheduler deletes the recurring job rather
+		// than retrying forever.
+		_, isInternalActor := workflowacl.ParseActorType(actor.GetType())
+		if !isInternalActor && st.Message() == actorerrors.ErrReminderCanceled.Error() {
+			return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
+		}
+	}
+
+	log.Errorf("failed to invoke scheduled actor reminder named: %s due to: %s", job.GetName(), err)
+
+	return schedulerv1pb.WatchJobsRequestResultStatus_FAILED
 }
 
 // invokeApp calls the local app with the given job data.
@@ -415,7 +427,7 @@ func (s *streamer) executeLocally(job *schedulerv1pb.WatchJobsResponse) bool {
 
 // invokeActorReminder calls the actor ID with the given reminder data. The
 // actor target metadata has already been validated by handleJob.
-func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, actor *schedulerv1pb.TargetActorReminder) error {
+func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, actor *schedulerv1pb.TargetActorReminder, noForward bool) error {
 	if s.actors == nil {
 		return errors.New("received actor reminder job but actor runtime is not initialized")
 	}
@@ -430,9 +442,11 @@ func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.W
 		// schedule time and echoed back on trigger.
 		SourceAppID:    job.GetMetadata().GetAppId(),
 		ExecuteLocally: s.executeLocally(job),
+		NoForward:      noForward,
 	})
-	// A refused pull delivery ran nothing, so it is not a failed fire.
-	if !errors.Is(err, actorerrors.ErrNoCapacity) {
+	// A refused or moved pull delivery ran nothing, so it is not a failed fire.
+	var moved *actorerrors.ActorMovedError
+	if !errors.Is(err, actorerrors.ErrNoCapacity) && !errors.As(err, &moved) {
 		diag.DefaultMonitoring.ActorReminderFired(actor.GetType(), err == nil)
 	}
 

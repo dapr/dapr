@@ -362,6 +362,28 @@ func TestCallReminderNonLocalRemoteReminderErrors(t *testing.T) {
 	require.ErrorContains(t, err, "remote actor moved")
 }
 
+func TestCallReminderNoForwardAnswersMoved(t *testing.T) {
+	plc := placementfake.New().WithLookupActor(func(ctx context.Context, req *api.LookupActorRequest) (*api.LookupActorResponse, context.Context, context.CancelCauseFunc, error) {
+		return &api.LookupActorResponse{Local: false, Address: "remote:1234", AppID: "other"}, ctx, func(error) {}, nil
+	})
+
+	r := router.New(router.Options{
+		Placement:  plc,
+		Table:      tablefake.New(),
+		Resiliency: resiliency.New(logger.NewLogger("test")),
+	})
+
+	err := r.CallReminder(t.Context(), &api.Reminder{
+		ActorType: "abc",
+		ActorID:   "foo",
+		Name:      "remind",
+		NoForward: true,
+	})
+	var moved *actorerrors.ActorMovedError
+	require.ErrorAs(t, err, &moved)
+	assert.Equal(t, "remote:1234", moved.Address)
+}
+
 // A fired reminder forwarded to the actor's owner carries the creator the
 // Scheduler verified, so the owner can judge it as if delivered directly.
 func TestCallReminderRemoteForwardsSourceAppID(t *testing.T) {

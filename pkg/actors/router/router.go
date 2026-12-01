@@ -237,6 +237,10 @@ func (r *router) callReminder(ctx context.Context, req *api.Reminder) error {
 			return backoff.Permanent(errors.New("remote actor moved"))
 		}
 
+		if req.NoForward {
+			return backoff.Permanent(&actorerrors.ActorMovedError{Address: lar.Address})
+		}
+
 		err = r.callRemoteActorReminder(ctx, lar, req)
 		status, ok := status.FromError(err)
 		if ok && status.Code() == codes.Unavailable {

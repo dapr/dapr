@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	"github.com/dapr/dapr/pkg/config"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
@@ -226,8 +227,9 @@ func TestStreamer_TurnNotOwnedIsRedirected(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int32
-	actors := routerfake.New().WithCallReminderFn(func(context.Context, *actorapi.Reminder) error {
+	actors := routerfake.New().WithCallReminderFn(func(_ context.Context, r *actorapi.Reminder) error {
 		calls.Add(1)
+		assert.True(t, r.NoForward, "a turn is never forwarded")
 		return nil
 	})
 	wf := newWorkflowSlots(1)
@@ -254,6 +256,33 @@ func TestStreamer_TurnNotOwnedIsRedirected(t *testing.T) {
 	local.Metadata.Target.Type.(*schedulerv1pb.JobTargetMetadata_Actor).Actor.Id = "wf-local"
 	assert.Equal(t, pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS}, s.handlePullJob(t.Context(), local, pt))
 	assert.Equal(t, int32(1), calls.Load(), "an owned turn runs here")
+}
+
+func TestStreamer_TurnMovedAfterTheCheckIsRedirected(t *testing.T) {
+	t.Parallel()
+
+	// Placement moves the workflow between the owner check and the turn.
+	newOwner := "127.0.0.1:50002"
+	actors := routerfake.New().WithCallReminderFn(func(context.Context, *actorapi.Reminder) error {
+		return &actorerrors.ActorMovedError{Address: newOwner}
+	})
+	wf := newWorkflowSlots(1)
+	s := &streamer{
+		actors:    actors,
+		wfengine:  wfenginefake.New().WithActorTypes(testWorkflowType, testActivityType),
+		pull:      NewPull(t.Context()),
+		pullTypes: map[string]pullType{testWorkflowType: {workflow: wf}},
+		owner: func(_ context.Context, actorType, actorID string) (*actorapi.LookupActorResponse, error) {
+			return &actorapi.LookupActorResponse{Address: "127.0.0.1:50001", Local: true}, nil
+		},
+	}
+	pt, ok := s.pullTypeOf(turnJob("new-event-1"))
+	require.True(t, ok)
+
+	assert.Equal(t, pullResult{status: schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED, owner: newOwner},
+		s.handlePullJob(t.Context(), turnJob("new-event-1"), pt))
+	free, _ := wf.free()
+	assert.Equal(t, uint32(1), free, "a moved turn gives its slot back")
 }
 
 func TestStreamer_ReportPullReportsEveryType(t *testing.T) {

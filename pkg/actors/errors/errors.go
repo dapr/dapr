@@ -45,6 +45,15 @@ var ErrNotRegistered = errors.New("not registered")
 // ran, and the scheduler queues the trigger again for another sidecar.
 var ErrNoCapacity = errors.New("no capacity for a pull-dispatched reminder")
 
+// ActorMovedError names the host that owns a NoForward reminder's actor.
+type ActorMovedError struct {
+	Address string
+}
+
+func (e *ActorMovedError) Error() string {
+	return "actor moved to " + e.Address
+}
+
 // ActorError is an error returned by an Actor via a header + body in the method's response.
 type ActorError struct {
 	body        []byte

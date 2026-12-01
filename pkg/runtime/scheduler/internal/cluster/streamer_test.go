@@ -350,7 +350,7 @@ func Test_invokeActorReminder_SourceAppID(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, s.invokeActorReminder(t.Context(), job, actor))
+	require.NoError(t, s.invokeActorReminder(t.Context(), job, actor, false))
 	require.NotNil(t, got)
 	assert.Equal(t, "creator", got.SourceAppID)
 	assert.Equal(t, "activity-result-abc", got.Name)
