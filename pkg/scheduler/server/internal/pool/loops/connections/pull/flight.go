@@ -99,20 +99,16 @@ const maxRedirects = 3
 func (d *Dispatcher) redirect(f *flight, cronFn func(api.TriggerResponseResult), gateKeys []string, owner string) {
 	d.endFlight(f)
 	var self string
-	var returned bool
 	if p := d.poolOf(f.actorType, f.sidecar); p != nil {
 		// The credit goes back unless the sidecar reported since. That report
 		// already says what is free.
 		if f.slot && p.reports == f.reports {
 			p.credit++
-			returned = true
+			// A slot came back without a report, so offer it to the turns
+			// parked for this sidecar.
+			defer d.drainFor(f.actorType, p)
 		}
 		self = p.addr
-	}
-	// A slot came back without a report, so offer it to the turns parked for
-	// this sidecar.
-	if returned {
-		defer d.Drain()
 	}
 	d.opts.ReleaseGates(gateKeys)
 	actor := f.req.Job.GetMetadata().GetTarget().GetActor()
@@ -122,10 +118,12 @@ func (d *Dispatcher) redirect(f *flight, cronFn func(api.TriggerResponseResult),
 	if owner == "" || owner == self || req.Redirects > maxRedirects {
 		log.Debugf("Pull trigger %s for actor %s was redirected %d times, last by %s to %q: failing the fire for the failure policy to retry", f.key, actor.GetId(), req.Redirects, f.sidecar, owner)
 		d.forget(actor.GetType(), actor.GetId())
+		d.relane(actor.GetType(), actor.GetId())
 		cronFn(api.TriggerResponseResult_FAILED)
 		return
 	}
 	d.learn(actor.GetType(), actor.GetId(), owner)
+	d.relane(actor.GetType(), actor.GetId())
 	d.redispatch(req)
 }
 

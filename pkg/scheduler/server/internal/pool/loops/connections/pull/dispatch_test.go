@@ -181,18 +181,18 @@ func TestDispatcher_ThrottledKeyIsSharedGateOnly(t *testing.T) {
 	h := newHarness(t, 1, 2)
 	h.gates[testActorType] = &gate{limit: 1}
 
-	out, key := h.d.tryDispatch(h.trigger("wf-1::0::0", "act"))
+	out, key, _ := h.d.tryDispatch(h.trigger("wf-1::0::0", "act"))
 	assert.Equal(t, sent, out)
 	assert.Empty(t, key)
 
-	out, key = h.d.tryDispatch(h.trigger("wf-2::0::0", "act"))
+	out, key, _ = h.d.tryDispatch(h.trigger("wf-2::0::0", "act"))
 	assert.Equal(t, held, out)
 	assert.Equal(t, testActorType, key, "the type gate is full while a slot is free")
 
 	// Room on the type gate again, but the sidecar has no slot left.
 	h.gates[testActorType].limit = 10
 	h.report(0, 0)
-	out, key = h.d.tryDispatch(h.trigger("wf-3::0::0", "act"))
+	out, key, _ = h.d.tryDispatch(h.trigger("wf-3::0::0", "act"))
 	assert.Equal(t, held, out)
 	assert.Empty(t, key, "no free slot is not a concurrency throttle")
 }

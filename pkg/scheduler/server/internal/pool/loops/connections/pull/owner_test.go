@@ -31,7 +31,7 @@ const testWorkflowType = "dapr.internal.default.myapp.workflow"
 // newOwnerHarness connects one sidecar per entry of slots, each offering that
 // many slots, with owners mapping a workflow instance to the index of the
 // sidecar that owns it.
-func newOwnerHarness(t *testing.T, owners map[string]int, slots ...uint32) *harness {
+func newOwnerHarness(t testing.TB, owners map[string]int, slots ...uint32) *harness {
 	t.Helper()
 	h := newHarness(t, 0, 0)
 	h.dispatched = make([][]*loops.TriggerRequest, len(slots))
@@ -218,27 +218,28 @@ func TestDispatcher_DrainReleasedSkipsTurnsWaitingForTheirOwner(t *testing.T) {
 	require.Equal(t, 2, h.d.pending[testWorkflowType].len())
 
 	h.d.Drain()
-	require.True(t, h.d.ownerBound[testWorkflowType])
 	scanned := lookups
 	h.d.DrainReleased()
 	h.d.DrainReleased()
-	assert.Equal(t, scanned, lookups, "a gate release does not scan them again")
+	assert.Equal(t, scanned, lookups, "a gate release does not look them up again")
 
 	h.d.Drain()
-	assert.Greater(t, lookups, scanned, "any other drain does")
+	assert.Greater(t, lookups, scanned, "a drain after a join or leave does, since the workflows may have moved")
 
 	h.reportTurns(0, 1)
 	assert.Len(t, h.dispatched[0], 2)
 }
 
-func TestDispatcher_DrainLooksUpEachOwnerOnce(t *testing.T) {
+func TestDispatcher_ReportDrainsOnlyTheSidecarsOwnTurnsAndUnowned(t *testing.T) {
 	t.Parallel()
 	owners := map[string]int{"busy": 0, "a": 0, "free": 1}
 	h := newOwnerHarness(t, owners, 1, 0)
 	h.handle(h.turn("busy", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
 	h.handle(h.turn("a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL))
 	h.handle(h.turn("free", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_LOW))
-	require.Equal(t, 2, h.d.pending[testWorkflowType].len())
+	// No owner known and no slot anywhere.
+	h.handle(h.turn("any", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	require.Equal(t, 3, h.d.pending[testWorkflowType].len())
 
 	looked := make(map[string]int)
 	owner := h.d.opts.Owner
@@ -246,9 +247,116 @@ func TestDispatcher_DrainLooksUpEachOwnerOnce(t *testing.T) {
 		looked[actorID]++
 		return owner(actorType, actorID)
 	}
+	h.reportTurns(1, 2)
+	require.Len(t, h.dispatched[1], 2, "the turn parked for sidecar 1 and the one with no owner")
+	assert.Equal(t, "any", h.dispatched[1][0].Job.GetMetadata().GetTarget().GetActor().GetId(), "normal before low")
+	assert.Equal(t, "free", h.dispatched[1][1].Job.GetMetadata().GetTarget().GetActor().GetId())
+	assert.Zero(t, looked["a"], "the turn parked for the full sidecar is not touched")
+	assert.Equal(t, 1, h.d.pending[testWorkflowType].len())
+
+	h.reportTurns(0, 1)
+	require.Len(t, h.dispatched[0], 2)
+	assert.Equal(t, "a", h.dispatched[0][1].Job.GetMetadata().GetTarget().GetActor().GetId())
+}
+
+func TestDispatcher_DrainLooksUpEachOwnerOnce(t *testing.T) {
+	t.Parallel()
+	owners := map[string]int{"busy": 0, "a": 0, "b": 0, "c": 0}
+	h := newOwnerHarness(t, owners, 1, 0)
+	h.gates[testWorkflowType+":gated"] = &gate{limit: 1, current: 1}
+	h.handle(h.turn("busy", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	a := h.turn("a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL)
+	a.Job.Metadata.ConcurrencyKey = new("gated")
+	h.handle(a)
+	h.handle(h.turn("b", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	h.handle(h.turn("c", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	require.Equal(t, 3, h.d.pending[testWorkflowType].len())
+
+	looked := make(map[string]int)
+	owner := h.d.opts.Owner
+	h.d.opts.Owner = func(actorType, actorID string) (string, bool) {
+		looked[actorID]++
+		return owner(actorType, actorID)
+	}
+	// The gated turn is offered before each of the two that go.
+	h.reportTurns(0, 2)
+	require.Len(t, h.dispatched[0], 3)
+	assert.Equal(t, 1, looked["a"], "a turn offered twice in one drain is looked up once")
+	assert.Equal(t, 1, h.d.pending[testWorkflowType].len())
+}
+
+func TestDispatcher_TurnMovesLanesWhenItsOwnerChanges(t *testing.T) {
+	t.Parallel()
+	h := newRedirectHarness(t, 1, 5, 0)
+
+	// wf-held holds sidecar 0's one slot and wf-a waits for it, both learned.
+	h.handle(h.turn("wf-held", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	h.redirect(t, 1, addr(0))
+	h.handle(h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	h.redirect(t, 1, addr(0))
+	require.Len(t, h.dispatched[0], 1)
+	require.Equal(t, 1, h.d.pending[testWorkflowType].len())
+	h.reportTurns(1, 0)
 	h.reportTurns(1, 1)
-	require.Len(t, h.dispatched[1], 1)
-	assert.Equal(t, 1, looked["a"], "the turn waiting for its owner is looked up once per drain")
+	assert.Len(t, h.dispatched[1], 2, "a report from a sidecar that does not own it does not offer it")
+
+	// Sidecar 1 reconnects listing another turn of wf-a as running and hands
+	// it back: placement moved wf-a to sidecar 2.
+	timer := &schedulerv1pb.ActorReminderRef{ActorType: testWorkflowType, ActorId: "wf-a", Name: "timer-1"}
+	h.addStreamFor(t, 1, addr(1), &schedulerv1pb.WatchJobsRequestInitial{
+		ActorTypes:        []string{testWorkflowType, testActorType},
+		InflightReminders: []*schedulerv1pb.ActorReminderRef{timer},
+		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testWorkflowType, Free: 5}},
+	})
+	h.d.HandleResult(&loops.PullResult{
+		Namespace: "default", AppID: testAppID, ActorAddress: addr(1),
+		Reminder:   timer,
+		Status:     schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED,
+		ActorOwner: addr(2),
+	})
+	assert.Empty(t, h.dispatched[2], "the new owner has no free slot yet")
+	assert.Equal(t, 1, h.d.pending[testWorkflowType].len())
+
+	h.reportTurns(2, 1)
+	require.Len(t, h.dispatched[2], 1, "the new owner's freed slot takes the parked turn")
+	assert.Equal(t, "wf-a", h.dispatched[2][0].Job.GetMetadata().GetTarget().GetActor().GetId())
+	assert.Len(t, h.dispatched[0], 1)
+}
+
+func TestDispatcher_ForgottenOwnerMakesTheTurnEligibleForAnySidecar(t *testing.T) {
+	t.Parallel()
+	h := newRedirectHarness(t, 1, 5)
+
+	h.handle(h.turn("wf-held", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	h.redirect(t, 1, addr(0))
+	h.handle(h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	h.redirect(t, 1, addr(0))
+	require.Equal(t, 1, h.d.pending[testWorkflowType].len(), "parked for its learned owner")
+	h.reportTurns(1, 0)
+	h.reportTurns(1, 1)
+	assert.Len(t, h.dispatched[1], 2, "a free slot elsewhere does not take it")
+
+	// Sidecar 1 reconnects listing another turn of wf-a as running, so the
+	// cron's fire of it goes there, and sidecar 1 hands it back naming no
+	// owner: the learned owner is forgotten.
+	timer := &schedulerv1pb.ActorReminderRef{ActorType: testWorkflowType, ActorId: "wf-a", Name: "timer-1"}
+	h.addStreamFor(t, 1, addr(1), &schedulerv1pb.WatchJobsRequestInitial{
+		ActorTypes:        []string{testWorkflowType, testActorType},
+		InflightReminders: []*schedulerv1pb.ActorReminderRef{timer},
+		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testWorkflowType, Free: 5}},
+	})
+	fired := h.turnNamed("wf-a", "timer-1")
+	h.handle(fired)
+	require.Len(t, h.dispatched[1], 3)
+	h.redirect(t, 1, "")
+	assert.Equal(t, api.TriggerResponseResult_FAILED, h.resultOf(t, fired))
+	require.Equal(t, 1, h.d.pending[testWorkflowType].len())
+
+	h.reportTurns(1, 0)
+	h.reportTurns(1, 1)
+	require.Len(t, h.dispatched[1], 4, "with no owner known, the first free sidecar takes it")
+	assert.Equal(t, "wf-a", h.dispatched[1][3].Job.GetMetadata().GetTarget().GetActor().GetId())
+	assert.Equal(t, "new-event-1", h.dispatched[1][3].Job.GetName())
 }
 
 func TestDispatcher_EveryTurnOfAWorkflowWhoseOwnerLeftIsRequeued(t *testing.T) {
@@ -282,13 +390,12 @@ func TestDispatcher_GateBlockedRescansOnRelease(t *testing.T) {
 	h.handle(second)
 	require.Equal(t, 1, h.d.pending[testActorType].len())
 	h.d.Drain()
-	require.False(t, h.d.ownerBound[testActorType], "a gate held it back, so a release scans again")
 
 	h.ack(t, first)
 	assert.Len(t, h.dispatched[0], 2, "a released gate lets the parked trigger go")
 }
 
-func TestDispatcher_ParkedArrivalClearsOwnerBound(t *testing.T) {
+func TestDispatcher_GateReleaseTakesAParkedTurnWhoseOwnerIsFree(t *testing.T) {
 	t.Parallel()
 	owners := map[string]int{"busy": 0, "a": 0, "gated": 1}
 	h := newOwnerHarness(t, owners, 1, 1)
@@ -296,13 +403,11 @@ func TestDispatcher_ParkedArrivalClearsOwnerBound(t *testing.T) {
 	h.handle(h.turn("busy", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
 	h.handle(h.turn("a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
 	h.d.Drain()
-	require.True(t, h.d.ownerBound[testWorkflowType])
 
 	gated := h.turn("gated", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL)
 	gated.Job.Metadata.ConcurrencyKey = new("gated")
 	h.handle(gated)
 	require.Equal(t, 2, h.d.pending[testWorkflowType].len())
-	assert.False(t, h.d.ownerBound[testWorkflowType], "a new arrival is not bound by the earlier drain")
 
 	h.gates[testWorkflowType+":gated"].current = 0
 	h.d.DrainReleased()

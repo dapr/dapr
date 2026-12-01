@@ -385,7 +385,7 @@ func TestDispatcher_LearnedOwnersAtTheBoundForgetTheOneUsedLongestAgo(t *testing
 		h.d.learn(testWorkflowType, "wf-"+strconv.Itoa(i), addr(0))
 	}
 	// wf-0 is used, so wf-1 is now the one used longest ago.
-	h.d.ownerOf(h.turnNamed("wf-0", "timer-1"))
+	h.d.ownerOf(testWorkflowType, "wf-0")
 
 	h.d.learn(testWorkflowType, "wf-new", addr(0))
 	assert.Len(t, h.d.learned, maxLearned)
@@ -428,7 +428,7 @@ func TestDispatcher_RedirectOfAClaimedTurnIsRemembered(t *testing.T) {
 
 			h.handle(h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
 			assert.Len(t, h.dispatched[tc.want], 1)
-			assert.Len(t, h.dispatched[1-tc.want], 0)
+			assert.Empty(t, h.dispatched[1-tc.want])
 		})
 	}
 }

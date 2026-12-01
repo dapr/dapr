@@ -16,6 +16,7 @@ package pull
 import (
 	"cmp"
 	"container/heap"
+	"maps"
 	"slices"
 	"strings"
 
@@ -38,26 +39,41 @@ const (
 const numLevels = 5
 
 // queue parks pull triggers of one actor type while no sidecar has a free
-// slot: by priority level, then by name in proportion to fairness weight, then
-// round robin across workflow instances, then arrival order. Names share
-// turns before instances rotate, also for triggers with neither field set: a
-// name is one share however many instances it has.
+// slot, in a lane per owner address: the workflow turns parked for one
+// sidecar, and under "" the triggers any sidecar can take. A slot report is
+// offered its sidecar's lane and "", so the turns parked for a full sidecar
+// cost it nothing. Within a lane: by priority level, then by name in
+// proportion to fairness weight, then round robin across workflow instances,
+// then arrival order. Names share turns before instances rotate, also for
+// triggers with neither field set: a name is one share however many
+// instances it has. The bound and eviction span the lanes.
 type queue struct {
-	max    int
-	n      int
-	seq    uint64
+	max   int
+	n     int
+	seq   uint64
+	lanes map[string]*lane
+	// insts holds the flows with triggers of each workflow instance, so an
+	// instance moves lanes without a scan.
+	insts map[string][]*flow
+}
+
+// lane is the triggers parked for one owner address.
+type lane struct {
+	q      *queue
+	owner  string
 	levels [numLevels]level
 }
 
-// level is the names at one priority level. startAt is the highest count a
-// name had when it was served. A new name starts there, a name that could not
-// go is brought up to it, and an empty name is forgotten once it is not ahead
-// of it, so a name that leaves and returns keeps only the turns it is owed.
-// waiting holds the names with triggers, furthest behind first. idle holds the
-// empty names not yet forgotten. evictable holds the arrival order of every
-// trigger that can be evicted, and appended lists them oldest first, with
-// entries that have since left removed lazily.
+// level is the names at one priority level of a lane. startAt is the highest
+// count a name had when it was served. A new name starts there, a name that
+// could not go is brought up to it, and an empty name is forgotten once it is
+// not ahead of it, so a name that leaves and returns keeps only the turns it
+// is owed. waiting holds the names with triggers, furthest behind first. idle
+// holds the empty names not yet forgotten. evictable holds the arrival order
+// of every trigger that can be evicted, and appended lists them oldest first,
+// with entries that have since left removed lazily.
 type level struct {
+	lane      *lane
 	names     map[string]*flow
 	startAt   uint64
 	waiting   waiting
@@ -99,7 +115,9 @@ type parked struct {
 }
 
 func newQueue(maxLen int) *queue {
-	return &queue{max: maxLen}
+	q := &queue{max: maxLen, lanes: make(map[string]*lane), insts: make(map[string][]*flow)}
+	q.lane("")
+	return q
 }
 
 // levelOf is the index of a trigger's priority level. Unset means normal, and
@@ -146,24 +164,56 @@ func (q *queue) len() int {
 	return q.n
 }
 
-// enqueue parks req. Past the bound a trigger is refused, unless it is
-// admitted (a sidecar already accepted and refused it) or it outranks the
-// lowest level with a trigger that can be evicted, in which case the newest
-// such trigger of that level is evicted and returned for the caller to
-// resolve.
-func (q *queue) enqueue(req *loops.TriggerRequest, admitted bool) (evicted *loops.TriggerRequest, ok bool) {
-	li := levelOf(req)
+// lane returns the lane of owner, made if needed.
+func (q *queue) lane(owner string) *lane {
+	ln, ok := q.lanes[owner]
+	if !ok {
+		ln = &lane{q: q, owner: owner}
+		for i := range ln.levels {
+			ln.levels[i].lane = ln
+		}
+		q.lanes[owner] = ln
+	}
+	return ln
+}
+
+// dropLanes forgets the empty lanes keep does not want, such as those of
+// sidecars that left.
+func (q *queue) dropLanes(keep func(owner string) bool) {
+	for owner, ln := range q.lanes {
+		if owner == "" || keep(owner) {
+			continue
+		}
+		empty := true
+		for i := range ln.levels {
+			empty = empty && ln.levels[i].waiting.Len() == 0
+		}
+		if empty {
+			delete(q.lanes, owner)
+		}
+	}
+}
+
+// enqueue parks req in the lane of owner. Past the bound a trigger is
+// refused, unless it is admitted (a sidecar already accepted and refused it)
+// or it outranks the lowest level with a trigger that can be evicted, in
+// which case the newest such trigger of that level is evicted and returned
+// for the caller to resolve.
+func (q *queue) enqueue(req *loops.TriggerRequest, owner string, admitted bool) (evicted *loops.TriggerRequest, ok bool) {
 	if !admitted && q.n >= q.max {
-		lowest := q.lowestEvictable()
-		if lowest <= li {
+		if evicted = q.evictBelow(levelOf(req)); evicted == nil {
 			return nil, false
 		}
-		evicted = q.levels[lowest].evictNewest()
-		q.n--
 	}
+	q.seq++
+	q.put(owner, parked{req: req, seq: q.seq, admitted: admitted})
+	return evicted, true
+}
 
-	meta := req.Job.GetMetadata()
-	lv := &q.levels[li]
+// put parks p, which already has its arrival order, in the lane of owner.
+func (q *queue) put(owner string, p parked) {
+	meta := p.req.Job.GetMetadata()
+	lv := &q.lane(owner).levels[levelOf(p.req)]
 	name := meta.GetConcurrencyKey()
 	f, ok := lv.names[name]
 	if !ok {
@@ -174,19 +224,19 @@ func (q *queue) enqueue(req *loops.TriggerRequest, admitted bool) (evicted *loop
 		f = &flow{lv: lv, name: name, seq: q.seq, dispatchesPerWeight: lv.startAt, index: -1, groups: make(map[string][]parked)}
 		lv.names[name] = f
 	}
-	f.weight = weightOf(req)
+	f.weight = weightOf(p.req)
 	inst := instanceKey(meta.GetTarget().GetActor().GetId())
 	if _, ok := f.groups[inst]; !ok {
 		f.ring = append(f.ring, inst)
+		q.insts[inst] = append(q.insts[inst], f)
 	}
-	q.seq++
-	f.groups[inst] = append(f.groups[inst], parked{req: req, seq: q.seq, admitted: admitted})
-	if !admitted {
+	f.groups[inst] = append(f.groups[inst], p)
+	if !p.admitted {
 		if lv.evictable == nil {
 			lv.evictable = make(map[uint64]struct{})
 		}
-		lv.evictable[q.seq] = struct{}{}
-		lv.appended = append(lv.appended, slot{f: f, inst: inst, seq: q.seq})
+		lv.evictable[p.seq] = struct{}{}
+		lv.appended = append(lv.appended, slot{f: f, inst: inst, seq: p.seq})
 	}
 	if f.n == 0 {
 		delete(lv.idle, name)
@@ -194,52 +244,74 @@ func (q *queue) enqueue(req *loops.TriggerRequest, admitted bool) (evicted *loop
 	}
 	f.n++
 	q.n++
-	return evicted, true
 }
 
 // lowestEvictable is the index of the lowest level with a trigger that is not
 // admitted, or -1 when none has.
 func (q *queue) lowestEvictable() int {
 	for i := numLevels - 1; i >= 0; i-- {
-		if len(q.levels[i].evictable) > 0 {
-			return i
+		for _, ln := range q.lanes {
+			if len(ln.levels[i].evictable) > 0 {
+				return i
+			}
 		}
 	}
 	return -1
 }
 
-// tryDispatchOne offers parked triggers to fn in serving order until one is
-// accepted, and removes it. The accepted name is charged. The names offered
-// before it at that level are brought up to startAt.
-func (q *queue) tryDispatchOne(fn func(*loops.TriggerRequest) bool) bool {
-	for i := range q.levels {
-		lv := &q.levels[i]
-		var skipped []*flow
-		for lv.waiting.Len() > 0 {
-			f := heap.Pop(&lv.waiting).(*flow)
-			if !f.offer(fn) {
-				skipped = append(skipped, f)
-				continue
+// evictBelow removes and returns the trigger that arrived last among those
+// not admitted at the lowest level ranked under li, in any lane, or nil when
+// no such level has one.
+func (q *queue) evictBelow(li int) *loops.TriggerRequest {
+	for i := numLevels - 1; i > li; i-- {
+		var newest *level
+		var newestSeq uint64
+		for _, ln := range q.lanes {
+			lv := &ln.levels[i]
+			if seq, ok := lv.newestEvictable(); ok && (newest == nil || seq > newestSeq) {
+				newest, newestSeq = lv, seq
 			}
-			lv.startAt = max(lv.startAt, f.dispatchesPerWeight)
-			f.dispatchesPerWeight += oneDispatch / f.weight
-			for _, s := range skipped {
-				s.dispatchesPerWeight = max(s.dispatchesPerWeight, lv.startAt)
-				heap.Push(&lv.waiting, s)
-			}
-			if f.n > 0 {
-				heap.Push(&lv.waiting, f)
-			}
-			lv.forget()
-			if lv.startAt >= rebaseAt {
-				lv.rebase()
-			}
-			q.n--
-			return true
 		}
+		if newest != nil {
+			return newest.evictNewest()
+		}
+	}
+	return nil
+}
+
+// tryDispatchOne offers the triggers parked at level li of owner's lane to fn
+// in serving order until one is accepted, and removes it. The accepted name
+// is charged. The names offered before it are brought up to startAt.
+func (q *queue) tryDispatchOne(owner string, li int, fn func(*loops.TriggerRequest) bool) bool {
+	ln, ok := q.lanes[owner]
+	if !ok {
+		return false
+	}
+	lv := &ln.levels[li]
+	var skipped []*flow
+	for lv.waiting.Len() > 0 {
+		f := heap.Pop(&lv.waiting).(*flow)
+		if !f.offer(fn) {
+			skipped = append(skipped, f)
+			continue
+		}
+		lv.startAt = max(lv.startAt, f.dispatchesPerWeight)
+		f.dispatchesPerWeight += oneDispatch / f.weight
 		for _, s := range skipped {
+			s.dispatchesPerWeight = max(s.dispatchesPerWeight, lv.startAt)
 			heap.Push(&lv.waiting, s)
 		}
+		if f.n > 0 {
+			heap.Push(&lv.waiting, f)
+		}
+		lv.forget()
+		if lv.startAt >= rebaseAt {
+			lv.rebase()
+		}
+		return true
+	}
+	for _, s := range skipped {
+		heap.Push(&lv.waiting, s)
 	}
 	return false
 }
@@ -264,19 +336,30 @@ func (lv *level) rebase() {
 	heap.Init(&lv.waiting)
 }
 
+// newestEvictable is the arrival order of the trigger that arrived last at
+// this level among those not admitted, dropping the entries that have left.
+func (lv *level) newestEvictable() (uint64, bool) {
+	for len(lv.appended) > 0 {
+		s := lv.appended[len(lv.appended)-1]
+		if _, ok := lv.evictable[s.seq]; ok {
+			return s.seq, true
+		}
+		lv.appended = lv.appended[:len(lv.appended)-1]
+	}
+	return 0, false
+}
+
 // evictNewest removes and returns the trigger that arrived last at this
 // level among those not admitted.
 func (lv *level) evictNewest() *loops.TriggerRequest {
-	for len(lv.appended) > 0 {
-		s := lv.appended[len(lv.appended)-1]
-		lv.appended = lv.appended[:len(lv.appended)-1]
-		if _, ok := lv.evictable[s.seq]; !ok {
-			continue
-		}
-		for i, p := range slices.Backward(s.f.groups[s.inst]) {
-			if p.seq == s.seq {
-				return s.f.take(s.inst, i)
-			}
+	if _, ok := lv.newestEvictable(); !ok {
+		return nil
+	}
+	s := lv.appended[len(lv.appended)-1]
+	lv.appended = lv.appended[:len(lv.appended)-1]
+	for i, p := range slices.Backward(s.f.groups[s.inst]) {
+		if p.seq == s.seq {
+			return s.f.take(s.inst, i)
 		}
 	}
 	return nil
@@ -285,6 +368,7 @@ func (lv *level) evictNewest() *loops.TriggerRequest {
 // left records that p is no longer parked in f.
 func (f *flow) left(p parked) {
 	lv := f.lv
+	lv.lane.q.n--
 	if !p.admitted {
 		delete(lv.evictable, p.seq)
 		if len(lv.appended) > 2*len(lv.evictable)+64 {
@@ -320,8 +404,7 @@ func (f *flow) offer(fn func(*loops.TriggerRequest) bool) bool {
 		}
 		reqs[0] = parked{}
 		if len(reqs) == 1 {
-			delete(f.groups, key)
-			f.ring = slices.Delete(f.ring, pos, pos+1)
+			f.dropGroup(pos)
 			if len(f.ring) == 0 {
 				f.next = 0
 			} else {
@@ -337,61 +420,122 @@ func (f *flow) offer(fn func(*loops.TriggerRequest) bool) bool {
 	return false
 }
 
+// dropGroup forgets the emptied instance at ring position pos.
+func (f *flow) dropGroup(pos int) {
+	inst := f.ring[pos]
+	delete(f.groups, inst)
+	f.ring = slices.Delete(f.ring, pos, pos+1)
+	q := f.lv.lane.q
+	flows := q.insts[inst]
+	i := slices.Index(flows, f)
+	flows = slices.Delete(flows, i, i+1)
+	if len(flows) == 0 {
+		delete(q.insts, inst)
+	} else {
+		q.insts[inst] = flows
+	}
+}
+
 // remove takes the parked trigger of the job stored under key out of the
 // queue, or returns nil.
 func (q *queue) remove(key string) *loops.TriggerRequest {
-	for i := range q.levels {
-		for _, f := range q.levels[i].names {
-			for inst, reqs := range f.groups {
-				idx := slices.IndexFunc(reqs, func(p parked) bool { return p.req.Job.GetKey() == key })
-				if idx < 0 {
-					continue
+	for _, ln := range q.lanes {
+		for i := range ln.levels {
+			for _, f := range ln.levels[i].names {
+				for inst, reqs := range f.groups {
+					idx := slices.IndexFunc(reqs, func(p parked) bool { return p.req.Job.GetKey() == key })
+					if idx < 0 {
+						continue
+					}
+					return f.take(inst, idx)
 				}
-				q.n--
-				return f.take(inst, idx)
 			}
 		}
 	}
 	return nil
 }
 
+// instances lists the workflow instances with parked triggers.
+func (q *queue) instances() []string {
+	return slices.Collect(maps.Keys(q.insts))
+}
+
+// removeInstance takes every parked trigger of instance inst out of the
+// queue.
+func (q *queue) removeInstance(inst string) []*loops.TriggerRequest {
+	var reqs []*loops.TriggerRequest
+	for _, f := range slices.Clone(q.insts[inst]) {
+		for _, p := range f.takeAll(inst) {
+			reqs = append(reqs, p.req)
+		}
+	}
+	return reqs
+}
+
+// relane moves every parked trigger of instance inst to the lane of owner. A
+// moved trigger counts as newly arrived for eviction and rotation.
+func (q *queue) relane(inst, owner string) {
+	for _, f := range slices.Clone(q.insts[inst]) {
+		if f.lv.lane.owner == owner {
+			continue
+		}
+		for _, p := range f.takeAll(inst) {
+			q.seq++
+			p.seq = q.seq
+			q.put(owner, p)
+		}
+	}
+}
+
 // take removes the trigger at idx of instance inst and returns it.
 func (f *flow) take(inst string, idx int) *loops.TriggerRequest {
 	reqs := f.groups[inst]
-	p := reqs[idx]
-	if len(reqs) > 1 {
-		f.groups[inst] = slices.Delete(reqs, idx, idx+1)
-	} else {
-		delete(f.groups, inst)
-		pos := slices.Index(f.ring, inst)
-		f.ring = slices.Delete(f.ring, pos, pos+1)
-		if f.next > pos {
-			f.next--
-		}
-		if f.next >= len(f.ring) {
-			f.next = 0
-		}
+	if len(reqs) == 1 {
+		return f.takeAll(inst)[0].req
 	}
+	p := reqs[idx]
+	f.groups[inst] = slices.Delete(reqs, idx, idx+1)
 	f.left(p)
 	return p.req
 }
 
+// takeAll removes every trigger of instance inst and returns them in arrival
+// order.
+func (f *flow) takeAll(inst string) []parked {
+	reqs := f.groups[inst]
+	pos := slices.Index(f.ring, inst)
+	f.dropGroup(pos)
+	if f.next > pos {
+		f.next--
+	}
+	if f.next >= len(f.ring) {
+		f.next = 0
+	}
+	for _, p := range reqs {
+		f.left(p)
+	}
+	return reqs
+}
+
 // drainAll removes every parked trigger, passing each to fn in serving order.
 func (q *queue) drainAll(fn func(*loops.TriggerRequest)) {
-	for i := range q.levels {
-		lv := &q.levels[i]
-		order := slices.Clone(lv.waiting)
-		slices.SortFunc(order, func(a, b *flow) int {
-			return cmp.Or(cmp.Compare(a.dispatchesPerWeight, b.dispatchesPerWeight), cmp.Compare(a.seq, b.seq))
-		})
-		for _, f := range order {
-			for _, inst := range f.ring {
-				for _, p := range f.groups[inst] {
-					fn(p.req)
+	for i := range numLevels {
+		for _, owner := range slices.Sorted(maps.Keys(q.lanes)) {
+			lv := &q.lanes[owner].levels[i]
+			order := slices.Clone(lv.waiting)
+			slices.SortFunc(order, func(a, b *flow) int {
+				return cmp.Or(cmp.Compare(a.dispatchesPerWeight, b.dispatchesPerWeight), cmp.Compare(a.seq, b.seq))
+			})
+			for _, f := range order {
+				for _, inst := range f.ring {
+					for _, p := range f.groups[inst] {
+						fn(p.req)
+					}
 				}
 			}
+			*lv = level{lane: lv.lane, startAt: lv.startAt}
 		}
-		*lv = level{startAt: lv.startAt}
 	}
+	clear(q.insts)
 	q.n = 0
 }

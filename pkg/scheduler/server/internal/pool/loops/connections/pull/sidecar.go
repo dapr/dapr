@@ -183,7 +183,7 @@ func (d *Dispatcher) HandleSlots(e *loops.PullSlotsUpdate) {
 	p.credit = e.Free
 	p.reports++
 	if grew {
-		d.Drain()
+		d.drainFor(e.ActorType, p)
 	}
 }
 
@@ -234,6 +234,7 @@ func (d *Dispatcher) claimResult(key string, c *claim, e *loops.PullResult) {
 		if e.Status == schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED &&
 			e.ActorOwner != "" && (p == nil || e.ActorOwner != p.addr) {
 			d.learn(e.Reminder.GetActorType(), e.Reminder.GetActorId(), e.ActorOwner)
+			d.relane(e.Reminder.GetActorType(), e.Reminder.GetActorId())
 		}
 		d.dropClaim(key, c)
 		if c.req != nil {

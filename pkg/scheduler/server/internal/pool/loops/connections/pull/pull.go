@@ -89,13 +89,11 @@ type Dispatcher struct {
 	inflight *gauge
 	rotate   int
 
-	// ownerBound marks actor types whose last drain left triggers parked only
-	// for their owner's slot. owners caches owner lookups during a drain.
-	// learned holds the owners named in REDIRECTED answers, and recent orders
-	// them by last use for the bound. membership counts, per actor type, the
-	// sidecars joining and leaving, so a full learned owner from before the
-	// last change is asked again through a free sidecar.
-	ownerBound map[string]bool
+	// owners caches owner lookups during a drain. learned holds the owners
+	// named in REDIRECTED answers, and recent orders them by last use for the
+	// bound. membership counts, per actor type, the sidecars joining and
+	// leaving, so a full learned owner from before the last change is asked
+	// again through a free sidecar.
 	owners     map[ownerKey]ownerHit
 	learned    map[ownerKey]*list.Element
 	recent     *list.List
@@ -117,7 +115,6 @@ func New(opts Options) *Dispatcher {
 		pending:    make(map[string]*queue),
 		claims:     make(map[string]*claim),
 		sidecars:   make(map[string]*sidecar),
-		ownerBound: make(map[string]bool),
 		learned:    make(map[ownerKey]*list.Element),
 		recent:     list.New(),
 		membership: make(map[string]uint64),

@@ -44,9 +44,20 @@ func prioritized(req *loops.TriggerRequest, level schedulerv1pb.PriorityLevel, w
 // mustEnqueue parks a trigger that must fit without evicting another.
 func mustEnqueue(t testing.TB, q *queue, req *loops.TriggerRequest) {
 	t.Helper()
-	evicted, ok := q.enqueue(req, false)
+	evicted, ok := q.enqueue(req, "", false)
 	require.True(t, ok)
 	require.Nil(t, evicted)
+}
+
+// dispatchOne offers the triggers with no known owner at every level, as a
+// drain with any free slot does.
+func dispatchOne(q *queue, fn func(*loops.TriggerRequest) bool) bool {
+	for li := range numLevels {
+		if q.tryDispatchOne("", li, fn) {
+			return true
+		}
+	}
+	return false
 }
 
 // accept records the order triggers are offered in and accepts them all.
@@ -111,24 +122,24 @@ func TestQueue_TryDispatchOneRotates(t *testing.T) {
 	require.Equal(t, 5, q.len())
 
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	assert.Equal(t, []*loops.TriggerRequest{a1, b1, c1, a2, a3}, order)
 	assert.Equal(t, 0, q.len())
-	assert.Len(t, q.levels[levelOf(a1)].names, 1, "the emptied name keeps its count for a round")
-	assert.Zero(t, q.levels[levelOf(a1)].names[""].n)
+	assert.Len(t, q.lanes[""].levels[levelOf(a1)].names, 1, "the emptied name keeps its count for a round")
+	assert.Zero(t, q.lanes[""].levels[levelOf(a1)].names[""].n)
 
 	// A rejected head does not block another instance's head.
 	mustEnqueue(t, q, a1)
 	mustEnqueue(t, q, b1)
 	order = nil
-	require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+	require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 		order = append(order, r)
 		return r == b1
 	}))
 	assert.Equal(t, []*loops.TriggerRequest{a1, b1}, order)
 	assert.Equal(t, 1, q.len())
-	assert.False(t, q.tryDispatchOne(func(*loops.TriggerRequest) bool { return false }))
+	assert.False(t, dispatchOne(q, func(*loops.TriggerRequest) bool { return false }))
 	assert.Equal(t, 1, q.len())
 }
 
@@ -146,7 +157,7 @@ func TestQueue_LevelsAreStrict(t *testing.T) {
 	}
 
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	assert.Equal(t, []*loops.TriggerRequest{c, hi, n, lo, bg}, order, "arrival order does not matter across levels, the same name at two levels is two names")
 
@@ -154,7 +165,7 @@ func TestQueue_LevelsAreStrict(t *testing.T) {
 	mustEnqueue(t, q, c)
 	mustEnqueue(t, q, n)
 	order = nil
-	require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+	require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 		order = append(order, r)
 		return r == n
 	}))
@@ -173,7 +184,7 @@ func TestQueue_WeightSharesTurns(t *testing.T) {
 
 	counts := map[string]int{}
 	for range 200 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			counts[nameOf(r)]++
 			return true
 		}))
@@ -193,7 +204,7 @@ func TestQueue_WeightRatioHoldsWhenScaled(t *testing.T) {
 
 	counts := map[string]int{}
 	for range 500 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			counts[nameOf(r)]++
 			return true
 		}))
@@ -213,7 +224,7 @@ func TestQueue_WeightAgainstUnset(t *testing.T) {
 
 	counts := map[string]int{}
 	for range 300 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			counts[nameOf(r)]++
 			return true
 		}))
@@ -269,14 +280,14 @@ func TestQueue_RebaseNotBeforeThreshold(t *testing.T) {
 	h := newHarness(t, 0, 0)
 	mustEnqueue(t, q, h.trigger("a::1::0", "a"))
 	mustEnqueue(t, q, h.trigger("a::2::0", "a"))
-	lv := &q.levels[levelOf(h.trigger("x::1::0", "a"))]
+	lv := &q.lanes[""].levels[levelOf(h.trigger("x::1::0", "a"))]
 	lv.names["a"].dispatchesPerWeight = rebaseAt - oneDispatch
 	lv.startAt = rebaseAt - oneDispatch
 
-	require.True(t, q.tryDispatchOne(func(*loops.TriggerRequest) bool { return true }))
+	require.True(t, dispatchOne(q, func(*loops.TriggerRequest) bool { return true }))
 	assert.Equal(t, uint64(rebaseAt-oneDispatch), lv.startAt, "one dispatch short of the threshold, no rebase")
 	assert.Equal(t, uint64(rebaseAt), lv.names["a"].dispatchesPerWeight)
-	require.True(t, q.tryDispatchOne(func(*loops.TriggerRequest) bool { return true }))
+	require.True(t, dispatchOne(q, func(*loops.TriggerRequest) bool { return true }))
 	assert.Equal(t, uint64(0), lv.startAt, "the dispatch that reaches the threshold rebases")
 	assert.Equal(t, uint64(oneDispatch), lv.names["a"].dispatchesPerWeight, "the lone name keeps its one charge past startAt")
 }
@@ -288,12 +299,12 @@ func TestQueue_RebaseThenReturningNameStartsLow(t *testing.T) {
 	for i := range 3 {
 		mustEnqueue(t, q, h.trigger("s::"+strconv.Itoa(i)+"::0", "stayer"))
 	}
-	lv := &q.levels[levelOf(h.trigger("x::1::0", "stayer"))]
+	lv := &q.lanes[""].levels[levelOf(h.trigger("x::1::0", "stayer"))]
 	lv.names["stayer"].dispatchesPerWeight = rebaseAt
 	lv.startAt = rebaseAt - 1
 
 	// The first dispatch crosses the threshold and rebases.
-	require.True(t, q.tryDispatchOne(func(*loops.TriggerRequest) bool { return true }))
+	require.True(t, dispatchOne(q, func(*loops.TriggerRequest) bool { return true }))
 	require.Equal(t, uint64(0), lv.startAt)
 	require.Equal(t, uint64(oneDispatch), lv.names["stayer"].dispatchesPerWeight)
 
@@ -303,7 +314,7 @@ func TestQueue_RebaseThenReturningNameStartsLow(t *testing.T) {
 	mustEnqueue(t, q, h.trigger("n::1::0", "newcomer"))
 	assert.Equal(t, uint64(0), lv.names["newcomer"].dispatchesPerWeight)
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	assert.Equal(t, []string{"newcomer", "stayer", "stayer"}, []string{nameOf(order[0]), nameOf(order[1]), nameOf(order[2])})
 }
@@ -319,14 +330,14 @@ func TestQueue_RebaseKeepsOrder(t *testing.T) {
 	mustEnqueue(t, q, h.trigger("a::2::0", "ahead"))
 	mustEnqueue(t, q, h.trigger("b::2::0", "behind"))
 
-	lv := &q.levels[levelOf(ahead)]
+	lv := &q.lanes[""].levels[levelOf(ahead)]
 	lv.names["ahead"].dispatchesPerWeight = rebaseAt - 1
 	lv.names["behind"].dispatchesPerWeight = rebaseAt - 1 - oneDispatch
 	lv.startAt = rebaseAt - 1 - oneDispatch
 	heap.Init(&lv.waiting)
 
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	assert.Equal(t, []string{"behind", "ahead", "behind", "ahead"}, []string{nameOf(order[0]), nameOf(order[1]), nameOf(order[2]), nameOf(order[3])})
 	assert.Equal(t, uint64(0), lv.startAt, "counts were rebased on the fourth dispatch")
@@ -349,7 +360,7 @@ func TestQueue_ReturningNameEarnsNothing(t *testing.T) {
 		mustEnqueue(t, q, next)
 		for {
 			var served *loops.TriggerRequest
-			require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+			require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 				served = r
 				return true
 			}))
@@ -380,11 +391,11 @@ func TestQueue_HeavyReturningNameKeepsItsShare(t *testing.T) {
 	}
 	enqueueHeavy()
 	for range 400 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			counts[nameOf(r)]++
 			return true
 		}))
-		if q.levels[2].names["heavy"].n == 0 {
+		if q.lanes[""].levels[2].names["heavy"].n == 0 {
 			enqueueHeavy()
 		}
 	}
@@ -396,7 +407,7 @@ func TestQueue_LongGoneNameStartsLikeNew(t *testing.T) {
 	t.Parallel()
 	q := newQueue(1000)
 	h := newHarness(t, 0, 0)
-	lv := &q.levels[2]
+	lv := &q.lanes[""].levels[2]
 	for i := range 20 {
 		mustEnqueue(t, q, h.trigger("l::"+strconv.Itoa(i)+"::0", "light"))
 	}
@@ -407,7 +418,7 @@ func TestQueue_LongGoneNameStartsLikeNew(t *testing.T) {
 	// so it is forgotten.
 	served := func() string {
 		var name string
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool { name = nameOf(r); return true }))
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool { name = nameOf(r); return true }))
 		return name
 	}
 	for served() != "heavy" {
@@ -436,7 +447,7 @@ func TestQueue_SkippedNameIsCharged(t *testing.T) {
 	// x cannot go for 300 turns.
 	counts := map[string]int{}
 	for range 300 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			if nameOf(r) == "x" {
 				return false
 			}
@@ -449,7 +460,7 @@ func TestQueue_SkippedNameIsCharged(t *testing.T) {
 	// Then it gets a third, not every turn until it has caught up.
 	counts = map[string]int{}
 	for range 300 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			counts[nameOf(r)]++
 			return true
 		}))
@@ -468,7 +479,7 @@ func TestQueue_InstancesRotateWithinAName(t *testing.T) {
 		mustEnqueue(t, q, r)
 	}
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	assert.Equal(t, []*loops.TriggerRequest{a1, b1, a2}, order, "round robin across instances, FIFO inside one")
 }
@@ -485,7 +496,7 @@ func TestQueue_DrainAll(t *testing.T) {
 	q.drainAll(func(r *loops.TriggerRequest) { drained = append(drained, r) })
 	assert.Equal(t, []*loops.TriggerRequest{c, n}, drained)
 	assert.Equal(t, 0, q.len())
-	assert.False(t, q.tryDispatchOne(func(*loops.TriggerRequest) bool { return true }))
+	assert.False(t, dispatchOne(q, func(*loops.TriggerRequest) bool { return true }))
 }
 
 func TestQueue_Bound(t *testing.T) {
@@ -493,9 +504,9 @@ func TestQueue_Bound(t *testing.T) {
 	q := newQueue(1)
 	h := newHarness(t, 0, 0)
 	mustEnqueue(t, q, h.trigger("wf::1::0", "act"))
-	_, ok := q.enqueue(h.trigger("wf::2::0", "act"), false)
+	_, ok := q.enqueue(h.trigger("wf::2::0", "act"), "", false)
 	assert.False(t, ok, "a full queue refuses a new trigger of the same level")
-	evicted, ok := q.enqueue(h.trigger("wf::3::0", "act"), true)
+	evicted, ok := q.enqueue(h.trigger("wf::3::0", "act"), "", true)
 	assert.True(t, ok, "an admitted trigger parks past the bound")
 	assert.Nil(t, evicted)
 	assert.Equal(t, 2, q.len())
@@ -515,27 +526,27 @@ func TestQueue_HigherLevelEvictsNewestOfLowest(t *testing.T) {
 	// Full of low and background: a critical trigger evicts the newest
 	// background one, not the low one and not the oldest.
 	c := prioritized(h.trigger("c::1::0", "c"), critical, 1)
-	evicted, ok := q.enqueue(c, false)
+	evicted, ok := q.enqueue(c, "", false)
 	require.True(t, ok)
 	assert.Same(t, bg2, evicted)
 	assert.Equal(t, 3, q.len())
 
 	// A background trigger is refused while background is the lowest waiting.
-	_, ok = q.enqueue(prioritized(h.trigger("b::3::0", "bg"), background, 1), false)
+	_, ok = q.enqueue(prioritized(h.trigger("b::3::0", "bg"), background, 1), "", false)
 	assert.False(t, ok)
 
 	// Once no background is left, low is the lowest and a normal one evicts it.
-	evicted, ok = q.enqueue(prioritized(h.trigger("n::1::0", "n"), normal, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("n::1::0", "n"), normal, 1), "", false)
 	require.True(t, ok)
 	assert.Same(t, bg1, evicted)
-	evicted, ok = q.enqueue(prioritized(h.trigger("n::2::0", "n"), normal, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("n::2::0", "n"), normal, 1), "", false)
 	require.True(t, ok)
 	assert.Same(t, lo, evicted)
-	_, ok = q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1), false)
+	_, ok = q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1), "", false)
 	assert.False(t, ok, "normal cannot evict normal")
 
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	assert.Equal(t, []string{"c", "n", "n"}, []string{nameOf(order[0]), nameOf(order[1]), nameOf(order[2])})
 	assert.Equal(t, 0, q.len())
@@ -554,7 +565,7 @@ func TestQueue_NewNameStartsAtStartAt(t *testing.T) {
 	// thousand rounds ahead of A.
 	served := func() string {
 		var name string
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool { name = nameOf(r); return true }))
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool { name = nameOf(r); return true }))
 		return name
 	}
 	require.Equal(t, "A", served())
@@ -587,7 +598,7 @@ func TestQueue_BlockedHeavyNameKeepsItsShare(t *testing.T) {
 	counts := map[string]int{}
 	for i := range 400 {
 		blocked := i%4 == 3
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			if blocked && nameOf(r) == "heavy" {
 				return false
 			}
@@ -618,11 +629,11 @@ func TestQueue_ReturningNameAgainstLighterBacklog(t *testing.T) {
 		}
 		enqueueSteady()
 		for range 1000 {
-			require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+			require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 				counts[nameOf(r)]++
 				return true
 			}))
-			if q.levels[2].names["steady"].n == 0 {
+			if q.lanes[""].levels[2].names["steady"].n == 0 {
 				enqueueSteady()
 			}
 		}
@@ -643,7 +654,7 @@ func TestQueue_OneSkipCostsOneTurn(t *testing.T) {
 	// Serve until the one L trigger, a weight 1 charge, has gone.
 	served := func(refuse string) string {
 		var name string
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			if nameOf(r) == refuse {
 				return false
 			}
@@ -673,8 +684,8 @@ func TestQueue_RemovedNameDoesNotStarveANewOne(t *testing.T) {
 	// A then L are served, then A's other trigger is removed rather than
 	// served, which leaves A empty with its count.
 	var order []*loops.TriggerRequest
-	require.True(t, q.tryDispatchOne(accept(&order)))
-	require.True(t, q.tryDispatchOne(accept(&order)))
+	require.True(t, dispatchOne(q, accept(&order)))
+	require.True(t, dispatchOne(q, accept(&order)))
 	require.Equal(t, []string{"A", "L"}, []string{nameOf(order[0]), nameOf(order[1])})
 	require.Same(t, a1, q.remove(key("a::1::0")))
 
@@ -686,7 +697,7 @@ func TestQueue_RemovedNameDoesNotStarveANewOne(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for range 10 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			counts[nameOf(r)]++
 			return true
 		}))
@@ -703,20 +714,20 @@ func TestQueue_AdmittedIsNeverEvicted(t *testing.T) {
 	mustEnqueue(t, q, bg1)
 	mustEnqueue(t, q, bg2)
 	refused := prioritized(h.trigger("b::3::0", "bg"), background, 1)
-	evicted, ok := q.enqueue(refused, true)
+	evicted, ok := q.enqueue(refused, "", true)
 	require.True(t, ok)
 	require.Nil(t, evicted)
 
 	// The admitted trigger is the newest at its level but is passed over.
-	evicted, ok = q.enqueue(prioritized(h.trigger("c::1::0", "c"), critical, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("c::1::0", "c"), critical, 1), "", false)
 	require.True(t, ok)
 	assert.Same(t, bg2, evicted)
-	evicted, ok = q.enqueue(prioritized(h.trigger("c::2::0", "c"), critical, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("c::2::0", "c"), critical, 1), "", false)
 	require.True(t, ok)
 	assert.Same(t, bg1, evicted)
 
 	// With only admitted triggers left below, a higher one is refused.
-	_, ok = q.enqueue(prioritized(h.trigger("c::3::0", "c"), critical, 1), false)
+	_, ok = q.enqueue(prioritized(h.trigger("c::3::0", "c"), critical, 1), "", false)
 	assert.False(t, ok)
 	assert.Same(t, refused, q.remove(key("b::3::0")))
 }
@@ -734,7 +745,7 @@ func TestQueue_NamesShareBeforeInstances(t *testing.T) {
 	// neither field set: each name is one share, so B is not 1 in 101.
 	counts := map[string]int{}
 	for range 100 {
-		require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+		require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 			counts[nameOf(r)]++
 			return true
 		}))
@@ -755,9 +766,9 @@ func TestQueue_Remove(t *testing.T) {
 	assert.Same(t, n1, q.remove(key("wf::1::0")))
 	assert.Equal(t, 2, q.len())
 	assert.Same(t, c, q.remove(key("wf::3::0")))
-	assert.Zero(t, q.levels[levelOf(c)].names["act"].n, "the emptied name keeps its count")
+	assert.Zero(t, q.lanes[""].levels[levelOf(c)].names["act"].n, "the emptied name keeps its count")
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	assert.Equal(t, []*loops.TriggerRequest{n2}, order)
 	assert.Equal(t, 0, q.len())
@@ -778,14 +789,14 @@ func TestQueue_EvictSkipsTriggersThatLeft(t *testing.T) {
 	require.Same(t, bg3, q.remove(bg3.Job.GetKey()))
 	mustEnqueue(t, q, prioritized(h.trigger("n::1::0", "n"), normal, 1))
 	mustEnqueue(t, q, prioritized(h.trigger("n::2::0", "n"), normal, 1))
-	evicted, ok := q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1), false)
+	evicted, ok := q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1), "", false)
 	require.True(t, ok)
 	assert.Same(t, bg2, evicted, "the newest still parked, not the one already removed")
-	evicted, ok = q.enqueue(prioritized(h.trigger("n::4::0", "n"), normal, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("n::4::0", "n"), normal, 1), "", false)
 	require.True(t, ok)
 	assert.Same(t, bg1, evicted)
 	assert.Equal(t, 2, q.lowestEvictable(), "only normal triggers are left")
-	assert.Empty(t, q.levels[levelOf(bg1)].evictable)
+	assert.Empty(t, q.lanes[""].levels[levelOf(bg1)].evictable)
 }
 
 func TestQueue_LowestEvictableCountsOnlyNotAdmitted(t *testing.T) {
@@ -793,14 +804,14 @@ func TestQueue_LowestEvictableCountsOnlyNotAdmitted(t *testing.T) {
 	q := newQueue(10)
 	h := newHarness(t, 0, 0)
 	assert.Equal(t, -1, q.lowestEvictable(), "empty")
-	_, ok := q.enqueue(prioritized(h.trigger("b::1::0", "bg"), background, 1), true)
+	_, ok := q.enqueue(prioritized(h.trigger("b::1::0", "bg"), background, 1), "", true)
 	require.True(t, ok)
 	assert.Equal(t, -1, q.lowestEvictable(), "an admitted trigger is not evictable")
 	lo := prioritized(h.trigger("l::1::0", "lo"), low, 1)
 	mustEnqueue(t, q, lo)
 	assert.Equal(t, 3, q.lowestEvictable())
 	var order []*loops.TriggerRequest
-	require.True(t, q.tryDispatchOne(func(r *loops.TriggerRequest) bool {
+	require.True(t, dispatchOne(q, func(r *loops.TriggerRequest) bool {
 		order = append(order, r)
 		return r == lo
 	}))
@@ -814,9 +825,9 @@ func TestQueue_AppendedIsCompacted(t *testing.T) {
 	for i := range 1000 {
 		mustEnqueue(t, q, h.trigger("wf::"+strconv.Itoa(i)+"::0", "act"))
 	}
-	for q.tryDispatchOne(func(*loops.TriggerRequest) bool { return true }) {
+	for dispatchOne(q, func(*loops.TriggerRequest) bool { return true }) {
 	}
-	lv := &q.levels[levelOf(h.trigger("x::1::0", "act"))]
+	lv := &q.lanes[""].levels[levelOf(h.trigger("x::1::0", "act"))]
 	assert.Empty(t, lv.evictable)
 	assert.LessOrEqual(t, len(lv.appended), 64, "entries that left are dropped, not kept forever")
 }
@@ -838,7 +849,7 @@ func TestQueue_NameChargedAtItsNewestWeight(t *testing.T) {
 	}
 
 	var order []*loops.TriggerRequest
-	for q.tryDispatchOne(accept(&order)) {
+	for dispatchOne(q, accept(&order)) {
 	}
 	names := make([]string, 0, len(order))
 	for _, r := range order {
@@ -869,11 +880,44 @@ func BenchmarkQueue_EnqueueEvictsAtBound(b *testing.B) {
 			q, evictions = fill(), 0
 			b.StartTimer()
 		}
-		if evicted, ok := q.enqueue(prioritized(h.trigger("x"+strconv.Itoa(i)+"::1::0", "x"), normal, 1), false); !ok || evicted == nil {
+		if evicted, ok := q.enqueue(prioritized(h.trigger("x"+strconv.Itoa(i)+"::1::0", "x"), normal, 1), "", false); !ok || evicted == nil {
 			b.Fatal("a normal trigger must evict a background one")
 		}
 		evictions++
 	}
+}
+
+// Sidecar 0 is full with 10,000 workflow turns parked for it, and each op is
+// sidecar 1 reporting a freed slot, as it does after every turn it finishes.
+// Nothing parked can take that slot. lookups/op counts the owner lookups a
+// report costs.
+func BenchmarkDispatcher_ReportWithABacklogBehindAFullOwner(b *testing.B) {
+	const backlog = 10000
+	owners := make(map[string]int, backlog)
+	for i := range backlog {
+		owners["wf-"+strconv.Itoa(i)] = 0
+	}
+	h := newOwnerHarness(b, owners, 0, 1)
+	h.d.opts.MaxParked = backlog
+	lookups := 0
+	owner := h.d.opts.Owner
+	h.d.opts.Owner = func(actorType, actorID string) (string, bool) {
+		lookups++
+		return owner(actorType, actorID)
+	}
+	for i := range backlog {
+		h.handle(h.turn("wf-"+strconv.Itoa(i), normal))
+	}
+	require.Equal(b, backlog, h.d.pending[testWorkflowType].len())
+	require.Empty(b, h.dispatched[1])
+
+	lookups = 0
+	b.ResetTimer()
+	for range b.N {
+		h.reportTurns(1, 0)
+		h.reportTurns(1, 1)
+	}
+	b.ReportMetric(float64(lookups)/float64(b.N), "lookups/op")
 }
 
 // 1,000 triggers of 200 names, drained one at a time as a sidecar with
@@ -887,7 +931,7 @@ func BenchmarkQueue_DrainManyNames(b *testing.B) {
 			mustEnqueue(b, q, h.trigger("wf"+strconv.Itoa(i)+"::1::0", "act"+strconv.Itoa(i%200)))
 		}
 		b.StartTimer()
-		for q.tryDispatchOne(func(*loops.TriggerRequest) bool { return true }) {
+		for dispatchOne(q, func(*loops.TriggerRequest) bool { return true }) {
 		}
 	}
 }

@@ -57,7 +57,7 @@ type gate struct {
 	limit, current uint32
 }
 
-func newHarness(t *testing.T, streams int, slots uint32) *harness {
+func newHarness(t testing.TB, streams int, slots uint32) *harness {
 	t.Helper()
 
 	h := &harness{
@@ -176,7 +176,7 @@ func (h *harness) pool(i int) *pool {
 
 // addStream connects a stream recording into dispatched[i] for its own
 // sidecar, offering slots.
-func (h *harness) addStream(t *testing.T, i int, slots uint32) uint64 {
+func (h *harness) addStream(t testing.TB, i int, slots uint32) uint64 {
 	t.Helper()
 	return h.addStreamFor(t, i, addr(i), &schedulerv1pb.WatchJobsRequestInitial{
 		PullSlots: []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: slots}},
@@ -186,7 +186,7 @@ func (h *harness) addStream(t *testing.T, i int, slots uint32) uint64 {
 // addStreamFor connects a stream recording into dispatched[i] for the
 // sidecar at actorAddress with the given initial request, as the connections
 // loop does.
-func (h *harness) addStreamFor(t *testing.T, i int, actorAddress string, req *schedulerv1pb.WatchJobsRequestInitial) uint64 {
+func (h *harness) addStreamFor(t testing.TB, i int, actorAddress string, req *schedulerv1pb.WatchJobsRequestInitial) uint64 {
 	t.Helper()
 	idx := h.nextIdx
 	h.nextIdx++
