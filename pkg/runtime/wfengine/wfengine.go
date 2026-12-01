@@ -208,10 +208,10 @@ func New(opts Options) (Interface, error) {
 		WorkflowsRemoteActivityReminder: opts.WorkflowsRemoteActivityReminder,
 		WorkflowsFastPath:               fastPath,
 		WorkflowsStagedOperations:       opts.WorkflowsStagedOperations,
+		WorkflowDispatchPull:            opts.Spec.HasPullWorkflowDispatch(),
 		GracefulShutdownDuration:        opts.GracefulShutdownDuration,
 		ActivityDispatchPull:            opts.Spec.ActivityDispatchPull,
 		ActivityPriority:                opts.Spec.ActivityPriority,
-		WorkflowDispatchPull:            opts.Spec.HasPullWorkflowDispatch(),
 		WorkflowPriority:                opts.Spec.WorkflowPriority,
 	}
 	if v := opts.Spec.GetMaxConcurrentActivityInvocations(); v != nil {

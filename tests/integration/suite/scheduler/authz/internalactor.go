@@ -123,6 +123,31 @@ func (i *internalactor) Run(t *testing.T, ctx context.Context) {
 		denied(t, err)
 	})
 
+	t.Run("activity result on another app's workflow is denied with pull or priority", func(t *testing.T) {
+		pull := meta(targetWF)
+		pull.Pull = new(true)
+		_, err := client.ScheduleJob(ctx, &schedulerv1pb.ScheduleJobRequest{
+			Name:     "activity-result-abc.exec2",
+			Job:      &schedulerv1pb.Job{DueTime: new("1000s")},
+			Metadata: pull,
+		})
+		s, ok := status.FromError(err)
+		require.True(t, ok, "%v", err)
+		assert.Equal(t, codes.PermissionDenied, s.Code())
+		assert.Contains(t, s.Message(), "cannot be pull dispatched")
+
+		prio := meta(targetWF)
+		prio.Priority = &schedulerv1pb.JobPriority{Level: schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL.Enum()}
+		_, err = client.ScheduleJob(ctx, &schedulerv1pb.ScheduleJobRequest{
+			Name:     "activity-result-abc.exec2",
+			Job:      &schedulerv1pb.Job{DueTime: new("1000s")},
+			Metadata: prio,
+		})
+		s, ok = status.FromError(err)
+		require.True(t, ok, "%v", err)
+		assert.Equal(t, codes.PermissionDenied, s.Code())
+	})
+
 	t.Run("a type prefix delete cannot reach another app's internal reminders", func(t *testing.T) {
 		target := i.scheduler.ClientMTLS(t, ctx, "target")
 		targetMeta := &schedulerv1pb.JobMetadata{

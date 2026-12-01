@@ -36,7 +36,8 @@ func init() {
 }
 
 // hashed checks hashed dispatch with maxConcurrentWorkflowInvocations set does
-// not pull workflow turns: timers are not pull, no backlog shows, workflows complete.
+// not pull workflow turns: timers are not pull but still carry the workflow
+// name, no backlog shows, workflows complete.
 type hashed struct {
 	workflow *workflow.Workflow
 }
@@ -110,6 +111,8 @@ func (h *hashed) Run(t *testing.T, ctx context.Context) {
 			found = true
 			assert.False(col, meta.GetPull())
 			assert.Nil(col, meta.GetPriority())
+			// The name is carried in both modes, so per-name limits see the same work.
+			assert.Equal(col, "waits", meta.GetConcurrencyKey())
 		}
 		assert.True(col, found, "no timer reminder")
 	}, time.Second*10, time.Millisecond*10)

@@ -31,6 +31,7 @@ import (
 	"github.com/dapr/dapr/pkg/config"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/kit/ptr"
 )
 
 func pullTurnOrchestrator(t *testing.T, opts Options) (*orchestrator, func() []*actorapi.CreateReminderRequest) {
@@ -68,14 +69,21 @@ func pullTurnOrchestrator(t *testing.T, opts Options) (*orchestrator, func() []*
 
 const paymentsName = "payments"
 
-func workflowPriorityOf(name string) (string, uint32) {
-	switch name {
-	case paymentsName:
-		return config.PriorityLevelCritical, 6
-	case "":
-		return config.PriorityLevelLow, 2
-	}
-	return "", 0
+// workflowPriorityOf resolves against a config with a default and one entry.
+func workflowPriorityOf(name, startLevel string, startWeight uint32) (string, uint32) {
+	spec := &config.WorkflowSpec{Priority: &config.WorkflowPriority{
+		Default: &config.PriorityValues{PriorityLevel: ptr.Of(config.PriorityLevelLow), FairnessWeight: ptr.Of(uint32(2))},
+		Workflows: []config.NamedPriorityValues{
+			{Name: ptr.Of(paymentsName), PriorityLevel: ptr.Of(config.PriorityLevelCritical), FairnessWeight: ptr.Of(uint32(6))},
+		},
+	}}
+	return spec.WorkflowPriority(name, startLevel, startWeight)
+}
+
+// startedHigh5 is what a workflow started with api.WithPriority(HIGH, 5) carries.
+var startedHigh5 = &protos.Priority{
+	PriorityLevel:  protos.PriorityLevel_PRIORITY_LEVEL_HIGH.Enum(),
+	FairnessWeight: ptr.Of(uint32(5)),
 }
 
 func Test_pullTurn(t *testing.T) {
@@ -88,7 +96,7 @@ func Test_pullTurn(t *testing.T) {
 		payments := paymentsName
 
 		for _, name := range []string{"start-es-1", "new-event-es-1", reminderNameParentNotify} {
-			req, err := o.buildReminderRequest(name, nil, time.Now(), own, &payments)
+			req, err := o.buildReminderRequest(name, nil, time.Now(), own, &payments, nil)
 			require.NoError(t, err)
 			assert.True(t, req.Pull, name)
 			assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, req.PriorityLevel, name)
@@ -96,17 +104,18 @@ func Test_pullTurn(t *testing.T) {
 		}
 
 		// A timer takes its workflow's priority.
-		require.NoError(t, o.createTimerReminder(t.Context(), "timer-1", wrapperspb.String("payload"), time.Now(), paymentsName))
+		require.NoError(t, o.createTimerReminder(t.Context(), "timer-1", wrapperspb.String("payload"), time.Now(), paymentsName, nil))
 		// A cascade terminate takes the child's priority.
-		require.NoError(t, o.createCascadeTerminateReminder(t.Context(), childRef{instanceID: "child-1", name: paymentsName}, &protos.ExecutionTerminatedEvent{}))
+		require.NoError(t, o.createCascadeTerminateReminder(t.Context(), childRef{instanceID: "child-1", name: paymentsName}, &protos.ExecutionTerminatedEvent{}, nil))
 		// A workflow without an entry takes the default.
-		require.NoError(t, o.createTimerReminder(t.Context(), "timer-2", wrapperspb.String("payload"), time.Now(), ""))
+		require.NoError(t, o.createTimerReminder(t.Context(), "timer-2", wrapperspb.String("payload"), time.Now(), "", nil))
 		got := creates()
 		require.Len(t, got, 3)
 		for _, req := range got {
 			assert.True(t, req.Pull, req.Name)
 		}
-		assert.Equal(t, paymentsName, *got[0].ConcurrencyKey, "a pulled timer carries the workflow name")
+		assert.Equal(t, paymentsName, *got[0].ConcurrencyKey, "a timer carries the workflow name")
+		assert.Equal(t, paymentsName, *got[1].ConcurrencyKey, "a cascade terminate carries the child's name")
 		assert.Nil(t, got[2].ConcurrencyKey)
 		for _, req := range got[:2] {
 			assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, req.PriorityLevel, req.Name)
@@ -116,6 +125,44 @@ func Test_pullTurn(t *testing.T) {
 		assert.Equal(t, uint32(2), got[2].FairnessWeight)
 	})
 
+	t.Run("a turn takes what its workflow was started with when it has no entry", func(t *testing.T) {
+		t.Parallel()
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		own := o.actorTypeBuilder.Workflow("testapp")
+		orders := "orders"
+
+		for _, name := range []string{"start-es-1", "new-event-es-1", reminderNameParentNotify} {
+			req, err := o.buildReminderRequest(name, nil, time.Now(), own, &orders, startedHigh5)
+			require.NoError(t, err)
+			assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH, req.PriorityLevel, name)
+			assert.Equal(t, uint32(5), req.FairnessWeight, name)
+		}
+		require.NoError(t, o.createTimerReminder(t.Context(), "timer-1", wrapperspb.String("payload"), time.Now(), orders, startedHigh5))
+		require.NoError(t, o.createCascadeTerminateReminder(t.Context(), childRef{instanceID: "child-1", name: orders}, &protos.ExecutionTerminatedEvent{}, startedHigh5))
+		got := creates()
+		require.Len(t, got, 2)
+		for _, req := range got {
+			assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH, req.PriorityLevel, req.Name)
+			assert.Equal(t, uint32(5), req.FairnessWeight, req.Name)
+		}
+
+		// A level only: the weight comes from the default.
+		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), own, &orders, &protos.Priority{PriorityLevel: protos.PriorityLevel_PRIORITY_LEVEL_HIGH.Enum()})
+		require.NoError(t, err)
+		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH, req.PriorityLevel)
+		assert.Equal(t, uint32(2), req.FairnessWeight)
+	})
+
+	t.Run("the config entry beats what the workflow was started with", func(t *testing.T) {
+		t.Parallel()
+		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		payments := paymentsName
+		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments, startedHigh5)
+		require.NoError(t, err)
+		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, req.PriorityLevel)
+		assert.Equal(t, uint32(6), req.FairnessWeight)
+	})
+
 	t.Run("reminders that run no turn stay unmarked", func(t *testing.T) {
 		t.Parallel()
 		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
@@ -123,7 +170,7 @@ func Test_pullTurn(t *testing.T) {
 		payments := paymentsName
 
 		for _, name := range []string{janitorReminderName, common.ReminderPrefixActivityResult + "-abc"} {
-			req, err := o.buildReminderRequest(name, nil, time.Now(), own, &payments)
+			req, err := o.buildReminderRequest(name, nil, time.Now(), own, &payments, nil)
 			require.NoError(t, err)
 			assert.False(t, req.Pull, name)
 			assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, req.PriorityLevel, name)
@@ -135,7 +182,7 @@ func Test_pullTurn(t *testing.T) {
 		t.Parallel()
 		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
 		payments := paymentsName
-		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("otherapp"), &payments)
+		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("otherapp"), &payments, startedHigh5)
 		require.NoError(t, err)
 		assert.False(t, req.Pull)
 		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, req.PriorityLevel)
@@ -145,20 +192,27 @@ func Test_pullTurn(t *testing.T) {
 		t.Parallel()
 		o, creates := pullTurnOrchestrator(t, Options{WorkflowPriority: workflowPriorityOf})
 		payments := paymentsName
-		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments)
+		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments, startedHigh5)
 		require.NoError(t, err)
 		assert.False(t, req.Pull)
 		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, req.PriorityLevel)
-		require.NoError(t, o.createTimerReminder(t.Context(), "timer-1", wrapperspb.String("payload"), time.Now(), paymentsName))
-		require.Len(t, creates(), 1)
-		assert.False(t, creates()[0].Pull)
+		require.NoError(t, o.createTimerReminder(t.Context(), "timer-1", wrapperspb.String("payload"), time.Now(), paymentsName, startedHigh5))
+		require.NoError(t, o.createCascadeTerminateReminder(t.Context(), childRef{instanceID: "child-1", name: paymentsName}, &protos.ExecutionTerminatedEvent{}, nil))
+		got := creates()
+		require.Len(t, got, 2)
+		for _, req := range got {
+			assert.False(t, req.Pull, req.Name)
+			assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, req.PriorityLevel, req.Name)
+			// The name is carried in both modes, so per-name limits see the same work.
+			assert.Equal(t, paymentsName, *req.ConcurrencyKey, req.Name)
+		}
 	})
 
 	t.Run("pull without a priority block leaves priority unset", func(t *testing.T) {
 		t.Parallel()
 		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true})
 		payments := paymentsName
-		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments)
+		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments, startedHigh5)
 		require.NoError(t, err)
 		assert.True(t, req.Pull)
 		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, req.PriorityLevel)
