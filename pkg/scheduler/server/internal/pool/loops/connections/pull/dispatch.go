@@ -200,20 +200,20 @@ func (d *Dispatcher) placeInstance(actorType string, q *queue, inst string) {
 			d.opts.Requeue(req)
 		}
 	case routed:
-		q.relane(inst, owner.addr)
+		q.moveToLane(inst, owner.addr)
 	default:
-		q.relane(inst, "")
+		q.moveToLane(inst, "")
 	}
 }
 
-// relane moves a workflow's parked turns after its owner was learned or
+// placeWorkflow moves a workflow's parked turns after its owner was learned or
 // forgotten.
-func (d *Dispatcher) relane(actorType, actorID string) {
+func (d *Dispatcher) placeWorkflow(actorType, actorID string) {
 	q, ok := d.pending[actorType]
 	if !ok {
 		return
 	}
-	d.placeInstance(actorType, q, instanceKey(actorID))
+	d.placeInstance(actorType, q, instanceKey(actorType, actorID))
 	if q.len() == 0 {
 		delete(d.pending, actorType)
 	}
@@ -508,7 +508,7 @@ func (d *Dispatcher) drainFor(actorType string, p *pool) {
 // the lanes of sidecars that left. A lane is right between retags: a turn is
 // parked in the lane of its owner at the time, the owner changes only when a
 // sidecar joins or leaves or placement changes, which all end in Drain, or
-// when a sidecar's answer teaches or unteaches an owner, which relanes that
+// when a sidecar's answer teaches or unteaches an owner, which places that
 // workflow at once.
 func (d *Dispatcher) retag(actorType string, q *queue) {
 	if !isWorkflowType(actorType) {
@@ -556,7 +556,7 @@ func (d *Dispatcher) drainLanes(actorType string, q *queue, lanes []string) {
 		if out == declined {
 			// Removed below rather than here, so its name is not charged a
 			// dispatch.
-			requeue = append(requeue, instanceKey(req.Job.GetMetadata().GetTarget().GetActor().GetId()))
+			requeue = append(requeue, instanceKey(actorType, req.Job.GetMetadata().GetTarget().GetActor().GetId()))
 			return false
 		}
 		if out == sent {

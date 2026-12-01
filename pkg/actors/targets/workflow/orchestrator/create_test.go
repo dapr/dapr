@@ -721,11 +721,11 @@ func Test_armReminderDetached_dedupsInflightName(t *testing.T) {
 	}
 
 	start := time.Now()
-	h.orch.armReminderDetached("start-es-1", start, "TestWorkflow", startStillPending("start-es-1"), "")
+	h.orch.armReminderDetached("start-es-1", start, "TestWorkflow", nil, startStillPending("start-es-1"), "")
 	<-entered
 	// Hand-offs while the first create is in flight collapse onto it.
-	h.orch.armReminderDetached("start-es-1", start, "TestWorkflow", startStillPending("start-es-1"), "")
-	h.orch.armReminderDetached("start-es-1", start, "TestWorkflow", startStillPending("start-es-1"), "")
+	h.orch.armReminderDetached("start-es-1", start, "TestWorkflow", nil, startStillPending("start-es-1"), "")
+	h.orch.armReminderDetached("start-es-1", start, "TestWorkflow", nil, startStillPending("start-es-1"), "")
 	close(release)
 
 	h.orch.detached.Wait()
@@ -866,7 +866,7 @@ func Test_armDetachedOnCreateError_classification(t *testing.T) {
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			h := newCreateHarness(t, instanceID)
-			h.orch.armDetachedOnCreateError("start-es-1", time.Now(), "TestWorkflow", startStillPending("start-es-1"), test.err)
+			h.orch.armDetachedOnCreateError("start-es-1", time.Now(), "TestWorkflow", nil, startStillPending("start-es-1"), test.err)
 			h.orch.detached.Wait()
 
 			h.lock.Lock()

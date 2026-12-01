@@ -21,6 +21,7 @@ import (
 	"github.com/diagridio/go-etcd-cron/api"
 
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
+	"github.com/dapr/dapr/pkg/scheduler/monitoring"
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 )
 
@@ -74,6 +75,7 @@ func (d *Dispatcher) maybeDropSidecar(id string) {
 // actor types it hosts, and the pull reminders it reports as running.
 func (d *Dispatcher) AddStream(streamIDx uint64, req *schedulerv1pb.WatchJobsRequestInitial) {
 	id := sidecarID(streamIDx, req.GetAppId(), req.GetActorAddress())
+	d.namespace = req.GetNamespace()
 	d.streams[streamIDx] = id
 	sc := d.sidecarFor(id)
 	sc.streams++
@@ -91,6 +93,7 @@ func (d *Dispatcher) AddStream(streamIDx uint64, req *schedulerv1pb.WatchJobsReq
 			p = &pool{sidecar: id, addr: req.GetActorAddress()}
 			d.pools[ps.GetActorType()] = append(d.pools[ps.GetActorType()], p)
 			d.membership[ps.GetActorType()]++
+			monitoring.RecordPullSidecars(d.namespace, ps.GetActorType(), len(d.pools[ps.GetActorType()]))
 		}
 		p.credit = ps.GetFree()
 		p.reports++
@@ -145,6 +148,7 @@ func (d *Dispatcher) CloseStream(streamIDx uint64) {
 		})
 		if len(pools) < n {
 			d.membership[actorType]++
+			monitoring.RecordPullSidecars(d.namespace, actorType, len(pools))
 		}
 		if len(pools) == 0 {
 			delete(d.pools, actorType)
@@ -234,7 +238,7 @@ func (d *Dispatcher) claimResult(key string, c *claim, e *loops.PullResult) {
 		if e.Status == schedulerv1pb.WatchJobsRequestResultStatus_REDIRECTED &&
 			e.ActorOwner != "" && (p == nil || e.ActorOwner != p.addr) {
 			d.learn(e.Reminder.GetActorType(), e.Reminder.GetActorId(), e.ActorOwner)
-			d.relane(e.Reminder.GetActorType(), e.Reminder.GetActorId())
+			d.placeWorkflow(e.Reminder.GetActorType(), e.Reminder.GetActorId())
 		}
 		d.dropClaim(key, c)
 		if c.req != nil {

@@ -32,6 +32,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
+	"github.com/dapr/dapr/pkg/config"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -45,9 +46,9 @@ import (
 // name (e.g. events.EventReminderName(prefix, event)); callers without a
 // stable identity must build one with randomReminderName so unrelated
 // reminders do not clobber each other.
-func (o *orchestrator) createWorkflowReminder(ctx context.Context, reminderName string, data proto.Message, start time.Time, targetAppID string, concurrencyKey *string) error {
+func (o *orchestrator) createWorkflowReminder(ctx context.Context, reminderName string, data proto.Message, start time.Time, targetAppID string, concurrencyKey *string, startPriority *protos.Priority) error {
 	actorType := o.actorTypeBuilder.Workflow(targetAppID)
-	return o.createReminderWithType(ctx, reminderName, data, start, actorType, concurrencyKey)
+	return o.createReminderWithType(ctx, reminderName, data, start, actorType, concurrencyKey, startPriority)
 }
 
 // createWorkflowReminderForever is createWorkflowReminder with an unbounded
@@ -55,9 +56,9 @@ func (o *orchestrator) createWorkflowReminder(ctx context.Context, reminderName 
 // so retries are idempotent overwrites-by-name. It exists for the inbox
 // wake-up (new-event) reminder, whose inbox row is already durable when this
 // is called: a bounded give-up would strand that row with no driver.
-func (o *orchestrator) createWorkflowReminderForever(ctx context.Context, reminderName string, data proto.Message, start time.Time, targetAppID string, concurrencyKey *string) error {
+func (o *orchestrator) createWorkflowReminderForever(ctx context.Context, reminderName string, data proto.Message, start time.Time, targetAppID string, concurrencyKey *string, startPriority *protos.Priority) error {
 	actorType := o.actorTypeBuilder.Workflow(targetAppID)
-	req, err := o.buildReminderRequest(reminderName, data, start, actorType, concurrencyKey)
+	req, err := o.buildReminderRequest(reminderName, data, start, actorType, concurrencyKey, startPriority)
 	if err != nil {
 		return err
 	}
@@ -99,14 +100,15 @@ func (o *orchestrator) createRetentionReminder(ctx context.Context, name string,
 func (o *orchestrator) assertStartReminder(ctx context.Context, startEvent *backend.HistoryEvent) error {
 	start := pendingstart.DueTime(startEvent)
 	workflowName := startEvent.GetExecutionStarted().GetName()
+	startPriority := startEvent.GetExecutionStarted().GetPriority()
 	reminderName := events.EventReminderName(reminderPrefixStart, startEvent)
 
 	due := start
 	if o.localFastPath() && !start.After(time.Now()) {
 		due = time.Now().Add(pendingstart.RedriveGrace())
 	}
-	if err := o.createWorkflowReminder(ctx, reminderName, nil, due, o.appID, &workflowName); err != nil {
-		o.armDetachedOnCreateError(reminderName, start, workflowName, startStillPending(reminderName), err)
+	if err := o.createWorkflowReminder(ctx, reminderName, nil, due, o.appID, &workflowName, startPriority); err != nil {
+		o.armDetachedOnCreateError(reminderName, start, workflowName, startPriority, startStillPending(reminderName), err)
 		return err
 	}
 
@@ -248,7 +250,8 @@ func newEventDueTime(e *backend.HistoryEvent, state *wfenginestate.State) time.T
 // new-event wake-up reminder for the workflow actor that holds e in its inbox.
 func (o *orchestrator) assertNewEventReminder(ctx context.Context, e *backend.HistoryEvent, state *wfenginestate.State) error {
 	dueTime := newEventDueTime(e, state)
-	wfName := o.getExecutionStartedEvent(state).GetName()
+	started := o.getExecutionStartedEvent(state)
+	wfName := started.GetName()
 	reminderName := events.EventReminderName(reminderPrefixNewEvent, e)
 	// Retry the Create forever (bounded by the actor context): the inbox event
 	// was saved before this call, so giving up after a bounded budget would
@@ -257,8 +260,8 @@ func (o *orchestrator) assertNewEventReminder(ctx context.Context, e *backend.Hi
 	// single scheduler entry. This is the workflow-actor-side durability that
 	// external events (RaiseEvent) lack on the sender side, unlike activity
 	// results.
-	if err := o.createWorkflowReminderForever(ctx, reminderName, nil, dueTime, o.appID, &wfName); err != nil {
-		o.armDetachedOnCreateError(reminderName, dueTime, wfName, inboxPending, err)
+	if err := o.createWorkflowReminderForever(ctx, reminderName, nil, dueTime, o.appID, &wfName, started.GetPriority()); err != nil {
+		o.armDetachedOnCreateError(reminderName, dueTime, wfName, started.GetPriority(), inboxPending, err)
 		return err
 	}
 
@@ -283,7 +286,7 @@ func (o *orchestrator) failTaskViaReminder(ctx context.Context, failedEvent *pro
 	if err != nil {
 		return fmt.Errorf("failed to create failure reminder: %w", err)
 	}
-	req, err := o.buildReminderRequest(reminderName, failedEvent, time.Now(), o.actorTypeBuilder.Workflow(o.appID), nil)
+	req, err := o.buildReminderRequest(reminderName, failedEvent, time.Now(), o.actorTypeBuilder.Workflow(o.appID), nil, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create failure reminder: %w", err)
 	}
@@ -307,8 +310,8 @@ func randomReminderName(prefix string) (string, error) {
 	return prefix + "-" + base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func (o *orchestrator) createReminderWithType(ctx context.Context, reminderName string, data proto.Message, start time.Time, actorType string, concurrencyKey *string) error {
-	req, err := o.buildReminderRequest(reminderName, data, start, actorType, concurrencyKey)
+func (o *orchestrator) createReminderWithType(ctx context.Context, reminderName string, data proto.Message, start time.Time, actorType string, concurrencyKey *string, startPriority *protos.Priority) error {
+	req, err := o.buildReminderRequest(reminderName, data, start, actorType, concurrencyKey, startPriority)
 	if err != nil {
 		return err
 	}
@@ -317,8 +320,8 @@ func (o *orchestrator) createReminderWithType(ctx context.Context, reminderName 
 
 // buildReminderRequest assembles the CreateReminderRequest shared by the
 // bounded (createReminderWithType) and unbounded (createWorkflowReminderForever)
-// create paths.
-func (o *orchestrator) buildReminderRequest(reminderName string, data proto.Message, start time.Time, actorType string, concurrencyKey *string) (*actorapi.CreateReminderRequest, error) {
+// create paths. startPriority is what the workflow was started with.
+func (o *orchestrator) buildReminderRequest(reminderName string, data proto.Message, start time.Time, actorType string, concurrencyKey *string, startPriority *protos.Priority) (*actorapi.CreateReminderRequest, error) {
 	dueTime := start.UTC().Format(time.RFC3339Nano)
 
 	var adata *anypb.Any
@@ -346,7 +349,7 @@ func (o *orchestrator) buildReminderRequest(reminderName string, data proto.Mess
 	if concurrencyKey != nil {
 		workflowName = *concurrencyKey
 	}
-	o.pullTurn(req, workflowName)
+	o.pullTurn(req, workflowName, startPriority)
 	return req, nil
 }
 
@@ -363,20 +366,17 @@ func isTurnReminder(name string) bool {
 		name == reminderNameParentNotify
 }
 
-// pullTurn marks a turn reminder pull, with the workflow's name and priority.
-// Another app's workflow keeps its regular routing.
-func (o *orchestrator) pullTurn(req *actorapi.CreateReminderRequest, workflowName string) {
+// pullTurn marks a turn reminder pull with the workflow's priority: its
+// config entry, else what it was started with, else the default. Another
+// app's workflow keeps its regular routing.
+func (o *orchestrator) pullTurn(req *actorapi.CreateReminderRequest, workflowName string, startPriority *protos.Priority) {
 	if !o.workflowDispatchPull || req.ActorType != o.actorType || !isTurnReminder(req.Name) {
 		return
 	}
 	req.Pull = true
-	// The name is what the per-name limit, the fairness weight and the
-	// backlog gauge go by. Timers did not carry it before.
-	if req.ConcurrencyKey == nil && workflowName != "" {
-		req.ConcurrencyKey = &workflowName
-	}
 	if o.workflowPriority != nil {
-		level, weight := o.workflowPriority(workflowName)
+		startLevel, _ := config.PriorityLevelOf(startPriority.GetPriorityLevel())
+		level, weight := o.workflowPriority(workflowName, startLevel, startPriority.GetFairnessWeight())
 		req.PriorityLevel = common.PriorityLevels[level]
 		req.FairnessWeight = weight
 	}

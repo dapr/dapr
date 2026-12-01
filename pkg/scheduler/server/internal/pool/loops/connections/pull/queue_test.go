@@ -75,10 +75,26 @@ func nameOf(req *loops.TriggerRequest) string {
 
 func TestQueue_InstanceKey(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "wf-1", instanceKey("wf-1::3::0"))
-	assert.Equal(t, "a::b", instanceKey("a::b::3::0"), "instance IDs may contain the separator")
-	assert.Equal(t, "plain", instanceKey("plain"))
-	assert.Equal(t, "one::two", instanceKey("one::two"), "fewer than two separators is not an activity ID")
+	assert.Equal(t, "wf-1", instanceKey(testActorType, "wf-1::3::0"))
+	assert.Equal(t, "a::b", instanceKey(testActorType, "a::b::3::0"), "instance IDs may contain the separator")
+	assert.Equal(t, "plain", instanceKey(testActorType, "plain"))
+	assert.Equal(t, "one::two", instanceKey(testActorType, "one::two"), "fewer than two separators is not an activity ID")
+	assert.Equal(t, "acme::order::1", instanceKey(testWorkflowActorType, "acme::order::1"), "a workflow actor ID is the instance ID")
+	assert.Equal(t, "wf-1::3::0", instanceKey(testWorkflowActorType, "wf-1::3::0"))
+}
+
+func TestQueue_WorkflowInstancesWithSeparatorsRotate(t *testing.T) {
+	t.Parallel()
+	q := newQueue(10)
+	h := newHarness(t, 0, 0)
+	a1, a2, b1 := h.workflowTrigger("acme::order::1", "wf"), h.workflowTrigger("acme::order::1", "wf"), h.workflowTrigger("acme::order::2", "wf")
+	for _, r := range []*loops.TriggerRequest{a1, a2, b1} {
+		mustEnqueue(t, q, r)
+	}
+	var order []*loops.TriggerRequest
+	for dispatchOne(q, accept(&order)) {
+	}
+	assert.Equal(t, []*loops.TriggerRequest{a1, b1, a2}, order, "each workflow instance has its own position, whatever its ID contains")
 }
 
 func TestQueue_LevelOfAndWeightOf(t *testing.T) {

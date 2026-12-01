@@ -99,6 +99,9 @@ func (w *workerdisconnect) Run(t *testing.T, ctx context.Context) {
 	// scheduler stream reconnects without them.
 	stopWorker()
 	w.workflow.WaitForNoConnectedWorkersN(t, ctx, 1)
+	// Its streams reconnect without the workflow type, so the scheduler
+	// stops offering it turns.
+	w.workflow.Scheduler().WaitUntilPullSidecars(t, ctx, 1, "actor_type:"+w.workflow.WorkflowActorType(0))
 
 	hold, err := client.ScheduleNewWorkflow(ctx, "hold")
 	require.NoError(t, err)

@@ -149,9 +149,13 @@ func weightOf(req *loops.TriggerRequest) uint64 {
 	return uint64(w)
 }
 
-// instanceKey is the workflow instance ID in an activity actor ID
+// instanceKey is the workflow instance a trigger belongs to. A workflow
+// actor ID is the instance ID. An activity actor ID is
 // "<instanceID>::<taskID>::<generation>". Any other actor ID is its own key.
-func instanceKey(actorID string) string {
+func instanceKey(actorType, actorID string) string {
+	if isWorkflowType(actorType) {
+		return actorID
+	}
 	if i := strings.LastIndex(actorID, "::"); i >= 0 {
 		if j := strings.LastIndex(actorID[:i], "::"); j >= 0 {
 			return actorID[:j]
@@ -225,7 +229,7 @@ func (q *queue) put(owner string, p parked) {
 		lv.names[name] = f
 	}
 	f.weight = weightOf(p.req)
-	inst := instanceKey(meta.GetTarget().GetActor().GetId())
+	inst := instanceKey(meta.GetTarget().GetActor().GetType(), meta.GetTarget().GetActor().GetId())
 	if _, ok := f.groups[inst]; !ok {
 		f.ring = append(f.ring, inst)
 		q.insts[inst] = append(q.insts[inst], f)
@@ -472,9 +476,9 @@ func (q *queue) removeInstance(inst string) []*loops.TriggerRequest {
 	return reqs
 }
 
-// relane moves every parked trigger of instance inst to the lane of owner. A
+// moveToLane moves every parked trigger of instance inst to the lane of owner. A
 // moved trigger counts as newly arrived for eviction and rotation.
-func (q *queue) relane(inst, owner string) {
+func (q *queue) moveToLane(inst, owner string) {
 	for _, f := range slices.Clone(q.insts[inst]) {
 		if f.lv.lane.owner == owner {
 			continue

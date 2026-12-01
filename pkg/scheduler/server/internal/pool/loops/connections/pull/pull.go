@@ -80,14 +80,15 @@ type Dispatcher struct {
 	opts  Options
 	grace time.Duration
 
-	streams  map[uint64]string
-	pools    map[string][]*pool
-	pending  map[string]*queue
-	claims   map[string]*claim
-	sidecars map[string]*sidecar
-	backlog  *gauge
-	inflight *gauge
-	rotate   int
+	namespace string
+	streams   map[uint64]string
+	pools     map[string][]*pool
+	pending   map[string]*queue
+	claims    map[string]*claim
+	sidecars  map[string]*sidecar
+	backlog   *gauge
+	inflight  *gauge
+	rotate    int
 
 	// owners caches owner lookups during a drain. learned holds the owners
 	// named in REDIRECTED answers, and recent orders them by last use for the

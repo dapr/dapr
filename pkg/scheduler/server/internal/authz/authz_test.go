@@ -304,6 +304,18 @@ func Test_Job(t *testing.T) {
 			},
 		}
 	}
+	withKey := func(meta *schedulerv1pb.JobMetadata) *schedulerv1pb.JobMetadata {
+		meta.ConcurrencyKey = ptr.Of("wf")
+		return meta
+	}
+	withPull := func(meta *schedulerv1pb.JobMetadata) *schedulerv1pb.JobMetadata {
+		meta.Pull = ptr.Of(true)
+		return meta
+	}
+	withPriority := func(meta *schedulerv1pb.JobMetadata) *schedulerv1pb.JobMetadata {
+		meta.Priority = &schedulerv1pb.JobPriority{Level: ptr.Of(schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL)}
+		return meta
+	}
 	schedule := func(name string, meta *schedulerv1pb.JobMetadata) Request {
 		return &schedulerv1pb.ScheduleJobRequest{Name: name, Metadata: meta}
 	}
@@ -366,6 +378,20 @@ func Test_Job(t *testing.T) {
 		},
 		"activity result on other app workflow is allowed to schedule without overwrite": {
 			req: schedule("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow")),
+		},
+		"activity result on other app workflow is allowed with a concurrency key": {
+			req: schedule("activity-result-abc.exec1", withKey(actorMeta("dapr.internal.ns1.app2.workflow"))),
+		},
+		"activity result on other app workflow is denied with pull": {
+			req:     schedule("activity-result-abc.exec1", withPull(actorMeta("dapr.internal.ns1.app2.workflow"))),
+			expCode: ptr.Of(codes.PermissionDenied),
+		},
+		"activity result on other app workflow is denied with priority": {
+			req:     schedule("activity-result-abc.exec1", withPriority(actorMeta("dapr.internal.ns1.app2.workflow"))),
+			expCode: ptr.Of(codes.PermissionDenied),
+		},
+		"own activity result is allowed with pull and priority": {
+			req: schedule("activity-result-abc", withPriority(withPull(actorMeta("dapr.internal.ns1.app1.workflow")))),
 		},
 		"activity result on other app workflow is denied to schedule with overwrite": {
 			req:     overwrite("activity-result-abc.exec1", actorMeta("dapr.internal.ns1.app2.workflow")),

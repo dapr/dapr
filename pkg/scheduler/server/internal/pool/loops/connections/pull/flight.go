@@ -118,12 +118,12 @@ func (d *Dispatcher) redirect(f *flight, cronFn func(api.TriggerResponseResult),
 	if owner == "" || owner == self || req.Redirects > maxRedirects {
 		log.Debugf("Pull trigger %s for actor %s was redirected %d times, last by %s to %q: failing the fire for the failure policy to retry", f.key, actor.GetId(), req.Redirects, f.sidecar, owner)
 		d.forget(actor.GetType(), actor.GetId())
-		d.relane(actor.GetType(), actor.GetId())
+		d.placeWorkflow(actor.GetType(), actor.GetId())
 		cronFn(api.TriggerResponseResult_FAILED)
 		return
 	}
 	d.learn(actor.GetType(), actor.GetId(), owner)
-	d.relane(actor.GetType(), actor.GetId())
+	d.placeWorkflow(actor.GetType(), actor.GetId())
 	d.redispatch(req)
 }
 

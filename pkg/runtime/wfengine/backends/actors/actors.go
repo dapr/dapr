@@ -48,6 +48,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/retentioner"
 	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -80,6 +81,7 @@ const (
 	ActivityNameLabelKey    = "activity"
 	ExecutorNameLabelKey    = "executor"
 	RetentionerNameLabelKey = "retentioner"
+	OrderingNameLabelKey    = "ordering"
 )
 
 type Options struct {
@@ -117,17 +119,19 @@ type Options struct {
 	// pull-dispatched (Configuration spec.workflow dispatchMode and
 	// per-name overrides). Nil means never.
 	ActivityDispatchPull func(activityName string) bool
-	// ActivityPriority returns an activity's level name and weight. Nil means none.
-	ActivityPriority func(workflowName, activityName string) (string, uint32)
-	// WorkflowDispatchPull marks workflow turn reminders pull.
-	WorkflowDispatchPull bool
-	// WorkflowPriority returns a workflow's level name and weight. Nil means none.
-	WorkflowPriority func(workflowName string) (string, uint32)
+	// ActivityPriority and WorkflowPriority resolve a level and weight.
+	ActivityPriority func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
+	WorkflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	// ActivityReceivedPriority resolves an activity from what the calling app sent.
+	ActivityReceivedPriority func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 
 	// MaxConcurrentActivityInvocations is the per-sidecar activity cap, the
 	// same value the engine's activity worker is limited to. 0 means no cap.
 	// It bounds the free slots reported for pull dispatch.
 	MaxConcurrentActivityInvocations int32
+
+	// WorkflowDispatchPull marks workflow turn reminders pull.
+	WorkflowDispatchPull bool
 
 	RetentionPolicy *config.WorkflowStateRetentionPolicy
 	Signer          *signer.Signer
@@ -148,6 +152,7 @@ type Actors struct {
 	activityActorType    string
 	retentionerActorType string
 	executorActorType    string
+	orderingActorType    string
 
 	pendingTasksBackend    *pendingtracker.Tracker
 	activityExecs          *activityExecutions
@@ -166,10 +171,11 @@ type Actors struct {
 	fallbackHosts                   bool
 	gracefulShutdownDuration        time.Duration
 	activityDispatchPull            func(activityName string) bool
-	activityPriority                func(workflowName, activityName string) (string, uint32)
-	workflowDispatchPull            bool
-	workflowPriority                func(workflowName string) (string, uint32)
+	activityPriority                func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
+	workflowPriority                func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	activityReceivedPriority        func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 	pendingCompletions              *pending.Pending
+	workflowDispatchPull            bool
 
 	// durables hands a completion call the Durable of the work item its
 	// result ended in; see completeDurably.
@@ -306,6 +312,7 @@ func New(opts Options) (*Actors, error) {
 		activityActorType:         actorTypes.Activity,
 		executorActorType:         actorTypes.Executor,
 		retentionerActorType:      actorTypes.Retentioner,
+		orderingActorType:         actorTypes.Ordering,
 		actors:                    opts.Actors,
 		resiliency:                opts.Resiliency,
 		pendingTasksBackend:       trackedPendingTasksBackend,
@@ -327,10 +334,11 @@ func New(opts Options) (*Actors, error) {
 		gracefulShutdownDuration:        opts.GracefulShutdownDuration,
 		activityDispatchPull:            opts.ActivityDispatchPull,
 		activityPriority:                opts.ActivityPriority,
-		workflowDispatchPull:            opts.WorkflowDispatchPull,
 		workflowPriority:                opts.WorkflowPriority,
+		activityReceivedPriority:        opts.ActivityReceivedPriority,
 		pendingCompletions:              pendingCompletions,
 		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
+		workflowDispatchPull:            opts.WorkflowDispatchPull,
 	}, nil
 }
 
@@ -385,11 +393,11 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Signer:                 abe.signer,
 		MaxRequestBodySize:     abe.maxRequestBodySize,
 		WorkflowAccessPolicies: abe.workflowAccessPolicies,
+		WorkflowDispatchPull:   abe.workflowDispatchPull,
 		FastPath:               abe.workflowsFastPath,
 		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
 		ActivityPriority:       abe.activityPriority,
-		WorkflowDispatchPull:   abe.workflowDispatchPull,
 		WorkflowPriority:       abe.workflowPriority,
 		Scheduler: func(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 			log.Debugf("%s: scheduling workflow execution with durabletask engine", wi.InstanceID)
@@ -452,6 +460,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Fallback:                        abe.fallbackFunc(),
 		GracefulShutdownDuration:        abe.gracefulShutdownDuration,
 		DispatchPull:                    abe.activityDispatchPull,
+		ReceivedPriority:                abe.activityReceivedPriority,
 		ExecutionHeld:                   abe.ActivityExecutionHeld,
 		RegisterResolver:                abe.RegisterActivityResolver,
 	}
@@ -463,6 +472,11 @@ func (abe *Actors) factoryOptions() workflow.Options {
 			Actors:            abe.actors,
 			WorkflowActorType: abe.workflowActorType,
 			ActorType:         abe.retentionerActorType,
+		},
+		Ordering: ordering.Options{
+			Actors:            abe.actors,
+			WorkflowActorType: abe.workflowActorType,
+			ActorType:         abe.orderingActorType,
 		},
 		WorkflowActorType:  abe.workflowActorType,
 		ActivityActorType:  abe.activityActorType,
@@ -486,6 +500,7 @@ func (abe *Actors) UnRegisterActors(ctx context.Context) error {
 		abe.workflowActorType,
 		abe.activityActorType,
 		abe.retentionerActorType,
+		abe.orderingActorType,
 	}
 	// Under WorkflowsStagedOperations the executor actor type is registered
 	// apart from the others; the table ignores it if it is not registered.
@@ -683,6 +698,20 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 		workflowInstanceID = oi.GetInstanceId()
 		if err := schedule.CheckCreate(ctx, es.GetName(), workflowInstanceID); err != nil {
 			return err
+		}
+		// An explicit unspecified level is the same as no level.
+		if p := es.GetPriority(); p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+			if _, ok := config.PriorityLevelOf(p.GetPriorityLevel()); !ok {
+				return status.Errorf(codes.InvalidArgument, "unknown priority level %d: must be one of %s", p.GetPriorityLevel(), strings.Join(config.PriorityLevels, ", "))
+			}
+		}
+		if o := es.GetOrdering(); o != nil {
+			if err := ordering.ValidateKey(o.GetKey()); err != nil {
+				return err
+			}
+			if err := ordering.ValidatePolicy(o.GetOnPredecessorFailure()); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1614,6 +1643,20 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 			return err
 		}
 		log.Warnf("Force purging workflow '%s' whose state failed signature verification or signing configuration checks: %v", id.String(), err)
+	}
+	// A force purged instance gives its ordering key back, in whatever
+	// status: a purged instance can never report that it completed.
+	if opts := s.OrderingOptions(); opts != nil {
+		router, rerr := abe.actors.Router(ctx)
+		if rerr != nil {
+			return rerr
+		}
+		if _, rerr = ordering.Call(ctx, router, abe.orderingActorType, ordering.DoneMethod, opts.GetKey(), ordering.DoneRequest{
+			Entry:   ordering.Entry{InstanceID: id.String(), CreateExecutionID: s.Ordering.GetCreateExecutionId()},
+			Outcome: ordering.OutcomePurged,
+		}); rerr != nil {
+			return rerr
+		}
 	}
 
 	reminders, err := abe.actors.Reminders(ctx)

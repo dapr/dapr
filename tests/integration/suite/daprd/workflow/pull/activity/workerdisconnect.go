@@ -93,6 +93,9 @@ func (w *workerdisconnect) Run(t *testing.T, ctx context.Context) {
 	// scheduler stream reconnects without them.
 	stopWorker()
 	w.workflow.WaitForNoConnectedWorkersN(t, ctx, 1)
+	// Its streams reconnect without the activity type, so the scheduler
+	// stops offering it work.
+	w.workflow.Scheduler().WaitUntilPullSidecars(t, ctx, 1, "actor_type:"+w.workflow.ActivityActorType(0))
 
 	id, err := client0.ScheduleNewWorkflow(ctx, "pair", api.WithStartTime(time.Now()))
 	require.NoError(t, err)

@@ -92,6 +92,15 @@ func (a *Authz) job(ctx context.Context, name string, meta *schedulerv1pb.JobMet
 		return status.Errorf(codes.PermissionDenied, "actor type %s is not allowed for app ID %s in namespace %s", actor.GetType(), meta.GetAppId(), meta.GetNamespace())
 	}
 
+	// An activity result only writes the workflow's inbox, so it is never
+	// pulled. Pull or priority here would let the caller take the other
+	// app's workflow slots.
+	if meta.GetPull() || meta.GetPriority() != nil {
+		log.Debugf("activity result on another app's workflow with pull or priority: type=%s, req=%s/%s", actor.GetType(), meta.GetNamespace(), meta.GetAppId())
+		monitoring.RecordSidecarAuthError()
+		return status.Errorf(codes.PermissionDenied, "an activity result reminder on another app's workflow cannot be pull dispatched")
+	}
+
 	return nil
 }
 

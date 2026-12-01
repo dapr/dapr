@@ -34,6 +34,10 @@ var (
 		"scheduler/sidecars_connected",
 		"The number of dapr sidecars actively connected to the scheduler service.",
 		stats.UnitDimensionless)
+	pullSidecarsGauge = stats.Int64(
+		"scheduler/pull_sidecars",
+		"The number of sidecars offering pull slots for an actor type.",
+		stats.UnitDimensionless)
 	jobsScheduledTotal = stats.Int64(
 		"scheduler/jobs_created_total",
 		"The total number of jobs scheduled.",
@@ -210,6 +214,14 @@ func RecordPlacementTableUpdate(namespace, actorType string) {
 	stats.RecordWithTags(context.Background(),
 		utils.WithTags(placementTableUpdatesTotal.Name(), tagNamespace, namespace, tagActorType, actorType),
 		placementTableUpdatesTotal.M(1))
+}
+
+// RecordPullSidecars records the number of sidecars offering pull slots for
+// an actor type.
+func RecordPullSidecars(namespace, actorType string, current int) {
+	stats.RecordWithTags(context.Background(),
+		utils.WithTags(pullSidecarsGauge.Name(), tagNamespace, namespace, tagActorType, actorType),
+		pullSidecarsGauge.M(int64(current)))
 }
 
 var tagSidecarsConnected = utils.WithTags(sidecarsConnectedGauge.Name())
@@ -494,6 +506,7 @@ func RecordSidecarAuthError() {
 func InitMetrics() error {
 	err := view.Register(
 		utils.NewMeasureView(sidecarsConnectedGauge, []tag.Key{}, view.LastValue()),
+		utils.NewMeasureView(pullSidecarsGauge, []tag.Key{tagNamespace, tagActorType}, view.LastValue()),
 		utils.NewMeasureView(jobsScheduledTotal, []tag.Key{tagType}, view.Count()),
 		utils.NewMeasureView(jobsTriggeredTotal, []tag.Key{tagType}, view.Count()),
 		utils.NewMeasureView(triggerLatency, []tag.Key{tagType}, view.Distribution(0, 100, 500, 1000, 5000, 10000)),
