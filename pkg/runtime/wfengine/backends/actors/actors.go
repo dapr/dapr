@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/retentioner"
@@ -863,6 +864,10 @@ func (abe *Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.Acti
 
 	log.Warnf("%s: aborting activity execution (::%d)", wi.InstanceID, wi.NewEvent.GetEventId())
 
+	// As for a workflow work item: a completion call waiting on this result
+	// sees the execution settle unsaved.
+	abe.fulfilActivityDurable(wi)
+
 	// Sending false signals the waiting activity actor to abort the activity execution.
 	if channel, ok := wi.Properties[todo.CallbackChannelProperty]; ok {
 		channel.(chan bool) <- false
@@ -974,6 +979,7 @@ func (abe *Actors) uniqueEventTimestamp() *timestamppb.Timestamp {
 func (abe *Actors) CompleteActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
 	defer abe.releaseActivity()
 
+	abe.fulfilActivityDurable(wi)
 	// Sending true signals the waiting activity actor to complete the execution normally.
 	wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
 	return nil
@@ -1315,17 +1321,22 @@ func (abe *Actors) CancelWorkflowTask(ctx context.Context, instanceID api.Instan
 	}))
 }
 
-// CompleteActivityTask implements backend.Backend.
+// CompleteActivityTask implements backend.Backend. When the activity was
+// sent to a worker that advertised
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, it answers only once the
+// result is published to the parent workflow; see completeDurably and
+// fulfilActivityDurable.
 func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.ActivityResponse) error {
-	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
+	key := common.ActivityActorID(response.GetInstanceId(), response.GetTaskId())
+	return abe.completeDurably(ctx, executor.TaskTypeActivity, key, response.GetCompletionToken(), func() error {
 		return abe.pendingTasksBackend.CompleteActivityTask(ctx, response)
-	}))
+	})
 }
 
 // CompleteWorkflowTask implements backend.Backend. It answers only once the
 // workflow turn computed from the response is saved; see completeDurably.
 func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
-	return abe.completeDurably(ctx, response.GetInstanceId(), response.GetCompletionToken(), func() error {
+	return abe.completeDurably(ctx, executor.TaskTypeWorkflow, response.GetInstanceId(), response.GetCompletionToken(), func() error {
 		err := abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
 		if err == nil {
 			abe.maybeDuplicateTurnCompletionForTest(response)
@@ -1338,7 +1349,26 @@ func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.Wo
 // the work item ended in.
 func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
 	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
-		abe.durables.Fulfil(string(wi.InstanceID), wi.CompletionToken, durable)
+		abe.durables.Fulfil(executor.TaskTypeWorkflow, string(wi.InstanceID), wi.CompletionToken, durable)
+	}
+}
+
+// fulfilActivityDurable hands the activity execution's Durable to the
+// completion call whose result the work item ended in, when the worker
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE on the stream the
+// activity was sent on.
+//
+// Without it the call is answered at once: the wait lasts until the parent
+// workflow takes the result, which can be behind a turn that waits for the
+// worker. A worker that runs activities and workflows on one bounded pool of
+// threads could then block every thread on answers that wait for each other.
+func (abe *Actors) fulfilActivityDurable(wi *backend.ActivityWorkItem) {
+	if !wi.CompletionWaitsForSave {
+		return
+	}
+	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
+		key := common.ActivityActorID(string(wi.InstanceID), wi.NewEvent.GetEventId())
+		abe.durables.Fulfil(executor.TaskTypeActivity, key, wi.CompletionToken, durable)
 	}
 }
 
