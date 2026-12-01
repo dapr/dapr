@@ -179,8 +179,9 @@ func (c *Cluster) watchJobs(ctx context.Context) error {
 			wfengine: c.wfengine,
 			owner:    owner,
 
-			pull:      pull,
-			pullTypes: pullTypes,
+			pull:              pull,
+			pullTypes:         pullTypes,
+			supportsPullSlots: c.supportsPullSlots,
 		}
 		if i < len(c.addresses) {
 			connectors[i].addr = c.addresses[i]

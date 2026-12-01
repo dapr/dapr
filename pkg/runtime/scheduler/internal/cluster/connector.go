@@ -35,9 +35,10 @@ type connector struct {
 	wfengine wfengine.Interface
 	owner    func(ctx context.Context, actorType, actorID string) (*api.LookupActorResponse, error)
 
-	addr      string
-	pull      *Pull
-	pullTypes map[string]pullType
+	addr              string
+	pull              *Pull
+	pullTypes         map[string]pullType
+	supportsPullSlots bool
 }
 
 // run starts the scheduler connector, retrying on failures so that a single
@@ -98,9 +99,10 @@ func (c *connector) run(ctx context.Context) error {
 			wfengine: c.wfengine,
 			owner:    c.owner,
 
-			addr:      c.addr,
-			pull:      c.pull,
-			pullTypes: c.pullTypes,
+			addr:              c.addr,
+			pull:              c.pull,
+			pullTypes:         c.pullTypes,
+			supportsPullSlots: c.supportsPullSlots,
 		}).run(ctx)
 		if err == nil {
 			log.Infof("Scheduler stream disconnected")
