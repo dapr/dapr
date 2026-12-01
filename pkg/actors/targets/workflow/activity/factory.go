@@ -343,11 +343,9 @@ type unsettledClaim struct {
 // unsettledClaims returns the unsettled in-flight claims grouped by actor ID,
 // for HaltNonHosted (placement churn) to spawn a claim guard for each claim of
 // an actor that moved. The inflight map is read once per halt rather than once
-// per moved actor, and not at all when none moved: the table grows with every
-// actor ID a caller names (a call the access policy refuses still activates
-// the actor), the map with the activities of the last InflightCacheTTL, and
-// the halt runs on the placement dissemination loop, which placement drops
-// after its dissemination timeout.
+// per moved actor, and not at all when none moved: both the table and the map
+// can be large, and the halt runs on the placement dissemination loop, which
+// placement drops after its dissemination timeout.
 // Deliberately NOT used by HaltAll: at shutdown the execution dies with the
 // process and a record would only delay the new owner by the staleness grace.
 func (f *factory) unsettledClaims() map[string][]unsettledClaim {

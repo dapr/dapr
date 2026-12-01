@@ -110,7 +110,8 @@ func (o *orchestrator) terminateRemoteChild(ctx context.Context, child childRef,
 		NewInternalInvokeRequest(todo.AddWorkflowEventMethod).
 		WithActor(o.actorTypeBuilder.Workflow(child.targetAppID), child.instanceID).
 		WithData(data).
-		WithContentType(invokev1.OctetStreamContentType))
+		WithContentType(invokev1.OctetStreamContentType).
+		WithMetadata(map[string][]string{todo.MetadataSenderInstanceID: {o.actorID}}))
 	return err
 }
 
