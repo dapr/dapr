@@ -32,6 +32,7 @@ import (
 	"github.com/dapr/dapr/pkg/api/universal"
 	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
+	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
@@ -81,6 +82,36 @@ func TestV1DirectMessagingEndpoints(t *testing.T) {
 		mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
 		assert.Equal(t, 200, resp.StatusCode)
 		assert.Equal(t, "fakeDirectMessageResponse", string(resp.RawBody))
+	})
+
+	t.Run("Invoke direct messaging with a response the status of which cannot be written - 500", func(t *testing.T) {
+		for name, st := range map[string]*internalv1pb.Status{
+			"no status":      nil,
+			"code over 999":  {Code: 1000},
+			"negative code":  {Code: -1},
+			"code under 100": {Code: 99},
+		} {
+			res, err := invokev1.InternalInvokeResponse(&internalv1pb.InternalInvokeResponse{Status: st})
+			assert.NoError(t, err, name)
+
+			mockDirectMessaging.Calls = nil // reset call count
+			mockDirectMessaging.
+				On(
+					"Invoke",
+					mock.MatchedBy(matchContextInterface),
+					mock.MatchedBy(func(b string) bool {
+						return b == "fakeAppID"
+					}),
+					mock.AnythingOfType("*v1.InvokeMethodRequest"),
+				).
+				Return(res, nil).
+				Once()
+
+			resp := fakeServer.DoRequest("POST", "v1.0/invoke/fakeAppID/method/fakeMethod", []byte("fakeData"), nil)
+
+			mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+			assert.Equal(t, 500, resp.StatusCode, name)
+		}
 	})
 
 	t.Run("Invoke direct messaging without querystring for external invocation - 200 OK", func(t *testing.T) {

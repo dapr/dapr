@@ -88,6 +88,7 @@ type Channels struct {
 	maxRequestBodySize  int
 	appMiddlware        middleware.HTTP
 	httpClient          *http.Client
+	urlHTTPClient       *http.Client
 	grpc                *manager.Manager
 	actorCallbackStream *callbackstream.Manager
 
@@ -111,6 +112,7 @@ func New(opts Options) *Channels {
 		actorCallbackStream: opts.ActorCallbackStream,
 		appAPIToken:         opts.AppAPIToken,
 		httpClient:          appHTTPClient(opts.AppConnectionConfig, opts.GlobalConfig, opts.ReadBufferSize),
+		urlHTTPClient:       urlTargetHTTPClient(opts.AppConnectionConfig, opts.GlobalConfig, opts.ReadBufferSize),
 		endpChannels:        make(map[string]channel.HTTPEndpointAppChannel),
 	}
 }
@@ -236,10 +238,12 @@ func (c *Channels) appHTTPChannelConfig() channelhttp.ChannelConfiguration {
 // invoke http(s):// URLs and HTTPEndpoint resources that have no dedicated
 // channel. It is the app channel configuration without the app API token: the
 // token authenticates daprd to the local app only and must never be sent to an
-// external host.
+// external host. Nor does it use the app's HTTP client, whose TLS settings are
+// for the local app only.
 func (c *Channels) httpEndpointsChannelConfig() channelhttp.ChannelConfiguration {
 	conf := c.appHTTPChannelConfig()
 	conf.AppAPIToken = ""
+	conf.Client = c.urlHTTPClient
 
 	return conf
 }
@@ -358,6 +362,37 @@ func httpEndpointCheckRedirect(endpoint httpendpapi.HTTPEndpoint) func(req *http
 
 		return nil
 	}
+}
+
+// urlTargetHTTPClient returns the client used to invoke http(s):// URLs. The
+// client for the local app skips certificate verification when the app
+// protocol is https, and sends every request as cleartext HTTP/2 when it is
+// h2c. Neither may apply to an https:// URL, which names another host: those
+// are sent with a client that verifies the server certificate. An http:// URL
+// keeps the app's transport.
+func urlTargetHTTPClient(connConfig config.AppConnectionConfig, globalConfig *config.Configuration, readBufferSize int) *http.Client {
+	client := appHTTPClient(connConfig, globalConfig, readBufferSize)
+	if connConfig.Protocol != protocol.HTTPSProtocol && connConfig.Protocol != protocol.H2CProtocol {
+		return client
+	}
+
+	verifying := appHTTPClient(config.AppConnectionConfig{Protocol: protocol.HTTPProtocol}, globalConfig, readBufferSize)
+	client.Transport = schemeTransport{http: client.Transport, https: verifying.Transport}
+	return client
+}
+
+// schemeTransport sends https requests with one transport and all others with
+// another.
+type schemeTransport struct {
+	http  http.RoundTripper
+	https http.RoundTripper
+}
+
+func (s schemeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "https" {
+		return s.https.RoundTrip(req)
+	}
+	return s.http.RoundTrip(req)
 }
 
 // appHTTPClient Initializes the appHTTPClient property.
