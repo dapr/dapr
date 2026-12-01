@@ -321,6 +321,39 @@ func TestIntercept(t *testing.T) {
 		}
 	})
 
+	t.Run("app callback services are not proxied", func(t *testing.T) {
+		p := NewProxy(ProxyOpts{
+			ConnectionFactory: connectionFn,
+			AppClientFn:       appClientFn,
+			AppID:             "a",
+			Resiliency:        resiliency.New(nil),
+		})
+		p.SetRemoteAppFn(func(_ context.Context, s string) (remoteApp, error) {
+			return remoteApp{id: s, address: s + ":123"}, nil
+		})
+
+		for _, name := range []string{
+			"/dapr.proto.runtime.v1.AppCallback/OnInvoke",
+			"/dapr.proto.runtime.v1.AppCallback/OnTopicEvent",
+			"/dapr.proto.runtime.v1.AppCallback/OnBindingEvent",
+			"/dapr.proto.runtime.v1.AppCallbackAlpha/OnBulkTopicEventAlpha1",
+			"/dapr.proto.runtime.v1.AppCallbackAlpha/OnJobEventAlpha1",
+			"/dapr.proto.runtime.v1.AppCallbackHealthCheck/HealthCheck",
+		} {
+			// "a" is the local app, "b" a remote one.
+			for _, appID := range []string{"a", "b"} {
+				for _, fromApp := range []bool{true, false} {
+					ctx := metadata.NewIncomingContext(t.Context(), metadata.MD{diagConsts.GRPCProxyAppIDKey: []string{appID}})
+					_, conn, pt, teardown, err := p.(*proxy).intercept(ctx, name, fromApp)
+					teardown(true)
+					require.Equal(t, codes.PermissionDenied, status.Code(err), "method %s app %s fromApp %t", name, appID, fromApp)
+					assert.Nil(t, conn)
+					assert.Nil(t, pt)
+				}
+			}
+		}
+	})
+
 	t.Run("internal server refuses to relay to a remote app", func(t *testing.T) {
 		p := NewProxy(ProxyOpts{
 			ConnectionFactory: connectionFn,

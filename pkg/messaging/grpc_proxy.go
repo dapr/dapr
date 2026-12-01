@@ -117,6 +117,10 @@ func (p *proxy) handler(fromApp bool) grpc.StreamHandler {
 	)
 }
 
+// appCallbackPrefix matches the AppCallback, AppCallbackAlpha and
+// AppCallbackHealthCheck services.
+const appCallbackPrefix = "/dapr.proto.runtime.v1.AppCallback"
+
 func nopTeardown(destroy bool) {
 	// Nop
 }
@@ -140,6 +144,15 @@ func (p *proxy) intercept(ctx context.Context, fullName string, fromApp bool) (c
 	if fromApp && strings.HasPrefix(fullName, "/dapr.proto.internals.") {
 		log.Debugf("Refusing to relay internal API method %s to app %s", fullName, appID)
 		return ctx, nil, nil, nopTeardown, status.Error(codes.PermissionDenied, "the Dapr internal API cannot be called through the gRPC proxy")
+	}
+
+	// The app callback services are for daprd to call its own app, after it
+	// has applied the access policy, scopes and subscriptions to what it
+	// delivers. Proxied, a peer would deliver invocations, topic events,
+	// binding events and job triggers that none of those have checked.
+	if strings.HasPrefix(fullName, appCallbackPrefix) {
+		log.Debugf("Refusing to proxy app callback method %s to app %s", fullName, appID)
+		return ctx, nil, nil, nopTeardown, status.Error(codes.PermissionDenied, "the Dapr app callback API cannot be called through the gRPC proxy")
 	}
 
 	if p.remoteAppFn == nil {

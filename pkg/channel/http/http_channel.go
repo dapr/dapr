@@ -280,6 +280,10 @@ func (h *Channel) sendJob(ctx context.Context, name string, data *anypb.Any) (*i
 			}
 			if clientResp != nil {
 				defer clientResp.Body.Close()
+				if !validStatusCode(clientResp.StatusCode) {
+					handlerErr = fmt.Errorf("response has an invalid status code: %d", clientResp.StatusCode)
+					return
+				}
 				copyHeader(w.Header(), clientResp.Header)
 				// Capture Content-Length for metrics before removing it
 				// from forwarded headers, so that the upstream app's stale
@@ -473,6 +477,10 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 			}
 			if clientResp != nil {
 				defer clientResp.Body.Close()
+				if !validStatusCode(clientResp.StatusCode) {
+					handlerErr = fmt.Errorf("response has an invalid status code: %d", clientResp.StatusCode)
+					return
+				}
 				statusOK := clientResp.StatusCode >= 200 && clientResp.StatusCode < 300
 				if isSse && req.HTTPResponseWriter() != nil && statusOK {
 					callerResponseWriter := req.HTTPResponseWriter()
@@ -702,4 +710,11 @@ func copyHeader(dst http.Header, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
+}
+
+// validStatusCode reports whether code can be written to a response. The Go
+// HTTP client accepts any three digit code from the server, and any integer
+// over HTTP/2, but WriteHeader panics outside this range.
+func validStatusCode(code int) bool {
+	return code >= 100 && code <= 999
 }
