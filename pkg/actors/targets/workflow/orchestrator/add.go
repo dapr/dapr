@@ -271,13 +271,15 @@ func (o *orchestrator) admitEvent(ctx context.Context, e *backend.HistoryEvent, 
 		return a.pending, nil
 	}
 
-	if e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil {
-		o.activityResultAwaited.CompareAndSwap(true, false)
-	}
-
 	// Absorbs the signer cert into state; the inbox save or the folding
 	// turn's commit persists it alongside the event.
-	if err := o.verifyAndAbsorbAttestation(ctx, state, e); err != nil {
+	err = o.verifyAndAbsorbAttestation(ctx, state, e)
+	// As above, a result attested by the wrong app is forged and keeps the
+	// guard.
+	if !errors.Is(err, signing.ErrSignerNotDispatchTarget) && (e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil) {
+		o.activityResultAwaited.CompareAndSwap(true, false)
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -381,6 +383,9 @@ func (o *orchestrator) verifyAndAbsorbAttestation(ctx context.Context, state *wf
 			return wferrors.NewRecoverable(fmt.Errorf("task %d (%s): %w", taskID, fverr, common.ErrSchedulingNotDurable))
 		}
 		log.Warnf("Workflow actor '%s': dropping completion with no matching scheduled task in signed history: %s", o.actorID, fverr)
+		if errors.Is(fverr, signing.ErrSignerNotDispatchTarget) {
+			return fmt.Errorf("%w: %w", signing.ErrSignerNotDispatchTarget, api.ErrInstanceNotFound)
+		}
 		return api.ErrInstanceNotFound
 	}
 

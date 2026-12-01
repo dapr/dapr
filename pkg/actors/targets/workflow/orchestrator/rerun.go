@@ -59,6 +59,14 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte) 
 		return false, status.Errorf(codes.InvalidArgument, "'%s' is not in a terminal state", o.actorID)
 	}
 
+	// A tombstoned workflow (unsigned tamper marker at the end of history) is
+	// loaded with signature verification bypassed so its FAILED status stays
+	// readable. Its history is untrusted and must not seed a new instance,
+	// which would sign the forged events with this app's key and act on them.
+	if state.HasTamperMarker() {
+		return false, status.Errorf(codes.FailedPrecondition, "'%s': cannot rerun a workflow that failed history tamper detection", o.actorID)
+	}
+
 	if len(ometa.ParentInstanceId) > 0 {
 		return false, status.Errorf(codes.InvalidArgument, "'%s': cannot rerun from child-workflows", o.actorID)
 	}
