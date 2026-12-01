@@ -50,6 +50,7 @@ func TestActorStateStoreBindings(t *testing.T) {
 			"dapr.internal.ns.app.workflow":    "wallet-workflows",
 			"dapr.internal.ns.app.activity":    "wallet-workflows",
 			"dapr.internal.ns.app.executor":    "wallet-workflows",
+			"dapr.internal.ns.app.ordering":    "wallet-workflows",
 			"dapr.internal.ns.app.retentioner": "wallet-workflows",
 		}, actorStateStoreBindings(spec, "ns", "app"))
 	})
