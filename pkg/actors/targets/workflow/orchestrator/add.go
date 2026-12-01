@@ -204,11 +204,12 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 		return wferrors.NewRecoverable(fmt.Errorf("task %d from app '%s': %w", taskID, sender.appID, common.ErrSchedulingNotDurable))
 	}
 
-	if e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil {
+	err := o.verifyAndAbsorbAttestation(ctx, state, e)
+	// A result attested by the wrong app is forged and keeps the guard.
+	if !errors.Is(err, signing.ErrSignerNotDispatchTarget) && (e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil) {
 		o.activityResultAwaited.CompareAndSwap(true, false)
 	}
-
-	if err := o.verifyAndAbsorbAttestation(ctx, state, e); err != nil {
+	if err != nil {
 		return err
 	}
 
@@ -321,6 +322,9 @@ func (o *orchestrator) verifyAndAbsorbAttestation(ctx context.Context, state *wf
 	// so a forged completion gains an attacker nothing.
 	if errors.Is(fverr, signing.ErrUnknownTaskScheduledID) {
 		log.Warnf("Workflow actor '%s': dropping completion with no matching scheduled task in signed history: %s", o.actorID, fverr)
+		if errors.Is(fverr, signing.ErrSignerNotDispatchTarget) {
+			return fmt.Errorf("%w: %w", signing.ErrSignerNotDispatchTarget, api.ErrInstanceNotFound)
+		}
 		return api.ErrInstanceNotFound
 	}
 
