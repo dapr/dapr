@@ -14,10 +14,13 @@ limitations under the License.
 package activity
 
 import (
+	"strings"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	wfaclapi "github.com/dapr/dapr/pkg/apis/workflowaccesspolicy/v1alpha1"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -49,6 +52,21 @@ func (a *activity) checkResultDestination(invocation *protos.ActivityInvocation,
 	log.Warnf("Activity actor '%s': denied Execute from app '%s' whose result would be delivered to app '%s'", a.actorID, callerAppID, sourceAppID)
 	diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeActivity), string(wfaclapi.WorkflowOperationSchedule))
 	return status.Errorf(codes.PermissionDenied, "activity result destination app '%s' does not match caller app '%s'", sourceAppID, callerAppID)
+}
+
+// checkBuiltinCaller refuses another app executing an activity daprd
+// implements. Those are the steps of the built-in workflows, which run on this
+// app: called directly, a step runs without the checks its workflow makes
+// before it (the hooks of an MCPServer, for one).
+func (a *activity) checkBuiltinCaller(activityName string, md map[string]*internalsv1pb.ListStringValue) error {
+	callerAppID := workflowacl.CallerAppID(md)
+	if callerAppID == "" || callerAppID == a.appID || !strings.HasPrefix(activityName, common.ReservedNamePrefix) {
+		return nil
+	}
+
+	log.Warnf("Activity actor '%s': denied Execute of built-in activity '%s' from app '%s'", a.actorID, activityName, callerAppID)
+	diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeActivity), string(wfaclapi.WorkflowOperationSchedule))
+	return status.Errorf(codes.PermissionDenied, "app '%s' cannot execute the built-in activity '%s'", callerAppID, activityName)
 }
 
 func (a *activity) checkAccessPolicy(method string, data []byte, md map[string]*internalsv1pb.ListStringValue) error {

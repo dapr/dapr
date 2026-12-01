@@ -139,6 +139,24 @@ func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, dat
 		return status.Errorf(codes.PermissionDenied, "%s: app '%s' operation '%s' on workflow '%s' (instance '%s')", workflowACLDeniedMsg, callerAppID, operation, name, o.actorID)
 	}
 
+	// A create under the ID of a completed instance replaces it. When that
+	// instance is of another workflow, the caller removes a workflow its
+	// schedule rule does not cover, so it must be allowed to purge it too.
+	if method == todo.CreateWorkflowInstanceMethod {
+		_, ometa, lerr := o.loadInternalState(ctx)
+		if lerr != nil {
+			log.Errorf("Workflow actor '%s': failed to load state for policy check on '%s': %v", o.actorID, method, lerr)
+			return status.Error(codes.Internal, "failed to evaluate workflow access policy")
+		}
+		if stored := ometa.GetName(); ometa != nil && stored != name {
+			if ok, _ := policies.Evaluate(callerAppID, workflowacl.OperationTypeWorkflow, wfaclapi.WorkflowOperationPurge, stored, nil, o.signing.Enabled()); !ok {
+				log.Warnf("Workflow actor '%s': workflow access policy denied app '%s' replacing an instance of '%s' with '%s'", o.actorID, callerAppID, stored, name)
+				diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(operation))
+				return status.Errorf(codes.PermissionDenied, "%s: app '%s' operation '%s' on instance '%s', which exists as another workflow", workflowacl.DeniedMessageBase, callerAppID, operation, o.actorID)
+			}
+		}
+	}
+
 	diag.DefaultMonitoring.WorkflowACLActionAllowed(callerAppID, string(workflowacl.OperationTypeWorkflow), string(operation))
 	return nil
 }

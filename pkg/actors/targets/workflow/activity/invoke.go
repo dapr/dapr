@@ -24,6 +24,7 @@ import (
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -67,6 +68,12 @@ func (a *activity) handleInvoke(ctx context.Context, req *internalsv1pb.Internal
 	}
 	if err := a.checkResultDestination(invocation, req.GetMetadata()); err != nil {
 		return nil, err
+	}
+	if err := a.checkBuiltinCaller(invocation.GetHistoryEvent().GetTaskScheduled().GetName(), req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if ts := invocation.GetHistoryEvent().GetTaskScheduled(); ts != nil {
+		ts.ParentTraceContext = common.ParsableTraceContext(ts.GetParentTraceContext())
 	}
 
 	// The actual execution is triggered by a reminder

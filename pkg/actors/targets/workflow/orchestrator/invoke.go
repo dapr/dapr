@@ -118,7 +118,7 @@ func (o *orchestrator) executeMethod(ctx context.Context, methodName string, met
 		return o.recursivePurgeWorkflowState(ctx, meta)
 
 	case todo.ForkWorkflowHistory:
-		return nil, backoff.Permanent(o.forkWorkflowHistory(ctx, request))
+		return nil, backoff.Permanent(o.forkWorkflowHistory(ctx, request, meta))
 
 	case todo.RerunWorkflowInstance:
 		return nil, backoff.Permanent(o.rerunWorkflowInstanceRequest(ctx, request))
