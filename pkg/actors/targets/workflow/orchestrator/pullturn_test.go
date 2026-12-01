@@ -30,7 +30,9 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/config"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
+	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/durabletask-go/backend"
 	"github.com/dapr/kit/ptr"
 )
 
@@ -217,6 +219,25 @@ func Test_pullTurn(t *testing.T) {
 		assert.True(t, req.Pull)
 		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, req.PriorityLevel)
 		assert.Zero(t, req.FairnessWeight)
+	})
+
+	t.Run("a cascade terminate carries what the child was started with", func(t *testing.T) {
+		t.Parallel()
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		// The parent has the payments entry and no start value, so its child
+		// orders, which has no entry, was started with critical 6.
+		state := &wfenginestate.State{History: []*backend.HistoryEvent{
+			{EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{Name: paymentsName}}},
+			{EventType: &protos.HistoryEvent_ChildWorkflowInstanceCreated{ChildWorkflowInstanceCreated: &protos.ChildWorkflowInstanceCreatedEvent{InstanceId: "child-1", Name: "orders"}}},
+			{EventType: &protos.HistoryEvent_ExecutionTerminated{ExecutionTerminated: &protos.ExecutionTerminatedEvent{Recurse: true}}},
+		}}
+		require.NoError(t, o.terminateChildren(t.Context(), state))
+		got := creates()
+		require.Len(t, got, 1)
+		assert.Equal(t, reminderCascadeTerminate, got[0].Name)
+		assert.Equal(t, "orders", *got[0].ConcurrencyKey)
+		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, got[0].PriorityLevel)
+		assert.Equal(t, uint32(6), got[0].FairnessWeight)
 	})
 }
 
