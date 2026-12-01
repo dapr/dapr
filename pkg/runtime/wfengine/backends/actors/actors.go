@@ -682,7 +682,8 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 		if err := schedule.CheckCreate(ctx, es.GetName(), workflowInstanceID); err != nil {
 			return err
 		}
-		if p := es.GetPriority(); p != nil && p.PriorityLevel != nil {
+		// An explicit unspecified level is the same as no level.
+		if p := es.GetPriority(); p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
 			if _, ok := config.PriorityLevelOf(p.GetPriorityLevel()); !ok {
 				return status.Errorf(codes.InvalidArgument, "unknown priority level %d: must be one of %s", p.GetPriorityLevel(), strings.Join(config.PriorityLevels, ", "))
 			}
