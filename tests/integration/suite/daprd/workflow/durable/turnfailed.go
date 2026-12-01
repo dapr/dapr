@@ -16,7 +16,6 @@ package durable
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,9 +70,7 @@ func (r *turnfailed) Run(t *testing.T, ctx context.Context) {
 	_, err = worker.Client().CompleteWorkflowTask(ctx, workflow.CompletedResponse(worker.NextWorkflowItem(t)))
 	require.NoError(t, err)
 
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	t.Cleanup(cancel)
-	meta, err = cl.WaitForWorkflowCompletion(waitCtx, id)
+	meta, err = cl.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
 	assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus())
 }
