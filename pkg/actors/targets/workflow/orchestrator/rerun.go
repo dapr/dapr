@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -25,6 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/fork"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
@@ -39,7 +41,7 @@ import (
 
 // forkWorkflowHistory forks this instance's history into the rerun's new
 // instance, and reports whether a fallback host staged the rerun there.
-func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte) (bool, error) {
+func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte, meta map[string]*internalsv1pb.ListStringValue) (bool, error) {
 	var rerunReq backend.RerunWorkflowFromEventRequest
 	if err := proto.Unmarshal(request, &rerunReq); err != nil {
 		return false, fmt.Errorf("failed to unmarshal rerun workflow request: %w", err)
@@ -69,6 +71,13 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte) 
 
 	if len(ometa.ParentInstanceId) > 0 {
 		return false, status.Errorf(codes.InvalidArgument, "'%s': cannot rerun from child-workflows", o.actorID)
+	}
+
+	// A rerun replaces the input of the event it starts from. For a workflow
+	// daprd implements, that would let another app have it run with an input
+	// the checks inside the workflow never saw.
+	if callerAppID := workflowacl.CallerAppID(meta); callerAppID != "" && callerAppID != o.appID && strings.HasPrefix(ometa.GetName(), common.ReservedNamePrefix) {
+		return false, status.Errorf(codes.PermissionDenied, "'%s': app '%s' cannot rerun the built-in workflow '%s'", o.actorID, callerAppID, ometa.GetName())
 	}
 
 	defer o.deactivate(o)
@@ -225,7 +234,7 @@ func (o *orchestrator) rerunWorkflowInstanceRequest(ctx context.Context, request
 	}
 
 	if err = errors.Join(
-		o.callChildWorkflows(ctx, startedEvent.GetName(), startedEvent.GetWorkflowInstance().GetExecutionId().GetValue(), o.childStartPriority(startedEvent), childWFs, outgoingChildPropHist),
+		o.callChildWorkflows(ctx, startedEvent.GetName(), startedEvent.GetWorkflowInstance().GetExecutionId().GetValue(), o.childStartPriority(startedEvent), childWFs, outgoingChildPropHist, true),
 		actErr,
 		o.createTimers(ctx, timers, newState.Generation),
 	); err != nil {

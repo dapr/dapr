@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -26,6 +27,7 @@ import (
 	wfaclapi "github.com/dapr/dapr/pkg/apis/workflowaccesspolicy/v1alpha1"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	schedule "github.com/dapr/dapr/pkg/runtime/wfengine/inprocess/schedule/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -73,6 +75,27 @@ func (o *orchestrator) checkParentCaller(create *backend.CreateWorkflowInstanceR
 	log.Warnf("Workflow actor '%s': denied create from app '%s' naming a parent workflow on app '%s'", o.actorID, callerAppID, parentAppID)
 	diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(wfaclapi.WorkflowOperationSchedule))
 	return status.Errorf(codes.PermissionDenied, "app '%s' cannot create workflow '%s' as a child of a workflow on app '%s'", callerAppID, o.actorID, parentAppID)
+}
+
+// checkScheduleCaller refuses another app creating the workflow schedule
+// workflow, or any workflow under a schedule's instance ID. The schedule
+// workflow starts whatever workflow its input names under this app's
+// identity, and its input is only validated by the workflow schedule API,
+// which always creates it from this app.
+func (o *orchestrator) checkScheduleCaller(create *backend.CreateWorkflowInstanceRequest, md map[string]*internalsv1pb.ListStringValue) error {
+	callerAppID := workflowacl.CallerAppID(md)
+	if create == nil || callerAppID == "" || callerAppID == o.appID {
+		return nil
+	}
+
+	es := create.GetStartEvent().GetExecutionStarted()
+	if es.GetName() != schedule.WorkflowName && !strings.HasPrefix(o.actorID, schedule.InstanceIDPrefix) {
+		return nil
+	}
+
+	log.Warnf("Workflow actor '%s': denied create of a workflow schedule from app '%s'", o.actorID, callerAppID)
+	diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(wfaclapi.WorkflowOperationSchedule))
+	return status.Errorf(codes.PermissionDenied, "app '%s' cannot create a workflow schedule on app '%s'", callerAppID, o.appID)
 }
 
 // preLoadedMeta lets callers that have already loaded the actor's metadata
@@ -135,6 +158,24 @@ func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, dat
 		log.Warnf("Workflow actor '%s': workflow access policy denied app '%s' operation '%s' on '%s' (reason=%s)", o.actorID, callerAppID, operation, name, reason)
 		diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(operation))
 		return status.Errorf(codes.PermissionDenied, "%s: app '%s' operation '%s' on workflow '%s' (instance '%s')", workflowacl.DeniedMessageBase, callerAppID, operation, name, o.actorID)
+	}
+
+	// A create under the ID of a completed instance replaces it. When that
+	// instance is of another workflow, the caller removes a workflow its
+	// schedule rule does not cover, so it must be allowed to purge it too.
+	if method == todo.CreateWorkflowInstanceMethod {
+		_, ometa, lerr := o.loadInternalState(ctx)
+		if lerr != nil {
+			log.Errorf("Workflow actor '%s': failed to load state for policy check on '%s': %v", o.actorID, method, lerr)
+			return status.Error(codes.Internal, "failed to evaluate workflow access policy")
+		}
+		if stored := ometa.GetName(); ometa != nil && stored != name {
+			if ok, _ := policies.Evaluate(callerAppID, workflowacl.OperationTypeWorkflow, wfaclapi.WorkflowOperationPurge, stored, nil, o.signing.Enabled()); !ok {
+				log.Warnf("Workflow actor '%s': workflow access policy denied app '%s' replacing an instance of '%s' with '%s'", o.actorID, callerAppID, stored, name)
+				diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(operation))
+				return status.Errorf(codes.PermissionDenied, "%s: app '%s' operation '%s' on instance '%s', which exists as another workflow", workflowacl.DeniedMessageBase, callerAppID, operation, o.actorID)
+			}
+		}
 	}
 
 	diag.DefaultMonitoring.WorkflowACLActionAllowed(callerAppID, string(workflowacl.OperationTypeWorkflow), string(operation))

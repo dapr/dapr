@@ -121,6 +121,15 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 		return admission{err: api.ErrStalled}
 	}
 
+	// A parent terminating its children names itself. An instance recorded as
+	// a child in the sender's history which is not its child (a rerun copies
+	// child IDs its caller chose) is left alone.
+	if e.GetExecutionTerminated() != nil && sender.instanceID != "" &&
+		o.getExecutionStartedEvent(state).GetParentInstance().GetWorkflowInstance().GetInstanceId() != sender.instanceID {
+		log.Warnf("Workflow actor '%s': ignoring terminate from workflow '%s', which is not its parent", o.actorID, sender.instanceID)
+		return admission{reason: "the sender is not its parent"}
+	}
+
 	// A child re-sends its completion on stray fires and after failures, and
 	// task ids restart on ContinueAsNew: a completion for task N from any
 	// instance other than the child this generation created for N, or from a

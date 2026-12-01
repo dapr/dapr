@@ -87,6 +87,9 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 	if err := o.checkParentCaller(parsedCreate, req.GetMetadata()); err != nil {
 		return nil, err
 	}
+	if err := o.checkScheduleCaller(parsedCreate, req.GetMetadata()); err != nil {
+		return nil, err
+	}
 
 	// Create the InvokeMethodRequest
 	imReq, err := invokev1.FromInternalInvokeRequest(req)
@@ -157,7 +160,7 @@ func (o *orchestrator) executeMethod(ctx context.Context, methodName string, met
 	case todo.ForkWorkflowHistory:
 		// The caller waits on the new instance, which may be hosted by
 		// another daprd.
-		served, err := o.forkWorkflowHistory(ctx, request)
+		served, err := o.forkWorkflowHistory(ctx, request, meta)
 		return nil, served, backoff.Permanent(err)
 
 	case todo.RerunWorkflowInstance:

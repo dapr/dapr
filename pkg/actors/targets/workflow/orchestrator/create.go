@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -58,6 +59,7 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, createWorkflo
 				es.GetParentInstance().GetWorkflowInstance().GetInstanceId(),
 			)
 		}
+		es.ParentTraceContext = common.ParsableTraceContext(es.GetParentTraceContext())
 	}
 
 	state, err := o.loadStateForCreate(ctx)

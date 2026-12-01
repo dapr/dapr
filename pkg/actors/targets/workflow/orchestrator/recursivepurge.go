@@ -57,6 +57,15 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 		return nil, api.ErrInstanceNotFound
 	}
 
+	// A parent purging its children names itself. An instance recorded as a
+	// child in the caller's history which is not its child (a rerun copies
+	// child IDs its caller chose) is reported as gone and left alone.
+	if v := meta[todo.MetadataSenderInstanceID].GetValues(); len(v) > 0 && v[0] != "" &&
+		o.getExecutionStartedEvent(state).GetParentInstance().GetWorkflowInstance().GetInstanceId() != v[0] {
+		log.Warnf("Workflow actor '%s': ignoring recursive purge from workflow '%s', which is not its parent", o.actorID, v[0])
+		return nil, api.ErrInstanceNotFound
+	}
+
 	if !force {
 		if o.rstate.Stalled != nil {
 			return nil, api.ErrStalled
@@ -108,11 +117,11 @@ func (o *orchestrator) invokeRecursivePurge(ctx context.Context, actorType, inst
 		WithActor(actorType, instanceID).
 		WithContentType(invokev1.ProtobufContentType)
 
+	md := map[string][]string{todo.MetadataSenderInstanceID: {o.actorID}}
 	if force {
-		req = req.WithMetadata(map[string][]string{
-			todo.MetadataPurgeForce: {"true"},
-		})
+		md[todo.MetadataPurgeForce] = []string{"true"}
 	}
+	req = req.WithMetadata(md)
 
 	resp, err := o.router.Call(ctx, req)
 	if err != nil {
