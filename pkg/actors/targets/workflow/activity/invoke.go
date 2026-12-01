@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
@@ -59,6 +60,10 @@ func (a *activity) handleInvoke(ctx context.Context, req *internalsv1pb.Internal
 	var his backend.HistoryEvent
 	if err = proto.Unmarshal(msg.GetData().GetValue(), &his); err != nil {
 		return nil, fmt.Errorf("failed to decode activity request: %w", err)
+	}
+
+	if ts := his.GetTaskScheduled(); ts != nil {
+		ts.ParentTraceContext = common.ParsableTraceContext(ts.GetParentTraceContext())
 	}
 
 	// The actual execution is triggered by a reminder

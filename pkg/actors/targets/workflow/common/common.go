@@ -13,6 +13,12 @@ limitations under the License.
 
 package common
 
+import (
+	"strings"
+
+	"github.com/dapr/durabletask-go/api/protos"
+)
+
 type ActorTypeBuilder struct {
 	ns string
 }
@@ -29,4 +35,16 @@ func (a *ActorTypeBuilder) Workflow(appID string) string {
 
 func (a *ActorTypeBuilder) Activity(appID string) string {
 	return "dapr.internal." + a.ns + "." + appID + ".activity"
+}
+
+// ParsableTraceContext returns tc, or nil if the workflow engine cannot parse
+// it. The engine's parser indexes the decoded trace flags of a four part
+// traceparent without checking that there are any, and it runs outside the
+// engine's panic recovery, so a traceparent ending in "-" stops the process
+// each time the event carrying it is loaded.
+func ParsableTraceContext(tc *protos.TraceContext) *protos.TraceContext {
+	if parts := strings.Split(tc.GetTraceParent(), "-"); len(parts) == 4 && parts[3] == "" {
+		return nil
+	}
+	return tc
 }

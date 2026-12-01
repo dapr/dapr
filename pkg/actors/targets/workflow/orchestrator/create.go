@@ -20,6 +20,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/backend"
@@ -56,6 +57,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 				es.GetParentInstance().GetOrchestrationInstance().GetInstanceId(),
 			)
 		}
+	}
+
+	if es := startEvent.GetExecutionStarted(); es != nil {
+		es.ParentTraceContext = common.ParsableTraceContext(es.GetParentTraceContext())
 	}
 
 	state, _, err := o.loadInternalState(ctx)
