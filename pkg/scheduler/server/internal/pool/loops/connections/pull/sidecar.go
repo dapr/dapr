@@ -90,7 +90,7 @@ func (d *Dispatcher) AddStream(streamIDx uint64, req *schedulerv1pb.WatchJobsReq
 		if p == nil {
 			p = &pool{sidecar: id, addr: req.GetActorAddress()}
 			d.pools[ps.GetActorType()] = append(d.pools[ps.GetActorType()], p)
-			d.membership++
+			d.membership[ps.GetActorType()]++
 		}
 		p.credit = ps.GetFree()
 		p.reports++
@@ -144,7 +144,7 @@ func (d *Dispatcher) CloseStream(streamIDx uint64) {
 			return len(p.streams) == 0
 		})
 		if len(pools) < n {
-			d.membership++
+			d.membership[actorType]++
 		}
 		if len(pools) == 0 {
 			delete(d.pools, actorType)

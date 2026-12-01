@@ -45,12 +45,11 @@ func (d *Dispatcher) HandleTrigger(req *loops.TriggerRequest) bool {
 		log.Debugf("Pull trigger %s has no eligible sidecar for its actor type; using regular routing", req.Job.GetName())
 		return false
 	}
-	dispatched, throttledKey, regular := d.tryDispatch(req)
-	if regular {
+	switch out, throttledKey := d.tryDispatch(req); out {
+	case declined:
 		log.Debugf("Pull trigger %s: the owner of actor %s offers no slots; using regular routing", req.Job.GetName(), actor.GetId())
 		return false
-	}
-	if !dispatched {
+	case held:
 		d.park(req, throttledKey, false)
 	}
 	return true
@@ -71,6 +70,8 @@ func (d *Dispatcher) park(req *loops.TriggerRequest, throttledKey string, admitt
 	}
 	// A new arrival may be able to go where the parked ones could not.
 	delete(d.ownerBound, actor.GetType())
+	// A parked turn waits long enough for placement tables to agree.
+	req.Redirects = 0
 	evicted, ok := q.enqueue(req, admitted)
 	if !ok {
 		req.ResultFn(api.TriggerResponseResult_FAILED)
@@ -91,35 +92,62 @@ func (d *Dispatcher) park(req *loops.TriggerRequest, throttledKey string, admitt
 	d.backlog.add(req, 1)
 }
 
+// outcome is what tryDispatch did with a trigger: sent to a sidecar, held for
+// a slot or gate, or declined because the turn's owner offers no pull slots.
+// A declined trigger takes the regular reminder path to the owner.
+type outcome int
+
+const (
+	sent outcome = iota
+	held
+	declined
+)
+
 // tryDispatch hands req to the eligible sidecar with the most free slots, or a
 // workflow turn to its owner's sidecar, once its gates are acquired. When it
-// does not dispatch it holds no gate and returns the full gate key, or "" when
-// no sidecar had a free slot. regular is set when the turn's owner offers no
-// slots.
-func (d *Dispatcher) tryDispatch(req *loops.TriggerRequest) (dispatched bool, throttledKey string, regular bool) {
+// holds req it holds no gate and returns the full gate key, or "" when no
+// sidecar had a free slot.
+func (d *Dispatcher) tryDispatch(req *loops.TriggerRequest) (outcome, string) {
 	owner, routed := d.ownerOf(req)
 	var p *pool
 	var ok bool
 	switch {
 	case routed && owner == nil:
-		return false, "", true
+		return declined, ""
 	case routed:
-		p, ok = owner, len(owner.streams) > 0 && owner.credit > 0
+		p, ok = owner, owner.credit > 0
 	default:
 		p, ok = d.pickPool(req.Job.GetMetadata().GetTarget().GetActor().GetType())
 	}
 	if !ok {
-		return false, "", false
+		return held, ""
 	}
-	dispatched, throttledKey = d.dispatch(req, p, true)
-	return dispatched, throttledKey, false
+	dispatched, throttledKey := d.dispatch(req, p, true)
+	if !dispatched {
+		return held, throttledKey
+	}
+	return sent, ""
+}
+
+// redispatch routes a trigger a sidecar handed back.
+func (d *Dispatcher) redispatch(req *loops.TriggerRequest) {
+	if len(d.pools[req.Job.GetMetadata().GetTarget().GetActor().GetType()]) == 0 {
+		d.opts.Requeue(req)
+		return
+	}
+	switch out, throttledKey := d.tryDispatch(req); out {
+	case declined:
+		d.opts.Requeue(req)
+	case held:
+		d.park(req, throttledKey, true)
+	}
 }
 
 // ownerOf returns the pool of the sidecar that owns req's workflow, and whether
 // req must go there. An owner a sidecar named in a REDIRECTED answer comes
 // before the one placement tells, since the sidecar runs by its own table. The
-// pool is nil when a told owner offers no slots, and a learned one that offers
-// none is forgotten, since it may have left.
+// pool is nil when the owner offers no slots. A learned one from before the
+// last membership change is forgotten instead, since it may have left.
 func (d *Dispatcher) ownerOf(req *loops.TriggerRequest) (*pool, bool) {
 	meta := req.Job.GetMetadata()
 	actor := meta.GetTarget().GetActor()
@@ -129,9 +157,11 @@ func (d *Dispatcher) ownerOf(req *loops.TriggerRequest) (*pool, bool) {
 	key := ownerKey{actorType: actor.GetType(), actorID: actor.GetId()}
 	hit, cached := d.owners[key]
 	if !cached {
-		if lo, ok := d.learned[key]; ok {
+		if el, ok := d.learned[key]; ok {
+			lo := el.Value.(learnedOwner)
+			d.recent.MoveToFront(el)
 			hit.addr, hit.ok, hit.learned = lo.addr, true, true
-			hit.stale = lo.membership != d.membership
+			hit.stale = lo.membership != d.membership[actor.GetType()]
 		} else if d.opts.Owner != nil {
 			hit.addr, hit.ok = d.opts.Owner(actor.GetType(), actor.GetId())
 		}
@@ -154,7 +184,7 @@ func (d *Dispatcher) ownerOf(req *loops.TriggerRequest) (*pool, bool) {
 		}
 		return p, true
 	}
-	if hit.learned {
+	if hit.learned && hit.stale {
 		d.forget(actor.GetType(), actor.GetId())
 		return nil, false
 	}
@@ -162,22 +192,34 @@ func (d *Dispatcher) ownerOf(req *loops.TriggerRequest) (*pool, bool) {
 }
 
 // maxLearned bounds the owners learned from REDIRECTED answers. At the bound
-// they are all forgotten, costing each workflow one more redirect.
+// the one used longest ago is forgotten.
 const maxLearned = 100_000
 
 // learn remembers the owner a sidecar named for a workflow. If placement moves
 // the workflow, the old owner redirects the next turn and the new owner
 // replaces this one.
 func (d *Dispatcher) learn(actorType, actorID, owner string) {
-	if len(d.learned) >= maxLearned {
-		d.learned = make(map[ownerKey]learnedOwner)
+	key := ownerKey{actorType: actorType, actorID: actorID}
+	lo := learnedOwner{key: key, addr: owner, membership: d.membership[actorType]}
+	if el, ok := d.learned[key]; ok {
+		el.Value = lo
+		d.recent.MoveToFront(el)
+		return
 	}
-	d.learned[ownerKey{actorType: actorType, actorID: actorID}] = learnedOwner{addr: owner, membership: d.membership}
+	if d.recent.Len() >= maxLearned {
+		oldest := d.recent.Back()
+		delete(d.learned, oldest.Value.(learnedOwner).key)
+		d.recent.Remove(oldest)
+	}
+	d.learned[key] = d.recent.PushFront(lo)
 }
 
 func (d *Dispatcher) forget(actorType, actorID string) {
 	key := ownerKey{actorType: actorType, actorID: actorID}
-	delete(d.learned, key)
+	if el, ok := d.learned[key]; ok {
+		d.recent.Remove(el)
+		delete(d.learned, key)
+	}
 	delete(d.owners, key)
 }
 
@@ -190,7 +232,7 @@ type ownerHit struct {
 	addr    string
 	ok      bool
 	learned bool
-	// stale: learned before the last sidecar joined or left.
+	// stale: learned before the last sidecar of the type joined or left.
 	stale bool
 }
 
@@ -259,6 +301,7 @@ func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, takeSlot bool)
 		key:       req.Job.GetKey(),
 		req:       req,
 		gateKeys:  gateKeys,
+		slot:      takeSlot,
 		reports:   p.reports,
 	}
 	d.sidecarFor(p.sidecar).flights[f.key] = f
@@ -408,24 +451,24 @@ func (d *Dispatcher) drainType(actorType string, q *queue) (gateBlocked bool) {
 			if typeFull {
 				return false
 			}
-			dispatched, full, regular := d.tryDispatch(req)
+			out, full := d.tryDispatch(req)
 			// Removed below rather than here, so its name is not charged a
 			// dispatch.
-			if regular {
+			if out == declined {
 				if requeue == nil {
 					requeue = make(map[string]struct{})
 				}
 				requeue[req.Job.GetKey()] = struct{}{}
 				return false
 			}
-			if dispatched {
+			if out == sent {
 				d.backlog.add(req, -1)
 			}
 			gateBlocked = gateBlocked || full != ""
 			// Every group needs the actor type gate, so once it is full
 			// the rest of the rotation cannot dispatch either.
 			typeFull = full == actorType
-			return dispatched
+			return out == sent
 		}) {
 		}
 		gateBlocked = gateBlocked || typeFull

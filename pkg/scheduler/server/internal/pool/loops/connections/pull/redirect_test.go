@@ -14,6 +14,7 @@ limitations under the License.
 package pull
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/diagridio/go-etcd-cron/api"
@@ -276,14 +277,122 @@ func TestDispatcher_RedirectBouncingFailsTheFire(t *testing.T) {
 	assert.Equal(t, uint32(5), h.turnPool(1).credit)
 }
 
-func TestDispatcher_RedirectToAnUnknownAddressGoesAnywhere(t *testing.T) {
+func TestDispatcher_RedirectToAnOwnerWithoutSlotsTakesRegularRouting(t *testing.T) {
 	t.Parallel()
 	h := newRedirectHarness(t, 1, 5)
 
-	h.handle(h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	// The owner is not in pull mode, or not connected to this scheduler yet.
+	req := h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL)
+	h.handle(req)
 	h.redirect(t, 1, "127.0.0.1:9999")
-	assert.Len(t, h.dispatched[1], 2, "the named owner offers no slots here, so any sidecar")
-	assert.Empty(t, h.routed)
+	require.Len(t, h.routed, 1, "as a told owner without slots would")
+	assert.Same(t, req.Job, h.routed[0].Job)
+	assert.Len(t, h.dispatched[1], 1, "not asked again, which would name the same owner")
+	assert.Empty(t, h.results)
+
+	later := h.turnNamed("wf-a", "timer-1")
+	h.handle(later)
+	require.Len(t, h.routed, 2, "remembered, so no redirect first")
+	assert.Same(t, later, h.routed[1])
+
+	// A sidecar of the type left: the owner may be the one, so a free
+	// sidecar is asked again.
+	h.dispatched = append(h.dispatched, nil)
+	idx := h.addStreamFor(t, 2, addr(2), &schedulerv1pb.WatchJobsRequestInitial{
+		ActorTypes: []string{testWorkflowType},
+		PullSlots:  []*schedulerv1pb.PullSlots{{ActorType: testWorkflowType, Free: 1}},
+	})
+	h.closeStream(t, idx)
+	h.handle(h.turnNamed("wf-a", "timer-2"))
+	assert.Len(t, h.dispatched[1], 2)
+	assert.Len(t, h.routed, 2)
+}
+
+func TestDispatcher_ParkingResetsTheRedirectCount(t *testing.T) {
+	t.Parallel()
+	// Sidecar 0 owns wf-a and has no free slot.
+	h := newRedirectHarness(t, 0, 5)
+
+	req := h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL)
+	h.handle(req)
+	h.redirect(t, 1, addr(0))
+	require.Equal(t, 1, h.d.pending[testWorkflowType].len(), "parked for its owner")
+
+	// Each join asks a free sidecar whether the workflow moved, and each
+	// answer names sidecar 0 again. More of them than maxRedirects is not a
+	// disagreement between tables.
+	for i := range maxRedirects + 1 {
+		h.dispatched = append(h.dispatched, nil)
+		h.addStreamFor(t, 2+i, addr(2+i), &schedulerv1pb.WatchJobsRequestInitial{
+			ActorTypes: []string{testWorkflowType},
+			PullSlots:  []*schedulerv1pb.PullSlots{{ActorType: testWorkflowType, Free: 1}},
+		})
+		require.Len(t, h.dispatched[1], 2+i, "asked through the sidecar with the most slots")
+		h.redirect(t, 1, addr(0))
+	}
+	assert.Empty(t, h.results, "the fire did not fail")
+	assert.Equal(t, 1, h.d.pending[testWorkflowType].len())
+
+	h.reportTurns(0, 1)
+	assert.Len(t, h.dispatched[0], 1, "the owner's freed slot takes it")
+}
+
+func TestDispatcher_RedirectOfAClaimedTurnGivesNoCreditBack(t *testing.T) {
+	t.Parallel()
+	h := newRedirectHarness(t, 1, 5)
+
+	// Sidecar 1 reconnects listing the turn as running, so the cron's fire
+	// of it goes there without taking a slot.
+	turnRef := &schedulerv1pb.ActorReminderRef{ActorType: testWorkflowType, ActorId: "wf-a", Name: "new-event-1"}
+	h.addStreamFor(t, 1, addr(1), &schedulerv1pb.WatchJobsRequestInitial{
+		ActorTypes:        []string{testWorkflowType, testActorType},
+		InflightReminders: []*schedulerv1pb.ActorReminderRef{turnRef},
+		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testWorkflowType, Free: 5}},
+	})
+	h.handle(h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	require.Len(t, h.dispatched[1], 1)
+	require.Equal(t, uint32(5), h.turnPool(1).credit, "a claimed turn takes no slot")
+
+	// Placement moved the workflow meanwhile.
+	h.redirect(t, 1, addr(0))
+	assert.Equal(t, uint32(5), h.turnPool(1).credit, "no credit back for a slot it never took")
+	assert.Len(t, h.dispatched[0], 1)
+}
+
+func TestDispatcher_JoinOfAnotherTypeDoesNotAskTheOwnerAgain(t *testing.T) {
+	t.Parallel()
+	h := newRedirectHarness(t, 1, 5)
+
+	// wf-a runs on sidecar 0 and wf-b waits for its slot, both learned.
+	h.handle(h.turn("wf-a", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	h.redirect(t, 1, addr(0))
+	h.handle(h.turn("wf-b", schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	h.redirect(t, 1, addr(0))
+	require.Len(t, h.dispatched[1], 2)
+
+	// A sidecar joins with activity slots only: it cannot own a workflow.
+	h.dispatched = append(h.dispatched, nil)
+	h.addStream(t, 2, 9)
+	assert.Len(t, h.dispatched[1], 2, "wf-b waits for its owner without being asked again")
+	assert.Empty(t, h.dispatched[2])
+}
+
+func TestDispatcher_LearnedOwnersAtTheBoundForgetTheOneUsedLongestAgo(t *testing.T) {
+	t.Parallel()
+	h := newRedirectHarness(t, 1, 5)
+
+	for i := range maxLearned {
+		h.d.learn(testWorkflowType, "wf-"+strconv.Itoa(i), addr(0))
+	}
+	// wf-0 is used, so wf-1 is now the one used longest ago.
+	h.d.ownerOf(h.turnNamed("wf-0", "timer-1"))
+
+	h.d.learn(testWorkflowType, "wf-new", addr(0))
+	assert.Len(t, h.d.learned, maxLearned)
+	assert.Equal(t, maxLearned, h.d.recent.Len())
+	assert.Contains(t, h.d.learned, ownerKey{actorType: testWorkflowType, actorID: "wf-0"})
+	assert.Contains(t, h.d.learned, ownerKey{actorType: testWorkflowType, actorID: "wf-new"})
+	assert.NotContains(t, h.d.learned, ownerKey{actorType: testWorkflowType, actorID: "wf-1"})
 }
 
 func TestDispatcher_RedirectOfAClaimedTurnIsRemembered(t *testing.T) {

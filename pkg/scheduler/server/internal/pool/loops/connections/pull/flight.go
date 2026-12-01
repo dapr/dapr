@@ -55,7 +55,8 @@ type flight struct {
 	req       *loops.TriggerRequest
 	gateKeys  []string
 	done      atomic.Bool
-	// reports is the pool's report count when the flight took its credit.
+	// slot: the dispatch took a credit. reports is the pool's report count then.
+	slot    bool
 	reports uint64
 
 	// orphaned: the stream that delivered it closed. confirmed: a later
@@ -84,19 +85,7 @@ func (d *Dispatcher) repark(f *flight, cronFn func(api.TriggerResponseResult), g
 	}
 	// A fresh request: a closed stream may still hold the refused one, whose
 	// hooks are now no-ops.
-	req := &loops.TriggerRequest{Job: f.req.Job, ResultFn: cronFn}
-	if len(d.pools[f.actorType]) == 0 {
-		d.opts.Requeue(req)
-		return
-	}
-	dispatched, throttledKey, regular := d.tryDispatch(req)
-	if regular {
-		d.opts.Requeue(req)
-		return
-	}
-	if !dispatched {
-		d.park(req, throttledKey, true)
-	}
+	d.redispatch(&loops.TriggerRequest{Job: f.req.Job, ResultFn: cronFn})
 }
 
 // maxRedirects bounds how many sidecars may answer REDIRECTED for one trigger
@@ -114,7 +103,7 @@ func (d *Dispatcher) redirect(f *flight, cronFn func(api.TriggerResponseResult),
 	if p := d.poolOf(f.actorType, f.sidecar); p != nil {
 		// The credit goes back unless the sidecar reported since. That report
 		// already says what is free.
-		if p.reports == f.reports {
+		if f.slot && p.reports == f.reports {
 			p.credit++
 			returned = true
 		}
@@ -137,18 +126,7 @@ func (d *Dispatcher) redirect(f *flight, cronFn func(api.TriggerResponseResult),
 		return
 	}
 	d.learn(actor.GetType(), actor.GetId(), owner)
-	if len(d.pools[f.actorType]) == 0 {
-		d.opts.Requeue(req)
-		return
-	}
-	dispatched, throttledKey, regular := d.tryDispatch(req)
-	if regular {
-		d.opts.Requeue(req)
-		return
-	}
-	if !dispatched {
-		d.park(req, throttledKey, true)
-	}
+	d.redispatch(req)
 }
 
 // orphan marks a flight whose stream closed. It is delivered again after the
