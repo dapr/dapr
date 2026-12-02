@@ -14,6 +14,7 @@ limitations under the License.
 package http
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/dapr/dapr/pkg/api/http/consts"
 	"github.com/dapr/dapr/pkg/api/http/endpoints"
+	"github.com/dapr/dapr/pkg/diagnostics"
 	diagConsts "github.com/dapr/dapr/pkg/diagnostics/consts"
 	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/messages/errorcodes"
@@ -194,6 +196,21 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 
 		// Construct response if not HTTP
 		resStatus := rResp.Status()
+		// The status is set by the invoked app or its sidecar. WriteHeader
+		// panics on a code it cannot write. A code under 100 is never an HTTP
+		// response (see IsHTTPResponse): it is mapped as a gRPC code below.
+		if resStatus == nil || resStatus.GetCode() > 999 {
+			return rResp, invokeError{
+				statusCode: http.StatusInternalServerError,
+				msg:        NewErrorResponse(errorcodes.CommonMalformedResponse, fmt.Sprintf("invoked app returned an invalid status code: %d", resStatus.GetCode())).JSONErrorValue(),
+			}
+		}
+		// Body forwarded to the caller, and whether it is a non-2xx body that
+		// was too large to buffer and is therefore streamed without a retry.
+		var (
+			reader            io.Reader
+			errorBodyTooLarge bool
+		)
 		if !rResp.IsHTTPResponse() {
 			// TODO: Update type to use int32
 			//nolint:gosec
@@ -218,13 +235,23 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			// Non-streaming request with non-2xx response: buffer the
 			// error response body for the resiliency policy to evaluate
 			// and potentially retry.
-			msg, _ := rResp.RawDataFull()
-			return rResp, resiliency.NewCodeError(resStatus.GetCode(), codeError{
-				headers:     rResp.Headers(),
-				statusCode:  int(resStatus.GetCode()),
-				msg:         msg,
-				contentType: rResp.ContentType(),
-			})
+			// The body is produced by the invoked app, so buffer at most
+			// maxRequestBodySize bytes of it. A larger body is streamed to
+			// the caller below instead (as for streaming requests) and is
+			// not retried, so that a callee cannot grow this sidecar's
+			// memory without bound.
+			reader = rResp.RawData()
+			msg, tooLarge := readAtMost(reader, a.maxRequestBodySize)
+			if !tooLarge {
+				return rResp, resiliency.NewCodeError(resStatus.GetCode(), codeError{
+					headers:     rResp.Headers(),
+					statusCode:  int(resStatus.GetCode()),
+					msg:         msg,
+					contentType: rResp.ContentType(),
+				})
+			}
+			reader = io.MultiReader(bytes.NewReader(msg), reader)
+			errorBodyTooLarge = true
 		}
 		// For streaming requests with non-2xx responses, retries are
 		// impossible so we fall through to stream the response directly
@@ -246,7 +273,9 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("content-type", ct)
 		}
 
-		reader := rResp.RawData()
+		if reader == nil {
+			reader = rResp.RawData()
+		}
 		isSSE := sse.IsSSEHttpRequest(r)
 
 		statusCode := int(rResp.Status().GetCode())
@@ -275,16 +304,21 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// For streaming requests with non-2xx responses, return a
-		// permanent CodeError so circuit breakers count the failure.
+		// For streaming requests (or error bodies too large to buffer)
+		// with non-2xx responses, return a permanent CodeError so circuit
+		// breakers count the failure.
 		// The response has already been written to the caller above.
 		// "Permanent" prevents retries (which are impossible for
 		// streaming requests anyway), and the error handler sees
 		// success==true so it won't try to write the response again.
-		if req.IsStreamingRequest() && (statusCode < 200 || statusCode > 399) {
+		if (req.IsStreamingRequest() || errorBodyTooLarge) && (statusCode < 200 || statusCode > 399) {
+			if errorBodyTooLarge {
+				// As for a buffered error body.
+				diagnostics.RecordErrorCode(messages.ErrDirectInvoke)
+			}
 			return nil, backoff.Permanent(
 				//nolint:gosec
-				resiliency.NewCodeError(int32(statusCode), errors.New("streaming request received non-2xx response")),
+				resiliency.NewCodeError(int32(statusCode), errors.New("non-2xx response streamed to the caller")),
 			)
 		}
 
@@ -453,6 +487,18 @@ func (a *api) getBaseURL(targetAppID string) string {
 		return endpoint.Spec.BaseURL
 	}
 	return ""
+}
+
+// readAtMost reads r until EOF, or until more than limit bytes have been
+// read if limit is positive, in which case tooLarge is true and the rest of
+// r is left unread. A limit of zero or less means no limit.
+func readAtMost(r io.Reader, limit int64) (data []byte, tooLarge bool) {
+	if limit <= 0 {
+		data, _ = io.ReadAll(r)
+		return data, false
+	}
+	data, _ = io.ReadAll(io.LimitReader(r, limit+1))
+	return data, int64(len(data)) > limit
 }
 
 type invokeError struct {

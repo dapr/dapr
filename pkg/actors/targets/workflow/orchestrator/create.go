@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -38,6 +39,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, createWorkflo
 	startEvent := createWorkflowInstanceRequest.GetStartEvent()
 	if es := startEvent.GetExecutionStarted(); es == nil {
 		return errors.New("invalid execution start event")
+	} else if es.GetWorkflowInstance() == nil || (es.GetParentInstance() != nil && es.GetParentInstance().GetWorkflowInstance() == nil) {
+		// The workflow engine dereferences both when it runs the instance,
+		// so a start event without them must not be stored.
+		return errors.New("invalid execution start event: missing workflow instance")
 	} else {
 		if es.GetParentInstance() == nil {
 			log.Debugf("Workflow actor '%s': creating workflow '%s' with instanceId '%s'",
@@ -54,6 +59,7 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, createWorkflo
 				es.GetParentInstance().GetWorkflowInstance().GetInstanceId(),
 			)
 		}
+		es.ParentTraceContext = common.ParsableTraceContext(es.GetParentTraceContext())
 	}
 
 	state, err := o.loadStateForCreate(ctx)
@@ -147,9 +153,13 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 	// The create asked for instance ID uniqueness: a completed instance blocks
 	// recreation just like an active one. The recovery paths above stay honoured
 	// regardless, as they are idempotent retries of the same create, not new
-	// creates.
+	// creates. So does the replay of the creation that produced a completed
+	// child, handled below: a retry whose first reply was lost must not fail
+	// the parent's task.
 	if enforceUnique {
-		return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
+		if same, _ := o.isSameParentCreation(state, startEvent); !same {
+			return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
+		}
 	}
 
 	if o.activityResultAwaited.Load() {
@@ -357,8 +367,11 @@ func (o *orchestrator) isSameParentCreation(state *wfenginestate.State, startEve
 		return false, false
 	}
 
+	// A parent on another app is another workflow, even under the same
+	// instance ID and task: its child must not stand in for this one.
 	if existingParent.GetWorkflowInstance().GetInstanceId() != newParent.GetWorkflowInstance().GetInstanceId() ||
-		existingParent.GetTaskScheduledId() != newParent.GetTaskScheduledId() {
+		existingParent.GetTaskScheduledId() != newParent.GetTaskScheduledId() ||
+		cmp.Or(existingParent.GetAppID(), o.appID) != cmp.Or(newParent.GetAppID(), o.appID) {
 		return false, false
 	}
 

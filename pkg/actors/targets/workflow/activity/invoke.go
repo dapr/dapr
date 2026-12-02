@@ -25,6 +25,7 @@ import (
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/inflight"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -54,6 +55,15 @@ func (a *activity) handleInvoke(ctx context.Context, req *internalsv1pb.Internal
 	invocation, activityName, err := decodeActivityInvocation(data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode activity invocation: %w", err)
+	}
+	if err := a.checkResultDestination(invocation, req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if err := a.checkBuiltinCaller(invocation.GetHistoryEvent().GetTaskScheduled().GetName(), req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if ts := invocation.GetHistoryEvent().GetTaskScheduled(); ts != nil {
+		ts.ParentTraceContext = common.ParsableTraceContext(ts.GetParentTraceContext())
 	}
 	// Carried on the invocation so it persists with the activity reminder
 	// and is sent back with the result, however late that is.
@@ -149,6 +159,15 @@ func taskScheduledName(e *backend.HistoryEvent) *string {
 
 func (a *activity) handleReminder(ctx context.Context, reminder *actorapi.Reminder) error {
 	log.Debugf("Activity actor '%s': invoking reminder '%s'", a.actorID, reminder.Name)
+
+	// Only this app creates the run-activity reminder (createActivityReminder,
+	// or a replica forwarding its fire). A reminder another app forwarded
+	// directly carries an invocation that never passed Execute, so its result
+	// destination was never bound to a caller: it is acked and dropped.
+	if reminder.SourceAppID != "" && reminder.SourceAppID != a.appID {
+		log.Warnf("Activity actor '%s': dropping reminder '%s' from app '%s': only this app may run its activities", a.actorID, reminder.Name, reminder.SourceAppID)
+		return nil
+	}
 
 	// TODO: remove the legacy raw HistoryEvent fallback in v1.19 once reminders
 	// written by pre-propagation daprds have been drained from the rollout.
