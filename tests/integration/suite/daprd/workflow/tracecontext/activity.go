@@ -64,16 +64,14 @@ func (a *activity) Run(t *testing.T, ctx context.Context) {
 	d := a.workflow.Dapr()
 	other := d.InternalGRPCClient(t, ctx, a.workflow.Sentry(), "other-app", d.Namespace())
 
-	data, err := proto.Marshal(&protos.ActivityInvocation{
-		HistoryEvent: &protos.HistoryEvent{
-			EventId: 0,
-			Router:  &protos.TaskRouter{SourceAppID: "other-app", TargetAppID: ptr.Of(d.AppID())},
-			EventType: &protos.HistoryEvent_TaskScheduled{
-				TaskScheduled: &protos.TaskScheduledEvent{
-					Name: "act",
-					ParentTraceContext: &protos.TraceContext{
-						TraceParent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-",
-					},
+	data, err := proto.Marshal(&protos.HistoryEvent{
+		EventId: 0,
+		Router:  &protos.TaskRouter{SourceAppID: "other-app", TargetAppID: ptr.Of(d.AppID())},
+		EventType: &protos.HistoryEvent_TaskScheduled{
+			TaskScheduled: &protos.TaskScheduledEvent{
+				Name: "act",
+				ParentTraceContext: &protos.TraceContext{
+					TraceParent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-",
 				},
 			},
 		},
@@ -81,7 +79,7 @@ func (a *activity) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 
 	_, err = other.CallActor(ctx, internalv1pb.NewInternalInvokeRequest("Execute").
-		WithActor(a.workflow.ActivityActorType(0), "wf-1::0::0").
+		WithActor("dapr.internal."+d.Namespace()+"."+d.AppID()+".activity", "wf-1::0::0").
 		WithData(data))
 	require.NoError(t, err)
 

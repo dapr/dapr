@@ -79,7 +79,8 @@ func (o *orchestrator) executeMethod(ctx context.Context, methodName string, met
 
 	switch methodName {
 	case todo.CreateWorkflowInstanceMethod:
-		return nil, o.createWorkflowInstance(ctx, request)
+		v := meta[todo.MetadataEnforceUniqueInstanceID].GetValues()
+		return nil, o.createWorkflowInstanceUnique(ctx, request, len(v) > 0 && v[0] == "true")
 
 	case todo.AddWorkflowEventMethod:
 		var ev backend.HistoryEvent

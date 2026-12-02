@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
-	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/client"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
@@ -31,7 +30,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 func init() {
@@ -351,7 +349,7 @@ func (rt *retry) runGrpcScenario(t *testing.T, ctx context.Context, scenario tes
 	daprd1.Run(t, ctx)
 	defer daprd1.Cleanup(t)
 
-	app2 := grpcapp.New(t, rt.grpcOnInvokeHandler)
+	app2 := grpcapp.New(t, rt.grpcOnInvokeHandler, rt.grpcProxyHandler)
 	app2.Run(t, ctx)
 
 	daprd2 := daprd.New(t,
@@ -383,10 +381,10 @@ func (rt *retry) runGrpcScenario(t *testing.T, ctx context.Context, scenario tes
 		ctxWithMetadata := metadata.AppendToOutgoingContext(
 			ctx, "dapr-app-id", daprd2.AppID())
 
-		_, err = rtv1.NewAppCallbackClient(conn).OnInvoke(ctxWithMetadata, &commonv1.InvokeRequest{
-			Method: key,
-			Data:   &anypb.Any{Value: []byte(fmt.Sprintf(`{"key": "%s", "statusCode": "%s"}`, key, statusCodeStr))},
-		})
+		// Any service of the app is proxied; the Dapr app callback API is
+		// not.
+		_, err = testpb.NewTestServiceClient(conn).
+			Ping(ctxWithMetadata, &testpb.PingRequest{Value: fmt.Sprintf(`{"key": "%s", "statusCode": "%s"}`, key, statusCodeStr)})
 
 		expectedCount := 1
 		if scenario.expectRetries {

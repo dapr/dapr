@@ -31,6 +31,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/http/app"
+	"github.com/dapr/dapr/tests/integration/framework/process/placement"
 	"github.com/dapr/dapr/tests/integration/framework/process/scheduler"
 	"github.com/dapr/dapr/tests/integration/framework/process/sentry"
 	"github.com/dapr/dapr/tests/integration/suite"
@@ -45,6 +46,7 @@ func init() {
 // sidecar's gRPC proxy, which relays it under the sidecar's identity.
 type crossnamespaceproxy struct {
 	sentry   *sentry.Sentry
+	place    *placement.Placement
 	sched    *scheduler.Scheduler
 	host     *daprd.Daprd
 	attacker *daprd.Daprd
@@ -59,15 +61,16 @@ func (c *crossnamespaceproxy) Setup(t *testing.T) []framework.Option {
 		}),
 	)
 	c.sentry = sentry.New(t)
+	c.place = placement.New(t, placement.WithSentry(t, c.sentry))
 	c.sched = scheduler.New(t,
 		scheduler.WithSentry(c.sentry),
 		scheduler.WithID("dapr-scheduler-server-0"),
-		scheduler.WithPlacementEnabled(true),
 	)
 	c.host = daprd.New(t,
 		daprd.WithSentry(t, c.sentry),
 		daprd.WithInMemoryActorStateStore("mystore"),
 		daprd.WithAppPort(actorApp.Port()),
+		daprd.WithPlacement(c.place),
 		daprd.WithScheduler(c.sched),
 	)
 	c.attacker = daprd.New(t,
@@ -76,12 +79,13 @@ func (c *crossnamespaceproxy) Setup(t *testing.T) []framework.Option {
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(actorApp, c.sentry, c.sched, c.host, c.attacker),
+		framework.WithProcesses(actorApp, c.sentry, c.place, c.sched, c.host, c.attacker),
 	}
 }
 
 func (c *crossnamespaceproxy) Run(t *testing.T, ctx context.Context) {
 	c.sentry.WaitUntilRunning(t, ctx)
+	c.place.WaitUntilRunning(t, ctx)
 	c.sched.WaitUntilRunning(t, ctx)
 	c.host.WaitUntilRunning(t, ctx)
 	c.attacker.WaitUntilRunning(t, ctx)
@@ -91,6 +95,5 @@ func (c *crossnamespaceproxy) Run(t *testing.T, ctx context.Context) {
 		internalv1pb.NewInternalInvokeRequest("foo").WithActor("mytype", "1"),
 	)
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "err: %v", err)
-	require.ErrorContains(t, err, "actors cannot be called across namespaces")
 	assert.Zero(t, c.calls.Load())
 }

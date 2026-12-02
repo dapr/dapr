@@ -152,6 +152,25 @@ func (o *orchestrator) rerunWorkflowInstanceRequest(ctx context.Context, request
 		i--
 	}
 
+	// A rerun derives its children's instance IDs from the new instance ID
+	// its caller chose. They are new instances: refuse the rerun, before
+	// anything is saved, when one would replace a workflow already under
+	// that ID.
+	for _, e := range childWFs {
+		id := e.GetSubOrchestrationInstanceCreated().GetInstanceId()
+		existing, lerr := wfenginestate.LoadWorkflowState(ctx, o.actorState, id, wfenginestate.Options{
+			AppID:             o.appID,
+			WorkflowActorType: o.actorType,
+			ActivityActorType: o.activityActorType,
+		})
+		if lerr != nil {
+			return lerr
+		}
+		if existing != nil {
+			return status.Errorf(codes.AlreadyExists, "cannot rerun as '%s': the child workflow instance ID '%s' is already in use", o.actorID, id)
+		}
+	}
+
 	newState := wfenginestate.NewState(wfenginestate.Options{
 		AppID:             o.appID,
 		WorkflowActorType: o.actorType,

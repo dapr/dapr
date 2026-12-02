@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	epb "google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -32,8 +33,8 @@ import (
 	"github.com/dapr/dapr/pkg/api/universal"
 	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
-	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
+	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
 	daprt "github.com/dapr/dapr/pkg/testing"
@@ -92,7 +93,7 @@ func TestV1DirectMessagingEndpoints(t *testing.T) {
 			"code under 100": {Code: 99},
 		} {
 			res, err := invokev1.InternalInvokeResponse(&internalv1pb.InternalInvokeResponse{Status: st})
-			assert.NoError(t, err, name)
+			require.NoError(t, err, name)
 
 			mockDirectMessaging.Calls = nil // reset call count
 			mockDirectMessaging.

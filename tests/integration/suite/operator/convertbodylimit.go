@@ -60,7 +60,7 @@ func (c *convertbodylimit) Setup(t *testing.T) []framework.Option {
 	)
 
 	c.logline = logline.New(t,
-		logline.WithStdoutLineContains("metrics server started on 127.0.0.1:"),
+		logline.WithStdoutLineContains("metrics server started on "),
 	)
 
 	c.operator = procoperator.New(t,

@@ -45,7 +45,7 @@ type emptyflags struct {
 func (e *emptyflags) Setup(t *testing.T) []framework.Option {
 	e.workflow = workflow.New(t,
 		workflow.WithMTLS(t),
-		workflow.WithAddOrchestrator(t, "wf", func(*task.WorkflowContext) (any, error) {
+		workflow.WithAddOrchestrator(t, "wf", func(*task.OrchestrationContext) (any, error) {
 			return "done", nil
 		}),
 	)
@@ -66,8 +66,8 @@ func (e *emptyflags) Run(t *testing.T, ctx context.Context) {
 		StartEvent: &protos.HistoryEvent{
 			EventType: &protos.HistoryEvent_ExecutionStarted{
 				ExecutionStarted: &protos.ExecutionStartedEvent{
-					Name:             "wf",
-					WorkflowInstance: &protos.WorkflowInstance{InstanceId: "traced"},
+					Name:                  "wf",
+					OrchestrationInstance: &protos.OrchestrationInstance{InstanceId: "traced"},
 					ParentTraceContext: &protos.TraceContext{
 						TraceParent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-",
 					},
@@ -78,11 +78,11 @@ func (e *emptyflags) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 
 	_, err = other.CallActor(ctx, internalv1pb.NewInternalInvokeRequest("CreateWorkflowInstance").
-		WithActor(e.workflow.WorkflowActorType(0), "traced").
+		WithActor("dapr.internal."+d.Namespace()+"."+d.AppID()+".workflow", "traced").
 		WithData(data))
 	require.NoError(t, err)
 
-	meta, err := client.WaitForWorkflowCompletion(ctx, "traced", api.WithFetchPayloads(true))
+	meta, err := client.WaitForOrchestrationCompletion(ctx, "traced", api.WithFetchPayloads(true))
 	require.NoError(t, err)
 	assert.Equal(t, `"done"`, meta.GetOutput().GetValue())
 }

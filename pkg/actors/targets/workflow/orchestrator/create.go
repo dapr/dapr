@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
@@ -28,6 +30,12 @@ import (
 )
 
 func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byte) error {
+	return o.createWorkflowInstanceUnique(ctx, request, false)
+}
+
+// createWorkflowInstanceUnique creates the instance. With enforceUnique, an
+// instance already under the ID blocks the create even when it has completed.
+func (o *orchestrator) createWorkflowInstanceUnique(ctx context.Context, request []byte, enforceUnique bool) error {
 	var createWorkflowInstanceRequest backend.CreateWorkflowInstanceRequest
 	if err := proto.Unmarshal(request, &createWorkflowInstanceRequest); err != nil {
 		return fmt.Errorf("failed to unmarshal createWorkflowInstanceRequest: %w", err)
@@ -79,6 +87,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 		o.rstate = runtimestate.NewOrchestrationRuntimeState(o.actorID, state.CustomStatus, state.History)
 		o.ometa = o.ometaFromState(o.rstate, startEvent.GetExecutionStarted())
 		return o.scheduleWorkflowStart(ctx, startEvent, state)
+	}
+
+	if enforceUnique {
+		return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
 	}
 
 	// orchestration already existed: apply reuse id policy

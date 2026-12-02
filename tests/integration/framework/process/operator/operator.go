@@ -47,6 +47,7 @@ type Operator struct {
 	port        int
 	metricsPort int
 	healthzPort int
+	webhookPort int
 	namespace   string
 
 	runOnce     sync.Once
@@ -73,6 +74,7 @@ func New(t *testing.T, fopts ...Option) *Operator {
 	require.NotNil(t, opts.kubeconfigPath, "kubeconfigPath is required")
 	require.NotNil(t, opts.namespace, "namespace is required")
 
+	webhookPort := fp.Port(t)
 	args := []string{
 		"-log-level=" + opts.logLevel,
 		"-port=" + strconv.Itoa(opts.port),
@@ -84,7 +86,7 @@ func New(t *testing.T, fopts ...Option) *Operator {
 		"-trust-anchors-file=" + *opts.trustAnchorsFile,
 		"-disable-leader-election=" + strconv.FormatBool(opts.disableLeaderElection),
 		"-kubeconfig=" + *opts.kubeconfigPath,
-		"-webhook-server-port=" + strconv.Itoa(fp.Port(t)),
+		"-webhook-server-port=" + strconv.Itoa(webhookPort),
 		"-webhook-server-listen-address=127.0.0.1",
 	}
 
@@ -107,6 +109,7 @@ func New(t *testing.T, fopts ...Option) *Operator {
 		port:        opts.port,
 		metricsPort: opts.metricsPort,
 		healthzPort: opts.healthzPort,
+		webhookPort: webhookPort,
 		namespace:   *opts.namespace,
 	}
 }
@@ -154,6 +157,12 @@ func (o *Operator) MetricsPort() int {
 
 func (o *Operator) HealthzPort() int {
 	return o.healthzPort
+}
+
+// WebhookPort returns the port that the operator's webhook server is
+// listening on.
+func (o *Operator) WebhookPort() int {
+	return o.webhookPort
 }
 
 func (o *Operator) Dial(t *testing.T, ctx context.Context, sentry *sentry.Sentry, appID string) operatorv1pb.OperatorClient {

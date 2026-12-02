@@ -90,8 +90,8 @@ func (j *job) Run(t *testing.T, ctx context.Context) {
 	j.scheduler.WaitUntilRunning(t, ctx)
 	j.daprd.WaitUntilRunning(t, ctx)
 
-	url := fmt.Sprintf("http://%s/v1.0/jobs/orders", j.daprd.HTTPAddress())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(`{"due_time":"0s"}`))
+	url := fmt.Sprintf("http://%s/v1.0-alpha1/jobs/orders", j.daprd.HTTPAddress())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(`{"dueTime":"0s","data":"test"}`))
 	require.NoError(t, err)
 	resp, err := client.HTTP(t).Do(req)
 	require.NoError(t, err)

@@ -58,7 +58,6 @@ func (s *invoke) Setup(t *testing.T) []framework.Option {
 	srv := app.New(t,
 		app.WithOnInvokeFn(func(context.Context, *commonv1.InvokeRequest) (*commonv1.InvokeResponse, error) {
 			if n := s.calls.Add(1); n > 1 {
-				//nolint:gosec
 				return nil, status.Error(codes.Code(undefinedBase+uint32(n-1)), "failed")
 			}
 			return nil, status.Error(codes.Internal, "failed")

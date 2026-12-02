@@ -33,6 +33,10 @@ const (
 
 	MetadataActivityReminderDueTime = "dueTime"
 	MetadataPurgeRetentionCall      = "PurgeRetentionCall"
+	// Set on a CreateWorkflowInstance call to refuse the create when any
+	// instance, completed or not, already exists under the ID. Ignored by
+	// daprds that predate the flag.
+	MetadataEnforceUniqueInstanceID = "EnforceUniqueInstanceID"
 
 	ActorTypePrefix = "dapr.internal."
 )
