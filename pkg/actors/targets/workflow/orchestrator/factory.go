@@ -271,6 +271,7 @@ func (f *factory) initOrchestrator(o any, actorID string) *orchestrator {
 	// missing-key tampering.
 	or.signing = &signing.Signing{
 		Signer:            f.signer,
+		AppID:             f.appID,
 		Namespace:         f.namespace,
 		ActorID:           actorID,
 		ActorType:         f.actorType,

@@ -135,3 +135,60 @@ func Test_checkAccessPolicy_completionSender(t *testing.T) {
 		assert.Equal(t, codes.PermissionDenied, status.Code(err))
 	})
 }
+
+// With no policy loaded every operation stays open to other apps, but the
+// internal protocol does not: a result must come from the app its task was
+// dispatched to, and internal methods are for this app's own daprds.
+func Test_checkAccessPolicy_noPolicy(t *testing.T) {
+	const instanceID = "test-no-policy"
+	appB, appC := "app-b", "app-c"
+
+	newHarness := func(t *testing.T) *createHarness {
+		h := newCreateHarness(t, instanceID)
+		remoteTask := taskScheduledEvent(1)
+		remoteTask.Router = &protos.TaskRouter{SourceAppID: h.orch.appID, TargetAppID: &appB}
+		h.primeHistory(startEventFor(instanceID, time.Now(), withExecutionID("exec-1")), taskScheduledEvent(0), remoteTask)
+		return h
+	}
+
+	terminate := &backend.HistoryEvent{EventId: -1, EventType: &protos.HistoryEvent_ExecutionTerminated{
+		ExecutionTerminated: &protos.ExecutionTerminatedEvent{},
+	}}
+
+	for name, tc := range map[string]struct {
+		method  string
+		caller  string
+		self    bool
+		ev      *backend.HistoryEvent
+		allowed bool
+	}{
+		"activity result from the app it was dispatched to": {method: todo.AddWorkflowEventMethod, caller: appB, ev: taskCompletedEvent(1), allowed: true},
+		"activity result from another app":                  {method: todo.AddWorkflowEventMethod, caller: appC, ev: taskCompletedEvent(1)},
+		"dispatched app answering a task run by this app":   {method: todo.AddWorkflowEventMethod, caller: appB, ev: taskCompletedEvent(0)},
+		"activity result from this app":                     {method: todo.AddWorkflowEventMethod, self: true, ev: taskCompletedEvent(0), allowed: true},
+		"activity result with no caller identity":           {method: todo.AddWorkflowEventMethod, ev: taskCompletedEvent(0), allowed: true},
+		"terminate from another app":                        {method: todo.AddWorkflowEventMethod, caller: appC, ev: terminate, allowed: true},
+		"purge from another app":                            {method: todo.PurgeWorkflowStateMethod, caller: appC, allowed: true},
+		"rerun second hop from another app":                 {method: todo.RerunWorkflowInstance, caller: appC},
+		"rerun second hop from this app":                    {method: todo.RerunWorkflowInstance, self: true, allowed: true},
+		"rerun second hop with no caller identity":          {method: todo.RerunWorkflowInstance, allowed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			if tc.self {
+				tc.caller = h.orch.appID
+			}
+			md := make(map[string]*internalsv1pb.ListStringValue)
+			if tc.caller != "" {
+				md[invokev1.CallerIDHeader] = &internalsv1pb.ListStringValue{Values: []string{tc.caller}}
+			}
+			err := h.orch.checkAccessPolicy(t.Context(), tc.method, nil, tc.ev, nil, md)
+			if tc.allowed {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		})
+	}
+}

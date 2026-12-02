@@ -33,7 +33,7 @@ import (
 	"github.com/dapr/durabletask-go/backend"
 )
 
-func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory) error {
+func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {
 	log.Debugf("Workflow actor '%s': calling %d child workflows", o.actorID, len(es))
 
 	var errs []error
@@ -64,8 +64,12 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 			},
 		}
 
+		// A rerun names its children's instance IDs, or derives them from
+		// the new instance ID its caller chose. They are new instances: one
+		// must never replace a completed workflow already under that ID.
 		createReq := &backend.CreateWorkflowInstanceRequest{
-			StartEvent: startEvent,
+			StartEvent:              startEvent,
+			EnforceUniqueInstanceId: enforceUnique,
 		}
 		if ph := outgoingHistory[e.GetEventId()]; ph != nil {
 			o.warnUnsignedPropagation(fmt.Sprintf("child workflow '%s'", createSO.GetInstanceId()))

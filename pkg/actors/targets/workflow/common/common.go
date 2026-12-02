@@ -15,7 +15,10 @@ package common
 
 import (
 	"strconv"
+	"strings"
 	"unicode"
+
+	"github.com/dapr/durabletask-go/api/protos"
 )
 
 type ActorTypeBuilder struct {
@@ -65,4 +68,20 @@ const ActivityIDSeparator = "::"
 // it.
 func ActivityActorID(workflowID string, taskID int32) string {
 	return workflowID + ActivityIDSeparator + strconv.Itoa(int(taskID)) + ActivityIDSeparator + "0"
+}
+
+// ReservedNamePrefix is the prefix of the names of the workflows and
+// activities daprd implements itself.
+const ReservedNamePrefix = "dapr.internal."
+
+// ParsableTraceContext returns tc, or nil if the workflow engine cannot parse
+// it. The engine's parser indexes the decoded trace flags of a four part
+// traceparent without checking that there are any, and it runs outside the
+// engine's panic recovery, so a traceparent ending in "-" stops the process
+// each time the event carrying it is loaded.
+func ParsableTraceContext(tc *protos.TraceContext) *protos.TraceContext {
+	if parts := strings.Split(tc.GetTraceParent(), "-"); len(parts) == 4 && parts[3] == "" {
+		return nil
+	}
+	return tc
 }
