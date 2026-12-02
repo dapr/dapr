@@ -477,6 +477,8 @@ func (abe *Actors) factoryOptions() workflow.Options {
 			Actors:            abe.actors,
 			WorkflowActorType: abe.workflowActorType,
 			ActorType:         abe.orderingActorType,
+			DispatchPull:      abe.workflowDispatchPull,
+			WorkflowPriority:  abe.workflowPriority,
 		},
 		WorkflowActorType:  abe.workflowActorType,
 		ActivityActorType:  abe.activityActorType,

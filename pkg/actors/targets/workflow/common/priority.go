@@ -14,8 +14,10 @@ limitations under the License.
 package common
 
 import (
+	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/config"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
+	"github.com/dapr/durabletask-go/api/protos"
 )
 
 // PriorityLevels maps a configured level name to its scheduler level.
@@ -25,4 +27,18 @@ var PriorityLevels = map[string]schedulerv1pb.PriorityLevel{
 	config.PriorityLevelNormal:     schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL,
 	config.PriorityLevelLow:        schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_LOW,
 	config.PriorityLevelBackground: schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_BACKGROUND,
+}
+
+// PullTurn marks a workflow turn reminder pull with the workflow's priority:
+// its config entry, else what it was started with, else the default. A nil
+// resolve leaves the priority unset.
+func PullTurn(req *actorapi.CreateReminderRequest, resolve func(workflowName, startLevel string, startWeight uint32) (string, uint32), workflowName string, startPriority *protos.Priority) {
+	req.Pull = true
+	if resolve == nil {
+		return
+	}
+	startLevel, _ := config.PriorityLevelOf(startPriority.GetPriorityLevel())
+	level, weight := resolve(workflowName, startLevel, startPriority.GetFairnessWeight())
+	req.PriorityLevel = PriorityLevels[level]
+	req.FairnessWeight = weight
 }

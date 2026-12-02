@@ -61,6 +61,8 @@ func (o *Ordering) entry(state *wfenginestate.State) (string, keyactor.Entry, er
 	}
 	if es := state.ExecutionStarted(); es != nil {
 		e.WorkflowName = es.GetName()
+		e.PriorityLevel = es.GetPriority().GetPriorityLevel()
+		e.FairnessWeight = es.GetPriority().GetFairnessWeight()
 		if ts := es.GetScheduledStartTimestamp(); ts != nil {
 			e.DueTime = new(ts.AsTime())
 		}
