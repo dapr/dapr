@@ -28,6 +28,7 @@ func TestNewActorTypes(t *testing.T) {
 		Activity:    "dapr.internal.ns.app.activity",
 		Executor:    "dapr.internal.ns.app.executor",
 		Retentioner: "dapr.internal.ns.app.retentioner",
+		Ordering:    "dapr.internal.ns.app.ordering",
 	}, types)
 
 	assert.Equal(t, []string{
@@ -35,6 +36,7 @@ func TestNewActorTypes(t *testing.T) {
 		"dapr.internal.ns.app.activity",
 		"dapr.internal.ns.app.executor",
 		"dapr.internal.ns.app.retentioner",
+		"dapr.internal.ns.app.ordering",
 	}, types.All())
 }
 
