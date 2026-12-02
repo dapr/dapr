@@ -14,6 +14,7 @@ limitations under the License.
 package jwks
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -120,8 +121,17 @@ func (j *jwks) Validate(ctx context.Context, req *sentryv1pb.SignCertificateRequ
 		return validator.ValidateResult{}, fmt.Errorf("failed to construct SPIFFE ID for requestor: %w", err)
 	}
 
+	// Accept only the compact serialization. With the JWS JSON serializations,
+	// jwt.Parse verifies the embedded signature but reads the claims from the
+	// unsigned outer object, and verifies every signature of a general JSON
+	// token over the whole payload.
+	token := bytes.TrimSpace([]byte(req.GetToken()))
+	if _, err = jws.Parse(token, jws.WithCompact()); err != nil {
+		return validator.ValidateResult{}, fmt.Errorf("token validation failed: %w", err)
+	}
+
 	// Validate the authorization token
-	_, err = jwt.Parse([]byte(req.GetToken()),
+	_, err = jwt.Parse(token,
 		jwt.WithKeySet(j.cache.KeySet(), jws.WithInferAlgorithmFromKey(true)),
 		jwt.WithAcceptableSkew(5*time.Minute),
 		jwt.WithContext(ctx),
