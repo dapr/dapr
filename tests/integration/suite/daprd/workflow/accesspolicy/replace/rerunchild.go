@@ -18,7 +18,6 @@ package replace
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +26,6 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
-	"github.com/dapr/durabletask-go/task"
 )
 
 func init() {
@@ -42,20 +40,9 @@ type rerunchild struct {
 
 func (r *rerunchild) Setup(t *testing.T) []framework.Option {
 	r.workflow = workflow.New(t,
-		workflow.WithAddOrchestrator(t, "Order", func(ctx *task.WorkflowContext) (any, error) {
-			if err := ctx.CallChildWorkflow("Check").Await(nil); err != nil {
-				_ = ctx.WaitForSingleEvent("continue", time.Hour).Await(nil)
-				return "check failed", nil
-			}
-			return "checked", nil
-		}),
-		workflow.WithAddOrchestrator(t, "Check", func(*task.WorkflowContext) (any, error) {
-			return "APPROVED", nil
-		}),
-		workflow.WithAddOrchestrator(t, "Payment", func(ctx *task.WorkflowContext) (any, error) {
-			_ = ctx.WaitForSingleEvent("settle", time.Hour).Await(nil)
-			return "paid", nil
-		}),
+		workflow.WithAddOrchestrator(t, "Order", orderWorkflow(nil)),
+		workflow.WithAddOrchestrator(t, "Check", checkWorkflow),
+		workflow.WithAddOrchestrator(t, "Payment", paymentWorkflow),
 	)
 
 	return []framework.Option{

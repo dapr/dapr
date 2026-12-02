@@ -17,12 +17,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/dedup"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
@@ -58,6 +58,9 @@ type completionSender struct {
 	// callerAppID is the app the request came from, as authenticated by the
 	// sidecar that received it; empty for a call from this app.
 	callerAppID string
+	// namedAppID is the app the sender named as its own, unverified; set by
+	// a parent terminating its children.
+	namedAppID string
 }
 
 // addWorkflowEvent appends an inbound event to the inbox and drives it.
@@ -101,8 +104,8 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 	// its pending notification on this ack.
 	ackDropped := func(reason string, unauthorized bool) error {
 		if !fresh {
-			if err := o.confirmCachedState(ctx, state); err != nil {
-				return err
+			if cerr := o.confirmCachedState(ctx, state); cerr != nil {
+				return cerr
 			}
 		}
 		// The result is no longer in flight, whether this workflow consumed
@@ -135,7 +138,7 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 	// a child in the sender's history which is not its child (a rerun copies
 	// child IDs its caller chose) is left alone.
 	if e.GetExecutionTerminated() != nil && sender.instanceID != "" &&
-		!o.isParent(state, sender.instanceID, sender.callerAppID) {
+		!o.isParent(state, sender.instanceID, o.senderAppID(sender.callerAppID, sender.namedAppID)) {
 		log.Warnf("Workflow actor '%s': ignoring terminate from workflow '%s', which is not its parent", o.actorID, sender.instanceID)
 		return ackDropped("the sender is not its parent", false)
 	}
@@ -397,6 +400,7 @@ func senderFromMetadata(md map[string]*internalsv1pb.ListStringValue) completion
 		instanceID:        first(todo.MetadataSenderInstanceID),
 		parentExecutionID: first(todo.MetadataParentExecutionID),
 		callerAppID:       workflowacl.CallerAppID(md),
+		namedAppID:        namedAppID(md),
 	}
 }
 

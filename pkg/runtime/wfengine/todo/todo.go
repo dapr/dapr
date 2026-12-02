@@ -53,6 +53,10 @@ const (
 	// created under, so a completion re-sent after the parent continued as
 	// new is dropped even when the child instance ID is reused.
 	MetadataParentExecutionID = "ParentExecutionID"
+	// MetadataSenderAppID carries the app ID of the workflow terminating or
+	// purging its children, so a child can check the sender is its parent
+	// when the call carries no mTLS caller identity.
+	MetadataSenderAppID = "SenderAppID"
 
 	ActorTypePrefix = "dapr.internal."
 )

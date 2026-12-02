@@ -18,7 +18,6 @@ package replace
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,7 +29,6 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
-	"github.com/dapr/durabletask-go/task"
 )
 
 func init() {
@@ -53,22 +51,9 @@ func (r *rerunterminateremote) Setup(t *testing.T) []framework.Option {
 	r.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
 		workflow.WithDaprdOptions(1, daprd.WithExecOptions(exec.WithStdout(r.logline.Stdout()))),
-		workflow.WithAddOrchestrator(t, "Order", func(ctx *task.WorkflowContext) (any, error) {
-			if err := ctx.CallChildWorkflow("Check",
-				task.WithChildWorkflowAppID(r.workflow.DaprN(1).AppID()),
-			).Await(nil); err != nil {
-				_ = ctx.WaitForSingleEvent("continue", time.Hour).Await(nil)
-				return "check failed", nil
-			}
-			return "checked", nil
-		}),
-		workflow.WithAddWorkflowN(t, 1, "Check", func(*task.WorkflowContext) (any, error) {
-			return "APPROVED", nil
-		}),
-		workflow.WithAddWorkflowN(t, 1, "Payment", func(ctx *task.WorkflowContext) (any, error) {
-			_ = ctx.WaitForSingleEvent("settle", time.Hour).Await(nil)
-			return "paid", nil
-		}),
+		workflow.WithAddOrchestrator(t, "Order", orderWorkflow(func() string { return r.workflow.DaprN(1).AppID() })),
+		workflow.WithAddWorkflowN(t, 1, "Check", checkWorkflow),
+		workflow.WithAddWorkflowN(t, 1, "Payment", paymentWorkflow),
 	)
 
 	return []framework.Option{

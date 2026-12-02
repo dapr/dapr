@@ -68,7 +68,7 @@ spec:
 `),
 		),
 		workflow.WithAddOrchestrator(t, "Payroll", func(*task.WorkflowContext) (any, error) {
-			return "paid", nil
+			return resultPaid, nil
 		}),
 		workflow.WithAddOrchestrator(t, "Report", func(*task.WorkflowContext) (any, error) {
 			return "report", nil
