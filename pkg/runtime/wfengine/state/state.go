@@ -68,18 +68,20 @@ const (
 var wfLogger = logger.NewLogger("dapr.runtime.actor.target.workflow.state")
 
 type Options struct {
-	AppID             string
-	Namespace         string
-	WorkflowActorType string
-	ActivityActorType string
-	Signer            *signer.Signer
+	AppID               string
+	Namespace           string
+	WorkflowActorType   string
+	ActivityActorType   string
+	Signer              *signer.Signer
+	AllowMissingEntries bool
 }
 
 type State struct {
-	appID             string
-	namespace         string
-	workflowActorType string
-	activityActorType string
+	appID               string
+	namespace           string
+	workflowActorType   string
+	activityActorType   string
+	allowMissingEntries bool
 
 	Inbox                       []*backend.HistoryEvent
 	History                     []*backend.HistoryEvent
@@ -125,6 +127,11 @@ type State struct {
 	CreationInput       *wrapperspb.StringValue
 	creationInputParent creationParent
 	keepCreationInput   bool
+
+	// Ordering is the instance's place in its ordering key's queue, nil for
+	// an instance created without an ordering key. It is kept in the metadata
+	// row, so every save writes it.
+	Ordering *protos.BackendWorkflowOrderingMetadata
 
 	// externalCertDigestIndex maps SHA-256 cert digests (raw 32-byte digest
 	// converted to a string for use as a map key, not hex-encoded) to their
@@ -176,6 +183,14 @@ type State struct {
 	signaturesRemovedCount                  int
 	incomingHistoryChanged                  bool
 	customStatusChanged                     bool
+
+	// Metadata-declared lengths are retained for force purge so missing
+	// indexed entries do not prevent deletion of the remaining entries.
+	inboxLength                      int
+	historyLength                    int
+	signingCertificateLength         int
+	externalSigningCertificateLength int
+	signatureLength                  int
 }
 
 // TODO: @joshvanl: remove in v1.16
@@ -192,12 +207,13 @@ var ErrMetadataETagLost = errors.New("workflow metadata etag lost after load; re
 
 func NewState(opts Options) *State {
 	return &State{
-		Generation:        1,
-		appID:             opts.AppID,
-		namespace:         opts.Namespace,
-		workflowActorType: opts.WorkflowActorType,
-		activityActorType: opts.ActivityActorType,
-		keepCreationInput: opts.Signer != nil,
+		Generation:          1,
+		appID:               opts.AppID,
+		namespace:           opts.Namespace,
+		workflowActorType:   opts.WorkflowActorType,
+		activityActorType:   opts.ActivityActorType,
+		keepCreationInput:   opts.Signer != nil,
+		allowMissingEntries: opts.AllowMissingEntries,
 	}
 }
 
@@ -236,6 +252,7 @@ func (s *State) Reset() {
 		s.CreationInput = nil
 		s.creationInputChanged = true
 	}
+	s.Ordering = nil
 	s.Generation++
 }
 
@@ -697,6 +714,7 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 		SignatureLength:                  uint64(len(s.Signatures)),
 		SigningCertificateLength:         uint64(len(s.SigningCertificates)),
 		ExternalSigningCertificateLength: uint64(len(s.ExternalSigningCertificates)),
+		Ordering:                         s.Ordering,
 	})
 	if err != nil {
 		return nil, err
@@ -969,10 +987,18 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	//nolint:gosec
 	signatureLen := int(metadata.GetSignatureLength())
 
-	// Load inbox, history, signing certs, external signing certs,
-	// signatures, and custom status using a bulk request.
 	wState := NewState(opts)
 	wState.Generation = metadata.GetGeneration()
+
+	// Retain metadata-declared lengths so force purge can delete every
+	// indexed key, even when some entries are missing from the store.
+	wState.inboxLength = inboxLen
+	wState.historyLength = historyLen
+	wState.signingCertificateLength = signingCertLen
+	wState.externalSigningCertificateLength = extSigningCertLen
+	wState.signatureLength = signatureLen
+
+	wState.Ordering = metadata.GetOrdering()
 	// Capture the metadata ETag for optimistic-concurrency on the next save.
 	// nil here just means the store didn't return one for this row, which is
 	// also fine: the next save will fall through to a blind upsert.
@@ -1053,6 +1079,9 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	for i := range metadata.GetInboxLength() {
 		key = getMultiEntryKeyName(inboxKeyPrefix, i)
 		if bulkRes[key].Data == nil {
+			if opts.AllowMissingEntries {
+				continue
+			}
 			return nil, &transientKeyMismatchError{
 				err:  fmt.Errorf("workflow '%s': inbox key '%s' declared in metadata (inboxLength=%d) but missing from state store (transient store read failure or partial save?)", actorID, key, metadata.GetInboxLength()),
 				etag: res.ETag,
@@ -1071,6 +1100,9 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	for i := range metadata.GetHistoryLength() {
 		key = getMultiEntryKeyName(historyKeyPrefix, i)
 		if bulkRes[key].Data == nil {
+			if opts.AllowMissingEntries {
+				continue
+			}
 			return nil, &transientKeyMismatchError{
 				err:  fmt.Errorf("workflow '%s': history key '%s' declared in metadata (historyLength=%d) but missing from state store (transient store read failure or partial save?)", actorID, key, metadata.GetHistoryLength()),
 				etag: res.ETag,
@@ -1466,18 +1498,34 @@ func verifyCertAppIdentity(certChainDER []byte, expectedAppID, expectedNamespace
 }
 
 func (s *State) GetPurgeRequest(actorID string) (*api.TransactionalRequest, error) {
+	inboxLen := len(s.Inbox)
+	historyLen := len(s.History)
+	signingCertLen := len(s.SigningCertificates)
+	extSigningCertLen := len(s.ExternalSigningCertificates)
+	signatureLen := len(s.Signatures)
+
+	// Force purge must delete every key declared in metadata, including
+	// entries that could not be loaded.
+	if s.allowMissingEntries {
+		inboxLen = s.inboxLength
+		historyLen = s.historyLength
+		signingCertLen = s.signingCertificateLength
+		extSigningCertLen = s.externalSigningCertificateLength
+		signatureLen = s.signatureLength
+	}
+
 	req := &api.TransactionalRequest{
 		ActorType: s.workflowActorType,
 		ActorID:   actorID,
 		// Initial capacity should be enough to contain the entire inbox, history, signing data, and custom status + metadata
-		Operations: make([]api.TransactionalOperation, 0, len(s.Inbox)+len(s.History)+len(s.SigningCertificates)+len(s.ExternalSigningCertificates)+len(s.Signatures)+5),
+		Operations: make([]api.TransactionalOperation, 0, inboxLen+historyLen+signingCertLen+extSigningCertLen+signatureLen+5),
 	}
 
-	addPurgeStateOperations(req, inboxKeyPrefix, len(s.Inbox))
-	addPurgeStateOperations(req, historyKeyPrefix, len(s.History))
-	addPurgeStateOperations(req, sigcertKeyPrefix, len(s.SigningCertificates))
-	addPurgeStateOperations(req, extSigCertKeyPrefix, len(s.ExternalSigningCertificates))
-	addPurgeStateOperations(req, signatureKeyPrefix, len(s.Signatures))
+	addPurgeStateOperations(req, inboxKeyPrefix, inboxLen)
+	addPurgeStateOperations(req, historyKeyPrefix, historyLen)
+	addPurgeStateOperations(req, sigcertKeyPrefix, signingCertLen)
+	addPurgeStateOperations(req, extSigCertKeyPrefix, extSigningCertLen)
+	addPurgeStateOperations(req, signatureKeyPrefix, signatureLen)
 
 	// Only emit deletes for optional keys that we know are persisted.
 	if s.customStatusPersisted {
