@@ -3014,7 +3014,7 @@ func TestQueryState(t *testing.T) {
 		&state.QueryResponse{
 			Results: []state.QueryItem{
 				{
-					Key:  "1",
+					Key:  "fakeAPI||1",
 					Data: []byte(`{"a":"b"}`),
 				},
 			},

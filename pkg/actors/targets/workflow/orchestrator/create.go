@@ -18,15 +18,20 @@ import (
 	"errors"
 	"fmt"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/backend"
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
-func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byte) error {
+// createWorkflowInstanceUnique creates the instance. With enforceUnique, an
+// instance already under the ID blocks the create even when it has completed.
+func (o *orchestrator) createWorkflowInstanceUnique(ctx context.Context, request []byte, enforceUnique bool) error {
 	var createWorkflowInstanceRequest backend.CreateWorkflowInstanceRequest
 	if err := proto.Unmarshal(request, &createWorkflowInstanceRequest); err != nil {
 		return fmt.Errorf("failed to unmarshal createWorkflowInstanceRequest: %w", err)
@@ -36,6 +41,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 	startEvent := createWorkflowInstanceRequest.GetStartEvent()
 	if es := startEvent.GetExecutionStarted(); es == nil {
 		return errors.New("invalid execution start event")
+	} else if es.GetOrchestrationInstance() == nil || (es.GetParentInstance() != nil && es.GetParentInstance().GetOrchestrationInstance() == nil) {
+		// The workflow engine dereferences both when it runs the instance,
+		// so a start event without them must not be stored.
+		return errors.New("invalid execution start event: missing workflow instance")
 	} else {
 		if es.GetParentInstance() == nil {
 			log.Debugf("Workflow actor '%s': creating workflow '%s' with instanceId '%s'",
@@ -54,6 +63,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 		}
 	}
 
+	if es := startEvent.GetExecutionStarted(); es != nil {
+		es.ParentTraceContext = common.ParsableTraceContext(es.GetParentTraceContext())
+	}
+
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil {
 		return err
@@ -70,6 +83,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 		o.rstate = runtimestate.NewOrchestrationRuntimeState(o.actorID, state.CustomStatus, state.History)
 		o.ometa = o.ometaFromState(o.rstate, startEvent.GetExecutionStarted())
 		return o.scheduleWorkflowStart(ctx, startEvent, state)
+	}
+
+	if enforceUnique {
+		return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
 	}
 
 	// orchestration already existed: apply reuse id policy

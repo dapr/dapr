@@ -27,6 +27,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/placement"
 	"github.com/dapr/dapr/tests/integration/framework/process/scheduler"
+	"github.com/dapr/dapr/tests/integration/framework/process/sentry"
 	"github.com/dapr/dapr/tests/integration/framework/process/sqlite"
 	"github.com/dapr/durabletask-go/client"
 	"github.com/dapr/durabletask-go/task"
@@ -36,6 +37,7 @@ import (
 type Workflow struct {
 	taskregistry []*task.TaskRegistry
 	db           *sqlite.SQLite
+	sentry       *sentry.Sentry
 	place        *placement.Placement
 	sched        *scheduler.Scheduler
 	ownsSched    bool
@@ -62,17 +64,28 @@ func New(t *testing.T, fopts ...Option) *Workflow {
 		sqlite.WithActorStateStore(true),
 		sqlite.WithCreateStateTables(),
 	)
-	place := placement.New(t)
+	var sen *sentry.Sentry
+	var placeOpts []placement.Option
+	var schedOpts []scheduler.Option
+	baseDopts := make([]daprd.Option, 0, 4)
+	if opts.mtls {
+		require.Nil(t, opts.schedulerInstance, "WithMTLS cannot be combined with WithSchedulerInstance")
+		sen = sentry.New(t)
+		placeOpts = append(placeOpts, placement.WithSentry(t, sen))
+		// The scheduler ID must match the DNS names of the certificate Sentry issues.
+		schedOpts = append(schedOpts, scheduler.WithSentry(sen), scheduler.WithID("dapr-scheduler-server-0"))
+		baseDopts = append(baseDopts, daprd.WithSentry(t, sen))
+	}
+
+	place := placement.New(t, placeOpts...)
 	sched := opts.schedulerInstance
 	ownsSched := false
 	if sched == nil {
-		sched = scheduler.New(t)
+		sched = scheduler.New(t, schedOpts...)
 		ownsSched = true
 	}
 
-	baseDopts := []daprd.Option{
-		daprd.WithPlacementAddresses(place.Address()),
-	}
+	baseDopts = append(baseDopts, daprd.WithPlacementAddresses(place.Address()))
 
 	if !opts.skipDB {
 		baseDopts = append(baseDopts, daprd.WithResourceFiles(db.GetComponent(t)))
@@ -123,6 +136,7 @@ func New(t *testing.T, fopts ...Option) *Workflow {
 	workflow := &Workflow{
 		taskregistry: make([]*task.TaskRegistry, len(daprds)),
 		db:           db,
+		sentry:       sen,
 		place:        place,
 		sched:        sched,
 		ownsSched:    ownsSched,
@@ -138,6 +152,9 @@ func New(t *testing.T, fopts ...Option) *Workflow {
 
 func (w *Workflow) Run(t *testing.T, ctx context.Context) {
 	w.db.Run(t, ctx)
+	if w.sentry != nil {
+		w.sentry.Run(t, ctx)
+	}
 	w.place.Run(t, ctx)
 	if w.ownsSched {
 		w.sched.Run(t, ctx)
@@ -155,6 +172,9 @@ func (w *Workflow) Cleanup(t *testing.T) {
 		w.sched.Cleanup(t)
 	}
 	w.place.Cleanup(t)
+	if w.sentry != nil {
+		w.sentry.Cleanup(t)
+	}
 	w.db.Cleanup(t)
 }
 
@@ -271,4 +291,9 @@ func (w *Workflow) DB() *sqlite.SQLite {
 
 func (w *Workflow) Scheduler() *scheduler.Scheduler {
 	return w.sched
+}
+
+// Sentry returns the Sentry of a workflow created WithMTLS, otherwise nil.
+func (w *Workflow) Sentry() *sentry.Sentry {
+	return w.sentry
 }

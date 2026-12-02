@@ -177,16 +177,27 @@ func (g *Manager) GetGRPCConnection(
 	namespace string,
 	customOpts ...grpc.DialOption,
 ) (conn *grpc.ClientConn, teardown func(destroy bool), err error) {
+	// The peer identity a connection accepts is fixed when it is dialed (see
+	// connectRemote), so a pooled connection may only be shared by callers
+	// that expect the same app ID and namespace at that address.
+	key := remoteConnKey(address, id, namespace)
+
 	// Load or create a connection
 	var connI grpc.ClientConnInterface
-	connI, err = g.remoteConns.Get(address, func() (grpc.ClientConnInterface, error) {
+	connI, err = g.remoteConns.Get(key, func() (grpc.ClientConnInterface, error) {
 		return g.connectRemote(parentCtx, address, id, namespace, customOpts...)
 	})
 	if err != nil {
 		return nil, nopTeardown, err
 	}
 	conn = connI.(*grpc.ClientConn)
-	return conn, g.connTeardownFactory(address, conn), nil
+	return conn, g.connTeardownFactory(key, conn), nil
+}
+
+// remoteConnKey returns the key under which a remote connection is pooled: the
+// address combined with the identity the connection was dialed for.
+func remoteConnKey(address, id, namespace string) string {
+	return namespace + "/" + id + "@" + address
 }
 
 func (g *Manager) connectRemote(
@@ -230,12 +241,12 @@ func (g *Manager) connectRemote(
 	return conn, nil
 }
 
-func (g *Manager) connTeardownFactory(address string, conn *grpc.ClientConn) func(destroy bool) {
+func (g *Manager) connTeardownFactory(key string, conn *grpc.ClientConn) func(destroy bool) {
 	return func(destroy bool) {
 		if destroy {
-			g.remoteConns.Destroy(address, conn)
+			g.remoteConns.Destroy(key, conn)
 		} else {
-			g.remoteConns.Release(address, conn)
+			g.remoteConns.Release(key, conn)
 		}
 	}
 }

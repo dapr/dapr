@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/utils/clock"
 
 	"github.com/dapr/dapr/pkg/actors/api"
@@ -64,6 +66,10 @@ func (a *app) InvokeMethod(ctx context.Context, req *internalv1pb.InternalInvoke
 }
 
 func (a *app) doInvokeMethod(ctx context.Context, req *internalv1pb.InternalInvokeRequest) (*internalv1pb.InternalInvokeResponse, error) {
+	if err := validateActorID(a.actorID); err != nil {
+		return nil, err
+	}
+
 	ctx, cancel, err := a.lock.LockRequest(ctx, req)
 	if err != nil {
 		return nil, err
@@ -79,10 +85,15 @@ func (a *app) doInvokeMethod(ctx context.Context, req *internalv1pb.InternalInvo
 	}
 	defer imReq.Close()
 
-	// Replace method to actors method.
+	// Replace method to actors method. The method is normalized first so
+	// that path traversal in it cannot leave "actors/{type}/{id}/method/".
 	msg := imReq.Message()
 	originalMethod := msg.GetMethod()
-	msg.Method = "actors/" + a.actorType + "/" + a.actorID + "/method/" + msg.GetMethod()
+	cleanedMethod, err := method.NormalizeMethod(originalMethod)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid method name: %v", err)
+	}
+	msg.Method = "actors/" + a.actorType + "/" + a.actorID + "/method/" + cleanedMethod
 
 	// Reset the method so we can perform retries.
 	defer func() {
@@ -225,6 +236,10 @@ func (a *app) Deactivate(ctx context.Context) error {
 	a.lock.Close(ctx)
 	a.table.Delete(a.actorID)
 
+	if err := validateActorID(a.actorID); err != nil {
+		return err
+	}
+
 	req := invokev1.NewInvokeMethodRequest("actors/"+a.actorType+"/"+a.actorID).
 		WithActor(a.actorType, a.actorID).
 		WithHTTPExtension(http.MethodDelete, "").
@@ -276,4 +291,14 @@ func (a *app) InvokeStream(context.Context,
 	func(*internalv1pb.InternalInvokeResponse) (bool, error),
 ) error {
 	return errors.New("not implemented")
+}
+
+// validateActorID rejects an actor ID which would change the callback URL it
+// is placed in. The API validates the IDs it receives from the app, but an ID
+// also arrives from other daprds and from stored reminders.
+func validateActorID(actorID string) error {
+	if err := method.ValidateName(actorID); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid actor ID: %v", err)
+	}
+	return nil
 }

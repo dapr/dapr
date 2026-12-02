@@ -16,8 +16,12 @@ package orchestrator
 import (
 	"context"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/dedup"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
 
@@ -31,6 +35,14 @@ const (
 // created an activity result reminder, as verified by the Scheduler; empty
 // when the path carries no verified creator.
 func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryEvent, sourceAppID string) error {
+	// Any app in the namespace can reach AddWorkflowEvent. Only the event
+	// types a peer legitimately delivers are admitted: every other type is
+	// written by this workflow's own turn, and accepting one from the wire
+	// would let a sender author the instance's history.
+	if !isDeliverableEvent(e) {
+		return status.Errorf(codes.InvalidArgument, "workflow actor '%s': event type %T cannot be delivered to a workflow", o.actorID, e.GetEventType())
+	}
+
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil {
 		return err
@@ -129,4 +141,22 @@ func (o *orchestrator) unauthorizedResult(e *backend.HistoryEvent, history []*ba
 	}
 
 	return "it was sent by app '" + sourceAppID + "' for a task that has not been scheduled"
+}
+
+// isDeliverableEvent reports whether e is an event another party may deliver
+// to this workflow: a client operation (raise, terminate, suspend, resume),
+// an activity result or a child workflow result.
+func isDeliverableEvent(e *backend.HistoryEvent) bool {
+	switch e.GetEventType().(type) {
+	case *protos.HistoryEvent_EventRaised,
+		*protos.HistoryEvent_ExecutionTerminated,
+		*protos.HistoryEvent_ExecutionSuspended,
+		*protos.HistoryEvent_ExecutionResumed,
+		*protos.HistoryEvent_TaskCompleted,
+		*protos.HistoryEvent_TaskFailed,
+		*protos.HistoryEvent_SubOrchestrationInstanceCompleted,
+		*protos.HistoryEvent_SubOrchestrationInstanceFailed:
+		return true
+	}
+	return false
 }

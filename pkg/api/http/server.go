@@ -168,6 +168,7 @@ func (s *server) StartNonBlocking() error {
 	// Start the public HTTP server
 	if s.config.PublicPort != nil {
 		publicR := s.getRouter()
+		s.useMaxBodySize(publicR)
 		s.useContextSetup(publicR)
 		s.useTracing(publicR)
 		s.useMetrics(publicR)

@@ -43,6 +43,8 @@ type LogLine struct {
 	lock sync.Mutex
 	got  bytes.Buffer
 
+	captureAll bool
+
 	outCheck chan map[string]bool
 	done     atomic.Int32
 	doneCh   chan struct{}
@@ -77,6 +79,7 @@ func New(t *testing.T, fopts ...Option) *LogLine {
 		stderr:             stderrReader,
 		stderrExp:          stderrWriter,
 		stderrLinContains:  stderrLineContains,
+		captureAll:         opts.captureAll,
 		outCheck:           make(chan map[string]bool),
 		doneCh:             make(chan struct{}),
 	}
@@ -127,7 +130,7 @@ func (l *LogLine) checkOut(t *testing.T, ctx context.Context, expLines map[strin
 
 	breader := bufio.NewReader(reader)
 	for {
-		if len(expLines) == 0 {
+		if !l.captureAll && len(expLines) == 0 {
 			go io.Copy(io.Discard, reader)
 			return expLines
 		}
@@ -171,6 +174,19 @@ func (l *LogLine) Contains(s string) bool {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	return bytes.Contains(l.got.Bytes(), []byte(s))
+}
+
+// Count returns how many times substr appears in the output captured so far.
+func (l *LogLine) Count(substr string) int {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return bytes.Count(l.got.Bytes(), []byte(substr))
+}
+
+func (l *LogLine) EventuallyContains(t assert.TestingT, substr string, timeout time.Duration, tick time.Duration) bool {
+	return assert.Eventually(t, func() bool {
+		return l.Contains(substr)
+	}, timeout, tick, "expected log to contain: %s", substr)
 }
 
 func (l *LogLine) EventuallyFoundAll(t *testing.T) {

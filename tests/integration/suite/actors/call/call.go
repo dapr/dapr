@@ -14,5 +14,7 @@ limitations under the License.
 package call
 
 import (
+	_ "github.com/dapr/dapr/tests/integration/suite/actors/call/crossnamespace"
 	_ "github.com/dapr/dapr/tests/integration/suite/actors/call/h2c"
+	_ "github.com/dapr/dapr/tests/integration/suite/actors/call/idtraversal"
 )
