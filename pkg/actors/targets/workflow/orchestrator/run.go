@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -933,7 +935,8 @@ func (o *orchestrator) handleRetention(ctx context.Context, state *wfenginestate
 		return nil
 	}
 
-	name := o.getExecutionStartedEvent(state).GetName()
+	started := o.getExecutionStartedEvent(state)
+	name := started.GetName()
 	entry := o.retentionPolicy.Workflow(name)
 	var dueTime *time.Duration
 	if entry == nil || !entry.RetainForever {
@@ -945,18 +948,23 @@ func (o *orchestrator) handleRetention(ctx context.Context, state *wfenginestate
 	if dueTime == nil {
 		// Only a reused ID (Reset bumps the generation) can hold a previous
 		// run's reminder, which would purge this run at that run's deadline.
+		// A failed delete is returned so the settle is retried: the reminder
+		// left behind would otherwise fire for this run.
 		if state.Generation > 1 {
-			o.deleteReminderTolerant(ctx, &actorapi.DeleteReminderRequest{
+			err := o.reminders.Delete(ctx, &actorapi.DeleteReminderRequest{
 				Name:      retentionReminderName,
 				ActorType: o.retentionActorType,
 				ActorID:   o.actorID,
-			}, "retention reminder of a previous run of this instance ID")
+			})
+			if grpcstatus.Code(err) != codes.NotFound {
+				return err
+			}
 		}
 		return nil
 	}
 
 	log.Debugf("Workflow actor '%s': setting retention reminder for workflow '%s' with status '%s' and due time '%v'", o.actorID, name, status.String(), *dueTime)
-	_, err := o.createRetentionReminder(ctx, retentionReminderName, completedAt.Add(*dueTime))
+	_, err := o.createRetentionReminder(ctx, retentionReminderName, started.GetWorkflowInstance().GetExecutionId().GetValue(), completedAt.Add(*dueTime))
 	return err
 }
 
