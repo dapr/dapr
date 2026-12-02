@@ -29,10 +29,6 @@ import (
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
-func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byte) error {
-	return o.createWorkflowInstanceUnique(ctx, request, false)
-}
-
 // createWorkflowInstanceUnique creates the instance. With enforceUnique, an
 // instance already under the ID blocks the create even when it has completed.
 func (o *orchestrator) createWorkflowInstanceUnique(ctx context.Context, request []byte, enforceUnique bool) error {
