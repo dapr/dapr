@@ -422,6 +422,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		// A detached workflow has no parent and inherits nothing.
 		if es := msg.GetHistoryEvent().GetExecutionStarted(); es.GetParentInstance() != nil {
 			es.Priority = o.childStartPriority(rs.GetStartEvent())
+			es.Tags = o.childStartTags(rs.GetStartEvent())
 		}
 	}
 

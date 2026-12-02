@@ -92,6 +92,10 @@ type Options struct {
 	EventSink      orchestrator.EventSink
 	ComponentStore *compstore.ComponentStore
 
+	// InheritedTags names the tags of a workflow's start event that the start
+	// events of its child workflows carry too.
+	InheritedTags []string
+
 	// experimental feature
 	// enabling this will use the cluster tasks backend for pending tasks, instead of the default local implementation
 	// the cluster tasks backend uses actors to share the state of pending tasks
@@ -156,6 +160,7 @@ type Actors struct {
 	resiliency             resiliency.Provider
 	actors                 actors.Interface
 	eventSink              orchestrator.EventSink
+	inheritedTags          []string
 	compStore              *compstore.ComponentStore
 	retentionPolicy        *config.WorkflowStateRetentionPolicy
 	signer                 *signer.Signer
@@ -318,6 +323,7 @@ func New(opts Options) (*Actors, error) {
 		orchestrationWorkItemChan: make(chan *backend.WorkflowWorkItem, 1),
 		activityWorkItemChan:      make(chan *backend.ActivityWorkItem, 1),
 		eventSink:                 opts.EventSink,
+		inheritedTags:             opts.InheritedTags,
 		retentionPolicy:           opts.RetentionPolicy,
 		signer:                    opts.Signer,
 		maxRequestBodySize:        opts.MaxRequestBodySize,
@@ -408,6 +414,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 			}
 		},
 		EventSink:        abe.eventSink,
+		InheritedTags:    abe.inheritedTags,
 		ActorTypeBuilder: actorTypeBuilder,
 	}
 
