@@ -114,5 +114,4 @@ func (f *fields) Run(t *testing.T, ctx context.Context) {
 	assert.Equal(t, "Spawned", created.GetName(),
 		"caller's history must record the name of the workflow it started")
 	assert.Nil(t, created.GetVersion(), "no version was requested")
-	assert.Nil(t, created.AppID, "the workflow runs on the caller's app, so no app ID is recorded")
 }

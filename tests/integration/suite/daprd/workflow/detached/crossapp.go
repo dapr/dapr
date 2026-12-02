@@ -94,15 +94,15 @@ func (c *crossapp) Run(t *testing.T, ctx context.Context) {
 	parentHist, err := app0Client.GetInstanceHistory(ctx, parentID)
 	require.NoError(t, err)
 
-	var created *protos.DetachedWorkflowInstanceCreatedEvent
+	var created *protos.HistoryEvent
 	for _, e := range parentHist.GetEvents() {
-		if dw := e.GetDetachedWorkflowInstanceCreated(); dw != nil {
-			created = dw
+		if e.GetDetachedWorkflowInstanceCreated() != nil {
+			created = e
 			break
 		}
 	}
 	require.NotNil(t, created, "caller must have a DetachedWorkflowInstanceCreatedEvent")
-	assert.Equal(t, "RemoteSpawned", created.GetName())
-	assert.Equal(t, c.workflow.DaprN(1).AppID(), created.GetAppID(),
+	assert.Equal(t, "RemoteSpawned", created.GetDetachedWorkflowInstanceCreated().GetName())
+	assert.Equal(t, c.workflow.DaprN(1).AppID(), created.GetRouter().GetTargetAppID(),
 		"caller's history must record the app that runs the spawned workflow")
 }
