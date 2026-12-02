@@ -114,7 +114,7 @@ func (c *circuitbreakerconcurrent) Run(t *testing.T, ctx context.Context) {
 				for i := range callsPerWorker {
 					url := fmt.Sprintf("http://%s/v1.0/invoke/%s/method/hello?call=%d", c.client.HTTPAddress(), server.AppID(), i)
 					req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-					if !assert.NoError(t, err) {
+					if !assert.NoError(t, err) { //nolint:testifylint
 						return
 					}
 					resp, err := httpClient.Do(req)
