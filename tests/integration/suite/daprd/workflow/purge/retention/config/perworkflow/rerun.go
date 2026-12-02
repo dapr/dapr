@@ -23,6 +23,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -39,7 +40,7 @@ type rerun struct {
 }
 
 func (r *rerun) Setup(t *testing.T) []framework.Option {
-	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       completed: "1s"
       workflows:
         - name: keep
@@ -62,7 +63,7 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 		return nil, nil
 	}))
 	cl := r.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, r.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, r.workflow)
 
 	orig, err := cl.ScheduleNewWorkflow(ctx, "keep", api.WithInstanceID("orig"))
 	require.NoError(t, err)
@@ -80,7 +81,7 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	_, err = cl.WaitForWorkflowCompletion(ctx, ctrl)
 	require.NoError(t, err)
-	waitPurged(t, rows, string(ctrl), "the app-wide completed TTL did not purge the control")
+	fworkflow.WaitPurged(t, rows, string(ctrl), "the app-wide completed TTL did not purge the control")
 
 	assert.Positive(t, rows(t, string(orig)), "the original must keep its entry's 1h TTL")
 	assert.Positive(t, rows(t, string(rerunID)), "the rerun must keep its entry's 1h TTL")

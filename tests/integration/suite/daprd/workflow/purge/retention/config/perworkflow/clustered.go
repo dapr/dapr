@@ -21,6 +21,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 )
 
@@ -37,7 +38,7 @@ type clustered struct {
 func (c *clustered) Setup(t *testing.T) []framework.Option {
 	c.workflow = workflow.New(t,
 		workflow.WithClusteredDeployment(true),
-		workflow.WithDaprdOptions(0, policy(t, basicPolicy)),
+		workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, basicPolicy)),
 	)
 	return []framework.Option{framework.WithProcesses(c.workflow)}
 }

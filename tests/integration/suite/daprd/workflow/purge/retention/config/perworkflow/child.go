@@ -23,6 +23,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/task"
 )
@@ -38,7 +39,7 @@ type child struct {
 }
 
 func (c *child) Setup(t *testing.T) []framework.Option {
-	c.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	c.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       anyTerminal: "1h"
       workflows:
         - name: quick
@@ -66,19 +67,19 @@ func (c *child) Run(t *testing.T, ctx context.Context) {
 		return nil, ctx.CallChildWorkflow("keep", task.WithChildWorkflowInstanceID(childB)).Await(nil)
 	}))
 	cl := c.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, c.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, c.workflow)
 
 	parent, err := cl.ScheduleNewWorkflow(ctx, "parent")
 	require.NoError(t, err)
 	_, err = cl.WaitForWorkflowCompletion(ctx, parent)
 	require.NoError(t, err)
-	waitPurged(t, rows, childA, "the child's own entry did not purge it")
+	fworkflow.WaitPurged(t, rows, childA, "the child's own entry did not purge it")
 	assert.Positive(t, rows(t, string(parent)), "the parent has no entry and keeps the app-wide TTL")
 
 	parentFast, err := cl.ScheduleNewWorkflow(ctx, "parentfast")
 	require.NoError(t, err)
 	_, err = cl.WaitForWorkflowCompletion(ctx, parentFast)
 	require.NoError(t, err)
-	waitPurged(t, rows, string(parentFast), "the parent's entry did not purge it")
+	fworkflow.WaitPurged(t, rows, string(parentFast), "the parent's entry did not purge it")
 	assert.Positive(t, rows(t, childB), "purging a parent must not cascade to its child")
 }

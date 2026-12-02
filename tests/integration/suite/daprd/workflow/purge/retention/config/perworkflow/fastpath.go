@@ -21,6 +21,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 )
 
@@ -37,7 +38,7 @@ type fastpath struct {
 func (f *fastpath) Setup(t *testing.T) []framework.Option {
 	f.workflow = workflow.New(t,
 		workflow.WithFastPath(true),
-		workflow.WithDaprdOptions(0, policy(t, basicPolicy)),
+		workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, basicPolicy)),
 	)
 	return []framework.Option{framework.WithProcesses(f.workflow)}
 }

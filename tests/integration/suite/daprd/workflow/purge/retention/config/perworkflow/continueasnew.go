@@ -23,6 +23,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -39,7 +40,7 @@ type continueasnew struct {
 }
 
 func (c *continueasnew) Setup(t *testing.T) []framework.Option {
-	c.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	c.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       anyTerminal: "1h"
       workflows:
         - name: can
@@ -62,12 +63,12 @@ func (c *continueasnew) Run(t *testing.T, ctx context.Context) {
 		return n, nil
 	}))
 	cl := c.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, c.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, c.workflow)
 
 	id, err := cl.ScheduleNewWorkflow(ctx, "can", api.WithInput(0))
 	require.NoError(t, err)
 	meta, err := cl.WaitForWorkflowCompletion(ctx, id, api.WithFetchPayloads(true))
 	require.NoError(t, err)
 	assert.Equal(t, "3", meta.GetOutput().GetValue())
-	waitPurged(t, rows, string(id), "the entry did not purge the final generation")
+	fworkflow.WaitPurged(t, rows, string(id), "the entry did not purge the final generation")
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/task"
 )
@@ -37,7 +38,7 @@ type versioned struct {
 }
 
 func (v *versioned) Setup(t *testing.T) []framework.Option {
-	v.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	v.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       anyTerminal: "1h"
       workflows:
         - name: workflow
@@ -53,11 +54,11 @@ func (v *versioned) Run(t *testing.T, ctx context.Context) {
 		return nil, nil
 	}))
 	cl := v.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, v.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, v.workflow)
 
 	id, err := cl.ScheduleNewWorkflow(ctx, "workflow")
 	require.NoError(t, err)
 	_, err = cl.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
-	waitPurged(t, rows, string(id), "the entry did not match the versioned workflow's name")
+	fworkflow.WaitPurged(t, rows, string(id), "the entry did not match the versioned workflow's name")
 }

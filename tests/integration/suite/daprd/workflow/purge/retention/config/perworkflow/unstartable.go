@@ -27,6 +27,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -46,7 +47,7 @@ type unstartable struct {
 func (u *unstartable) Setup(t *testing.T) []framework.Option {
 	u.workflow = workflow.New(t,
 		workflow.WithSigning(false),
-		workflow.WithDaprdOptions(0, policy(t, `
+		workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       failed: "2s"
       workflows:
         - name: unstartable
@@ -63,7 +64,7 @@ func (u *unstartable) Run(t *testing.T, ctx context.Context) {
 		return nil, nil
 	}))
 	cl := u.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, u.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, u.workflow)
 
 	const instanceID = "lost-start"
 	u.workflow.WriteWorkflowState(t, ctx, 0, instanceID, 1, nil, []*protos.HistoryEvent{{
@@ -92,5 +93,5 @@ func (u *unstartable) Run(t *testing.T, ctx context.Context) {
 			assert.Equal(c, api.RUNTIME_STATUS_FAILED, meta.GetRuntimeStatus())
 		}
 	}, time.Second*30, time.Millisecond*10)
-	waitPurged(t, rows, instanceID, "the app-wide failed TTL did not purge the nameless instance")
+	fworkflow.WaitPurged(t, rows, instanceID, "the app-wide failed TTL did not purge the nameless instance")
 }

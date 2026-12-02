@@ -1994,6 +1994,7 @@ func Test_handleRetention_perWorkflowPrecedence(t *testing.T) {
 	const (
 		order = "order"
 		audit = "audit"
+		legal = "legal"
 		other = "other"
 	)
 	d := func(v time.Duration) *time.Duration { return &v }
@@ -2004,6 +2005,7 @@ func Test_handleRetention_perWorkflowPrecedence(t *testing.T) {
 		Workflows: []config.NamedWorkflowStateRetentionPolicy{
 			{Name: order, Completed: d(0), AnyTerminal: d(10 * time.Minute)},
 			{Name: audit, Failed: d(5 * time.Minute)},
+			{Name: legal, RetainForever: true},
 		},
 	}
 	namesOnly := &config.WorkflowStateRetentionPolicy{
@@ -2021,13 +2023,17 @@ func Test_handleRetention_perWorkflowPrecedence(t *testing.T) {
 		name   string
 		status protos.OrchestrationStatus
 		want   *time.Duration
+		reused bool
 	}{
-		"per-name specific wins":                       {appWide, order, completed, d(0)},
-		"per-name anyTerminal beats app-wide specific": {appWide, order, failed, d(10 * time.Minute)},
-		"unset per-name falls to app-wide specific":    {appWide, audit, completed, d(time.Minute)},
-		"unset per-name falls to app-wide anyTerminal": {appWide, audit, terminated, d(time.Hour)},
-		"unknown name uses app-wide":                   {appWide, other, completed, d(time.Minute)},
-		"nothing configured for the status":            {namesOnly, order, failed, nil},
+		"per-name specific wins":                       {appWide, order, completed, d(0), false},
+		"per-name anyTerminal beats app-wide specific": {appWide, order, failed, d(10 * time.Minute), false},
+		"unset per-name falls to app-wide specific":    {appWide, audit, completed, d(time.Minute), false},
+		"unset per-name falls to app-wide anyTerminal": {appWide, audit, terminated, d(time.Hour), false},
+		"unknown name uses app-wide":                   {appWide, other, completed, d(time.Minute), false},
+		"nothing configured for the status":            {namesOnly, order, failed, nil, false},
+		"nothing configured, reused ID":                {namesOnly, order, failed, nil, true},
+		"retainForever entry ignores app-wide":         {appWide, legal, completed, nil, false},
+		"retainForever entry, reused ID":               {appWide, legal, failed, nil, true},
 	}
 
 	for name, tc := range tests {
@@ -2053,6 +2059,9 @@ func Test_handleRetention_perWorkflowPrecedence(t *testing.T) {
 
 			completedAt := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
 			state := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+			if tc.reused {
+				state.Generation = 2
+			}
 			state.AddToHistory(&backend.HistoryEvent{EventType: &protos.HistoryEvent_ExecutionStarted{
 				ExecutionStarted: &protos.ExecutionStartedEvent{Name: tc.name},
 			}})
@@ -2060,7 +2069,10 @@ func Test_handleRetention_perWorkflowPrecedence(t *testing.T) {
 
 			if tc.want == nil {
 				assert.Empty(t, creates)
-				// A previous run of the ID may have left its reminder behind.
+				if !tc.reused {
+					assert.Empty(t, deletes, "a fresh instance cannot hold a previous run's reminder")
+					return
+				}
 				require.Len(t, deletes, 1)
 				assert.Equal(t, "retention", deletes[0].Name)
 				return

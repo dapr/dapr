@@ -851,6 +851,12 @@ spec:
                                 to.
                               minLength: 1
                               type: string
+                            retainForever:
+                              description: |-
+                                RetainForever exempts the workflow from every retention duration, so its
+                                instances are never purged automatically. It cannot be combined with a
+                                duration.
+                              type: boolean
                             terminated:
                               description: |-
                                 Terminated is the TTL for purging instances that reach the Terminated

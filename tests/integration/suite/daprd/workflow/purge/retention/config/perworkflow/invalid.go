@@ -25,6 +25,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/exec"
 	"github.com/dapr/dapr/tests/integration/framework/process/logline"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 )
 
@@ -55,7 +56,14 @@ func (i *invalid) Setup(t *testing.T) []framework.Option {
 		{
 			spec: `
         - name: order`,
-			log: "in workflow stateRetentionPolicy.workflows sets no retention duration",
+			log: "sets neither retainForever nor a retention duration",
+		},
+		{
+			spec: `
+        - name: order
+          retainForever: true
+          completed: "1s"`,
+			log: "sets both retainForever and a retention duration",
 		},
 	}
 
@@ -63,7 +71,7 @@ func (i *invalid) Setup(t *testing.T) []framework.Option {
 	for _, tc := range cases {
 		ll := logline.New(t, logline.WithStdoutLineContains(tc.log))
 		d := daprd.New(t,
-			policy(t, `      workflows:`+tc.spec+"\n"),
+			fworkflow.RetentionPolicy(t, `      workflows:`+tc.spec+"\n"),
 			daprd.WithExecOptions(
 				exec.WithExitCode(1),
 				exec.WithRunError(func(t *testing.T, err error) {

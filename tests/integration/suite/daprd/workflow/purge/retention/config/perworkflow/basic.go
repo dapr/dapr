@@ -23,6 +23,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/task"
 )
@@ -47,7 +48,7 @@ type basic struct {
 }
 
 func (b *basic) Setup(t *testing.T) []framework.Option {
-	b.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, basicPolicy)))
+	b.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, basicPolicy)))
 	return []framework.Option{framework.WithProcesses(b.workflow)}
 }
 
@@ -68,7 +69,7 @@ func runBasic(t *testing.T, ctx context.Context, w *workflow.Workflow) {
 		return nil, nil
 	}))
 	cl := w.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, w)
+	rows := fworkflow.InstanceRowCounter(t, ctx, w)
 
 	run := func(name string) string {
 		id, err := cl.ScheduleNewWorkflow(ctx, name)
@@ -84,8 +85,8 @@ func runBasic(t *testing.T, ctx context.Context, w *workflow.Workflow) {
 
 	// slow's 4s window starts at the completion observed just now.
 	assert.Positive(t, rows(t, slow), "slow purged before its per-workflow anyTerminal TTL")
-	waitPurged(t, rows, fast, "per-workflow completed TTL did not purge fast")
-	waitPurged(t, rows, slow, "per-workflow anyTerminal TTL did not purge slow")
+	fworkflow.WaitPurged(t, rows, fast, "per-workflow completed TTL did not purge fast")
+	fworkflow.WaitPurged(t, rows, slow, "per-workflow anyTerminal TTL did not purge slow")
 
 	// other completed before slow, so a 4s TTL wrongly applied to it would
 	// have fired by now; only the app-wide 1h policy keeps it.

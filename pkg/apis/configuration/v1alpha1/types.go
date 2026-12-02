@@ -353,6 +353,12 @@ type NamedWorkflowStateRetentionPolicy struct {
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 
+	// RetainForever exempts the workflow from every retention duration, so its
+	// instances are never purged automatically. It cannot be combined with a
+	// duration.
+	// +optional
+	RetainForever bool `json:"retainForever,omitempty"`
+
 	// AnyTerminal is the TTL for purging instances that reach any terminal
 	// state.
 	// +optional

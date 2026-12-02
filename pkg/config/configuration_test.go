@@ -1026,13 +1026,13 @@ func TestWorkflowStateRetentionPolicyUnmarshalJSON(t *testing.T) {
 	})
 
 	t.Run("per-workflow entries", func(t *testing.T) {
-		data := `{"anyTerminal":"1h","workflows":[{"name":"order","completed":"0s","failed":"720h"},{"name":"audit","anyTerminal":"2160h"}]}`
+		data := `{"anyTerminal":"1h","workflows":[{"name":"order","completed":"0s","failed":"720h"},{"name":"audit","anyTerminal":"2160h"},{"name":"legal","retainForever":true}]}`
 		var p WorkflowStateRetentionPolicy
 		require.NoError(t, json.Unmarshal([]byte(data), &p))
 
 		require.NotNil(t, p.AnyTerminal)
 		assert.Equal(t, time.Hour, *p.AnyTerminal)
-		require.Len(t, p.Workflows, 2)
+		require.Len(t, p.Workflows, 3)
 
 		assert.Equal(t, "order", p.Workflows[0].Name)
 		require.NotNil(t, p.Workflows[0].Completed)
@@ -1045,6 +1045,11 @@ func TestWorkflowStateRetentionPolicyUnmarshalJSON(t *testing.T) {
 		assert.Equal(t, "audit", p.Workflows[1].Name)
 		require.NotNil(t, p.Workflows[1].AnyTerminal)
 		assert.Equal(t, 2160*time.Hour, *p.Workflows[1].AnyTerminal)
+		assert.False(t, p.Workflows[1].RetainForever)
+
+		assert.Equal(t, "legal", p.Workflows[2].Name)
+		assert.True(t, p.Workflows[2].RetainForever)
+		assert.Nil(t, p.Workflows[2].AnyTerminal)
 	})
 }
 
@@ -1061,9 +1066,12 @@ func TestWorkflowStateRetentionPolicyWorkflow(t *testing.T) {
 	}
 	assert.Nil(t, p.Workflow("other"))
 
+	assert.Nil(t, p.Workflow("other").Policy())
+
 	got := p.Workflow("order")
 	require.NotNil(t, got)
-	assert.Equal(t, &WorkflowStateRetentionPolicy{Completed: &completed}, got,
+	assert.Equal(t, "order", got.Name)
+	assert.Equal(t, &WorkflowStateRetentionPolicy{Completed: &completed}, got.Policy(),
 		"the entry must not inherit app-wide values; fallback is the caller's job")
 }
 
@@ -1229,7 +1237,14 @@ func TestValidateWorkflowSpec(t *testing.T) {
 		`duplicate workflow name "order" in workflow stateRetentionPolicy.workflows`)
 	require.ErrorContains(t, conf(&WorkflowSpec{StateRetentionPolicy: &WorkflowStateRetentionPolicy{
 		Workflows: []NamedWorkflowStateRetentionPolicy{{Name: "order"}},
-	}}).validateWorkflowSpec(), `workflow name "order" in workflow stateRetentionPolicy.workflows sets no retention duration`)
+	}}).validateWorkflowSpec(), `workflow name "order" in workflow stateRetentionPolicy.workflows sets neither retainForever nor a retention duration`)
+	require.NoError(t, conf(&WorkflowSpec{StateRetentionPolicy: &WorkflowStateRetentionPolicy{
+		Workflows: []NamedWorkflowStateRetentionPolicy{{Name: "order", RetainForever: true}},
+	}}).validateWorkflowSpec())
+	sec := time.Second
+	require.ErrorContains(t, conf(&WorkflowSpec{StateRetentionPolicy: &WorkflowStateRetentionPolicy{
+		Workflows: []NamedWorkflowStateRetentionPolicy{{Name: "order", RetainForever: true, Completed: &sec}},
+	}}).validateWorkflowSpec(), `workflow name "order" in workflow stateRetentionPolicy.workflows sets both retainForever and a retention duration`)
 }
 
 func TestLoadStandaloneConfigurationWorkflowRetention(t *testing.T) {

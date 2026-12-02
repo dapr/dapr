@@ -934,18 +934,24 @@ func (o *orchestrator) handleRetention(ctx context.Context, state *wfenginestate
 	}
 
 	name := o.getExecutionStartedEvent(state).GetName()
-	dueTime := retentionTTL(o.retentionPolicy.Workflow(name), status)
-	if dueTime == nil {
-		dueTime = retentionTTL(o.retentionPolicy, status)
+	entry := o.retentionPolicy.Workflow(name)
+	var dueTime *time.Duration
+	if entry == nil || !entry.RetainForever {
+		dueTime = retentionTTL(entry.Policy(), status)
+		if dueTime == nil {
+			dueTime = retentionTTL(o.retentionPolicy, status)
+		}
 	}
 	if dueTime == nil {
-		// A previous run of this instance ID may have left its reminder, which
-		// would purge this run at that run's deadline.
-		o.deleteReminderTolerant(ctx, &actorapi.DeleteReminderRequest{
-			Name:      retentionReminderName,
-			ActorType: o.retentionActorType,
-			ActorID:   o.actorID,
-		}, "retention reminder of a previous run of this instance ID")
+		// Only a reused ID (Reset bumps the generation) can hold a previous
+		// run's reminder, which would purge this run at that run's deadline.
+		if state.Generation > 1 {
+			o.deleteReminderTolerant(ctx, &actorapi.DeleteReminderRequest{
+				Name:      retentionReminderName,
+				ActorType: o.retentionActorType,
+				ActorID:   o.actorID,
+			}, "retention reminder of a previous run of this instance ID")
+		}
 		return nil
 	}
 

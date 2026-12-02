@@ -23,6 +23,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -39,7 +40,7 @@ type reuseid struct {
 }
 
 func (r *reuseid) Setup(t *testing.T) []framework.Option {
-	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       workflows:
         - name: slow
           completed: "1h"
@@ -60,7 +61,7 @@ func (r *reuseid) Run(t *testing.T, ctx context.Context) {
 		return nil, nil
 	}))
 	cl := r.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, r.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, r.workflow)
 
 	const id = api.InstanceID("reused")
 	_, err := cl.ScheduleNewWorkflow(ctx, "slow", api.WithInstanceID(id))
@@ -75,7 +76,7 @@ func (r *reuseid) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	_, err = cl.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
-	waitPurged(t, rows, string(id), "run 2's name did not govern the reused ID")
+	fworkflow.WaitPurged(t, rows, string(id), "run 2's name did not govern the reused ID")
 	// Run 1 reminder is replaced by run 2, not left behind.
 	r.workflow.Scheduler().WaitJobKeyCount(t, ctx, "||retention", func(n int) bool { return n == 0 })
 }

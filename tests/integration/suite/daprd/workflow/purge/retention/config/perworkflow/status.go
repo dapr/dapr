@@ -25,6 +25,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -43,7 +44,7 @@ type status struct {
 }
 
 func (s *status) Setup(t *testing.T) []framework.Option {
-	s.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	s.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       anyTerminal: "1h"
       failed: "2s"
       workflows:
@@ -75,7 +76,7 @@ func (s *status) Run(t *testing.T, ctx context.Context) {
 		}))
 	}
 	cl := s.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, s.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, s.workflow)
 
 	anyonly, err := cl.ScheduleNewWorkflow(ctx, "anyonly")
 	require.NoError(t, err)
@@ -90,7 +91,7 @@ func (s *status) Run(t *testing.T, ctx context.Context) {
 		meta, err := cl.WaitForWorkflowCompletion(ctx, id)
 		require.NoError(t, err)
 		assert.Equal(t, api.RUNTIME_STATUS_FAILED, meta.GetRuntimeStatus())
-		waitPurged(t, rows, string(id), "per-workflow failed TTL did not purge")
+		fworkflow.WaitPurged(t, rows, string(id), "per-workflow failed TTL did not purge")
 	})
 
 	t.Run("terminated beats the entry's anyTerminal", func(t *testing.T) {
@@ -100,7 +101,7 @@ func (s *status) Run(t *testing.T, ctx context.Context) {
 		meta, err := cl.WaitForWorkflowCompletion(ctx, id)
 		require.NoError(t, err)
 		assert.Equal(t, api.RUNTIME_STATUS_TERMINATED, meta.GetRuntimeStatus())
-		waitPurged(t, rows, string(id), "per-workflow terminated TTL did not purge")
+		fworkflow.WaitPurged(t, rows, string(id), "per-workflow terminated TTL did not purge")
 	})
 
 	t.Run("unset status falls back to the app-wide status TTL", func(t *testing.T) {
@@ -109,7 +110,7 @@ func (s *status) Run(t *testing.T, ctx context.Context) {
 		meta, err := cl.WaitForWorkflowCompletion(ctx, id)
 		require.NoError(t, err)
 		assert.Equal(t, api.RUNTIME_STATUS_FAILED, meta.GetRuntimeStatus())
-		waitPurged(t, rows, string(id), "app-wide failed TTL did not purge a workflow whose entry only sets completed")
+		fworkflow.WaitPurged(t, rows, string(id), "app-wide failed TTL did not purge a workflow whose entry only sets completed")
 	})
 
 	// fallback was purged by the app-wide 2s failed TTL, which has therefore

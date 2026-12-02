@@ -25,6 +25,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -41,7 +42,7 @@ type reuseidnottl struct {
 }
 
 func (r *reuseidnottl) Setup(t *testing.T) []framework.Option {
-	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       workflows:
         - name: slow
           completed: "1h"
@@ -60,7 +61,7 @@ func (r *reuseidnottl) Run(t *testing.T, ctx context.Context) {
 		return nil, nil
 	}))
 	cl := r.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, r.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, r.workflow)
 
 	const id = api.InstanceID("reused")
 	_, err := cl.ScheduleNewWorkflow(ctx, "slow", api.WithInstanceID(id))

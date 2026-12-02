@@ -23,6 +23,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/task"
 )
@@ -38,7 +39,7 @@ type exact struct {
 }
 
 func (e *exact) Setup(t *testing.T) []framework.Option {
-	e.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	e.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       workflows:
         - name: Fast
           completed: "1s"
@@ -56,7 +57,7 @@ func (e *exact) Run(t *testing.T, ctx context.Context) {
 		}))
 	}
 	cl := e.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, e.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, e.workflow)
 
 	lower, err := cl.ScheduleNewWorkflow(ctx, "fast")
 	require.NoError(t, err)
@@ -67,7 +68,7 @@ func (e *exact) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	_, err = cl.WaitForWorkflowCompletion(ctx, upper)
 	require.NoError(t, err)
-	waitPurged(t, rows, string(upper), "the exact-match entry did not purge")
+	fworkflow.WaitPurged(t, rows, string(upper), "the exact-match entry did not purge")
 
 	assert.Positive(t, rows(t, string(lower)), "a case-different name must not match the entry")
 	// No reminder may be queued for a name without a TTL.

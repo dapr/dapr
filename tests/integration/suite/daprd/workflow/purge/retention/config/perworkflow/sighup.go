@@ -28,6 +28,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/exec"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/task"
 )
@@ -78,7 +79,7 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 		return nil, nil
 	}))
 	cl := s.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, s.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, s.workflow)
 
 	before, err := cl.ScheduleNewWorkflow(ctx, "fast")
 	require.NoError(t, err)
@@ -98,6 +99,6 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	_, err = cl.WaitForWorkflowCompletion(ctx, after)
 	require.NoError(t, err)
-	waitPurged(t, rows, string(after), "the reloaded entry did not purge")
+	fworkflow.WaitPurged(t, rows, string(after), "the reloaded entry did not purge")
 	assert.Positive(t, rows(t, string(before)), "a reloaded policy must not apply retroactively")
 }

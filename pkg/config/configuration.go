@@ -426,30 +426,39 @@ type WorkflowStateRetentionPolicy struct {
 // NamedWorkflowStateRetentionPolicy defines the retention TTLs for instances
 // of a single workflow name.
 type NamedWorkflowStateRetentionPolicy struct {
-	Name        string         `json:"name"                  yaml:"name"`
-	AnyTerminal *time.Duration `json:"anyTerminal,omitempty" yaml:"anyTerminal,omitempty"`
-	Completed   *time.Duration `json:"completed,omitempty"   yaml:"completed,omitempty"`
-	Failed      *time.Duration `json:"failed,omitempty"      yaml:"failed,omitempty"`
-	Terminated  *time.Duration `json:"terminated,omitempty"  yaml:"terminated,omitempty"`
+	Name string `json:"name" yaml:"name"`
+	// RetainForever exempts the workflow from every retention duration.
+	RetainForever bool           `json:"retainForever,omitempty" yaml:"retainForever,omitempty"`
+	AnyTerminal   *time.Duration `json:"anyTerminal,omitempty"   yaml:"anyTerminal,omitempty"`
+	Completed     *time.Duration `json:"completed,omitempty"     yaml:"completed,omitempty"`
+	Failed        *time.Duration `json:"failed,omitempty"        yaml:"failed,omitempty"`
+	Terminated    *time.Duration `json:"terminated,omitempty"    yaml:"terminated,omitempty"`
 }
 
-// Workflow returns the TTLs configured for a workflow name as a policy, or nil
-// when the name has no entry.
-func (p *WorkflowStateRetentionPolicy) Workflow(name string) *WorkflowStateRetentionPolicy {
+// Workflow returns the entry for a workflow name, or nil when it has none.
+func (p *WorkflowStateRetentionPolicy) Workflow(name string) *NamedWorkflowStateRetentionPolicy {
 	if p == nil {
 		return nil
 	}
-	for _, w := range p.Workflows {
-		if w.Name == name {
-			return &WorkflowStateRetentionPolicy{
-				AnyTerminal: w.AnyTerminal,
-				Completed:   w.Completed,
-				Failed:      w.Failed,
-				Terminated:  w.Terminated,
-			}
+	for i := range p.Workflows {
+		if p.Workflows[i].Name == name {
+			return &p.Workflows[i]
 		}
 	}
 	return nil
+}
+
+// Policy returns the entry's TTLs as a policy, or nil for a nil entry.
+func (w *NamedWorkflowStateRetentionPolicy) Policy() *WorkflowStateRetentionPolicy {
+	if w == nil {
+		return nil
+	}
+	return &WorkflowStateRetentionPolicy{
+		AnyTerminal: w.AnyTerminal,
+		Completed:   w.Completed,
+		Failed:      w.Failed,
+		Terminated:  w.Terminated,
+	}
 }
 
 // UnmarshalJSON handles the Kubernetes CRD JSON format sent by the operator,
@@ -469,11 +478,12 @@ func (p *WorkflowStateRetentionPolicy) UnmarshalJSON(data []byte) error {
 	p.Workflows = nil
 	for _, w := range crd.Workflows {
 		p.Workflows = append(p.Workflows, NamedWorkflowStateRetentionPolicy{
-			Name:        w.Name,
-			AnyTerminal: durationPtr(w.AnyTerminal),
-			Completed:   durationPtr(w.Completed),
-			Failed:      durationPtr(w.Failed),
-			Terminated:  durationPtr(w.Terminated),
+			Name:          w.Name,
+			RetainForever: w.RetainForever,
+			AnyTerminal:   durationPtr(w.AnyTerminal),
+			Completed:     durationPtr(w.Completed),
+			Failed:        durationPtr(w.Failed),
+			Terminated:    durationPtr(w.Terminated),
 		})
 	}
 
@@ -635,8 +645,12 @@ func (c *Configuration) validateWorkflowSpec() error {
 			if names[r.Name] {
 				return fmt.Errorf("duplicate workflow name %q in workflow stateRetentionPolicy.workflows", r.Name)
 			}
-			if r.AnyTerminal == nil && r.Completed == nil && r.Failed == nil && r.Terminated == nil {
-				return fmt.Errorf("workflow name %q in workflow stateRetentionPolicy.workflows sets no retention duration", r.Name)
+			hasTTL := r.AnyTerminal != nil || r.Completed != nil || r.Failed != nil || r.Terminated != nil
+			if r.RetainForever && hasTTL {
+				return fmt.Errorf("workflow name %q in workflow stateRetentionPolicy.workflows sets both retainForever and a retention duration", r.Name)
+			}
+			if !r.RetainForever && !hasTTL {
+				return fmt.Errorf("workflow name %q in workflow stateRetentionPolicy.workflows sets neither retainForever nor a retention duration", r.Name)
 			}
 			names[r.Name] = true
 		}

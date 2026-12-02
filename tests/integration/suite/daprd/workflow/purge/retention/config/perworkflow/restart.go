@@ -23,6 +23,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/task"
 )
@@ -38,7 +39,7 @@ type restart struct {
 }
 
 func (r *restart) Setup(t *testing.T) []framework.Option {
-	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, policy(t, `
+	r.workflow = workflow.New(t, workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       anyTerminal: "1h"
       workflows:
         - name: fast
@@ -54,7 +55,7 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 		return nil, nil
 	}))
 	cl := r.workflow.BackendClient(t, ctx)
-	rows := rowCounter(t, ctx, r.workflow)
+	rows := fworkflow.InstanceRowCounter(t, ctx, r.workflow)
 
 	id, err := cl.ScheduleNewWorkflow(ctx, "fast")
 	require.NoError(t, err)
@@ -66,5 +67,5 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 	r.workflow.WaitUntilRunning(t, ctx)
 	r.workflow.BackendClient(t, ctx)
 
-	waitPurged(t, rows, string(id), "the entry's reminder did not purge after the restart")
+	fworkflow.WaitPurged(t, rows, string(id), "the entry's reminder did not purge after the restart")
 }

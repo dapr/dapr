@@ -24,6 +24,7 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	fworkflow "github.com/dapr/dapr/tests/integration/framework/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -42,13 +43,13 @@ type crossapp struct {
 func (c *crossapp) Setup(t *testing.T) []framework.Option {
 	c.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
-		workflow.WithDaprdOptions(0, policy(t, `
+		workflow.WithDaprdOptions(0, fworkflow.RetentionPolicy(t, `
       anyTerminal: "1h"
       workflows:
         - name: child
           completed: "1h"
 `)),
-		workflow.WithDaprdOptions(1, policy(t, `
+		workflow.WithDaprdOptions(1, fworkflow.RetentionPolicy(t, `
       anyTerminal: "1h"
       workflows:
         - name: child
