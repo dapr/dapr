@@ -36,6 +36,10 @@ const (
 	MetadataActivityReminderDueTime = "dueTime"
 	MetadataPurgeRetentionCall      = "PurgeRetentionCall"
 	MetadataPurgeForce              = "PurgeForce"
+	// Set on a CreateWorkflowInstance call to refuse the create when any
+	// instance, completed or not, already exists under the ID. Ignored by
+	// daprds that predate the flag.
+	MetadataEnforceUniqueInstanceID = "EnforceUniqueInstanceID"
 	// Set on a WaitForRuntimeStatus call to request that a terminal workflow
 	// also verify all of its child workflows, recursively, are terminal
 	// before replying. Ignored by daprds that predate the flag.

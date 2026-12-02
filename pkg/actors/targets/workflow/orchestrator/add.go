@@ -213,7 +213,7 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 		return wferrors.NewRecoverable(fmt.Errorf("task %d from app '%s': %w", taskID, sender.appID, common.ErrSchedulingNotDurable))
 	}
 
-	err := o.verifyAndAbsorbAttestation(ctx, state, e)
+	err = o.verifyAndAbsorbAttestation(ctx, state, e)
 	// A result attested by the wrong app is forged and keeps the guard.
 	if !errors.Is(err, signing.ErrSignerNotDispatchTarget) && (e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil) {
 		o.activityResultAwaited.CompareAndSwap(true, false)

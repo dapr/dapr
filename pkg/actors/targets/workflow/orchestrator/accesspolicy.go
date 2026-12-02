@@ -69,6 +69,7 @@ func (o *orchestrator) checkParentCaller(data []byte, md map[string]*internalsv1
 	// A request which does not parse is rejected by the create itself.
 	var create backend.CreateWorkflowInstanceRequest
 	if proto.Unmarshal(data, &create) != nil {
+		//nolint:nilerr
 		return nil
 	}
 	parent := create.GetStartEvent().GetExecutionStarted().GetParentInstance()
@@ -149,10 +150,10 @@ func (o *orchestrator) checkAccessPolicy(ctx context.Context, method string, dat
 			return status.Error(codes.Internal, "failed to evaluate workflow access policy")
 		}
 		if stored := ometa.GetName(); ometa != nil && stored != name {
-			if ok, _ := policies.Evaluate(callerAppID, workflowacl.OperationTypeWorkflow, wfaclapi.WorkflowOperationPurge, stored, nil, o.signing.Enabled()); !ok {
+			if !policies.Evaluate(callerAppID, workflowacl.OperationTypeWorkflow, wfaclapi.WorkflowOperationPurge, stored) {
 				log.Warnf("Workflow actor '%s': workflow access policy denied app '%s' replacing an instance of '%s' with '%s'", o.actorID, callerAppID, stored, name)
 				diag.DefaultMonitoring.WorkflowACLActionDenied(callerAppID, string(workflowacl.OperationTypeWorkflow), string(operation))
-				return status.Errorf(codes.PermissionDenied, "%s: app '%s' operation '%s' on instance '%s', which exists as another workflow", workflowacl.DeniedMessageBase, callerAppID, operation, o.actorID)
+				return status.Errorf(codes.PermissionDenied, "%s: app '%s' operation '%s' on instance '%s', which exists as another workflow", workflowACLDeniedMsg, callerAppID, operation, o.actorID)
 			}
 		}
 	}

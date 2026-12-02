@@ -34,7 +34,7 @@ import (
 	"github.com/dapr/durabletask-go/backend"
 )
 
-func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {
+func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory) error {
 	log.Debugf("Workflow actor '%s': calling %d child workflows", o.actorID, len(es))
 
 	var errs []error
@@ -65,12 +65,8 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 			},
 		}
 
-		// A rerun names its children's instance IDs, or derives them from
-		// the new instance ID its caller chose. They are new instances: one
-		// must never replace a completed workflow already under that ID.
 		createReq := &backend.CreateWorkflowInstanceRequest{
-			StartEvent:              startEvent,
-			EnforceUniqueInstanceId: enforceUnique,
+			StartEvent: startEvent,
 		}
 		if ph := outgoingHistory[e.GetEventId()]; ph != nil {
 			if o.signer == nil {
@@ -89,7 +85,12 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 		req := internalsv1pb.NewInternalInvokeRequest(todo.CreateWorkflowInstanceMethod).
 			WithActor(o.actorType, id).
 			WithData(reqP).
-			WithContentType(invokev1.ProtobufContentType)
+			WithContentType(invokev1.ProtobufContentType).
+			// Only a rerun creates children here. It names their instance
+			// IDs, or derives them from the new instance ID its caller chose.
+			// They are new instances: one must never replace a completed
+			// workflow already under that ID.
+			WithMetadata(map[string][]string{todo.MetadataEnforceUniqueInstanceID: {"true"}})
 
 		_, err = o.router.Call(ctx, req)
 		if err != nil {

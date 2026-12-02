@@ -36,6 +36,12 @@ import (
 )
 
 func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byte) error {
+	return o.createWorkflowInstanceUnique(ctx, request, false)
+}
+
+// createWorkflowInstanceUnique creates the instance. With enforceUnique, an
+// instance already under the ID blocks the create even when it has completed.
+func (o *orchestrator) createWorkflowInstanceUnique(ctx context.Context, request []byte, enforceUnique bool) error {
 	var createWorkflowInstanceRequest backend.CreateWorkflowInstanceRequest
 	if err := proto.Unmarshal(request, &createWorkflowInstanceRequest); err != nil {
 		return fmt.Errorf("failed to unmarshal createWorkflowInstanceRequest: %w", err)
@@ -97,10 +103,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 	}
 
 	// orchestration already existed: create instance only if previous one is completed
-	return o.createIfCompleted(ctx, o.rstate, state, startEvent, propagatedHistory)
+	return o.createIfCompleted(ctx, o.rstate, state, startEvent, propagatedHistory, enforceUnique)
 }
 
-func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.WorkflowRuntimeState, state *wfenginestate.State, startEvent *backend.HistoryEvent, propagatedHistory *protos.PropagatedHistory) error {
+func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.WorkflowRuntimeState, state *wfenginestate.State, startEvent *backend.HistoryEvent, propagatedHistory *protos.PropagatedHistory, enforceUnique bool) error {
 	// We block (re)creation of existing workflows unless they are in a completed state
 	// Or if they still have any pending activity result awaited.
 	if !runtimestate.IsCompleted(rs) {
@@ -162,6 +168,13 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 		o.isSameExecutionRetry(state, startEvent.GetExecutionStarted()) {
 		log.Debugf("Workflow actor '%s': ignoring create retry with matching execution ID for a completed workflow", o.actorID)
 		return nil
+	}
+
+	// The create asked for instance ID uniqueness: a completed instance blocks
+	// recreation just like an active one. The recovery paths above stay
+	// honoured, as they are idempotent retries of the same create.
+	if enforceUnique {
+		return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
 	}
 
 	if o.activityResultAwaited.Load() {

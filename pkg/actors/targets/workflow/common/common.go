@@ -14,11 +14,8 @@ limitations under the License.
 package common
 
 import (
-	"strconv"
 	"strings"
-	"unicode"
 
-	"github.com/dapr/dapr/pkg/actors/reserved"
 	"github.com/dapr/durabletask-go/api/protos"
 )
 

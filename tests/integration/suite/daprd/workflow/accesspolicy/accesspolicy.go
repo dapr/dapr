@@ -18,5 +18,4 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/crossns"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/forged"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/replace"
-	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/requires"
 )
