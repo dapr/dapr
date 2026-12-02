@@ -187,6 +187,10 @@ func InternalMetadataToGrpcMetadata(ctx context.Context, internalMD DaprInternal
 	var traceparentValue, tracestateValue, grpctracebinValue string
 	md := metadata.MD{}
 	for k, listVal := range internalMD {
+		if len(listVal.GetValues()) == 0 {
+			continue
+		}
+
 		keyName := strings.ToLower(k)
 		// get both the trace headers for HTTP/GRPC and continue
 		switch keyName {
@@ -232,7 +236,7 @@ func InternalMetadataToGrpcMetadata(ctx context.Context, internalMD DaprInternal
 // IsGRPCProtocol checks if metadata is originated from gRPC API.
 func IsGRPCProtocol(internalMD DaprInternalMetadata) bool {
 	originContentType := ""
-	if val, ok := internalMD[ContentTypeHeader]; ok {
+	if val, ok := internalMD[ContentTypeHeader]; ok && len(val.GetValues()) > 0 {
 		originContentType = val.GetValues()[0]
 	}
 	return strings.HasPrefix(originContentType, GRPCContentType)

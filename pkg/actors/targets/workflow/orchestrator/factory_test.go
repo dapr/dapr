@@ -51,7 +51,7 @@ func Test_GetOrCreate(t *testing.T) {
 	ff := fact.(*factory)
 	assert.Equal(t, 0, mapLen(ff))
 
-	fact.GetOrCreate("foo1")
+	assert.Equal(t, "appID", fact.GetOrCreate("foo1").(*orchestrator).signing.AppID)
 	fact.GetOrCreate("foo2")
 	fact.GetOrCreate("foo3")
 	fact.GetOrCreate("foo3")

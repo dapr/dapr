@@ -74,11 +74,12 @@ func New(t *testing.T, fopts ...Option) *Injector {
 
 	mobj, err := json.Marshal(new(admissionregistrationv1.MutatingWebhookConfiguration))
 	require.NoError(t, err)
-	kubeapi := kubernetes.New(t, kubernetes.WithBaseOperatorAPI(t,
-		spiffeid.RequireTrustDomainFromString(opts.sentry.TrustDomain(t)),
-		*opts.namespace,
-		opts.sentry.Port(),
-	),
+	kubeapi := kubernetes.New(t, append([]kubernetes.Option{
+		kubernetes.WithBaseOperatorAPI(t,
+			spiffeid.RequireTrustDomainFromString(opts.sentry.TrustDomain(t)),
+			*opts.namespace,
+			opts.sentry.Port(),
+		),
 		kubernetes.WithPath("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/dapr-sidecar-injector", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add("Content-Type", "application/json")
 			w.Write(mobj)
@@ -91,7 +92,7 @@ func New(t *testing.T, fopts ...Option) *Injector {
 				Replicas: new(int32(1)),
 			},
 		}),
-	)
+	}, opts.kubeOpts...)...)
 
 	args := []string{
 		"-log-level=" + opts.logLevel,
