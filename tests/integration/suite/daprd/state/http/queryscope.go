@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -47,10 +46,6 @@ type queryscope struct {
 }
 
 func (q *queryscope) Setup(t *testing.T) []framework.Option {
-	if runtime.GOOS == "windows" {
-		t.Skip("skipping unix socket based test on windows")
-	}
-
 	socket := socket.New(t)
 
 	// The store answers every query with the rows of two apps, as a store

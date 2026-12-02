@@ -59,6 +59,9 @@ type completionSender struct {
 	// callerAppID is the app the request came from, as authenticated by the
 	// sidecar that received it; empty for a call from this app.
 	callerAppID string
+	// namedAppID is the app the sender named as its own, unverified; set by
+	// a parent terminating its children.
+	namedAppID string
 }
 
 // admitOutcome is the completion-admission decision for an inbound event.
@@ -129,7 +132,7 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 	// a child in the sender's history which is not its child (a rerun copies
 	// child IDs its caller chose) is left alone.
 	if e.GetExecutionTerminated() != nil && sender.instanceID != "" &&
-		!o.isParent(state, sender.instanceID, sender.callerAppID) {
+		!o.isParent(state, sender.instanceID, o.senderAppID(sender.callerAppID, sender.namedAppID)) {
 		log.Warnf("Workflow actor '%s': ignoring terminate from workflow '%s', which is not its parent", o.actorID, sender.instanceID)
 		return admission{reason: "the sender is not its parent"}
 	}
@@ -261,7 +264,7 @@ func (o *orchestrator) admitEvent(ctx context.Context, e *backend.HistoryEvent, 
 		// after confirming the cache it was judged on is current: a child
 		// clears its pending notification on this ack.
 		if !fresh {
-			if err := o.confirmCachedState(ctx, state); err != nil {
+			if err = o.confirmCachedState(ctx, state); err != nil {
 				return nil, err
 			}
 		}
@@ -278,7 +281,7 @@ func (o *orchestrator) admitEvent(ctx context.Context, e *backend.HistoryEvent, 
 		return nil, nil
 	}
 	if a.outcome == admitDuplicate {
-		if err := o.driveNewEvent(ctx, e, state); err != nil {
+		if err = o.driveNewEvent(ctx, e, state); err != nil {
 			return nil, err
 		}
 		return a.pending, nil
@@ -507,5 +510,6 @@ func senderFromMetadata(md map[string]*internalsv1pb.ListStringValue) completion
 		instanceID:        first(todo.MetadataSenderInstanceID),
 		parentExecutionID: first(todo.MetadataParentExecutionID),
 		callerAppID:       workflowacl.CallerAppID(md),
+		namedAppID:        namedAppID(md),
 	}
 }
