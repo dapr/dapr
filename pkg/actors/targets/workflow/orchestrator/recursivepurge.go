@@ -65,7 +65,7 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 	// child IDs its caller chose) is reported as gone and left alone.
 	// Instance IDs are per app: the caller must also be the parent's app.
 	if v := meta[todo.MetadataSenderInstanceID].GetValues(); len(v) > 0 && v[0] != "" &&
-		!o.isParent(state, v[0], workflowacl.CallerAppID(meta)) {
+		!o.isParent(state, v[0], o.senderAppID(workflowacl.CallerAppID(meta), namedAppID(meta))) {
 		log.Warnf("Workflow actor '%s': ignoring recursive purge from workflow '%s', which is not its parent", o.actorID, v[0])
 		return nil, api.ErrInstanceNotFound
 	}
@@ -118,7 +118,10 @@ func (o *orchestrator) invokeRecursivePurge(ctx context.Context, actorType, inst
 		WithActor(actorType, instanceID).
 		WithContentType(invokev1.ProtobufContentType)
 
-	md := map[string][]string{todo.MetadataSenderInstanceID: {o.actorID}}
+	md := map[string][]string{
+		todo.MetadataSenderInstanceID: {o.actorID},
+		todo.MetadataSenderAppID:      {o.appID},
+	}
 	if force {
 		md[todo.MetadataPurgeForce] = []string{"true"}
 	}
@@ -187,4 +190,23 @@ func (o *orchestrator) isParent(state *wfenginestate.State, instanceID, callerAp
 	return parent != nil &&
 		parent.GetWorkflowInstance().GetInstanceId() == instanceID &&
 		cmp.Or(parent.GetAppID(), o.appID) == cmp.Or(callerAppID, o.appID)
+}
+
+// senderAppID returns the app of the workflow that sent a request. A caller
+// identity of another app was verified by mTLS and wins. One of this app is
+// what the actor router stamps on any request it dispatches locally, a remote
+// one without mTLS included, so the app the sender named is used instead.
+func (o *orchestrator) senderAppID(callerAppID, namedAppID string) string {
+	if callerAppID != "" && callerAppID != o.appID {
+		return callerAppID
+	}
+	return namedAppID
+}
+
+// namedAppID returns the app the sender of a request named as its own.
+func namedAppID(md map[string]*internalsv1pb.ListStringValue) string {
+	if v := md[todo.MetadataSenderAppID].GetValues(); len(v) > 0 {
+		return v[0]
+	}
+	return ""
 }

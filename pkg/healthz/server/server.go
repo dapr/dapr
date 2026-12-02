@@ -106,9 +106,9 @@ func (s *Server) Start(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() {
 		s.log.Infof("Healthz server is listening on %s", ln.Addr())
-		err := srv.Serve(ln)
-		if !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
+		serr := srv.Serve(ln)
+		if !errors.Is(serr, http.ErrServerClosed) {
+			serveErr <- serr
 			return
 		}
 		serveErr <- nil
@@ -117,8 +117,8 @@ func (s *Server) Start(ctx context.Context) error {
 	s.htarget.Ready()
 
 	select {
-	case err := <-serveErr:
-		return err
+	case serr := <-serveErr:
+		return serr
 	case <-ctx.Done():
 		// nop
 	}

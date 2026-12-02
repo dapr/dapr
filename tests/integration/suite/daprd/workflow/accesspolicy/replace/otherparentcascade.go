@@ -18,7 +18,6 @@ package replace
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -53,20 +52,9 @@ func (o *otherparentcascade) Setup(t *testing.T) []framework.Option {
 	o.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
 		workflow.WithDaprdOptions(0, daprd.WithExecOptions(exec.WithStdout(o.logline.Stdout()))),
-		workflow.WithAddOrchestrator(t, "Order", func(ctx *task.WorkflowContext) (any, error) {
-			if err := ctx.CallChildWorkflow("Check").Await(nil); err != nil {
-				_ = ctx.WaitForSingleEvent("continue", time.Hour).Await(nil)
-				return "check failed", nil
-			}
-			return "checked", nil
-		}),
-		workflow.WithAddOrchestrator(t, "Check", func(*task.WorkflowContext) (any, error) {
-			return "APPROVED", nil
-		}),
-		workflow.WithAddOrchestrator(t, "Payment", func(ctx *task.WorkflowContext) (any, error) {
-			_ = ctx.WaitForSingleEvent("settle", time.Hour).Await(nil)
-			return "paid", nil
-		}),
+		workflow.WithAddOrchestrator(t, "Order", orderWorkflow(nil)),
+		workflow.WithAddOrchestrator(t, "Check", checkWorkflow),
+		workflow.WithAddOrchestrator(t, "Payment", paymentWorkflow),
 		workflow.WithAddWorkflowN(t, 1, "Checkout", func(ctx *task.WorkflowContext) (any, error) {
 			var out string
 			err := ctx.CallChildWorkflow("Payment",

@@ -54,7 +54,8 @@ func (c *circuitbreakerconcurrent) Setup(t *testing.T) []framework.Option {
 		}),
 	)
 
-	procs := []process.Interface{srv}
+	procs := make([]process.Interface, 0, 1+len(c.servers))
+	procs = append(procs, srv)
 	for i := range c.servers {
 		c.servers[i] = daprd.New(t,
 			daprd.WithAppID(fmt.Sprintf("server%d", i)),
