@@ -88,3 +88,48 @@ func TestIsOperationAllowed(t *testing.T) {
 		assert.False(t, b)
 	})
 }
+
+func TestIsSubscriptionAllowed(t *testing.T) {
+	pattern := map[string]string{"TopicsPattern": "persistent://public/default/.*"}
+
+	tests := map[string]struct {
+		topic    string
+		metadata map[string]string
+		pubsub   *PubsubItem
+		exp      bool
+	}{
+		"no restrictions, wildcard allowed":              {"*", nil, &PubsubItem{}, true},
+		"no restrictions, topics pattern allowed":        {"t", pattern, &PubsubItem{}, true},
+		"protected topic without scope refused":          {"secret", nil, &PubsubItem{ProtectedTopics: []string{"secret"}}, false},
+		"unprotected topic allowed":                      {"open", nil, &PubsubItem{ProtectedTopics: []string{"secret"}}, true},
+		"wildcard refused when topics are protected":     {"*", nil, &PubsubItem{ProtectedTopics: []string{"secret"}}, false},
+		"mqtt wildcards refused when topics protected":   {"a/+/b", nil, &PubsubItem{ProtectedTopics: []string{"a/x/b"}}, false},
+		"mqtt multi-level refused when topics protected": {"a/#", nil, &PubsubItem{ProtectedTopics: []string{"a/x/b"}}, false},
+		"nats wildcard refused when topics protected":    {"a.>", nil, &PubsubItem{ProtectedTopics: []string{"a.x"}}, false},
+		"shared subscription refused when protected":     {"$share/g/secret", nil, &PubsubItem{ProtectedTopics: []string{"secret"}}, false},
+		"wildcard scoped to the app allowed":             {"a/#", nil, &PubsubItem{ProtectedTopics: []string{"a/x"}, ScopedSubscriptions: []string{"a/#"}}, true},
+		"wildcard not in scopes refused":                 {"a/#", nil, &PubsubItem{ScopedSubscriptions: []string{"a/x"}}, false},
+		"topics pattern refused with protected topics":   {"open", pattern, &PubsubItem{ProtectedTopics: []string{"secret"}}, false},
+		"topics pattern refused with allowed topics":     {"open", pattern, &PubsubItem{AllowedTopics: []string{"open"}}, false},
+		"topics pattern refused with scopes":             {"open", pattern, &PubsubItem{ScopedSubscriptions: []string{"open"}}, false},
+		"empty topics pattern ignored":                   {"open", map[string]string{"topicsPattern": ""}, &PubsubItem{AllowedTopics: []string{"open"}}, true},
+		"other metadata allowed":                         {"open", map[string]string{"rawPayload": "true"}, &PubsubItem{AllowedTopics: []string{"open"}}, true},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.exp, IsSubscriptionAllowed(test.topic, test.metadata, test.pubsub))
+		})
+	}
+}
+
+func TestIsDeliveryAllowed(t *testing.T) {
+	ps := &PubsubItem{ProtectedTopics: []string{"a/secret", "a/mine"}, ScopedSubscriptions: []string{"a/#", "a/mine"}}
+
+	assert.True(t, IsDeliveryAllowed("a/#", "a/#", ps))
+	assert.True(t, IsDeliveryAllowed("a/#", "a/open", ps))
+	assert.True(t, IsDeliveryAllowed("a/#", "a/mine", ps))
+	assert.False(t, IsDeliveryAllowed("a/#", "a/secret", ps))
+	assert.True(t, IsDeliveryAllowed("a/secret", "a/secret", ps))
+	assert.True(t, IsDeliveryAllowed("t", "persistent://public/default/t", &PubsubItem{AllowedTopics: []string{"t"}}))
+}

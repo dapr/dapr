@@ -155,6 +155,7 @@ func TestPublishAckBeforeClose(t *testing.T) {
 			closeCh:          make(chan struct{}),
 			ready:            make(chan struct{}),
 			publishResponses: make(PublishResponses),
+			inFlight:         make(map[string]chan struct{}),
 		}
 		close(c.ready)
 		s.subscribers[s.StreamerKey("mypub", "a")] = Connections{1: c}
