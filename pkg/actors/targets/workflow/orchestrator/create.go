@@ -153,9 +153,13 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 	// The create asked for instance ID uniqueness: a completed instance blocks
 	// recreation just like an active one. The recovery paths above stay honoured
 	// regardless, as they are idempotent retries of the same create, not new
-	// creates.
+	// creates. So does the replay of the creation that produced a completed
+	// child, handled below: a retry whose first reply was lost must not fail
+	// the parent's task.
 	if enforceUnique {
-		return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
+		if same, _ := o.isSameParentCreation(state, startEvent); !same {
+			return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
+		}
 	}
 
 	if o.activityResultAwaited.Load() {

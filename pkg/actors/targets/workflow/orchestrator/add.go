@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/dedup"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
@@ -55,6 +56,9 @@ type completionSender struct {
 	instanceID        string
 	parentExecutionID string
 	appID             string
+	// callerAppID is the app the request came from, as authenticated by the
+	// sidecar that received it; empty for a call from this app.
+	callerAppID string
 }
 
 // admitOutcome is the completion-admission decision for an inbound event.
@@ -125,7 +129,7 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 	// a child in the sender's history which is not its child (a rerun copies
 	// child IDs its caller chose) is left alone.
 	if e.GetExecutionTerminated() != nil && sender.instanceID != "" &&
-		o.getExecutionStartedEvent(state).GetParentInstance().GetWorkflowInstance().GetInstanceId() != sender.instanceID {
+		!o.isParent(state, sender.instanceID, sender.callerAppID) {
 		log.Warnf("Workflow actor '%s': ignoring terminate from workflow '%s', which is not its parent", o.actorID, sender.instanceID)
 		return admission{reason: "the sender is not its parent"}
 	}
@@ -502,5 +506,6 @@ func senderFromMetadata(md map[string]*internalsv1pb.ListStringValue) completion
 	return completionSender{
 		instanceID:        first(todo.MetadataSenderInstanceID),
 		parentExecutionID: first(todo.MetadataParentExecutionID),
+		callerAppID:       workflowacl.CallerAppID(md),
 	}
 }

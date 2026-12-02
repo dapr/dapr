@@ -1048,6 +1048,40 @@ func Test_createWorkflowInstance_enforceUniqueSameExecutionRetry(t *testing.T) {
 	})
 }
 
+func Test_createWorkflowInstance_enforceUniqueCompletedChild(t *testing.T) {
+	const instanceID = "test-unique-child"
+
+	uniqueRequest := func(e *backend.HistoryEvent) *backend.CreateWorkflowInstanceRequest {
+		return &backend.CreateWorkflowInstanceRequest{StartEvent: e, EnforceUniqueInstanceId: true}
+	}
+
+	start := startEventFor(instanceID, time.Now().Add(-time.Minute), withExecutionID("child-1", parentWithExec("exec-a")))
+
+	t.Run("the creating parent's retry is not refused", func(t *testing.T) {
+		h := newCreateHarness(t, instanceID)
+		h.primeHistory(start, completedEvent())
+		require.NoError(t, h.orch.createWorkflowInstance(t.Context(), uniqueRequest(start)))
+
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Equal(t, []string{"save", "create:" + reminderNameParentNotify}, h.ops,
+			"the retry must not reset the child, and still owes the parent its completion")
+	})
+
+	t.Run("another workflow is refused", func(t *testing.T) {
+		h := newCreateHarness(t, instanceID)
+		h.primeHistory(start, completedEvent())
+		incoming := startEventFor(instanceID, time.Now(), withExecutionID("child-2"))
+		err := h.orch.createWorkflowInstance(t.Context(), uniqueRequest(incoming))
+		require.Error(t, err)
+		assert.Equal(t, codes.AlreadyExists, status.Code(err))
+
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Empty(t, h.ops)
+	})
+}
+
 func Test_createWorkflowInstance_completedChildSameExecutionNotifiesParent(t *testing.T) {
 	const instanceID = "test-retry-child"
 
