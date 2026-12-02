@@ -14,14 +14,17 @@ limitations under the License.
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -60,8 +63,9 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 	// A parent purging its children names itself. An instance recorded as a
 	// child in the caller's history which is not its child (a rerun copies
 	// child IDs its caller chose) is reported as gone and left alone.
+	// Instance IDs are per app: the caller must also be the parent's app.
 	if v := meta[todo.MetadataSenderInstanceID].GetValues(); len(v) > 0 && v[0] != "" &&
-		o.getExecutionStartedEvent(state).GetParentInstance().GetWorkflowInstance().GetInstanceId() != v[0] {
+		!o.isParent(state, v[0], workflowacl.CallerAppID(meta)) {
 		log.Warnf("Workflow actor '%s': ignoring recursive purge from workflow '%s', which is not its parent", o.actorID, v[0])
 		return nil, api.ErrInstanceNotFound
 	}
@@ -174,4 +178,13 @@ func collectChildren(events []*backend.HistoryEvent) []childRef {
 		out = append(out, ref)
 	}
 	return out
+}
+
+// isParent reports whether the workflow instanceID of the app callerAppID is
+// the parent recorded for this instance. An empty app is this app.
+func (o *orchestrator) isParent(state *wfenginestate.State, instanceID, callerAppID string) bool {
+	parent := o.getExecutionStartedEvent(state).GetParentInstance()
+	return parent != nil &&
+		parent.GetWorkflowInstance().GetInstanceId() == instanceID &&
+		cmp.Or(parent.GetAppID(), o.appID) == cmp.Or(callerAppID, o.appID)
 }
