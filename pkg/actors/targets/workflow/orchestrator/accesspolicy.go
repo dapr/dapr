@@ -66,6 +66,7 @@ func (o *orchestrator) checkParentCaller(data []byte, md map[string]*internalsv1
 	// A request which does not parse is rejected by the create itself.
 	var create backend.CreateWorkflowInstanceRequest
 	if proto.Unmarshal(data, &create) != nil {
+		//nolint:nilerr
 		return nil
 	}
 	parent := create.GetStartEvent().GetExecutionStarted().GetParentInstance()

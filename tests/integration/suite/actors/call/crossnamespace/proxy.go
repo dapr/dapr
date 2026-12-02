@@ -91,6 +91,6 @@ func (c *crossnamespaceproxy) Run(t *testing.T, ctx context.Context) {
 		internalv1pb.NewInternalInvokeRequest("foo").WithActor("mytype", "1"),
 	)
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "err: %v", err)
-	require.ErrorContains(t, err, "actors cannot be called across namespaces")
+	require.ErrorContains(t, err, "the Dapr internal API cannot be called through the gRPC proxy")
 	assert.Zero(t, c.calls.Load())
 }
