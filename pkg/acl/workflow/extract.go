@@ -79,7 +79,10 @@ func WorkflowOperationFromMethod(method string, parsedAddEvent *backend.HistoryE
 	case todo.WaitForRuntimeStatus:
 		return wfaclapi.WorkflowOperationGet, nil
 
-	case todo.ForkWorkflowHistory, todo.RerunWorkflowInstance:
+	// RerunWorkflowInstance is the same-app second hop of a rerun and carries
+	// a complete workflow state, so it is not an operation other apps may
+	// invoke.
+	case todo.ForkWorkflowHistory:
 		return wfaclapi.WorkflowOperationRerun, nil
 
 	default:

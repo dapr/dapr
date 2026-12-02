@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -25,6 +26,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/fork"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -36,7 +39,7 @@ import (
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
-func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte) error {
+func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte, meta map[string]*internalsv1pb.ListStringValue) error {
 	var rerunReq backend.RerunWorkflowFromEventRequest
 	if err := proto.Unmarshal(request, &rerunReq); err != nil {
 		return fmt.Errorf("failed to unmarshal rerun workflow request: %w", err)
@@ -56,8 +59,23 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte) 
 		return status.Errorf(codes.InvalidArgument, "'%s' is not in a terminal state", o.actorID)
 	}
 
+	// A tombstoned workflow (unsigned tamper marker at the end of history) is
+	// loaded with signature verification bypassed so its FAILED status stays
+	// readable. Its history is untrusted and must not seed a new instance,
+	// which would sign the forged events with this app's key and act on them.
+	if state.HasTamperMarker() {
+		return status.Errorf(codes.FailedPrecondition, "'%s': cannot rerun a workflow that failed history tamper detection", o.actorID)
+	}
+
 	if len(ometa.ParentInstanceId) > 0 {
 		return status.Errorf(codes.InvalidArgument, "'%s': cannot rerun from child-workflows", o.actorID)
+	}
+
+	// A rerun replaces the input of the event it starts from. For a workflow
+	// daprd implements, that would let another app have it run with an input
+	// the checks inside the workflow never saw.
+	if callerAppID := workflowacl.CallerAppID(meta); callerAppID != "" && callerAppID != o.appID && strings.HasPrefix(ometa.GetName(), common.ReservedNamePrefix) {
+		return status.Errorf(codes.PermissionDenied, "'%s': app '%s' cannot rerun the built-in workflow '%s'", o.actorID, callerAppID, ometa.GetName())
 	}
 
 	defer o.deactivate(o)

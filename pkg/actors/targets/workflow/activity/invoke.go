@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
@@ -64,6 +65,15 @@ func (a *activity) handleInvoke(ctx context.Context, req *internalsv1pb.Internal
 	invocation, activityName, err := decodeActivityInvocation(msg.GetData().GetValue())
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode activity invocation: %w", err)
+	}
+	if err := a.checkResultDestination(invocation, req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if err := a.checkBuiltinCaller(invocation.GetHistoryEvent().GetTaskScheduled().GetName(), req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if ts := invocation.GetHistoryEvent().GetTaskScheduled(); ts != nil {
+		ts.ParentTraceContext = common.ParsableTraceContext(ts.GetParentTraceContext())
 	}
 
 	// The actual execution is triggered by a reminder
@@ -109,6 +119,15 @@ func taskScheduledName(e *backend.HistoryEvent) *string {
 
 func (a *activity) handleReminder(ctx context.Context, reminder *actorapi.Reminder) error {
 	log.Debugf("Activity actor '%s': invoking reminder '%s'", a.actorID, reminder.Name)
+
+	// Only this app creates the run-activity reminder. A reminder another app
+	// forwarded directly carries an invocation that never passed Execute, so
+	// its result destination was never bound to a caller: it is acked and
+	// dropped.
+	if reminder.SourceAppID != "" && reminder.SourceAppID != a.appID {
+		log.Warnf("Activity actor '%s': dropping reminder '%s' from app '%s': only this app may run its activities", a.actorID, reminder.Name, reminder.SourceAppID)
+		return nil
+	}
 
 	// Try the new ActivityInvocation envelope format first. Fall back to
 	// the legacy raw HistoryEvent payload for reminders created by

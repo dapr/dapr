@@ -101,9 +101,9 @@ func (s *Server) Start(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() {
 		s.log.Infof("Healthz server is listening on %s", ln.Addr())
-		err := srv.Serve(ln)
-		if !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
+		serr := srv.Serve(ln)
+		if !errors.Is(serr, http.ErrServerClosed) {
+			serveErr <- serr
 			return
 		}
 		serveErr <- nil
@@ -112,13 +112,20 @@ func (s *Server) Start(ctx context.Context) error {
 	s.htarget.Ready()
 
 	select {
-	case err := <-serveErr:
-		return err
+	case serr := <-serveErr:
+		return serr
 	case <-ctx.Done():
 		// nop
 	}
 	s.log.Info("Healthz server is shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
-	return errors.Join(srv.Shutdown(shutdownCtx), <-serveErr)
+	err = srv.Shutdown(shutdownCtx)
+	if err != nil {
+		// Clients control how long their requests stay in flight, so they must
+		// not be able to make shutdown fail. Close what is left and carry on.
+		s.log.Warnf("Healthz server did not shut down gracefully, closing remaining connections: %v", err)
+		err = srv.Close()
+	}
+	return errors.Join(err, <-serveErr)
 }

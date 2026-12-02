@@ -44,6 +44,9 @@ func (s *Server) ScheduleJob(ctx context.Context, req *schedulerv1pb.ScheduleJob
 	}
 
 	job := req.GetJob()
+	if job == nil {
+		return nil, status.Error(codes.InvalidArgument, "job is required")
+	}
 
 	//nolint:protogetter
 	apiJob := &api.Job{

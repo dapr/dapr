@@ -829,6 +829,7 @@ func (s *proxyTestSuite) SetupSuite() {
 			return s.getServerClientConn()
 		},
 		4<<10,
+		true,
 	)
 	s.proxy = grpc.NewServer(
 		grpc.UnknownServiceHandler(th),

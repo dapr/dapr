@@ -77,6 +77,13 @@ type kubernetes struct {
 
 func New(opts Options) (validator.Validator, error) {
 	opts.RestConfig.ContentType = runtime.ContentTypeJSON
+	// Disable client-side rate limiting before any client is built, as each
+	// client takes its rate limiter from the config at construction time. The
+	// token review client in particular must not be limited: every sign
+	// request takes a slot of the limiter before it is authenticated.
+	opts.RestConfig.RateLimiter = nil
+	opts.RestConfig.QPS = math.MaxFloat32
+	opts.RestConfig.Burst = math.MaxInt
 	kubeClient, err := cl.NewForConfig(opts.RestConfig)
 	if err != nil {
 		return nil, err
@@ -90,9 +97,6 @@ func New(opts Options) (validator.Validator, error) {
 		return nil, err
 	}
 
-	opts.RestConfig.RateLimiter = nil
-	opts.RestConfig.QPS = math.MaxFloat32
-	opts.RestConfig.Burst = math.MaxInt
 	cache, err := cache.New(opts.RestConfig, cache.Options{Scheme: scheme})
 	if err != nil {
 		return nil, err

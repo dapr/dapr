@@ -18,8 +18,11 @@ import (
 	"errors"
 	"fmt"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/dedup"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
@@ -52,10 +55,24 @@ type completionSender struct {
 	instanceID        string
 	parentExecutionID string
 	appID             string
+	// callerAppID is the app the request came from, as authenticated by the
+	// sidecar that received it; empty for a call from this app.
+	callerAppID string
+	// namedAppID is the app the sender named as its own, unverified; set by
+	// a parent terminating its children.
+	namedAppID string
 }
 
 // addWorkflowEvent appends an inbound event to the inbox and drives it.
 func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryEvent, sender completionSender) error {
+	// Any app in the namespace can reach AddWorkflowEvent. Only the event
+	// types a peer legitimately delivers are admitted: every other type is
+	// written by this workflow's own turn, and accepting one from the wire
+	// would let a sender author the instance's history.
+	if !isDeliverableEvent(e) {
+		return status.Errorf(codes.InvalidArgument, "workflow actor '%s': event type %T cannot be delivered to a workflow", o.actorID, e.GetEventType())
+	}
+
 	fresh := o.state == nil
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil {
@@ -87,8 +104,8 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 	// its pending notification on this ack.
 	ackDropped := func(reason string, unauthorized bool) error {
 		if !fresh {
-			if err := o.confirmCachedState(ctx, state); err != nil {
-				return err
+			if cerr := o.confirmCachedState(ctx, state); cerr != nil {
+				return cerr
 			}
 		}
 		// The result is no longer in flight, whether this workflow consumed
@@ -115,6 +132,15 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 	// Only reject user events when the workflow is stalled.
 	if o.rstate.Stalled != nil && e.GetEventRaised() != nil {
 		return api.ErrStalled
+	}
+
+	// A parent terminating its children names itself. An instance recorded as
+	// a child in the sender's history which is not its child (a rerun copies
+	// child IDs its caller chose) is left alone.
+	if e.GetExecutionTerminated() != nil && sender.instanceID != "" &&
+		!o.isParent(state, sender.instanceID, o.senderAppID(sender.callerAppID, sender.namedAppID)) {
+		log.Warnf("Workflow actor '%s': ignoring terminate from workflow '%s', which is not its parent", o.actorID, sender.instanceID)
+		return ackDropped("the sender is not its parent", false)
 	}
 
 	// A child re-sends its completion on stray fires and after failures, and
@@ -194,11 +220,12 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 		return wferrors.NewRecoverable(fmt.Errorf("task %d from app '%s': %w", taskID, sender.appID, common.ErrSchedulingNotDurable))
 	}
 
-	if e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil {
+	err = o.verifyAndAbsorbAttestation(ctx, state, e)
+	// A result attested by the wrong app is forged and keeps the guard.
+	if !errors.Is(err, signing.ErrSignerNotDispatchTarget) && (e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil) {
 		o.activityResultAwaited.CompareAndSwap(true, false)
 	}
-
-	if err := o.verifyAndAbsorbAttestation(ctx, state, e); err != nil {
+	if err != nil {
 		return err
 	}
 
@@ -311,6 +338,9 @@ func (o *orchestrator) verifyAndAbsorbAttestation(ctx context.Context, state *wf
 	// so a forged completion gains an attacker nothing.
 	if errors.Is(fverr, signing.ErrUnknownTaskScheduledID) {
 		log.Warnf("Workflow actor '%s': dropping completion with no matching scheduled task in signed history: %s", o.actorID, fverr)
+		if errors.Is(fverr, signing.ErrSignerNotDispatchTarget) {
+			return fmt.Errorf("%w: %w", signing.ErrSignerNotDispatchTarget, api.ErrInstanceNotFound)
+		}
 		return api.ErrInstanceNotFound
 	}
 
@@ -369,6 +399,8 @@ func senderFromMetadata(md map[string]*internalsv1pb.ListStringValue) completion
 	return completionSender{
 		instanceID:        first(todo.MetadataSenderInstanceID),
 		parentExecutionID: first(todo.MetadataParentExecutionID),
+		callerAppID:       workflowacl.CallerAppID(md),
+		namedAppID:        namedAppID(md),
 	}
 }
 
@@ -413,4 +445,22 @@ func activityDrop(state *wfenginestate.State, taskID int32, execID string, isRes
 		return "the workflow has completed"
 	}
 	return ""
+}
+
+// isDeliverableEvent reports whether e is an event another party may deliver
+// to this workflow: a client operation (raise, terminate, suspend, resume),
+// an activity result or a child workflow result.
+func isDeliverableEvent(e *backend.HistoryEvent) bool {
+	switch e.GetEventType().(type) {
+	case *protos.HistoryEvent_EventRaised,
+		*protos.HistoryEvent_ExecutionTerminated,
+		*protos.HistoryEvent_ExecutionSuspended,
+		*protos.HistoryEvent_ExecutionResumed,
+		*protos.HistoryEvent_TaskCompleted,
+		*protos.HistoryEvent_TaskFailed,
+		*protos.HistoryEvent_ChildWorkflowInstanceCompleted,
+		*protos.HistoryEvent_ChildWorkflowInstanceFailed:
+		return true
+	}
+	return false
 }

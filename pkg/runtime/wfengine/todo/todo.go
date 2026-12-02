@@ -36,6 +36,10 @@ const (
 	MetadataActivityReminderDueTime = "dueTime"
 	MetadataPurgeRetentionCall      = "PurgeRetentionCall"
 	MetadataPurgeForce              = "PurgeForce"
+	// Set on a CreateWorkflowInstance call to refuse the create when any
+	// instance, completed or not, already exists under the ID. Ignored by
+	// daprds that predate the flag.
+	MetadataEnforceUniqueInstanceID = "EnforceUniqueInstanceID"
 	// Set on a WaitForRuntimeStatus call to request that a terminal workflow
 	// also verify all of its child workflows, recursively, are terminal
 	// before replying. Ignored by daprds that predate the flag.
@@ -49,6 +53,10 @@ const (
 	// created under, so a completion re-sent after the parent continued as
 	// new is dropped even when the child instance ID is reused.
 	MetadataParentExecutionID = "ParentExecutionID"
+	// MetadataSenderAppID carries the app ID of the workflow terminating or
+	// purging its children, so a child can check the sender is its parent
+	// when the call carries no mTLS caller identity.
+	MetadataSenderAppID = "SenderAppID"
 
 	ActorTypePrefix = "dapr.internal."
 )

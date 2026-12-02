@@ -926,6 +926,36 @@ func Test_createWorkflowInstance_completedDifferentExecutionRecreates(t *testing
 	}
 }
 
+func Test_createWorkflowInstance_enforceUniqueCompletedChild(t *testing.T) {
+	const instanceID = "test-unique-child"
+
+	start := startEventFor(instanceID, time.Now().Add(-time.Minute), withExecutionID("child-1", parentWithExec("exec-a")))
+
+	t.Run("the creating parent's retry is not refused", func(t *testing.T) {
+		h := newCreateHarness(t, instanceID)
+		h.primeHistory(start, completedEvent())
+		require.NoError(t, h.orch.createWorkflowInstanceUnique(t.Context(), createRequestBytes(t, start), true))
+
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Equal(t, []string{"save", "create:" + reminderNameParentNotify}, h.ops,
+			"the retry must not reset the child, and still owes the parent its completion")
+	})
+
+	t.Run("another workflow is refused", func(t *testing.T) {
+		h := newCreateHarness(t, instanceID)
+		h.primeHistory(start, completedEvent())
+		incoming := startEventFor(instanceID, time.Now(), withExecutionID("child-2"))
+		err := h.orch.createWorkflowInstanceUnique(t.Context(), createRequestBytes(t, incoming), true)
+		require.Error(t, err)
+		assert.Equal(t, codes.AlreadyExists, status.Code(err))
+
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Empty(t, h.ops)
+	})
+}
+
 func Test_createWorkflowInstance_completedChildSameExecutionNotifiesParent(t *testing.T) {
 	const instanceID = "test-retry-child"
 
@@ -962,6 +992,28 @@ func Test_isSameExecutionRetry(t *testing.T) {
 			h := newCreateHarness(t, "test-same-exec")
 			state := h.primePendingStart(startEventFor("test-same-exec", time.Now(), withExecutionID(tc.saved)))
 			assert.Equal(t, tc.want, h.orch.isSameExecutionRetry(state, es(tc.incoming)))
+		})
+	}
+}
+
+// A start event without a workflow instance, or naming a parent without one,
+// is refused before anything is stored: running it would crash the engine.
+func Test_createWorkflowInstance_refusesMissingWorkflowInstance(t *testing.T) {
+	const instanceID = "test-missing-instance"
+
+	for name, mutate := range map[string]func(*protos.ExecutionStartedEvent){
+		"no workflow instance": func(es *protos.ExecutionStartedEvent) {
+			es.WorkflowInstance = nil
+		},
+		"parent without a workflow instance": func(es *protos.ExecutionStartedEvent) {
+			es.ParentInstance = &protos.ParentInstanceInfo{TaskScheduledId: 1}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCreateHarness(t, instanceID)
+			err := h.orch.createWorkflowInstance(t.Context(), createRequestBytes(t, startEventFor(instanceID, time.Now(), mutate)))
+			require.ErrorContains(t, err, "missing workflow instance")
+			assert.Empty(t, h.ops)
 		})
 	}
 }

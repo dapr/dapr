@@ -15,6 +15,7 @@ package statestore
 
 import (
 	"github.com/dapr/components-contrib/state"
+	compv1pb "github.com/dapr/dapr/pkg/proto/components/v1"
 	"github.com/dapr/dapr/tests/integration/framework/socket"
 )
 
@@ -27,6 +28,7 @@ type options struct {
 	bulkGetErr    error
 	bulkDeleteErr error
 	queryErr      error
+	queryResp     *compv1pb.QueryResponse
 	bulkSetErr    error
 	deleteErr     error
 	setErr        error
@@ -59,6 +61,13 @@ func WithBulkGetError(err error) Option {
 func WithBulkDeleteError(err error) Option {
 	return func(o *options) {
 		o.bulkDeleteErr = err
+	}
+}
+
+// WithQueryResponse sets the response returned for every query.
+func WithQueryResponse(resp *compv1pb.QueryResponse) Option {
+	return func(o *options) {
+		o.queryResp = resp
 	}
 }
 

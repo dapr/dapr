@@ -204,3 +204,9 @@ func (l *LogLine) Reset() {
 	defer l.lock.Unlock()
 	l.got.Reset()
 }
+
+// Count returns how many times substr appears in the stdout this LogLine has
+// captured so far.
+func (l *LogLine) Count(substr string) int {
+	return bytes.Count(l.StdoutBuffer(), []byte(substr))
+}
