@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -54,6 +55,9 @@ type completionSender struct {
 	instanceID        string
 	parentExecutionID string
 	appID             string
+	// callerAppID is the app the request came from, as authenticated by the
+	// sidecar that received it; empty for a call from this app.
+	callerAppID string
 }
 
 // addWorkflowEvent appends an inbound event to the inbox and drives it.
@@ -131,7 +135,7 @@ func (o *orchestrator) addWorkflowEvent(ctx context.Context, e *backend.HistoryE
 	// a child in the sender's history which is not its child (a rerun copies
 	// child IDs its caller chose) is left alone.
 	if e.GetExecutionTerminated() != nil && sender.instanceID != "" &&
-		o.getExecutionStartedEvent(state).GetParentInstance().GetWorkflowInstance().GetInstanceId() != sender.instanceID {
+		!o.isParent(state, sender.instanceID, sender.callerAppID) {
 		log.Warnf("Workflow actor '%s': ignoring terminate from workflow '%s', which is not its parent", o.actorID, sender.instanceID)
 		return ackDropped("the sender is not its parent", false)
 	}
@@ -392,6 +396,7 @@ func senderFromMetadata(md map[string]*internalsv1pb.ListStringValue) completion
 	return completionSender{
 		instanceID:        first(todo.MetadataSenderInstanceID),
 		parentExecutionID: first(todo.MetadataParentExecutionID),
+		callerAppID:       workflowacl.CallerAppID(md),
 	}
 }
 
