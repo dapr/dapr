@@ -418,6 +418,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	if oerr != nil {
 		return todo.RunCompletedTrue, oerr
 	}
+	for _, msg := range createWorkflows {
+		// A detached workflow has no parent and inherits nothing.
+		if es := msg.GetHistoryEvent().GetExecutionStarted(); es.GetParentInstance() != nil {
+			es.Priority = o.childStartPriority(rs.GetStartEvent())
+		}
+	}
 
 	if err = o.signOutgoingHistories(wi, createWorkflows); err != nil {
 		return todo.RunCompletedFalse, err
@@ -618,6 +624,14 @@ func (o *orchestrator) injectCascadeTerminateEvent(reminder *actorapi.Reminder, 
 	// event types to inject into the inbox.
 	if cascadeEvent.GetExecutionTerminated() == nil {
 		return true, todo.RunCompletedTrue, fmt.Errorf("workflow actor '%s': cascade-terminate reminder contains non-ExecutionTerminated event type %T", o.actorID, cascadeEvent.GetEventType())
+	}
+	// Only a child workflow is terminated by its parent, and this reminder
+	// only comes from a parent on this app. An instance recorded as a child in
+	// another workflow's history without being one (a rerun copies child IDs
+	// its caller chose) is left alone.
+	if parent := o.getExecutionStartedEvent(state).GetParentInstance(); parent == nil || cmp.Or(parent.GetAppID(), o.appID) != o.appID {
+		log.Warnf("Workflow actor '%s': dropping cascade-terminate reminder: not a child workflow of this app", o.actorID)
+		return true, todo.RunCompletedTrue, nil
 	}
 	cascadeEvent.Timestamp = timestamppb.Now()
 	state.Inbox = append(state.Inbox, &cascadeEvent)

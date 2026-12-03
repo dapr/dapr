@@ -47,6 +47,7 @@ func newTest(t *testing.T) *connections {
 		rounds:             make(map[uint64]*round),
 		lockedTypes:        make(map[string]uint64),
 		pendingTypes:       make(map[string]struct{}),
+		readyTypes:         make(map[string]struct{}),
 		oneshots:           make(map[uint64]uint64),
 	}
 	c.loop = loopfake.New[loops.EventConnections]()
@@ -191,6 +192,50 @@ func TestLockedTypeQueuesUntilRoundCompletes(t *testing.T) {
 	assert.Equal(t, []string{"t1"}, next.Types)
 	assert.Equal(t, uint64(2), c.versions["t1"])
 	assert.Empty(t, c.pendingTypes)
+}
+
+// TestReadyTypesTrackUnlockedPending asserts readyTypes holds exactly the
+// pending types no in-flight round holds, so starting a round only looks at
+// the types it takes and never at those queued behind other rounds.
+func TestReadyTypesTrackUnlockedPending(t *testing.T) {
+	t.Parallel()
+
+	c := newTest(t)
+	fs0 := c.addFakeStream(0)
+	fs1 := c.addFakeStream(1)
+
+	c.report(0, "t1")
+	seq := lastLock(t, fs0).Seq
+	assert.Empty(t, c.readyTypes)
+
+	// A change to a locked type queues behind its round: pending, not ready.
+	c.report(1, "t1")
+	assert.Contains(t, c.pendingTypes, "t1")
+	assert.NotContains(t, c.readyTypes, "t1")
+	assert.Len(t, c.rounds, 1)
+
+	// A change to an unlocked type is ready and taken by a round at once,
+	// without the queued type.
+	c.report(1, "t1", "t2")
+	assert.Equal(t, []string{"t2"}, lastLock(t, fs1).Types)
+	assert.Len(t, c.rounds, 2)
+	assert.Empty(t, c.readyTypes)
+	assert.Contains(t, c.pendingTypes, "t1")
+
+	// Completing the t1 round releases t1: it becomes ready and the
+	// follow-up round takes it.
+	for _, op := range []schedulerv1pb.Operation{
+		schedulerv1pb.Operation_OPERATION_LOCK,
+		schedulerv1pb.Operation_OPERATION_UPDATE,
+		schedulerv1pb.Operation_OPERATION_UNLOCK,
+	} {
+		c.ack(0, seq, op)
+		c.ack(1, seq, op)
+	}
+	assert.Equal(t, []string{"t1"}, lastLock(t, fs0).Types)
+	assert.Empty(t, c.readyTypes)
+	assert.Empty(t, c.pendingTypes)
+	assert.Len(t, c.rounds, 2)
 }
 
 func TestStreamCloseAdvancesRound(t *testing.T) {

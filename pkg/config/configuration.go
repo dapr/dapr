@@ -40,6 +40,7 @@ import (
 	env "github.com/dapr/dapr/pkg/config/env"
 	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
 	"github.com/dapr/dapr/utils"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/kit/logger"
 )
 
@@ -616,9 +617,43 @@ func (p *WorkflowPriority) validate() error {
 	return nil
 }
 
+// IsPriorityLevel reports whether level is exactly one of PriorityLevels. The
+// match is case sensitive, as the CRD enum is.
+func IsPriorityLevel(level string) bool {
+	return slices.Contains(PriorityLevels, level)
+}
+
+// priorityLevelEnums pairs each level name with its durabletask value.
+var priorityLevelEnums = map[string]protos.PriorityLevel{
+	PriorityLevelCritical:   protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL,
+	PriorityLevelHigh:       protos.PriorityLevel_PRIORITY_LEVEL_HIGH,
+	PriorityLevelNormal:     protos.PriorityLevel_PRIORITY_LEVEL_NORMAL,
+	PriorityLevelLow:        protos.PriorityLevel_PRIORITY_LEVEL_LOW,
+	PriorityLevelBackground: protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND,
+}
+
+// PriorityLevelOf returns the name of a durabletask level, and false when it
+// is unspecified or not one the runtime knows.
+func PriorityLevelOf(level protos.PriorityLevel) (string, bool) {
+	for name, l := range priorityLevelEnums {
+		if l == level {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// PriorityLevelEnum returns the durabletask level for a name, unspecified
+// when the name is not one of PriorityLevels.
+func PriorityLevelEnum(name string) protos.PriorityLevel {
+	return priorityLevelEnums[name]
+}
+
 func validatePriorityValues(where string, level *string, weight *uint32) error {
-	if level != nil && !slices.Contains(PriorityLevels, *level) {
-		return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+	if level != nil {
+		if !IsPriorityLevel(*level) {
+			return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+		}
 	}
 	if weight != nil && (*weight < MinFairnessWeight || *weight > MaxFairnessWeight) {
 		return fmt.Errorf("invalid fairnessWeight %d in %s: must be between %d and %d", *weight, where, MinFairnessWeight, MaxFairnessWeight)
@@ -626,13 +661,24 @@ func validatePriorityValues(where string, level *string, weight *uint32) error {
 	return nil
 }
 
-// ActivityPriority resolves an activity's level and weight: its own entry, else
-// the calling workflow's, else the default. Empty and zero mean unset.
-func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (level string, weight uint32) {
-	if w == nil || w.Priority == nil {
-		return "", 0
-	}
-	p := w.Priority
+// ActivityPriority is the activity's entry, else its workflow's entry, else
+// the workflow's start value, else the default, field by field.
+func (w *WorkflowSpec) ActivityPriority(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, workflowName, startLevel, startWeight)
+}
+
+// WorkflowPriority is the workflow's entry, else its start value, else the default.
+func (w *WorkflowSpec) WorkflowPriority(workflowName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority("", workflowName, startLevel, startWeight)
+}
+
+// ActivityReceivedPriority is the activity's entry, else what the caller sent,
+// else the default.
+func (w *WorkflowSpec) ActivityReceivedPriority(activityName, sentLevel string, sentWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, "", sentLevel, sentWeight)
+}
+
+func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel string, startWeight uint32) (level string, weight uint32) {
 	take := func(l *string, wt *uint32) {
 		if level == "" && l != nil {
 			level = *l
@@ -641,13 +687,28 @@ func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (leve
 			weight = *wt
 		}
 	}
-	if e := findPriority(p.Activities, activityName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	var p *WorkflowPriority
+	if w != nil {
+		p = w.Priority
 	}
-	if e := findPriority(p.Workflows, workflowName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	if p != nil && activityName != "" {
+		if e := findPriority(p.Activities, activityName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
 	}
-	if p.Default != nil {
+	if p != nil && workflowName != "" {
+		if e := findPriority(p.Workflows, workflowName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
+	}
+	if !IsPriorityLevel(startLevel) {
+		startLevel = ""
+	}
+	if startWeight > MaxFairnessWeight {
+		startWeight = 0
+	}
+	take(&startLevel, &startWeight)
+	if p != nil && p.Default != nil {
 		take(p.Default.PriorityLevel, p.Default.FairnessWeight)
 	}
 	return level, weight
