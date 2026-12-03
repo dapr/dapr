@@ -25,6 +25,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	keyactor "github.com/dapr/dapr/pkg/actors/targets/workflow/ordering"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/kit/logger"
 )
 
@@ -40,7 +41,7 @@ type Ordering struct {
 	// Save commits the instance's state under the actor lock.
 	Save func(context.Context, *wfenginestate.State) error
 	// ArmDoneRetry arms the reminder that re-settles the completed instance.
-	ArmDoneRetry func(workflowName string) error
+	ArmDoneRetry func(workflowName string, startPriority *protos.Priority) error
 }
 
 func (o *Ordering) call(ctx context.Context, method, key string, payload any) ([]byte, error) {
@@ -60,6 +61,8 @@ func (o *Ordering) entry(state *wfenginestate.State) (string, keyactor.Entry, er
 	}
 	if es := state.ExecutionStarted(); es != nil {
 		e.WorkflowName = es.GetName()
+		e.PriorityLevel = es.GetPriority().GetPriorityLevel()
+		e.FairnessWeight = es.GetPriority().GetFairnessWeight()
 		if ts := es.GetScheduledStartTimestamp(); ts != nil {
 			e.DueTime = new(ts.AsTime())
 		}
