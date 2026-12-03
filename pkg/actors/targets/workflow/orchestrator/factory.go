@@ -88,6 +88,10 @@ type Options struct {
 	// is off.
 	Fallback func() bool
 
+	// WorkflowDispatchPull marks this app's workflow turn reminders pull.
+	// Activities decide their own in the activity package.
+	WorkflowDispatchPull bool
+
 	// Detached runs work that must outlive an invocation or claim context, on
 	// the runtime lifetime rather than this registration's. Nil creates one
 	// bounded by ctx.
@@ -141,6 +145,9 @@ type factory struct {
 	// In-place drive retry schedule; nil selects the default jittered
 	// schedule. A field only so unit tests can compress it per factory.
 	driveRetryBackoffs []time.Duration
+
+	// workflowDispatchPull marks this app's workflow turn reminders pull.
+	workflowDispatchPull bool
 
 	bgWG sync.WaitGroup
 
@@ -230,6 +237,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		wakeCancel:             wakeCancel,
 		rootCtx:                ctx,
 		detached:               det,
+		workflowDispatchPull:   opts.WorkflowDispatchPull,
 	}
 
 	// The worker pool and reaper are factory-lifetime: they exit when ctx, the
@@ -292,6 +300,7 @@ func (f *factory) initOrchestrator(o any, actorID string) *orchestrator {
 	// missing-key tampering.
 	or.signing = &signing.Signing{
 		Signer:            f.signer,
+		AppID:             f.appID,
 		Namespace:         f.namespace,
 		ActorID:           actorID,
 		ActorType:         f.actorType,

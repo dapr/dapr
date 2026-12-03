@@ -17,12 +17,15 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
+	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/scheduler"
@@ -121,6 +124,54 @@ func (i *internalactor) Run(t *testing.T, ctx context.Context) {
 		denied(t, err)
 		_, err = client.DeleteJob(ctx, &schedulerv1pb.DeleteJobRequest{Name: "activity-result-abc.exec1", Metadata: meta(targetWF)})
 		denied(t, err)
+	})
+
+	t.Run("activity result on another app's workflow is denied with pull or priority", func(t *testing.T) {
+		pull := meta(targetWF)
+		pull.Pull = new(true)
+		_, err := client.ScheduleJob(ctx, &schedulerv1pb.ScheduleJobRequest{
+			Name:     "activity-result-abc.exec2",
+			Job:      &schedulerv1pb.Job{DueTime: new("1000s")},
+			Metadata: pull,
+		})
+		s, ok := status.FromError(err)
+		require.True(t, ok, "%v", err)
+		assert.Equal(t, codes.PermissionDenied, s.Code())
+		assert.Contains(t, s.Message(), "cannot be pull dispatched")
+
+		prio := meta(targetWF)
+		prio.Priority = &schedulerv1pb.JobPriority{Level: schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL.Enum()}
+		_, err = client.ScheduleJob(ctx, &schedulerv1pb.ScheduleJobRequest{
+			Name:     "activity-result-abc.exec2",
+			Job:      &schedulerv1pb.Job{DueTime: new("1000s")},
+			Metadata: prio,
+		})
+		s, ok = status.FromError(err)
+		require.True(t, ok, "%v", err)
+		assert.Equal(t, codes.PermissionDenied, s.Code())
+	})
+
+	t.Run("activity result on another app's workflow must be one shot", func(t *testing.T) {
+		scheduleResult := func(name string, job *schedulerv1pb.Job) error {
+			_, err := client.ScheduleJob(ctx, &schedulerv1pb.ScheduleJobRequest{Name: name, Job: job, Metadata: meta(targetWF)})
+			return err
+		}
+		constantRetry := func(interval time.Duration) *commonv1pb.JobFailurePolicy {
+			return &commonv1pb.JobFailurePolicy{Policy: &commonv1pb.JobFailurePolicy_Constant{
+				Constant: &commonv1pb.JobFailurePolicyConstant{Interval: durationpb.New(interval)},
+			}}
+		}
+
+		// The shape the workflow engine creates.
+		require.NoError(t, scheduleResult("activity-result-def.exec1", &schedulerv1pb.Job{
+			DueTime: new("1000s"), FailurePolicy: constantRetry(time.Second),
+		}))
+
+		denied(t, scheduleResult("activity-result-ghi.exec1", &schedulerv1pb.Job{Schedule: new("@every 0s")}))
+		denied(t, scheduleResult("activity-result-ghi.exec1", &schedulerv1pb.Job{DueTime: new("1000s"), Repeats: new(uint32(2))}))
+		denied(t, scheduleResult("activity-result-ghi.exec1", &schedulerv1pb.Job{DueTime: new("1000s"), FailurePolicy: constantRetry(0)}))
+		denied(t, scheduleResult("activity-result-ghi.exec1", &schedulerv1pb.Job{DueTime: new("1000s"), FailurePolicy: constantRetry(time.Millisecond)}))
+		assert.NotContains(t, strings.Join(i.scheduler.ListAllKeys(t, ctx, "dapr/jobs"), "\n"), "activity-result-ghi.exec1")
 	})
 
 	t.Run("a type prefix delete cannot reach another app's internal reminders", func(t *testing.T) {
