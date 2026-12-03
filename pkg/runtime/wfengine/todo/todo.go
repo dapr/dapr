@@ -80,6 +80,10 @@ const (
 	// completion delivered after the workflow continued as new is dropped:
 	// task IDs restart with each generation.
 	MetadataParentExecutionID = "ParentExecutionID"
+	// MetadataSenderAppID carries the app ID of the workflow terminating or
+	// purging its children, so a child can check the sender is its parent
+	// when the call carries no mTLS caller identity.
+	MetadataSenderAppID = "SenderAppID"
 
 	ActorTypePrefix = reserved.InternalActorTypePrefix
 

@@ -32,7 +32,6 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
-	"github.com/dapr/dapr/pkg/config"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -354,7 +353,8 @@ func (o *orchestrator) buildReminderRequest(reminderName string, data proto.Mess
 }
 
 // isTurnReminder reports whether the reminder runs a workflow turn.
-// The janitor shares the new-event prefix but runs no turn.
+// The janitor shares the new-event prefix but runs no turn. An ordering key
+// marks its own release reminder.
 func isTurnReminder(name string) bool {
 	if name == janitorReminderName {
 		return false
@@ -366,20 +366,13 @@ func isTurnReminder(name string) bool {
 		name == reminderNameParentNotify
 }
 
-// pullTurn marks a turn reminder pull with the workflow's priority: its
-// config entry, else what it was started with, else the default. Another
+// pullTurn marks a turn reminder pull with the workflow's priority. Another
 // app's workflow keeps its regular routing.
 func (o *orchestrator) pullTurn(req *actorapi.CreateReminderRequest, workflowName string, startPriority *protos.Priority) {
 	if !o.workflowDispatchPull || req.ActorType != o.actorType || !isTurnReminder(req.Name) {
 		return
 	}
-	req.Pull = true
-	if o.workflowPriority != nil {
-		startLevel, _ := config.PriorityLevelOf(startPriority.GetPriorityLevel())
-		level, weight := o.workflowPriority(workflowName, startLevel, startPriority.GetFairnessWeight())
-		req.PriorityLevel = common.PriorityLevels[level]
-		req.FairnessWeight = weight
-	}
+	common.PullTurn(req, o.workflowPriority, workflowName, startPriority)
 }
 
 // deleteAllReminders deletes all reminders for the workflow and its

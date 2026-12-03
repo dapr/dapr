@@ -84,6 +84,12 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 	if err := o.checkAccessPolicy(ctx, method, data, parsedAddEvent, nil, req.GetMetadata()); err != nil {
 		return nil, err
 	}
+	if err := o.checkParentCaller(parsedCreate, req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if err := o.checkScheduleCaller(parsedCreate, req.GetMetadata()); err != nil {
+		return nil, err
+	}
 
 	// Create the InvokeMethodRequest
 	imReq, err := invokev1.FromInternalInvokeRequest(req)
@@ -154,7 +160,7 @@ func (o *orchestrator) executeMethod(ctx context.Context, methodName string, met
 	case todo.ForkWorkflowHistory:
 		// The caller waits on the new instance, which may be hosted by
 		// another daprd.
-		served, err := o.forkWorkflowHistory(ctx, request)
+		served, err := o.forkWorkflowHistory(ctx, request, meta)
 		return nil, served, backoff.Permanent(err)
 
 	case todo.RerunWorkflowInstance:
@@ -192,15 +198,19 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 
 	case strings.HasPrefix(reminder.Name, common.ReminderPrefixActivityResult):
 		var ev backend.HistoryEvent
-		if err := proto.Unmarshal(reminder.Data.GetValue(), &ev); err != nil {
-			return fmt.Errorf("failed to unmarshal activity-result HistoryEvent: %w", err)
-		}
 		// The Scheduler lets any app in the namespace create a reminder
 		// under this name on this actor. Only an activity result belongs
 		// here, plus the child failure this app synthesises for itself
 		// (failTaskViaReminder): anything else (a raised event, a
 		// termination, a timer firing that the persistable inbox cannot
-		// hold) is acked and dropped, whoever sent it.
+		// hold, a payload that is no HistoryEvent at all) is acked and
+		// dropped, whoever sent it. Failing it instead would have the
+		// retry-forever policy refire it for good, since no retry can
+		// change what the payload is.
+		if err := proto.Unmarshal(reminder.Data.GetValue(), &ev); err != nil {
+			log.Warnf("Workflow actor '%s': dropping activity-result reminder '%s' from app '%s': payload is not a HistoryEvent: %v", o.actorID, reminder.Name, reminder.SourceAppID, err)
+			return nil
+		}
 		_, _, isResolution := activityResolution(&ev)
 		isChild := ev.GetChildWorkflowInstanceCompleted() != nil || ev.GetChildWorkflowInstanceFailed() != nil
 		ownChild := isChild && (reminder.SourceAppID == "" || reminder.SourceAppID == o.appID)

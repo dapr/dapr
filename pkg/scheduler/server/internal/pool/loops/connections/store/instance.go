@@ -34,8 +34,9 @@ type entry struct {
 	conns    []loop.Interface[loops.EventStream]
 
 	// hosts groups this entry's streams by their reported actor address, and
-	// table is the rendezvous hash over those addresses. Used to route actor
-	// reminder triggers directly to the placement owner host. addrless
+	// table is the rendezvous hash over those addresses, built lazily on
+	// lookup and reset to nil whenever the host set changes. Used to route
+	// actor reminder triggers directly to the placement owner host. addrless
 	// counts streams which did not report an address (old daprds): while any
 	// exist, routing falls back to round robin over every stream so
 	// addressless hosts are not starved.
@@ -82,7 +83,7 @@ func (i *instance) add(name string, conn loop.Interface[loops.EventStream], addr
 	if !ok {
 		he = new(hostEntry)
 		en.hosts[addr] = he
-		en.rebuildTable()
+		en.table = nil
 	}
 	he.conns = append(he.conns, conn)
 
@@ -96,7 +97,7 @@ func (i *instance) add(name string, conn loop.Interface[loops.EventStream], addr
 		}
 		if len(he.conns) == 0 {
 			delete(en.hosts, addr)
-			en.rebuildTable()
+			en.table = nil
 		}
 		if len(en.conns) == 0 {
 			delete(i.entries, name)
@@ -154,6 +155,13 @@ func (e *entry) owner(key string) (string, bool) {
 	if e.addrless > 0 || len(e.hosts) == 0 {
 		return "", false
 	}
+
+	// Built lazily: rebuilding on every host change costs O(hosts) per stream
+	// and actor type, even when the scheduler never routes by key.
+	if e.table == nil {
+		e.rebuildTable()
+	}
+
 	return e.table.Lookup(key)
 }
 

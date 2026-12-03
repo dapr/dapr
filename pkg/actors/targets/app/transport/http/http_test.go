@@ -22,6 +22,8 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
@@ -155,4 +157,79 @@ func TestDeactivate_NonOKFails(t *testing.T) {
 
 	err := tp.Deactivate(t.Context(), "myactortype", "a")
 	require.Error(t, err)
+}
+
+func TestInvalidActorIDNeverReachesApp(t *testing.T) {
+	var called bool
+	tp := newHTTPTransport(func(context.Context, *invokev1.InvokeMethodRequest, string) (*invokev1.InvokeMethodResponse, error) {
+		called = true
+		return invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil), nil
+	})
+
+	for _, id := range []string{
+		"x/../../../admin/secret#",
+		"x/../../../admin/secret?",
+		"/admin/secret",
+		"a/b",
+		"..",
+		".",
+		"%2e%2e%2fadmin",
+		"%2E%2E",
+		"a%2Fb",
+		"a%5cb",
+		`x\y`,
+		"a\x00b",
+		"a\rb",
+		"a\nb",
+		"a\x7fb",
+	} {
+		_, err := tp.Invoke(t.Context(), internalv1pb.NewInternalInvokeRequest("doSomething").WithActor("myactortype", id))
+		assert.Equal(t, codes.InvalidArgument, status.Code(err), "invoke id %q: %v", id, err)
+
+		err = tp.InvokeReminder(t.Context(), &api.Reminder{ActorType: "myactortype", ActorID: id, Name: "r"}, nil)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err), "reminder id %q: %v", id, err)
+
+		err = tp.InvokeTimer(t.Context(), &api.Reminder{ActorType: "myactortype", ActorID: id, Name: "t"}, nil)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err), "timer id %q: %v", id, err)
+
+		err = tp.Deactivate(t.Context(), "myactortype", id)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err), "deactivate id %q: %v", id, err)
+	}
+
+	assert.False(t, called)
+}
+
+func TestValidActorIDReachesAppUnchanged(t *testing.T) {
+	var seen []string
+	tp := newHTTPTransport(func(_ context.Context, req *invokev1.InvokeMethodRequest, _ string) (*invokev1.InvokeMethodResponse, error) {
+		seen = append(seen, req.Message().GetHttpExtension().GetVerb().String()+" "+req.Message().GetMethod())
+		return invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil), nil
+	})
+
+	for _, id := range []string{
+		"actor-1",
+		"a.b-c_d:e",
+		"my..actor",
+		"...",
+		"user@example.com",
+		"a b",
+		"a%25b",
+		"ünï-çødé",
+		"",
+	} {
+		seen = nil
+
+		_, err := tp.Invoke(t.Context(), internalv1pb.NewInternalInvokeRequest("doSomething").WithActor("myactortype", id))
+		require.NoError(t, err, "invoke id %q", id)
+		require.NoError(t, tp.InvokeReminder(t.Context(), &api.Reminder{ActorType: "myactortype", ActorID: id, Name: "r"}, nil), "reminder id %q", id)
+		require.NoError(t, tp.InvokeTimer(t.Context(), &api.Reminder{ActorType: "myactortype", ActorID: id, Name: "t"}, nil), "timer id %q", id)
+		require.NoError(t, tp.Deactivate(t.Context(), "myactortype", id), "deactivate id %q", id)
+
+		assert.Equal(t, []string{
+			"PUT actors/myactortype/" + id + "/method/doSomething",
+			"PUT actors/myactortype/" + id + "/method/remind/r",
+			"PUT actors/myactortype/" + id + "/method/timer/t",
+			"DELETE actors/myactortype/" + id,
+		}, seen)
+	}
 }
