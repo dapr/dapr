@@ -29,14 +29,29 @@ func (c *SidecarConfig) getVolumeMounts() []corev1.VolumeMount {
 		parseVolumeMountsString(c.VolumeMountsRW, false)...,
 	)
 
+	// Get a map with all the pod's volume names
+	podVolumes := make(map[string]struct{}, len(c.pod.Spec.Volumes))
+	for _, volume := range c.pod.Spec.Volumes {
+		podVolumes[volume.Name] = struct{}{}
+	}
+
 	// Allocate with an extra 3 capacity because we are appending more volumes later
 	volumeMounts := make([]corev1.VolumeMount, 0, len(vs)+3)
+	var missing []string
 	for _, v := range vs {
-		if podContainsVolume(c.pod, v.Name) {
+		if _, ok := podVolumes[v.Name]; ok {
 			volumeMounts = append(volumeMounts, v)
 		} else {
-			log.Warnf("Volume %s is not present in pod %s, skipping", v.Name, c.pod.GetName())
+			missing = append(missing, v.Name)
 		}
+	}
+
+	// One bounded warning per pod: the number of entries and their names come
+	// from the admission request.
+	if len(missing) > 0 {
+		const maxLogged = 10
+		log.Warnf("%d volumes are not present in pod %s, skipping; first ones: %s",
+			len(missing), c.pod.GetName(), strings.Join(missing[:min(len(missing), maxLogged)], ", "))
 	}
 
 	return volumeMounts
@@ -128,15 +143,6 @@ func (c *SidecarConfig) getVolumesPatchOperations(addVolumes []corev1.Volume, pa
 	}
 
 	return patchOps[:n]
-}
-
-func podContainsVolume(pod *corev1.Pod, name string) bool {
-	for _, volume := range pod.Spec.Volumes {
-		if volume.Name == name {
-			return true
-		}
-	}
-	return false
 }
 
 // parseVolumeMountsString parses the annotation and returns volume mounts.
