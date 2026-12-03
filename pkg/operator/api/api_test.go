@@ -30,7 +30,9 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsV1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -57,11 +59,13 @@ import (
 type mockComponentUpdateServer struct {
 	grpc.ServerStream
 	Calls atomic.Int64
+	Last  atomic.Pointer[operatorv1pb.ComponentUpdateEvent]
 	ctx   context.Context
 }
 
-func (m *mockComponentUpdateServer) Send(*operatorv1pb.ComponentUpdateEvent) error {
+func (m *mockComponentUpdateServer) Send(e *operatorv1pb.ComponentUpdateEvent) error {
 	m.Calls.Add(1)
+	m.Last.Store(e)
 	return nil
 }
 
@@ -598,6 +602,87 @@ func TestComponentUpdate(t *testing.T) {
 
 		assert.Equal(t, int64(1), mockSidecar.Calls.Load())
 	})
+
+	t.Run("secrets are resolved into a copy and not for DELETED events", func(t *testing.T) {
+		c := componentsapi.Component{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "comp1",
+				Namespace: "ns1",
+			},
+			Spec: componentsapi.ComponentSpec{
+				Metadata: []commonapi.NameValuePair{
+					{
+						Name: "test1",
+						SecretKeyRef: commonapi.SecretKeyRef{
+							Name: "secret1",
+							Key:  "key1",
+						},
+					},
+				},
+			},
+		}
+
+		s := runtime.NewScheme()
+		require.NoError(t, scheme.AddToScheme(s))
+		require.NoError(t, corev1.AddToScheme(s))
+
+		client := fake.NewClientBuilder().
+			WithScheme(s).
+			WithObjects(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "secret1",
+					Namespace: "ns1",
+				},
+				Data: map[string][]byte{
+					"key1": []byte("value1"),
+				},
+			}).
+			Build()
+
+		for _, eventType := range []operatorv1pb.ResourceEventType{
+			operatorv1pb.ResourceEventType_CREATED,
+			operatorv1pb.ResourceEventType_UPDATED,
+			operatorv1pb.ResourceEventType_DELETED,
+		} {
+			fakeInformer := informerfake.New[componentsapi.Component]().
+				WithWatchUpdates(func(context.Context, string) (<-chan *informer.Event[componentsapi.Component], context.CancelFunc, error) {
+					ch := make(chan *informer.Event[componentsapi.Component])
+					go func() {
+						ch <- &informer.Event[componentsapi.Component]{
+							Manifest: c,
+							Type:     eventType,
+						}
+						close(ch)
+					}()
+					return ch, func() {}, nil
+				})
+
+			mockSidecar := &mockComponentUpdateServer{ctx: pki.ClientGRPCCtx(t)}
+			api := NewAPIServer(Options{Client: client}).(*apiServer)
+			api.compInformer = fakeInformer
+
+			api.ComponentUpdate(&operatorv1pb.ComponentUpdateRequest{
+				Namespace: "ns1",
+			}, mockSidecar)
+
+			require.Equal(t, int64(1), mockSidecar.Calls.Load())
+			ev := mockSidecar.Last.Load()
+			assert.Equal(t, eventType, ev.GetType())
+
+			var got componentsapi.Component
+			require.NoError(t, json.Unmarshal(ev.GetComponent(), &got))
+			assert.Equal(t, "comp1", got.Name)
+			require.Len(t, got.Spec.Metadata, 1)
+			if eventType == operatorv1pb.ResourceEventType_DELETED {
+				assert.Empty(t, got.Spec.Metadata[0].Value.Raw, "secrets must not be resolved for DELETED events")
+			} else {
+				assert.JSONEq(t, `"`+base64.StdEncoding.EncodeToString([]byte("value1"))+`"`, string(got.Spec.Metadata[0].Value.Raw))
+			}
+
+			// The manifest handed to the loop must not be mutated by secret resolution.
+			assert.Empty(t, c.Spec.Metadata[0].Value.Raw, "manifest shared with the informer cache was mutated")
+		}
+	})
 }
 
 func TestHTTPEndpointUpdate(t *testing.T) {
@@ -1042,6 +1127,36 @@ func TestGetConfigurationAssignment(t *testing.T) {
 		}}
 	}
 
+	// newAPIReader returns a fake API reader serving the given pods. Like the API
+	// server, and unlike the fake client, it honours status.phase field selectors.
+	newAPIReader := func(pods ...client.Object) client.Reader {
+		return fake.NewClientBuilder().WithScheme(s).WithObjects(pods...).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				lo := (&client.ListOptions{}).ApplyOptions(opts)
+				selector := lo.FieldSelector
+				lo.FieldSelector = nil
+				if err := c.List(ctx, list, lo); err != nil || selector == nil {
+					return err
+				}
+				items, err := meta.ExtractList(list)
+				if err != nil {
+					return err
+				}
+				var kept []runtime.Object
+				for _, item := range items {
+					var pod corev1.Pod
+					if err := c.Get(ctx, client.ObjectKeyFromObject(item.(client.Object)), &pod); err != nil {
+						return err
+					}
+					if selector.Matches(fields.Set{"status.phase": string(pod.Status.Phase)}) {
+						kept = append(kept, item)
+					}
+				}
+				return meta.SetList(list, kept)
+			},
+		}).Build()
+	}
+
 	get := func(t *testing.T, api *apiServer, name string) error {
 		t.Helper()
 		_, err := api.GetConfiguration(pki.ClientGRPCCtx(t), &operatorv1pb.GetConfigurationRequest{
@@ -1078,7 +1193,7 @@ func TestGetConfigurationAssignment(t *testing.T) {
 
 	t.Run("a cached pod is trusted without reading the API server", func(t *testing.T) {
 		cached := fake.NewClientBuilder().WithScheme(s).WithObjects(configs...).WithObjects(daprPod("app1", "app1", "")).Build()
-		apiReader := fake.NewClientBuilder().WithScheme(s).WithObjects(daprPod("app1", "app1", "cfg1")).Build()
+		apiReader := newAPIReader(daprPod("app1", "app1", "cfg1"))
 		api := NewAPIServer(Options{Client: cached, PodAPIReader: apiReader}).(*apiServer)
 
 		assert.Equal(t, codes.PermissionDenied, status.Code(get(t, api, "cfg1")))
@@ -1093,7 +1208,7 @@ func TestGetConfigurationAssignment(t *testing.T) {
 				return errors.New("cache not started")
 			},
 		}).Build()
-		apiReader := fake.NewClientBuilder().WithScheme(s).WithObjects(daprPod("app1", "app1", "cfg1")).Build()
+		apiReader := newAPIReader(daprPod("app1", "app1", "cfg1"))
 		api := NewAPIServer(Options{Client: cached, PodAPIReader: apiReader}).(*apiServer)
 
 		require.NoError(t, get(t, api, "cfg1"))
@@ -1101,7 +1216,7 @@ func TestGetConfigurationAssignment(t *testing.T) {
 
 	t.Run("configuration updates fall back to the API reader when the pod is not cached", func(t *testing.T) {
 		cached := fake.NewClientBuilder().WithScheme(s).Build()
-		apiReader := fake.NewClientBuilder().WithScheme(s).WithObjects(daprPod("app1", "app1", "cfg1")).Build()
+		apiReader := newAPIReader(daprPod("app1", "app1", "cfg1"))
 		api := NewAPIServer(Options{Client: cached, PodAPIReader: apiReader}).(*apiServer)
 
 		assigned, err := api.appAssignedConfiguration(t.Context(), "namespace-a", "app1")
@@ -1117,11 +1232,30 @@ func TestGetConfigurationAssignment(t *testing.T) {
 
 	t.Run("falls back to the API reader when the pod is not cached yet", func(t *testing.T) {
 		cached := fake.NewClientBuilder().WithScheme(s).WithObjects(configs...).Build()
-		apiReader := fake.NewClientBuilder().WithScheme(s).WithObjects(daprPod("app1", "app1", "cfg1")).Build()
+		apiReader := newAPIReader(daprPod("app1", "app1", "cfg1"))
 		api := NewAPIServer(Options{Client: cached, PodAPIReader: apiReader}).(*apiServer)
 
 		require.NoError(t, get(t, api, "cfg1"))
 		assert.Equal(t, codes.PermissionDenied, status.Code(get(t, api, "cfg2")))
+	})
+
+	t.Run("terminated pods do not keep a configuration assigned", func(t *testing.T) {
+		evicted := daprPod("app1-evicted", "app1", "cfg1")
+		evicted.Status.Phase = corev1.PodFailed
+		completed := daprPod("app1-completed", "app1", "cfg3")
+		completed.Status.Phase = corev1.PodSucceeded
+		running := daprPod("app1-running", "app1", "cfg2")
+		running.Status.Phase = corev1.PodRunning
+		cached := fake.NewClientBuilder().WithScheme(s).WithObjects(configs...).Build()
+		apiReader := newAPIReader(evicted, completed, running)
+		api := NewAPIServer(Options{Client: cached, PodAPIReader: apiReader}).(*apiServer)
+
+		require.NoError(t, get(t, api, "cfg2"))
+		assert.Equal(t, codes.PermissionDenied, status.Code(get(t, api, "cfg1")))
+		assert.Equal(t, codes.PermissionDenied, status.Code(get(t, api, "cfg3")))
+		assigned, err := api.appAssignedConfiguration(t.Context(), "namespace-a", "app1")
+		require.NoError(t, err)
+		assert.Equal(t, "cfg2", assigned)
 	})
 }
 

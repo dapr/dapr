@@ -157,9 +157,20 @@ func (c *connections) Handle(ctx context.Context, event loops.EventConn) error {
 // used without waiting for the next release.
 func (c *connections) handleSchedulerInfoUpdate(e *loops.SchedulerInfoUpdate) {
 	//nolint:gosec // count is guarded to be non-negative by the caller
-	c.schedulerCount = max(uint32(e.Count), 1)
+	count := max(uint32(e.Count), 1)
 	//nolint:gosec // idx is non-negative
-	c.schedulerIdx = uint32(e.Idx)
+	idx := uint32(e.Idx)
+
+	// The leadership loop republishes the view on every event it handles,
+	// including sidecars of any namespace connecting and disconnecting. An
+	// unchanged view frees no capacity, so there is nothing to drain: a full
+	// gate's drain walks its whole pending queue without dispatching.
+	if count == c.schedulerCount && idx == c.schedulerIdx {
+		return
+	}
+
+	c.schedulerCount = count
+	c.schedulerIdx = idx
 	c.pull.SetRotation(int(c.schedulerIdx))
 
 	for key, gate := range c.concurrencyGates {
@@ -183,7 +194,21 @@ func (c *connections) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 		NamespaceLoop: c.nsLoop,
 	})
 	if err != nil {
-		return err
+		// A stream that fails to register must never take down this loop:
+		// that tears down every stream in the namespace and, through the
+		// namespaces loop, the whole pool. Cancel just this stream so its
+		// WatchJobs handler returns, and close it through the namespaces loop
+		// like any other stream so the connection it already counted for this
+		// add is released (and the namespace deleted if it was the last). The
+		// placeholder lets the forwarded close take the known-stream path.
+		log.Errorf("Failed to add stream connection %s/%s: %v", add.Request.GetNamespace(), add.Request.GetAppId(), err)
+		add.Cancel(err)
+		c.streams[streamIDx] = func() {}
+		c.nsLoop.Enqueue(&loops.ConnCloseStream{
+			StreamIDx: streamIDx,
+			Namespace: add.Request.GetNamespace(),
+		})
+		return nil
 	}
 
 	c.wg.Go(func() {
