@@ -1516,15 +1516,15 @@ func TestLoadKubernetesConfiguration(t *testing.T) {
 	})
 }
 
-func TestActivityPriority(t *testing.T) {
+func TestActivitySentPriority(t *testing.T) {
 	var nilSpec *WorkflowSpec
-	level, weight := nilSpec.ActivityPriority("wf", "act", "", 0)
+	level, weight := nilSpec.ActivitySentPriority("wf", "act", "", 0)
 	require.Empty(t, level)
 	require.Zero(t, weight)
-	level, weight = (&WorkflowSpec{}).ActivityPriority("wf", "act", "", 0)
+	level, weight = (&WorkflowSpec{}).ActivitySentPriority("wf", "act", "", 0)
 	require.Empty(t, level)
 	require.Zero(t, weight)
-	level, weight = nilSpec.ActivityPriority("wf", "act", PriorityLevelLow, 4)
+	level, weight = nilSpec.ActivitySentPriority("wf", "act", PriorityLevelLow, 4)
 	require.Equal(t, PriorityLevelLow, level, "no config: what the workflow was started with")
 	require.Equal(t, uint32(4), weight)
 
@@ -1542,20 +1542,20 @@ func TestActivityPriority(t *testing.T) {
 
 	check := func(workflow, activity, startLevel string, startWeight uint32, wantLevel string, wantWeight uint32, msg string) {
 		t.Helper()
-		level, weight := spec.ActivityPriority(workflow, activity, startLevel, startWeight)
+		level, weight := spec.ActivitySentPriority(workflow, activity, startLevel, startWeight)
 		require.Equal(t, wantLevel, level, msg)
 		require.Equal(t, wantWeight, weight, msg)
 	}
-	check("other-wf", "other", "", 0, PriorityLevelHigh, 2, "nothing of its own: the default")
-	check("critical-wf", "other", "", 0, PriorityLevelCritical, 2, "level from the calling workflow, weight from the default")
+	check("other-wf", "other", "", 0, "", 0, "nothing of its own: nothing sent, the receiving app applies its default")
+	check("critical-wf", "other", "", 0, PriorityLevelCritical, 0, "level from the calling workflow, no weight sent")
 	check("critical-wf", "weighted", "", 0, PriorityLevelCritical, 3, "own weight, level from the calling workflow")
-	check("heavy-wf", "weighted", "", 0, PriorityLevelHigh, 3, "own weight beats the workflow's weight")
-	check("heavy-wf", "other", "", 0, PriorityLevelHigh, 7, "weight from the calling workflow")
+	check("heavy-wf", "weighted", "", 0, "", 3, "own weight beats the workflow's weight")
+	check("heavy-wf", "other", "", 0, "", 7, "weight from the calling workflow")
 	check("critical-wf", "background", "", 0, PriorityLevelBackground, 5, "own values beat the workflow's")
 
-	check("other-wf", "other", PriorityLevelLow, 4, PriorityLevelLow, 4, "started with values and no entries: they beat the default")
-	check("other-wf", "other", PriorityLevelLow, 0, PriorityLevelLow, 2, "started with a level only: weight from the default")
-	check("other-wf", "other", "", 4, PriorityLevelHigh, 4, "started with a weight only: level from the default")
+	check("other-wf", "other", PriorityLevelLow, 4, PriorityLevelLow, 4, "started with values and no entries: they are sent")
+	check("other-wf", "other", PriorityLevelLow, 0, PriorityLevelLow, 0, "started with a level only: no weight sent")
+	check("other-wf", "other", "", 4, "", 4, "started with a weight only: no level sent")
 	check("critical-wf", "other", PriorityLevelLow, 4, PriorityLevelCritical, 4, "the workflow's entry beats what it was started with, field by field")
 	check("heavy-wf", "other", PriorityLevelLow, 4, PriorityLevelLow, 7, "the workflow's weight beats the started weight, the started level stays")
 	check("other-wf", "weighted", PriorityLevelLow, 4, PriorityLevelLow, 3, "the activity's entry beats what the workflow was started with")
@@ -1597,22 +1597,22 @@ func TestPriorityIgnoresInvalidStartValues(t *testing.T) {
 	for _, l := range []string{"urgent", " high", "lo", "Critical", "CRITICAL"} {
 		level, _ := spec.WorkflowPriority("wf", l, 0)
 		require.Equal(t, PriorityLevelHigh, level, l)
-		level, _ = spec.ActivityPriority("wf", "act", l, 0)
-		require.Equal(t, PriorityLevelHigh, level, l)
+		level, _ = spec.ActivitySentPriority("wf", "act", l, 0)
+		require.Empty(t, level, l)
 		level, _ = spec.ActivityReceivedPriority("act", l, 0)
 		require.Equal(t, PriorityLevelHigh, level, l)
 	}
 	level, _ := spec.WorkflowPriority("wf", PriorityLevelCritical, 0)
 	require.Equal(t, PriorityLevelCritical, level, "an exact name applies")
-	level, _ = spec.ActivityPriority("wf", "act", PriorityLevelCritical, 0)
+	level, _ = spec.ActivitySentPriority("wf", "act", PriorityLevelCritical, 0)
 	require.Equal(t, PriorityLevelCritical, level)
 	level, _ = spec.ActivityReceivedPriority("act", PriorityLevelCritical, 0)
 	require.Equal(t, PriorityLevelCritical, level)
 	for _, w := range []uint32{1001, 5000, 4294967295} {
 		_, weight := spec.WorkflowPriority("wf", "", w)
 		require.Equal(t, uint32(2), weight, w)
-		_, weight = spec.ActivityPriority("wf", "act", "", w)
-		require.Equal(t, uint32(2), weight, w)
+		_, weight = spec.ActivitySentPriority("wf", "act", "", w)
+		require.Zero(t, weight, w)
 	}
 	level, weight := spec.WorkflowPriority("wf", PriorityLevelLow, 1000)
 	require.Equal(t, PriorityLevelLow, level, "valid start values still apply")
@@ -1651,6 +1651,28 @@ func TestWorkflowPriority(t *testing.T) {
 	check("other-wf", PriorityLevelLow, 4, PriorityLevelLow, 4, "started with values: they beat the default")
 	check("critical-wf", PriorityLevelLow, 4, PriorityLevelCritical, 4, "own level beats the started level, the started weight stays")
 	check("heavy-wf", PriorityLevelLow, 4, PriorityLevelLow, 7, "own weight beats the started weight, the started level stays")
+}
+
+func TestWorkflowSentPriority(t *testing.T) {
+	spec := &WorkflowSpec{Priority: &WorkflowPriority{
+		Default:   &PriorityValues{PriorityLevel: new(PriorityLevelHigh), FairnessWeight: new(uint32(2))},
+		Workflows: []NamedPriorityValues{{Name: new("critical-wf"), PriorityLevel: new(PriorityLevelCritical)}},
+	}}
+
+	check := func(workflow, startLevel string, startWeight uint32, wantLevel string, wantWeight uint32, msg string) {
+		t.Helper()
+		level, weight := spec.WorkflowSentPriority(workflow, startLevel, startWeight)
+		require.Equal(t, wantLevel, level, msg)
+		require.Equal(t, wantWeight, weight, msg)
+	}
+	check("other-wf", "", 0, "", 0, "nothing of its own: the default is not sent")
+	check("critical-wf", "", 0, PriorityLevelCritical, 0, "own level, no weight sent")
+	check("other-wf", PriorityLevelLow, 4, PriorityLevelLow, 4, "started with values: they are sent")
+	check("critical-wf", PriorityLevelLow, 4, PriorityLevelCritical, 4, "own level beats the started level, the started weight stays")
+
+	level, weight := (*WorkflowSpec)(nil).WorkflowSentPriority("wf", PriorityLevelLow, 4)
+	require.Equal(t, PriorityLevelLow, level, "no config: what the workflow was started with")
+	require.Equal(t, uint32(4), weight)
 }
 
 func TestPriorityLevelEnums(t *testing.T) {
@@ -1749,10 +1771,10 @@ spec:
 `), 0o600))
 	c, err := LoadStandaloneConfiguration(path)
 	require.NoError(t, err)
-	level, weight := c.Spec.WorkflowSpec.ActivityPriority("PaymentTransfer", "SendReceipt", "", 0)
+	level, weight := c.Spec.WorkflowSpec.ActivitySentPriority("PaymentTransfer", "SendReceipt", "", 0)
 	require.Equal(t, PriorityLevelCritical, level)
 	require.InDelta(t, 3, weight, 1e-6)
-	level, weight = c.Spec.WorkflowSpec.ActivityPriority("Other", "Other", "", 0)
+	level, weight = c.Spec.WorkflowSpec.WorkflowPriority("Other", "", 0)
 	require.Equal(t, PriorityLevelHigh, level)
 	require.Zero(t, weight)
 

@@ -119,9 +119,10 @@ type Options struct {
 	// pull-dispatched (Configuration spec.workflow dispatchMode and
 	// per-name overrides). Nil means never.
 	ActivityDispatchPull func(activityName string) bool
-	// ActivityPriority and WorkflowPriority resolve a level and weight.
-	ActivityPriority func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
-	WorkflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	// The Sent resolvers leave out this app's default.
+	ActivitySentPriority func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
+	WorkflowPriority     func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	WorkflowSentPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
 	// ActivityReceivedPriority resolves an activity from what the calling app sent.
 	ActivityReceivedPriority func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 
@@ -171,8 +172,9 @@ type Actors struct {
 	fallbackHosts                   bool
 	gracefulShutdownDuration        time.Duration
 	activityDispatchPull            func(activityName string) bool
-	activityPriority                func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
+	activitySentPriority            func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
 	workflowPriority                func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	workflowSentPriority            func(workflowName, startLevel string, startWeight uint32) (string, uint32)
 	activityReceivedPriority        func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 	pendingCompletions              *pending.Pending
 	workflowDispatchPull            bool
@@ -333,8 +335,9 @@ func New(opts Options) (*Actors, error) {
 		fallbackHosts:                   opts.WorkflowsStagedOperations,
 		gracefulShutdownDuration:        opts.GracefulShutdownDuration,
 		activityDispatchPull:            opts.ActivityDispatchPull,
-		activityPriority:                opts.ActivityPriority,
+		activitySentPriority:            opts.ActivitySentPriority,
 		workflowPriority:                opts.WorkflowPriority,
+		workflowSentPriority:            opts.WorkflowSentPriority,
 		activityReceivedPriority:        opts.ActivityReceivedPriority,
 		pendingCompletions:              pendingCompletions,
 		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
@@ -397,8 +400,9 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		FastPath:               abe.workflowsFastPath,
 		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
-		ActivityPriority:       abe.activityPriority,
+		ActivitySentPriority:   abe.activitySentPriority,
 		WorkflowPriority:       abe.workflowPriority,
+		WorkflowSentPriority:   abe.workflowSentPriority,
 		Scheduler: func(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 			log.Debugf("%s: scheduling workflow execution with durabletask engine", wi.InstanceID)
 
