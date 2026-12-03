@@ -57,7 +57,8 @@ spec:
 `
 
 func (b *basic) Setup(t *testing.T) []framework.Option {
-	b.daprd = daprd.New(t, daprd.WithResourceFiles(componentYAML))
+	// The body limit subtests expect a 4 MiB limit.
+	b.daprd = daprd.New(t, daprd.WithResourceFiles(componentYAML), daprd.WithMaxBodySize("4Mi"))
 	return []framework.Option{
 		framework.WithProcesses(b.daprd),
 	}
@@ -148,7 +149,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		}
 	})
 
-	// Runs before "total upload larger than default body limit succeeds" so
+	// Runs before "total upload larger than 4 MiB body limit succeeds" so
 	// the store still has enough total headroom to surface ErrFileTooLarge
 	// (per-file limit) rather than ErrStoreFull.
 	t.Run("upload exceeding component maxSize fails", func(t *testing.T) {
@@ -189,7 +190,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		assert.Contains(t, status.Convert(err).Message(), "exceeds the maximum size")
 	})
 
-	t.Run("total upload larger than default body limit succeeds with smaller chunks", func(t *testing.T) {
+	t.Run("total upload larger than 4 MiB body limit succeeds with smaller chunks", func(t *testing.T) {
 		payload := bytes.Repeat([]byte{0xAB}, 5<<20)
 		stream, err := client.SetBinaryFileAlpha1(ctx)
 		require.NoError(t, err)
@@ -276,7 +277,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		assert.Contains(t, status.Convert(err).Message(), "store is full")
 	})
 
-	t.Run("chunk larger than default body limit fails", func(t *testing.T) {
+	t.Run("chunk larger than 4 MiB body limit fails", func(t *testing.T) {
 		stream, err := client.SetBinaryFileAlpha1(ctx)
 		require.NoError(t, err)
 

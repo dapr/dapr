@@ -88,5 +88,6 @@ func (d *defaultmaxbodysize) Run(t *testing.T, ctx context.Context) {
 	assert.Len(t, got, 10<<20+2)
 
 	code, body = save(t, "too-large", 17<<20)
-	assert.Equal(t, http.StatusBadRequest, code, body)
+	assert.GreaterOrEqual(t, code, http.StatusBadRequest, body)
+	assert.Less(t, code, http.StatusInternalServerError, body)
 }

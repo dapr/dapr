@@ -35,7 +35,8 @@ func init() {
 
 // defaultmaxbodysize starts daprd without --max-body-size and runs a workflow
 // whose history holds a 6 MiB activity result. With the old 4 MiB default,
-// daprd stalled this workflow with PAYLOAD_SIZE_EXCEEDED.
+// daprd refused the activity result with ResourceExhausted, and the workflow
+// never completed.
 type defaultmaxbodysize struct {
 	workflow *workflow.Workflow
 }
