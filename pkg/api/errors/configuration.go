@@ -53,12 +53,13 @@ func (c *ConfigurationError) StoreNotConfigured() error {
 }
 
 // StoreNotFound returns a standardized error when the named configuration store is not found.
+// The HTTP status stays 400 Bad Request, which the Configuration HTTP API has always returned.
 func (c *ConfigurationError) StoreNotFound() error {
 	msg := fmt.Sprintf("configuration store %s not found", c.storeName)
 	return c.build(
 		kiterrors.NewBuilder(
 			codes.InvalidArgument,
-			http.StatusInternalServerError,
+			http.StatusBadRequest,
 			msg,
 			errorcodes.ConfigurationStoreNotFound.Code,
 			string(errorcodes.ConfigurationStoreNotFound.Category),

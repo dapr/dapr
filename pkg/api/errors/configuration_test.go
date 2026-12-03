@@ -15,6 +15,7 @@ package errors
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/messages/errorcodes"
+	kiterrors "github.com/dapr/kit/errors"
 )
 
 // configErrorInfo extracts the ErrorInfo detail from a standardized API error.
@@ -66,6 +68,32 @@ func TestConfigurationErrorsStandardized(t *testing.T) {
 			ei := configErrorInfo(t, tc.err)
 			require.Equal(t, tc.wantReason, ei.GetReason(), "ErrorInfo.Reason")
 			require.NotEmpty(t, ei.GetDomain(), "ErrorInfo.Domain should be populated")
+		})
+	}
+}
+
+// TestConfigurationErrorsHTTPStatus pins the HTTP status codes to the ones the
+// Configuration HTTP API returned before the error standardization.
+func TestConfigurationErrorsHTTPStatus(t *testing.T) {
+	c := Configuration("test-store")
+	dummy := fmt.Errorf("boom")
+
+	tests := []struct {
+		name     string
+		err      error
+		wantHTTP int
+	}{
+		{"StoreNotConfigured", c.StoreNotConfigured(), http.StatusInternalServerError},
+		{"StoreNotFound", c.StoreNotFound(), http.StatusBadRequest},
+		{"GetFailed", c.GetFailed([]string{"key1"}, dummy), http.StatusInternalServerError},
+		{"SubscribeFailed", c.SubscribeFailed([]string{"key1"}, dummy), http.StatusInternalServerError},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			kitErr, ok := kiterrors.FromError(tc.err)
+			require.True(t, ok, "error should be a dapr/kit error")
+			require.Equal(t, tc.wantHTTP, kitErr.HTTPStatusCode(), "HTTP status code")
 		})
 	}
 }
