@@ -100,7 +100,7 @@ func (o *orderingkey) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
-		jobs, err := schedClient.ListJobs(ctx, &schedulerv1.ListJobsRequest{
+		jobs, listErr := schedClient.ListJobs(ctx, &schedulerv1.ListJobsRequest{
 			Metadata: &schedulerv1.JobMetadata{
 				Namespace: "default", AppId: appID,
 				Target: &schedulerv1.JobTargetMetadata{
@@ -110,7 +110,7 @@ func (o *orderingkey) Run(t *testing.T, ctx context.Context) {
 				},
 			},
 		})
-		if !assert.NoError(col, err) {
+		if !assert.NoError(col, listErr) {
 			return
 		}
 		releases := make(map[string]*schedulerv1.JobMetadata)
@@ -144,7 +144,7 @@ func (o *orderingkey) Run(t *testing.T, ctx context.Context) {
 
 	for _, id := range []api.InstanceID{orders, payments, reports} {
 		require.NoError(t, client.TerminateWorkflow(ctx, id))
-		_, err := client.WaitForWorkflowCompletion(ctx, id)
+		_, err = client.WaitForWorkflowCompletion(ctx, id)
 		require.NoError(t, err)
 	}
 
