@@ -407,7 +407,8 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 
-		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation); err != nil {
+		started := o.getExecutionStartedEvent(state)
+		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation, started.GetName(), started.GetPriority()); err != nil {
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 	}
