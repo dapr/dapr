@@ -74,6 +74,7 @@ func (s *streamer) Subscribe(stream rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server
 		closeCh:          make(chan struct{}),
 		ready:            make(chan struct{}),
 		publishResponses: make(PublishResponses),
+		inFlight:         make(map[string]chan struct{}),
 	}
 
 	s.lock.Lock()
@@ -220,16 +221,15 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	}
 
 	if span != nil {
-		// registerPublishResponse below cannot currently return a nil channel,
-		// so its early return is unreachable; this keeps the span ended if that
-		// ever changes. Ending a span twice is a no-op, so the send path still
-		// sets the status first.
+		// Ending a span twice is a no-op, so the send path below still sets
+		// the status first; this only keeps the span ended on the early
+		// return.
 		defer span.End()
 	}
 
-	ch, cleanup := connection.registerPublishResponse(envelope.GetId())
-	if ch == nil {
-		return nil, fmt.Errorf("no client stream expecting publish response for id %s ConnectionID%d", envelope.GetId(), connection.connectionID)
+	ch, cleanup, err := connection.registerPublishResponse(ctx, envelope.GetId())
+	if err != nil {
+		return nil, err
 	}
 	defer cleanup()
 

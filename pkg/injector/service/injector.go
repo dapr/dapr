@@ -29,7 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/serializer"
+	jsonserializer "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	"k8s.io/client-go/kubernetes"
 
 	scheme "github.com/dapr/dapr/pkg/client/clientset/versioned"
@@ -141,17 +141,30 @@ func getAppIDFromRequest(req *admissionv1.AdmissionRequest) (appID string) {
 // NewInjector returns a new Injector instance with the given config.
 func NewInjector(opts Options) (Injector, error) {
 	mux := http.NewServeMux()
+	emptyScheme := runtime.NewScheme()
 
 	i := &injector{
 		config: opts.Config,
 		port:   opts.Port,
-		deserializer: serializer.NewCodecFactory(
-			runtime.NewScheme(),
-		).UniversalDeserializer(),
+		// Decode JSON only. The API server always sends admission reviews as
+		// JSON and the handler rejects any other Content-Type, but a universal
+		// deserializer would still sniff the body and fall back to YAML, whose
+		// anchors/aliases expand to an unbounded amount of memory from a small
+		// unauthenticated request.
+		deserializer: jsonserializer.NewSerializerWithOptions(
+			jsonserializer.DefaultMetaFactory, emptyScheme, emptyScheme, jsonserializer.SerializerOptions{},
+		),
 		server: &http.Server{
 			Addr:              fmt.Sprintf("%s:%d", opts.ListenAddress, opts.Port),
 			Handler:           mux,
 			ReadHeaderTimeout: 10 * time.Second,
+			// Bound the time to receive the whole request so a stalled body
+			// cannot hold its buffer indefinitely. The API server gives up on
+			// a webhook after at most 30 seconds (the maximum timeoutSeconds).
+			ReadTimeout: 30 * time.Second,
+			// Without this the read timeout would also apply to idle keep-alive
+			// connections from the API server.
+			IdleTimeout: 90 * time.Second,
 		},
 		kubeClient:              opts.KubeClient,
 		daprClient:              opts.DaprClient,

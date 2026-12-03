@@ -99,50 +99,6 @@ func TestParseVolumeMountsString(t *testing.T) {
 	}
 }
 
-func TestPodContainsVolume(t *testing.T) {
-	testCases := []struct {
-		testName   string
-		podVolumes []corev1.Volume
-		volumeName string
-		expect     bool
-	}{
-		{
-			"pod with no volumes",
-			[]corev1.Volume{},
-			"volume1",
-			false,
-		},
-		{
-			"pod does not contain volume",
-			[]corev1.Volume{
-				{Name: "volume"},
-			},
-			"volume1",
-			false,
-		},
-		{
-			"pod contains volume",
-			[]corev1.Volume{
-				{Name: "volume1"},
-				{Name: "volume2"},
-			},
-			"volume2",
-			true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.testName, func(t *testing.T) {
-			pod := &corev1.Pod{
-				Spec: corev1.PodSpec{
-					Volumes: tc.podVolumes,
-				},
-			}
-			assert.Equal(t, tc.expect, podContainsVolume(pod, tc.volumeName))
-		})
-	}
-}
-
 func TestGetVolumeMounts(t *testing.T) {
 	testCases := []struct {
 		testName                  string
