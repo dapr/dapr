@@ -191,29 +191,35 @@ func (d *Dispatcher) ownerOf(actorType, actorID string) (*pool, bool) {
 }
 
 // placeInstance puts the parked turns of a workflow in the lane of its owner
-// now, or hands them to regular routing when the owner offers no slots.
-func (d *Dispatcher) placeInstance(actorType string, q *queue, inst string) {
+// now, or hands them to regular routing when the owner offers no slots. It
+// returns the lane they are parked in, and false when they were handed off.
+func (d *Dispatcher) placeInstance(actorType string, q *queue, inst string) (lane string, parked bool) {
 	switch owner, routed := d.ownerOf(actorType, inst); {
 	case routed && owner == nil:
 		for _, req := range q.removeInstance(inst) {
 			d.backlog.add(req, -1)
 			d.opts.Requeue(req)
 		}
+		return "", false
 	case routed:
 		q.moveToLane(inst, owner.addr)
+		return owner.addr, true
 	default:
 		q.moveToLane(inst, "")
+		return "", true
 	}
 }
 
 // placeWorkflow moves a workflow's parked turns after its owner was learned or
-// forgotten.
+// forgotten, and offers the lane they moved to while its owner has a free slot.
 func (d *Dispatcher) placeWorkflow(actorType, actorID string) {
 	q, ok := d.pending[actorType]
 	if !ok {
 		return
 	}
-	d.placeInstance(actorType, q, instanceKey(actorType, actorID))
+	if lane, parked := d.placeInstance(actorType, q, instanceKey(actorType, actorID)); parked && d.laneCanGo(actorType, lane) {
+		d.drainLanes(actorType, q, []string{lane})
+	}
 	if q.len() == 0 {
 		delete(d.pending, actorType)
 	}
@@ -543,8 +549,8 @@ func (d *Dispatcher) laneCanGo(actorType, lane string) bool {
 
 // drainLanes offers the triggers parked in lanes while a slot they can take
 // is free: by priority level across the lanes, and round robin between the
-// lanes within a level. Workflow turns whose owner offers no slots are handed
-// to regular routing.
+// lanes within a level and across drains. Workflow turns whose owner offers
+// no slots are handed to regular routing.
 func (d *Dispatcher) drainLanes(actorType string, q *queue, lanes []string) {
 	var requeue []string
 	typeFull := false
@@ -570,10 +576,14 @@ func (d *Dispatcher) drainLanes(actorType string, q *queue, lanes []string) {
 	for li := 0; li < numLevels && !typeFull; li++ {
 		// A dispatch only takes slots and gates, so a lane that could send
 		// nothing at this level is not offered again at it.
-		open := slices.Clone(lanes)
+		open := q.startAfter(li, lanes)
 		for len(open) > 0 && !typeFull {
 			open = slices.DeleteFunc(open, func(lane string) bool {
-				return typeFull || !d.laneCanGo(actorType, lane) || !q.tryDispatchOne(lane, li, offer)
+				if typeFull || !d.laneCanGo(actorType, lane) || !q.tryDispatchOne(lane, li, offer) {
+					return true
+				}
+				q.served[li] = servedLane{lane: lane, set: true}
+				return false
 			})
 		}
 	}

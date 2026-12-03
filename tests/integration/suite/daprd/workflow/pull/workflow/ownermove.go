@@ -165,6 +165,9 @@ func (o *ownermove) Run(t *testing.T, ctx context.Context) {
 	}
 	client := o.workflow.BackendClientFor(t, ctx, o.workflow.DaprN(0), registryFor(0))
 	o.workflow.BackendClientFor(t, ctx, o.workflow.DaprN(1), registryFor(1))
+	// The scheduler knows both replicas' slots before anything starts.
+	pullSidecars := "actor_type:" + o.workflow.WorkflowActorType(0)
+	o.sched.WaitUntilPullSidecars(t, ctx, 2, pullSidecars)
 
 	runsOf := func(id api.InstanceID) []int {
 		runsLock.Lock()
@@ -218,17 +221,17 @@ func (o *ownermove) Run(t *testing.T, ctx context.Context) {
 	t.Cleanup(func() { joiner.Cleanup(t) })
 	joiner.WaitUntilRunning(t, ctx)
 	o.workflow.BackendClientFor(t, ctx, joiner, registryFor(2))
+	o.sched.WaitUntilPullSidecars(t, ctx, 3, pullSidecars)
 
 	var moved bool
 	for range 50 {
 		ranOn, took := turn(movingID, "", time.Second*10)
 		if ranOn == 2 {
-			// The joiner may be in placement before its slots reach the
-			// scheduler, in which case the turn takes regular routing
-			// through replica 0, which forwards it.
+			// If the joiner's slots reach the scheduler after its placement
+			// does, the turn takes regular routing and any replica may forward it.
 			require.NotEmpty(t, took)
 			assert.Equal(t, 1, took[0], "the old owner got the turn and handed it on")
-			assert.Contains(t, []int{2, 0}, took[len(took)-1], "and it reached the new owner, straight or forwarded by replica 0")
+			assert.Contains(t, []int{0, 1, 2}, took[len(took)-1], "and it reached the new owner, straight or forwarded")
 			moved = true
 			break
 		}

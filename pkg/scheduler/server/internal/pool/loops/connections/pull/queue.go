@@ -55,6 +55,15 @@ type queue struct {
 	// insts holds the flows with triggers of each workflow instance, so an
 	// instance moves lanes without a scan.
 	insts map[string][]*flow
+	// served is the lane served last at each level. The next drain starts
+	// after it, so the lanes take turns across drains too.
+	served [numLevels]servedLane
+}
+
+// servedLane is a lane name and whether one was served yet, as "" is a lane.
+type servedLane struct {
+	lane string
+	set  bool
 }
 
 // lane is the triggers parked for one owner address.
@@ -179,6 +188,21 @@ func (q *queue) lane(owner string) *lane {
 		q.lanes[owner] = ln
 	}
 	return ln
+}
+
+// startAfter returns lanes from the one after the lane served last at level
+// li, wrapping round.
+func (q *queue) startAfter(li int, lanes []string) []string {
+	i := -1
+	if q.served[li].set {
+		i = slices.Index(lanes, q.served[li].lane)
+	}
+	if i < 0 {
+		return slices.Clone(lanes)
+	}
+	open := make([]string, 0, len(lanes))
+	open = append(open, lanes[i+1:]...)
+	return append(open, lanes[:i+1]...)
 }
 
 // dropLanes forgets the empty lanes keep does not want, such as those of
