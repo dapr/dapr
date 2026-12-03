@@ -116,7 +116,7 @@ type Options struct {
 	// keeps its context.
 	GracefulShutdownDuration time.Duration
 	// ActivityDispatchPull resolves whether an activity name is
-	// pull-dispatched (Configuration spec.workflow activityDispatchMode and
+	// pull-dispatched (Configuration spec.workflow dispatchMode and
 	// per-name overrides). Nil means never.
 	ActivityDispatchPull func(activityName string) bool
 	// ActivityPriority and WorkflowPriority resolve a level and weight.
@@ -129,6 +129,9 @@ type Options struct {
 	// same value the engine's activity worker is limited to. 0 means no cap.
 	// It bounds the free slots reported for pull dispatch.
 	MaxConcurrentActivityInvocations int32
+
+	// WorkflowDispatchPull marks workflow turn reminders pull.
+	WorkflowDispatchPull bool
 
 	RetentionPolicy *config.WorkflowStateRetentionPolicy
 	Signer          *signer.Signer
@@ -172,6 +175,7 @@ type Actors struct {
 	workflowPriority                func(workflowName, startLevel string, startWeight uint32) (string, uint32)
 	activityReceivedPriority        func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 	pendingCompletions              *pending.Pending
+	workflowDispatchPull            bool
 
 	// durables hands a completion call the Durable of the work item its
 	// result ended in; see completeDurably.
@@ -334,6 +338,7 @@ func New(opts Options) (*Actors, error) {
 		activityReceivedPriority:        opts.ActivityReceivedPriority,
 		pendingCompletions:              pendingCompletions,
 		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
+		workflowDispatchPull:            opts.WorkflowDispatchPull,
 	}, nil
 }
 
@@ -388,6 +393,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Signer:                 abe.signer,
 		MaxRequestBodySize:     abe.maxRequestBodySize,
 		WorkflowAccessPolicies: abe.workflowAccessPolicies,
+		WorkflowDispatchPull:   abe.workflowDispatchPull,
 		FastPath:               abe.workflowsFastPath,
 		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
@@ -471,6 +477,8 @@ func (abe *Actors) factoryOptions() workflow.Options {
 			Actors:            abe.actors,
 			WorkflowActorType: abe.workflowActorType,
 			ActorType:         abe.orderingActorType,
+			DispatchPull:      abe.workflowDispatchPull,
+			WorkflowPriority:  abe.workflowPriority,
 		},
 		WorkflowActorType:  abe.workflowActorType,
 		ActivityActorType:  abe.activityActorType,
