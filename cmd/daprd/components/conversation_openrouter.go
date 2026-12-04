@@ -23,5 +23,5 @@ import (
 )
 
 func init() {
-	conversation.DefaultRegistry.RegisterComponent(openrouter.NewOpenrouter, "openrouter")
+	conversation.DefaultRegistry.RegisterComponent(openrouter.NewOpenRouter, "openrouter")
 }
