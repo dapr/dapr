@@ -115,7 +115,7 @@ func (d *deliveredtopic) Run(t *testing.T, ctx context.Context) {
 
 	var received []string
 	acked := make(map[string]bool)
-	for len(acked) < 2 {
+	for len(acked) < 2 || len(received) < 2 {
 		select {
 		case topic := <-topics:
 			received = append(received, topic)

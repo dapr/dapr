@@ -197,18 +197,13 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	// Look the stream up by the topic it subscribed with, not the topic the
 	// message arrived on: they differ for pattern, wildcard and shared
 	// subscriptions.
-	topic := msg.SubscriptionTopic
-	if topic == "" {
-		topic = msg.Topic
-	}
-
 	s.lock.RLock()
-	key := s.StreamerKey(msg.PubSub, topic)
+	key := s.StreamerKey(msg.PubSub, msg.SubscriptionTopic)
 	connection, ok := s.subscribers[key][msg.SubscriberID]
 	s.lock.RUnlock()
 
 	if !ok {
-		return nil, fmt.Errorf("no streamer subscribed to pubsub %q topic %q", msg.PubSub, topic)
+		return nil, fmt.Errorf("no streamer subscribed to pubsub %q topic %q", msg.PubSub, msg.SubscriptionTopic)
 	}
 
 	if connection.closed.Load() {

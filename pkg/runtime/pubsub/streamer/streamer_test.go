@@ -81,10 +81,11 @@ func TestSubscribePublishDuringStart(t *testing.T) {
 		subErr <- s.Subscribe(stream, req, 1, func() error {
 			go func() {
 				resp, err := s.Publish(ctx, &rtpubsub.SubscribedMessage{
-					CloudEvent:   map[string]any{"id": "msg1"},
-					Topic:        "a",
-					PubSub:       "mypub",
-					SubscriberID: 1,
+					CloudEvent:        map[string]any{"id": "msg1"},
+					Topic:             "a",
+					SubscriptionTopic: "a",
+					PubSub:            "mypub",
+					SubscriberID:      1,
 				})
 				pubCh <- result{resp, err}
 			}()
@@ -167,10 +168,11 @@ func TestPublishAckBeforeClose(t *testing.T) {
 		pubCh := make(chan result, 1)
 		go func() {
 			resp, err := s.Publish(t.Context(), &rtpubsub.SubscribedMessage{
-				CloudEvent:   map[string]any{"id": "msg1"},
-				Topic:        "a",
-				PubSub:       "mypub",
-				SubscriberID: 1,
+				CloudEvent:        map[string]any{"id": "msg1"},
+				Topic:             "a",
+				SubscriptionTopic: "a",
+				PubSub:            "mypub",
+				SubscriberID:      1,
 			})
 			pubCh <- result{resp, err}
 		}()
