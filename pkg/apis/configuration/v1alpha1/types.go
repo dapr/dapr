@@ -185,19 +185,17 @@ type WorkflowSpec struct {
 	// +optional
 	GlobalMaxConcurrentActivityInvocations *int32 `json:"globalMaxConcurrentActivityInvocations,omitempty"`
 
-	// dispatchMode selects how activities and workflow turns of this application
-	// are dispatched to its replicas. Unset means "hashed". "hashed" runs each on the
-	// replica its ID hashes to. "pull" lets the scheduler deliver each activity to
-	// any replica with a free activity slot, and each workflow turn to a replica
-	// with a free workflow slot, to run on the replica that owns the workflow. A
-	// replica offers maxConcurrentActivityInvocations activity slots and
-	// maxConcurrentWorkflowInvocations workflow slots, and "pull" requires both.
-	// Per-name entries in activityConcurrencyLimits override this value for an
-	// activity. Changing it requires a sidecar restart. A replica's free activity
-	// slots count every activity it runs, pull or hashed.
+	// activityDispatchMode selects how activities of this application are
+	// dispatched to its replicas. Unset means "hashed". "hashed" runs each
+	// activity on the replica its ID hashes to. "pull" lets the scheduler
+	// deliver each activity to any replica with a free slot, where a replica
+	// offers maxConcurrentActivityInvocations slots; that field is required
+	// when any activity uses pull. Per-name entries in activityConcurrencyLimits
+	// override this value. Changing it requires a sidecar restart. A replica's
+	// free slots count every activity it runs, pull or hashed.
 	// +kubebuilder:validation:Enum=hashed;pull
 	// +optional
-	DispatchMode *string `json:"dispatchMode,omitempty"`
+	ActivityDispatchMode *string `json:"activityDispatchMode,omitempty"`
 
 	// workflowConcurrencyLimits defines per-workflow-name concurrency limits
 	// enforced globally across all replicas by the scheduler.
@@ -257,7 +255,7 @@ type ActivityConcurrencyLimit struct {
 	// that is maxConcurrentActivityInvocations.
 	// +optional
 	MaxConcurrent *int32 `json:"maxConcurrent,omitempty"`
-	// DispatchMode overrides the application's dispatchMode for this
+	// DispatchMode overrides the application's activityDispatchMode for this
 	// activity name: "hashed" or "pull". Unset inherits the application value.
 	// +kubebuilder:validation:Enum=hashed;pull
 	// +optional
