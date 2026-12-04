@@ -79,6 +79,7 @@ type Channel struct {
 	compStore           *compstore.ComponentStore
 	tracingSpec         *config.TracingSpec
 	appHeaderToken      string
+	appHeaderTokenName  string
 	maxResponseBodySize int
 	appHealthCheckPath  string
 	appHealth           *apphealth.AppHealth
@@ -99,6 +100,9 @@ type ChannelConfiguration struct {
 	TLSRootCA          string
 	TLSRenegotiation   string
 	AppAPIToken        string
+	// AppAPITokenHeader is the header name used to send AppAPIToken to the app.
+	// Defaults to "dapr-api-token" when empty.
+	AppAPITokenHeader string
 }
 
 // CreateHTTPChannel creates an HTTP AppChannel.
@@ -110,6 +114,7 @@ func CreateHTTPChannel(config ChannelConfiguration) (channel.AppChannel, error) 
 		baseAddress:         config.Endpoint,
 		tracingSpec:         config.TracingSpec,
 		appHeaderToken:      config.AppAPIToken,
+		appHeaderTokenName:  config.AppAPITokenHeader,
 		maxResponseBodySize: config.MaxRequestBodySize,
 	}
 
@@ -118,6 +123,15 @@ func CreateHTTPChannel(config ChannelConfiguration) (channel.AppChannel, error) 
 	}
 
 	return c, nil
+}
+
+// appTokenHeaderName returns the configured header name for the app API token,
+// falling back to the default header when none was configured.
+func (h *Channel) appTokenHeaderName() string {
+	if h.appHeaderTokenName != "" {
+		return h.appHeaderTokenName
+	}
+	return securityConsts.APITokenHeader
 }
 
 // GetAppConfig gets application config from user application
@@ -237,7 +251,7 @@ func (h *Channel) constructJobRequest(ctx context.Context, name string, data *an
 
 	// Set any additional headers or tokens required
 	if h.appHeaderToken != "" {
-		channelReq.Header.Set(securityConsts.APITokenHeader, h.appHeaderToken)
+		channelReq.Header.Set(h.appTokenHeaderName(), h.appHeaderToken)
 	}
 
 	return channelReq, nil
@@ -677,7 +691,7 @@ func (h *Channel) constructRequest(ctx context.Context, req *invokev1.InvokeMeth
 	}
 
 	if h.appHeaderToken != "" {
-		channelReq.Header.Set(securityConsts.APITokenHeader, h.appHeaderToken)
+		channelReq.Header.Set(h.appTokenHeaderName(), h.appHeaderToken)
 	}
 
 	return channelReq, nil
