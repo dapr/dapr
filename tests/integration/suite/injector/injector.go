@@ -14,5 +14,6 @@ limitations under the License.
 package injector
 
 import (
+	_ "github.com/dapr/dapr/tests/integration/suite/injector/pluggable"
 	_ "github.com/dapr/dapr/tests/integration/suite/injector/serviceaccounts"
 )

@@ -57,13 +57,16 @@ func (o *orchestrator) terminateChildren(ctx context.Context, state *wfenginesta
 		return nil
 	}
 
+	// A child was started with the parent's resolved priority, which stands
+	// in for its start value since the child's state is not loaded here.
+	startPriority := o.childStartPriority(o.getExecutionStartedEvent(state))
 	var errs []error
 	for _, child := range collectChildren(state.History) {
 		var err error
 		if o.isRemoteApp(child.targetAppID) {
 			err = o.terminateRemoteChild(ctx, child, term)
 		} else {
-			err = o.createCascadeTerminateReminder(ctx, child, term)
+			err = o.createCascadeTerminateReminder(ctx, child, term, startPriority)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("child %q: %w", child.instanceID, err))
@@ -76,14 +79,14 @@ func (o *orchestrator) terminateChildren(ctx context.Context, state *wfenginesta
 // same-app child's workflow actor, carrying the ExecutionTerminated event as
 // data. A reminder rather than an actor invocation so no actor lock is taken
 // under the parent's lock, and delivery keeps retrying while the child is
-// unavailable.
-func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child childRef, term *protos.ExecutionTerminatedEvent) error {
+// unavailable. It carries the child's name in both dispatch modes.
+func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child childRef, term *protos.ExecutionTerminatedEvent, startPriority *protos.Priority) error {
 	data, err := anypb.New(cascadeTerminateEvent(term))
 	if err != nil {
 		return err
 	}
 
-	return common.CreateReminderWithRetry(ctx, o.reminders, &actorapi.CreateReminderRequest{
+	req := &actorapi.CreateReminderRequest{
 		ActorType: o.actorType,
 		ActorID:   child.instanceID,
 		Name:      reminderCascadeTerminate,
@@ -91,7 +94,12 @@ func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child
 		DueTime:   time.Now().UTC().Format(time.RFC3339Nano),
 		// One shot, retry forever, jittered interval.
 		FailurePolicy: common.RetryForeverPolicy(),
-	})
+	}
+	if child.name != "" {
+		req.ConcurrencyKey = &child.name
+	}
+	o.pullTurn(req, child.name, startPriority)
+	return common.CreateReminderWithRetry(ctx, o.reminders, req)
 }
 
 // terminateRemoteChild delivers the ExecutionTerminated to a cross-app child
@@ -110,7 +118,11 @@ func (o *orchestrator) terminateRemoteChild(ctx context.Context, child childRef,
 		NewInternalInvokeRequest(todo.AddWorkflowEventMethod).
 		WithActor(o.actorTypeBuilder.Workflow(child.targetAppID), child.instanceID).
 		WithData(data).
-		WithContentType(invokev1.OctetStreamContentType))
+		WithContentType(invokev1.OctetStreamContentType).
+		WithMetadata(map[string][]string{
+			todo.MetadataSenderInstanceID: {o.actorID},
+			todo.MetadataSenderAppID:      {o.appID},
+		}))
 	return err
 }
 
