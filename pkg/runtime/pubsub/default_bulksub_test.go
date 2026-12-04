@@ -150,6 +150,7 @@ func TestFlushMessages(t *testing.T) {
 
 				flushMessages(t.Context(), "topic", messages, msgCbMap, handler)
 
+				require.Len(t, invokedCallbacks, len(msgCbMap))
 				for id, err := range invokedCallbacks {
 					if _, ok := tc.entryIdErrMap[id]; ok {
 						require.Error(t, err)
@@ -159,6 +160,85 @@ func TestFlushMessages(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("flushMessages invokes callbacks for omitted entries and deduplicates EntryIds", func(t *testing.T) {
+		messages := []contribPubsub.BulkMessageEntry{
+			{EntryId: "1"},
+			{EntryId: "2"},
+			{EntryId: "3"},
+		}
+		handlerErr := errors.New("overall handler error")
+
+		t.Run("partial responses omit some entries", func(t *testing.T) {
+			handler := func(ctx context.Context, msg *contribPubsub.BulkMessage) ([]contribPubsub.BulkSubscribeResponseEntry, error) {
+				return []contribPubsub.BulkSubscribeResponseEntry{
+					{EntryId: "1", Error: nil},
+					{EntryId: ""}, // unpopulated entry
+				}, handlerErr
+			}
+
+			invoked := make(map[string]error)
+			msgCbMap := map[string]func(error){
+				"1": func(err error) { invoked["1"] = err },
+				"2": func(err error) { invoked["2"] = err },
+				"3": func(err error) { invoked["3"] = err },
+			}
+
+			flushMessages(t.Context(), "topic", messages, msgCbMap, handler)
+
+			require.Len(t, invoked, 3)
+			require.NoError(t, invoked["1"])
+			require.ErrorIs(t, invoked["2"], handlerErr)
+			require.ErrorIs(t, invoked["3"], handlerErr)
+		})
+
+		t.Run("empty non-nil responses slice fails all entries", func(t *testing.T) {
+			handler := func(ctx context.Context, msg *contribPubsub.BulkMessage) ([]contribPubsub.BulkSubscribeResponseEntry, error) {
+				return []contribPubsub.BulkSubscribeResponseEntry{}, handlerErr
+			}
+
+			invoked := make(map[string]error)
+			msgCbMap := map[string]func(error){
+				"1": func(err error) { invoked["1"] = err },
+				"2": func(err error) { invoked["2"] = err },
+				"3": func(err error) { invoked["3"] = err },
+			}
+
+			flushMessages(t.Context(), "topic", messages, msgCbMap, handler)
+
+			require.Len(t, invoked, 3)
+			require.ErrorIs(t, invoked["1"], handlerErr)
+			require.ErrorIs(t, invoked["2"], handlerErr)
+			require.ErrorIs(t, invoked["3"], handlerErr)
+		})
+
+		t.Run("duplicate EntryIds invoke callback only once", func(t *testing.T) {
+			entryErr := errors.New("entry 1 error")
+			handler := func(ctx context.Context, msg *contribPubsub.BulkMessage) ([]contribPubsub.BulkSubscribeResponseEntry, error) {
+				return []contribPubsub.BulkSubscribeResponseEntry{
+					{EntryId: "1", Error: entryErr},
+					{EntryId: "1", Error: nil},
+					{EntryId: "2", Error: nil},
+					{EntryId: "3", Error: nil},
+				}, handlerErr
+			}
+
+			callCounts := make(map[string]int)
+			invoked := make(map[string]error)
+			msgCbMap := map[string]func(error){
+				"1": func(err error) { callCounts["1"]++; invoked["1"] = err },
+				"2": func(err error) { callCounts["2"]++; invoked["2"] = err },
+				"3": func(err error) { callCounts["3"]++; invoked["3"] = err },
+			}
+
+			flushMessages(t.Context(), "topic", messages, msgCbMap, handler)
+
+			assert.Equal(t, map[string]int{"1": 1, "2": 1, "3": 1}, callCounts)
+			require.ErrorIs(t, invoked["1"], entryErr)
+			require.NoError(t, invoked["2"])
+			require.NoError(t, invoked["3"])
+		})
 	})
 }
 
@@ -891,4 +971,169 @@ func TestBulkSubscribeFeatureDispatchBatch(t *testing.T) {
 
 	cancel()
 	<-subErr
+}
+
+// TestBulkSubscribeNoDeadlockOnPartialErrorResponse verifies that BulkSubscribe
+// does not deadlock if the bulk handler returns a non-nil error with a partial
+// (or empty non-nil) responses slice that omits the message's EntryId.
+func TestBulkSubscribeNoDeadlockOnPartialErrorResponse(t *testing.T) {
+	fake := &fakeFeaturePubSub{
+		features: []contribPubsub.Feature{contribPubsub.FeatureBulkSubscribeImmediate},
+		ready:    make(chan struct{}),
+	}
+
+	sub := NewDefaultBulkSubscriber(fake)
+	expectedErr := errors.New("partial failure")
+
+	bulkHandler := func(_ context.Context, msg *contribPubsub.BulkMessage) ([]contribPubsub.BulkSubscribeResponseEntry, error) {
+		// Return non-nil slice omitting the actual entry's EntryId.
+		return []contribPubsub.BulkSubscribeResponseEntry{}, expectedErr
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- sub.BulkSubscribe(ctx, contribPubsub.SubscribeRequest{
+			Topic: "test-topic",
+			BulkSubscribeConfig: contribPubsub.BulkSubscribeConfig{
+				MaxMessagesCount:   10,
+				MaxAwaitDurationMs: 1000,
+			},
+		}, bulkHandler)
+	}()
+
+	<-fake.ready
+
+	handlerErr := make(chan error, 1)
+	go func() {
+		handlerErr <- fake.handler(ctx, &contribPubsub.NewMessage{
+			Data:  []byte(`{}`),
+			Topic: "test-topic",
+		})
+	}()
+
+	select {
+	case err := <-handlerErr:
+		require.ErrorIs(t, err, expectedErr)
+	case <-time.After(time.Second):
+		t.Fatal("subscriber callback deadlocked on partial error response")
+	}
+
+	cancel()
+	<-subErr
+}
+
+// TestBulkSubscribeUnblocksOnContextCancel verifies that BulkSubscribe's
+// per-message callback unblocks promptly when the subscription context is
+// cancelled, even if the message is waiting in the batch or the channel is full.
+func TestBulkSubscribeUnblocksOnContextCancel(t *testing.T) {
+	fake := &fakeFeaturePubSub{
+		features: nil,
+		ready:    make(chan struct{}),
+	}
+
+	sub := NewDefaultBulkSubscriber(fake)
+
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	bulkHandler := func(_ context.Context, msg *contribPubsub.BulkMessage) ([]contribPubsub.BulkSubscribeResponseEntry, error) {
+		close(handlerStarted)
+		<-releaseHandler
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer close(releaseHandler)
+
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- sub.BulkSubscribe(ctx, contribPubsub.SubscribeRequest{
+			Topic: "test-topic",
+			BulkSubscribeConfig: contribPubsub.BulkSubscribeConfig{
+				MaxMessagesCount:   1,
+				MaxAwaitDurationMs: 5_000,
+			},
+		}, bulkHandler)
+	}()
+
+	<-fake.ready
+
+	// First message triggers the handler, which blocks on releaseHandler.
+	firstErr := make(chan error, 1)
+	go func() {
+		firstErr <- fake.handler(ctx, &contribPubsub.NewMessage{Data: []byte(`1`), Topic: "test-topic"})
+	}()
+	<-handlerStarted
+
+	// Fill the 1-element buffer and then send an additional message that blocks on send.
+	secondErr := make(chan error, 1)
+	thirdErr := make(chan error, 1)
+	go func() {
+		secondErr <- fake.handler(ctx, &contribPubsub.NewMessage{Data: []byte(`2`), Topic: "test-topic"})
+	}()
+	go func() {
+		thirdErr <- fake.handler(ctx, &contribPubsub.NewMessage{Data: []byte(`3`), Topic: "test-topic"})
+	}()
+
+	// Cancel the subscription context; all waiting callbacks must unblock promptly.
+	cancel()
+
+	for i, ch := range []chan error{firstErr, secondErr, thirdErr} {
+		select {
+		case err := <-ch:
+			require.ErrorIs(t, err, context.Canceled, "callback %d should return context.Canceled", i+1)
+		case <-time.After(time.Second):
+			t.Fatalf("callback %d deadlocked after context cancellation", i+1)
+		}
+	}
+
+	<-subErr
+}
+
+// TestProcessBulkMessagesDrainsQueuedOnCancel verifies that queued messages in
+// msgCbChan have their callbacks invoked with ctx.Err() when the processor
+// exits on context cancellation.
+func TestProcessBulkMessagesDrainsQueuedOnCancel(t *testing.T) {
+	cfg := contribPubsub.BulkSubscribeConfig{
+		MaxMessagesCount:   10,
+		MaxAwaitDurationMs: 5_000,
+	}
+
+	t.Run("immediate mode", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		msgCbChan := make(chan msgWithCallback, 2)
+		gotErr := make(chan error, 1)
+		msgCbChan <- msgWithCallback{
+			msg: contribPubsub.BulkMessageEntry{EntryId: "queued-1"},
+			cb:  func(err error) { gotErr <- err },
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			processBulkMessagesImmediate(ctx, "test-topic", msgCbChan, cfg, func(context.Context, *contribPubsub.BulkMessage) ([]contribPubsub.BulkSubscribeResponseEntry, error) {
+				return nil, nil
+			})
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("processBulkMessagesImmediate did not exit on cancelled context")
+		}
+
+		select {
+		case err := <-gotErr:
+			// Either failed via failQueuedCallbacks (context.Canceled) or flushed via select priority (nil).
+			if err != nil {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("queued callback was never invoked on cancellation")
+		}
+	})
 }
