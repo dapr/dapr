@@ -49,6 +49,11 @@ type PublishResponses map[string]ConnectionChannel
 type streamer struct {
 	tracingSpec *config.TracingSpec
 	subscribers Subscribers
+	// subscribersByID indexes connections by the pubsub they belong to and
+	// their connection ID. A component may deliver a message on a topic other
+	// than the subscribed one (patterns, wildcards, shared subscriptions), so
+	// the topic cannot be used to find the connection on that path.
+	subscribersByID map[string]Connections
 
 	lock    sync.RWMutex
 	closeCh <-chan struct{}
@@ -59,9 +64,10 @@ var log = logger.NewLogger("dapr.runtime.pubsub.streamer")
 // TODO: @joshvanl: remove context after refactor.
 func New(ctx context.Context, opts Options) rtpubsub.AdapterStreamer {
 	return &streamer{
-		tracingSpec: opts.TracingSpec,
-		subscribers: make(Subscribers),
-		closeCh:     ctx.Done(),
+		tracingSpec:     opts.TracingSpec,
+		subscribers:     make(Subscribers),
+		subscribersByID: make(map[string]Connections),
+		closeCh:         ctx.Done(),
 	}
 }
 
@@ -83,6 +89,13 @@ func (s *streamer) Subscribe(stream rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server
 	}
 
 	s.subscribers[key][connectionID] = connection
+	if s.subscribersByID == nil {
+		s.subscribersByID = make(map[string]Connections)
+	}
+	if s.subscribersByID[req.GetPubsubName()] == nil {
+		s.subscribersByID[req.GetPubsubName()] = make(Connections)
+	}
+	s.subscribersByID[req.GetPubsubName()][connectionID] = connection
 	s.lock.Unlock()
 
 	defer func() {
@@ -98,6 +111,14 @@ func (s *streamer) Subscribe(stream rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server
 
 			if len(connections) == 0 {
 				delete(s.subscribers, key)
+			}
+		}
+
+		if connections, ok := s.subscribersByID[req.GetPubsubName()]; ok {
+			delete(connections, connectionID)
+
+			if len(connections) == 0 {
+				delete(s.subscribersByID, req.GetPubsubName())
 			}
 		}
 		s.lock.Unlock()
@@ -197,6 +218,24 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	s.lock.RLock()
 	key := s.StreamerKey(msg.PubSub, msg.Topic)
 	connection, ok := s.subscribers[key][msg.SubscriberID]
+	if !ok {
+		connection, ok = s.subscribersByID[msg.PubSub][msg.SubscriberID]
+	}
+	if !ok {
+		// Fall back to scanning the subscriptions for the pubsub. The topic
+		// in the message is the one the component delivered on, which may
+		// differ from the subscribed topic.
+		prefix := "___" + msg.PubSub + "||"
+		for key, connections := range s.subscribers {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			if c, exists := connections[msg.SubscriberID]; exists {
+				connection, ok = c, true
+				break
+			}
+		}
+	}
 	s.lock.RUnlock()
 
 	if !ok {
@@ -278,7 +317,23 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 }
 
 func (s *streamer) StreamerKey(pubsub, topic string) string {
-	return "___" + pubsub + "||" + topic
+	return "___" + pubsub + "||" + normalizeTopic(topic)
+}
+
+// normalizeTopic strips the MQTT shared-subscription prefix ($share/<group>/)
+// from a topic. Components strip the prefix before delivering messages, so
+// Publish sees the bare topic while Subscribe registers the prefixed one; both
+// must build the same key.
+func normalizeTopic(topic string) string {
+	rest, ok := strings.CutPrefix(topic, "$share/")
+	if !ok {
+		return topic
+	}
+	group, stripped, ok := strings.Cut(rest, "/")
+	if !ok || group == "" || stripped == "" {
+		return topic
+	}
+	return stripped
 }
 
 func (s *streamer) Close(key string, connectionID rtpubsub.ConnectionID) {
