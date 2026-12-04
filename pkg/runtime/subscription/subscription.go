@@ -324,13 +324,14 @@ func New(opts Options) (*Subscription, error) {
 		}
 
 		sm := &rtpubsub.SubscribedMessage{
-			CloudEvent:   cloudEvent,
-			Data:         data,
-			Topic:        msgTopic,
-			Metadata:     msg.Metadata,
-			Path:         routePath,
-			PubSub:       name,
-			SubscriberID: s.connectionID,
+			CloudEvent:        cloudEvent,
+			Data:              data,
+			Topic:             msgTopic,
+			SubscriptionTopic: s.topic,
+			Metadata:          msg.Metadata,
+			Path:              routePath,
+			PubSub:            name,
+			SubscriberID:      s.connectionID,
 		}
 		policyRunner := resiliency.NewRunner[any](context.Background(), policyDef)
 		_, err = policyRunner(func(ctx context.Context) (any, error) {
