@@ -48,6 +48,17 @@ func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *pro
 	return priorityOf(level, weight)
 }
 
+// turnPriority is the workflow's resolved priority, which orders its turns
+// waiting for a workflow slot.
+func (o *orchestrator) turnPriority(es *protos.ExecutionStartedEvent) todo.TurnPriority {
+	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
+	tp := todo.TurnPriority{Name: es.GetName(), Level: startLevel, Weight: es.GetPriority().GetFairnessWeight()}
+	if o.workflowPriority != nil {
+		tp.Level, tp.Weight = o.workflowPriority(tp.Name, startLevel, tp.Weight)
+	}
+	return tp
+}
+
 // priorityOf is the durabletask form of a resolved level name and weight,
 // nil when both are unset.
 func priorityOf(level string, weight uint32) *protos.Priority {
