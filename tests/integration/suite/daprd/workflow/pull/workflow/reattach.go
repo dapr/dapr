@@ -115,6 +115,9 @@ func (r *reattach) Run(t *testing.T, ctx context.Context) {
 
 	client := r.workflow.BackendClientN(t, ctx, 0)
 	r.workflow.BackendClientN(t, ctx, 1)
+	// Both replicas offer slots before the start, so placement does not move
+	// hold between its create and its first turn.
+	r.sched.WaitUntilPullSidecars(t, ctx, 2, "actor_type:"+r.workflow.WorkflowActorType(0))
 
 	_, err := client.ScheduleNewWorkflow(ctx, "hold",
 		api.WithInstanceID("hold"))
