@@ -25,7 +25,6 @@ import (
 	compv1pb "github.com/dapr/dapr/pkg/proto/components/v1"
 	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
-	"github.com/dapr/dapr/tests/integration/framework/client"
 	"github.com/dapr/dapr/tests/integration/framework/os"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/pubsub"
@@ -80,8 +79,18 @@ spec:
 func (d *deliveredtopic) Run(t *testing.T, ctx context.Context) {
 	d.daprd.WaitUntilRunning(t, ctx)
 
-	stream, err := client.SubscribeStream(ctx, d.daprd.GRPCClient(t, ctx), "mypub", "orders-pattern")
+	stream, err := d.daprd.GRPCClient(t, ctx).SubscribeTopicEventsAlpha1(ctx)
 	require.NoError(t, err)
+	require.NoError(t, stream.Send(&rtv1.SubscribeTopicEventsRequestAlpha1{
+		SubscribeTopicEventsRequestType: &rtv1.SubscribeTopicEventsRequestAlpha1_InitialRequest{
+			InitialRequest: &rtv1.SubscribeTopicEventsRequestInitialAlpha1{
+				PubsubName: "mypub", Topic: "orders-pattern",
+			},
+		},
+	}))
+	resp, err := stream.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetInitialResponse())
 
 	topics := make(chan string, 2)
 	go func() {
