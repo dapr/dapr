@@ -32,7 +32,9 @@ import (
 	remindersfake "github.com/dapr/dapr/pkg/actors/reminders/fake"
 	"github.com/dapr/dapr/pkg/actors/state"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
+	"github.com/dapr/dapr/pkg/config"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/durabletask-go/api/protos"
 )
 
@@ -47,7 +49,7 @@ type harness struct {
 	key        *ordering
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T, opts ...func(*Options)) *harness {
 	h := &harness{t: t}
 	st := statefake.New().
 		WithGetFn(func(_ context.Context, _ *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
@@ -71,13 +73,17 @@ func newHarness(t *testing.T) *harness {
 		h.released = append(h.released, req)
 		return nil
 	})
-	f, err := New(t.Context(), Options{
+	o := Options{
 		Actors: actorsfake.New().
 			WithState(func(context.Context) (state.Interface, error) { return st, nil }).
 			WithReminders(func(context.Context) (reminders.Interface, error) { return rem, nil }),
 		WorkflowActorType: "wf",
 		ActorType:         "ordering",
-	})
+	}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	f, err := New(t.Context(), o)
 	require.NoError(t, err)
 	h.key = f.GetOrCreate("k").(*ordering)
 	return h
@@ -198,6 +204,59 @@ func TestReminders(t *testing.T) {
 	assert.Nil(t, r.ConcurrencyKey, "a cancel runs no workflow code")
 	assert.Less(t, r.DueTime, due.Format(time.RFC3339Nano), "a cancel is due now")
 	assert.Equal(t, ReminderData{Key: "k", After: "a"}, reminderData(t, r))
+}
+
+// TestReleasePull checks a release is pulled with the workflow's priority:
+// its config entry, else what it was started with, else the default. A
+// cancel runs no turn, so it is not.
+func TestReleasePull(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.DispatchPull = true
+		o.WorkflowPriority = func(name, startLevel string, startWeight uint32) (string, uint32) {
+			switch {
+			case name == "payments":
+				return config.PriorityLevelCritical, 6
+			case startLevel != "":
+				return startLevel, startWeight
+			default:
+				return config.PriorityLevelLow, 2
+			}
+		}
+	})
+	a, b, c, d := entry("a", "1"), entry("b", "1"), entry("c", "1"), entry("d", "1")
+	a.PriorityLevel, a.FairnessWeight = protos.PriorityLevel_PRIORITY_LEVEL_HIGH, 5
+	b.WorkflowName = "payments"
+	b.PriorityLevel, b.FairnessWeight = protos.PriorityLevel_PRIORITY_LEVEL_HIGH, 5
+	d.Policy = cancel
+	for _, e := range []Entry{a, b, c, d} {
+		h.call(EnqueueMethod, e)
+	}
+	h.call(DoneMethod, done(a, OutcomeSucceeded))
+	h.call(DoneMethod, done(b, OutcomeSucceeded))
+	h.call(DoneMethod, done(c, OutcomeFailed))
+
+	require.Len(t, h.released, 4)
+	r := h.released[0]
+	assert.True(t, r.Pull)
+	assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH, r.PriorityLevel, "a has no entry, so its release carries what it was started with")
+	assert.Equal(t, uint32(5), r.FairnessWeight)
+	r = h.released[1]
+	assert.True(t, r.Pull)
+	assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, r.PriorityLevel, "b's entry beats what it was started with")
+	assert.Equal(t, uint32(6), r.FairnessWeight)
+	r = h.released[2]
+	assert.True(t, r.Pull)
+	assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_LOW, r.PriorityLevel, "c was started with nothing and has no entry, so it takes the default")
+	assert.Equal(t, uint32(2), r.FairnessWeight)
+	r = h.released[3]
+	assert.Equal(t, CancelReminderName("1"), r.Name)
+	assert.False(t, r.Pull, "a cancel runs no turn")
+	assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, r.PriorityLevel)
+
+	h = newHarness(t)
+	h.call(EnqueueMethod, a)
+	require.Len(t, h.released, 1)
+	assert.False(t, h.released[0].Pull, "regular routing without pull dispatch")
 }
 
 func reminderData(t *testing.T, r *actorapi.CreateReminderRequest) ReminderData {

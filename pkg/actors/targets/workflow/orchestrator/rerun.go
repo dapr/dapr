@@ -236,7 +236,7 @@ func (o *orchestrator) rerunWorkflowInstanceRequest(ctx context.Context, request
 	if err = errors.Join(
 		o.callChildWorkflows(ctx, startedEvent.GetName(), startedEvent.GetWorkflowInstance().GetExecutionId().GetValue(), o.childStartPriority(startedEvent), childWFs, outgoingChildPropHist, true),
 		actErr,
-		o.createTimers(ctx, timers, newState.Generation),
+		o.createTimers(ctx, timers, newState.Generation, startedEvent.GetName(), startedEvent.GetPriority()),
 	); err != nil {
 		return err
 	}

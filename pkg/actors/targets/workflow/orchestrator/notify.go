@@ -53,9 +53,10 @@ var parentNotifyTimeout = sync.OnceValue(func() time.Duration {
 // under the turn lock so a detached delivery holds no reference to the state,
 // which a recreate may reset while the call is in flight.
 type parentNotify struct {
-	msgs []*backend.WorkflowRuntimeStateMessage
-	md   map[string][]string
-	name string
+	msgs          []*backend.WorkflowRuntimeStateMessage
+	md            map[string][]string
+	name          string
+	startPriority *protos.Priority
 }
 
 func (o *orchestrator) newParentNotify(state *wfenginestate.State, msgs []*backend.WorkflowRuntimeStateMessage) parentNotify {
@@ -67,7 +68,7 @@ func (o *orchestrator) newParentNotify(state *wfenginestate.State, msgs []*backe
 	if pe := started.GetParentInstance().GetWorkflowInstance().GetExecutionId().GetValue(); pe != "" {
 		md[todo.MetadataParentExecutionID] = []string{pe}
 	}
-	return parentNotify{msgs: msgs, md: md, name: started.GetName()}
+	return parentNotify{msgs: msgs, md: md, name: started.GetName(), startPriority: started.GetPriority()}
 }
 
 // deliverParentNotify sends the notification, bounded so a lock cycle with a
@@ -92,7 +93,7 @@ func (o *orchestrator) deliverParentNotify(ctx context.Context, state *wfengines
 		return nil
 	}
 	if arm {
-		if rerr := o.assertParentNotifyReminder(pn.name); rerr != nil {
+		if rerr := o.assertParentNotifyReminder(pn.name, pn.startPriority); rerr != nil {
 			return wferrors.NewRecoverable(fmt.Errorf("failed to notify parent of completion: %w (and to arm the retry reminder: %v)", res.Err, rerr))
 		}
 	}
@@ -189,10 +190,10 @@ func (o *orchestrator) parentNotification(ctx context.Context, state *wfenginest
 // notification; the fixed name makes re-asserts idempotent. The turn context
 // may already be cancelled (a notify parked behind the parent's lock past
 // the local wake timeout), so the create runs on the actor's root context.
-func (o *orchestrator) assertParentNotifyReminder(workflowName string) error {
+func (o *orchestrator) assertParentNotifyReminder(workflowName string, startPriority *protos.Priority) error {
 	ctx, cancel := context.WithTimeout(o.rootCtx, detachedReminderTimeout)
 	defer cancel()
-	return o.createWorkflowReminderForever(ctx, reminderNameParentNotify, nil, time.Now(), o.appID, &workflowName)
+	return o.createWorkflowReminderForever(ctx, reminderNameParentNotify, nil, time.Now(), o.appID, &workflowName, startPriority)
 }
 
 // attestationInput is the input the parent verifies a child completion
