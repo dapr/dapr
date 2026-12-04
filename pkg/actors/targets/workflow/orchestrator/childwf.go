@@ -64,7 +64,26 @@ func priorityOf(level string, weight uint32) *protos.Priority {
 	return p
 }
 
-func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, priority *protos.Priority, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {
+// childStartTags is the tags of the parent's start event es that
+// InheritedTags names, given to its children. The engine starts a child with
+// no tags of its own, so these are all it carries. Nil when es has none of
+// them.
+func (o *orchestrator) childStartTags(es *protos.ExecutionStartedEvent) map[string]string {
+	var tags map[string]string
+	for _, key := range o.inheritedTags {
+		value, ok := es.GetTags()[key]
+		if !ok {
+			continue
+		}
+		if tags == nil {
+			tags = make(map[string]string, len(o.inheritedTags))
+		}
+		tags[key] = value
+	}
+	return tags
+}
+
+func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, priority *protos.Priority, tags map[string]string, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {
 	log.Debugf("Workflow actor '%s': calling %d child workflows", o.actorID, len(es))
 
 	var errs []error
@@ -92,6 +111,7 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 					},
 					ParentTraceContext: createSO.ParentTraceContext,
 					Priority:           priority,
+					Tags:               tags,
 				},
 			},
 		}

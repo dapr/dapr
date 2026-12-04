@@ -143,6 +143,9 @@ type Config struct {
 	Healthz                       healthz.Healthz
 	WorkflowEventSink             orchestrator.EventSink
 	DisableInitEndpoints          []string
+	// WorkflowInheritedTags names the tags of a workflow's start event that
+	// the start events of its child workflows carry too.
+	WorkflowInheritedTags []string
 	// DaprInternalGRPCListener, when set, returns a listener on the internal
 	// gRPC port held by the process (see ReserveInternalGRPCPort).
 	DaprInternalGRPCListener func() (net.Listener, error)
@@ -193,6 +196,7 @@ type internalConfig struct {
 	healthz                       healthz.Healthz
 	outboundHealthz               healthz.Healthz
 	workflowEventSink             orchestrator.EventSink
+	workflowInheritedTags         []string
 	disableInitEndpoints          []string
 	hotReloadReconcileInterval    time.Duration
 	appBindingOptionsTimeout      time.Duration
@@ -420,6 +424,7 @@ func (c *Config) toInternal() (*internalConfig, error) {
 		healthz:                       c.Healthz,
 		outboundHealthz:               healthz.New(),
 		workflowEventSink:             c.WorkflowEventSink,
+		workflowInheritedTags:         c.WorkflowInheritedTags,
 	}
 
 	if len(intc.standalone.ResourcesPath) == 0 && c.ComponentsPath != "" {

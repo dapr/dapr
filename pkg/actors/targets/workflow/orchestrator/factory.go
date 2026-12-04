@@ -61,6 +61,12 @@ type Options struct {
 	ActorTypeBuilder *common.ActorTypeBuilder
 	RetentionPolicy  *config.WorkflowStateRetentionPolicy
 
+	// InheritedTags names the tags of a workflow's start event that the start
+	// events of its child workflows carry too. The engine starts a child with
+	// none of its parent's tags, so a tag that says something about the whole
+	// run, such as who started it, is lost at the first child without this.
+	InheritedTags []string
+
 	// Signer provides cryptographic signing and verification. If nil, history
 	// signing is disabled.
 	Signer *signer.Signer
@@ -115,6 +121,7 @@ type factory struct {
 	actorState             state.Interface
 	placement              placement.Interface
 	eventSink              EventSink
+	inheritedTags          []string
 	actorTypeBuilder       *common.ActorTypeBuilder
 	retentionPolicy        *config.WorkflowStateRetentionPolicy
 	signer                 *signer.Signer
@@ -217,6 +224,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		reminders:              reminders,
 		actorState:             astate,
 		eventSink:              opts.EventSink,
+		inheritedTags:          opts.InheritedTags,
 		actorTypeBuilder:       opts.ActorTypeBuilder,
 		placement:              placement,
 		retentionPolicy:        opts.RetentionPolicy,

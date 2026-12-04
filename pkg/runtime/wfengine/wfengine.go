@@ -91,6 +91,10 @@ type Options struct {
 	WorkflowsFastPath               bool
 	WorkflowHistorySigning          bool
 
+	// InheritedTags names the tags of a workflow's start event that the start
+	// events of its child workflows carry too.
+	InheritedTags []string
+
 	// WorkflowsStagedOperations is the WorkflowsStagedOperations preview feature:
 	// see fallback.go.
 	WorkflowsStagedOperations bool
@@ -198,6 +202,7 @@ func New(opts Options) (Interface, error) {
 		Actors:                 opts.Actors,
 		Resiliency:             opts.Resiliency,
 		EventSink:              opts.EventSink,
+		InheritedTags:          opts.InheritedTags,
 		ComponentStore:         opts.ComponentStore,
 		RetentionPolicy:        retPolicy,
 		Signer:                 s,
