@@ -1175,6 +1175,60 @@ func TestSubscribeToInternalTopics(t *testing.T) {
 		}
 	})
 
+	t.Run("outbox state not present stops looking after the retry limit", func(t *testing.T) {
+		for _, discard := range []bool{false, true} {
+			t.Run(fmt.Sprintf("discard %t", discard), func(t *testing.T) {
+				t.Parallel()
+
+				psMock := &outboxPubsubMock{expectedOutboxTopic: "test1outbox", t: t}
+				stateMock := &outboxStateMock{returnEmptyOnGet: true}
+
+				var published atomic.Bool
+				o := newTestOutbox(func(context.Context, *contribPubsub.PublishRequest) error {
+					published.Store(true)
+					return nil
+				}).(*outboxImpl)
+				o.getPubsubFn = func(string) (contribPubsub.PubSub, bool) { return psMock, true }
+				o.getStateFn = func(string) (state.Store, bool) { return stateMock, true }
+
+				comp := *outboxComp.DeepCopy()
+				if discard {
+					comp.Spec.Metadata = append(comp.Spec.Metadata, common.NameValuePair{
+						Name:  outboxDiscardWhenMissingStateKey,
+						Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("true")}},
+					})
+				}
+				o.AddOrUpdateOutbox(comp)
+				require.NoError(t, o.SubscribeToInternalTopics(t.Context(), "test"))
+
+				// The transaction of this message failed, so its state is never
+				// written. The handler gives up after the scan delay and the
+				// retry limit instead of looking for the state without end.
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- psMock.handler(t.Context(), &contribPubsub.NewMessage{
+						Data: []byte(`{"id":"outbox-` + uuid.NewString() + `","datacontenttype":"text/plain","data":"hello"}`),
+					})
+				}()
+
+				select {
+				case err := <-errCh:
+					if discard {
+						require.NoError(t, err)
+					} else {
+						require.Error(t, err)
+					}
+				case <-time.After(defaultStateScanDelay + 15*time.Second):
+					require.FailNow(t, "the handler did not return after the retry limit")
+				}
+				assert.False(t, published.Load())
+				// Without a stop condition the lookup retries without delay
+				// once the limit has passed, millions of times in seconds.
+				assert.Less(t, stateMock.gets.Load(), int64(20))
+			})
+		}
+	})
+
 	t.Run("outbox id without datacontenttype is published with the default content type", func(t *testing.T) {
 		psMock := &outboxPubsubMock{expectedOutboxTopic: "test1outbox", t: t}
 		id := "outbox-" + uuid.NewString()
@@ -1251,6 +1305,7 @@ type outboxStateMock struct {
 	receivedKey      chan string
 	deletedKey       chan string
 	returnEmptyOnGet bool
+	gets             atomic.Int64
 }
 
 func (o *outboxStateMock) Init(ctx context.Context, metadata state.Metadata) error {
@@ -1270,6 +1325,8 @@ func (o *outboxStateMock) Delete(ctx context.Context, req *state.DeleteRequest) 
 }
 
 func (o *outboxStateMock) Get(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
+	o.gets.Add(1)
+
 	if o.returnEmptyOnGet {
 		return &state.GetResponse{}, nil
 	}
