@@ -147,6 +147,23 @@ func TestTurnQueue(t *testing.T) {
 		assert.Equal(t, []string{"stays"}, takeIDs(t, q, 1))
 	})
 
+	t.Run("a name kept after it drains holds no taken turns", func(t *testing.T) {
+		t.Parallel()
+		q := newTurnQueue()
+		queueTurns(t, q,
+			turnItem("a-1", "a", "", 1),
+			turnItem("b-1", "b", "", 1),
+		)
+		assert.Equal(t, []string{"a-1"}, takeIDs(t, q, 1))
+
+		q.lock.Lock()
+		n, ok := q.levels[2].names["a"]
+		q.lock.Unlock()
+		require.True(t, ok, "a is ahead of startAt, so it is kept")
+		assert.Nil(t, n.turns)
+		assert.Equal(t, []string{"b-1"}, takeIDs(t, q, 1))
+	})
+
 	t.Run("next waits for a turn", func(t *testing.T) {
 		t.Parallel()
 		q := newTurnQueue()

@@ -101,6 +101,9 @@ func (q *turnQueue) wait(ctx context.Context, wi *backend.WorkflowWorkItem) erro
 		default:
 		}
 		n.turns = slices.DeleteFunc(n.turns, func(w *waitingTurn) bool { return w == t })
+		if len(n.turns) == 0 {
+			n.turns = nil
+		}
 		lv.forget(tp.Name, n)
 		return ctx.Err()
 	}
@@ -141,7 +144,11 @@ func (q *turnQueue) take() *waitingTurn {
 			continue
 		}
 		t := best.turns[0]
+		best.turns[0] = nil
 		best.turns = best.turns[1:]
+		if len(best.turns) == 0 {
+			best.turns = nil
+		}
 		lv.startAt = max(lv.startAt, best.charged)
 		best.charged += oneTurn / t.weight
 		lv.forget(bestName, best)
