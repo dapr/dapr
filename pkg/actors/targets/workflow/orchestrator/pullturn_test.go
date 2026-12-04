@@ -71,15 +71,16 @@ func pullTurnOrchestrator(t *testing.T, opts Options) (*orchestrator, func() []*
 
 const paymentsName = "payments"
 
-// workflowPriorityOf resolves against a config with a default and one entry.
+// pullTurnSpec is a config with a default and one entry.
+var pullTurnSpec = &config.WorkflowSpec{Priority: &config.WorkflowPriority{
+	Default: &config.PriorityValues{PriorityLevel: ptr.Of(config.PriorityLevelLow), FairnessWeight: ptr.Of(uint32(2))},
+	Workflows: []config.NamedPriorityValues{
+		{Name: ptr.Of(paymentsName), PriorityLevel: ptr.Of(config.PriorityLevelCritical), FairnessWeight: ptr.Of(uint32(6))},
+	},
+}}
+
 func workflowPriorityOf(name, startLevel string, startWeight uint32) (string, uint32) {
-	spec := &config.WorkflowSpec{Priority: &config.WorkflowPriority{
-		Default: &config.PriorityValues{PriorityLevel: ptr.Of(config.PriorityLevelLow), FairnessWeight: ptr.Of(uint32(2))},
-		Workflows: []config.NamedPriorityValues{
-			{Name: ptr.Of(paymentsName), PriorityLevel: ptr.Of(config.PriorityLevelCritical), FairnessWeight: ptr.Of(uint32(6))},
-		},
-	}}
-	return spec.WorkflowPriority(name, startLevel, startWeight)
+	return pullTurnSpec.WorkflowPriority(name, startLevel, startWeight)
 }
 
 // startedHigh5 is what a workflow started with api.WithPriority(HIGH, 5) carries.
@@ -223,7 +224,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("a cascade terminate carries what the child was started with", func(t *testing.T) {
 		t.Parallel()
-		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf, WorkflowSentPriority: pullTurnSpec.WorkflowSentPriority})
 		// The parent has the payments entry and no start value, so its child
 		// orders, which has no entry, was started with critical 6.
 		state := &wfenginestate.State{History: []*backend.HistoryEvent{
@@ -238,6 +239,21 @@ func Test_pullTurn(t *testing.T) {
 		assert.Equal(t, "orders", *got[0].ConcurrencyKey)
 		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, got[0].PriorityLevel)
 		assert.Equal(t, uint32(6), got[0].FairnessWeight)
+	})
+
+	t.Run("a cascade terminate of a child started with nothing takes the default", func(t *testing.T) {
+		t.Parallel()
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf, WorkflowSentPriority: pullTurnSpec.WorkflowSentPriority})
+		state := &wfenginestate.State{History: []*backend.HistoryEvent{
+			{EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{Name: "parent"}}},
+			{EventType: &protos.HistoryEvent_ChildWorkflowInstanceCreated{ChildWorkflowInstanceCreated: &protos.ChildWorkflowInstanceCreatedEvent{InstanceId: "child-1", Name: "orders"}}},
+			{EventType: &protos.HistoryEvent_ExecutionTerminated{ExecutionTerminated: &protos.ExecutionTerminatedEvent{Recurse: true}}},
+		}}
+		require.NoError(t, o.terminateChildren(t.Context(), state))
+		got := creates()
+		require.Len(t, got, 1)
+		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_LOW, got[0].PriorityLevel)
+		assert.Equal(t, uint32(2), got[0].FairnessWeight)
 	})
 }
 

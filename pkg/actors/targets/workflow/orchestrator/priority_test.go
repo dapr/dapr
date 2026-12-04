@@ -25,7 +25,6 @@ import (
 
 const (
 	levelLow      = protos.PriorityLevel_PRIORITY_LEVEL_LOW
-	levelHigh     = protos.PriorityLevel_PRIORITY_LEVEL_HIGH
 	levelCritical = protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL
 )
 
@@ -48,7 +47,7 @@ func TestChildStartPriority(t *testing.T) {
 		Default:   &config.PriorityValues{PriorityLevel: new(config.PriorityLevelHigh), FairnessWeight: new(uint32(2))},
 		Workflows: []config.NamedPriorityValues{{Name: new("parent"), PriorityLevel: new(config.PriorityLevelCritical)}},
 	}}
-	o = &orchestrator{factory: &factory{workflowPriority: spec.WorkflowPriority}}
+	o = &orchestrator{factory: &factory{workflowSentPriority: spec.WorkflowSentPriority}}
 
 	got = o.childStartPriority(started)
 	require.NotNil(t, got)
@@ -56,11 +55,12 @@ func TestChildStartPriority(t *testing.T) {
 	assert.Equal(t, uint32(4), got.GetFairnessWeight(), "the parent's start weight")
 	assert.NotSame(t, started.GetPriority(), got, "a new message, not the parent's")
 
-	got = o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"})
-	assert.Equal(t, levelHigh, got.GetPriorityLevel(), "the default")
-	assert.Equal(t, uint32(2), got.GetFairnessWeight())
+	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "the parent's default is not passed on")
+	got = o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other", Priority: &protos.Priority{PriorityLevel: levelLow.Enum()}})
+	assert.Equal(t, levelLow, got.GetPriorityLevel(), "the parent's start level")
+	assert.Nil(t, got.FairnessWeight, "no weight from the parent's default")
 
-	o = &orchestrator{factory: &factory{workflowPriority: (*config.WorkflowSpec)(nil).WorkflowPriority}}
+	o = &orchestrator{factory: &factory{workflowSentPriority: (*config.WorkflowSpec)(nil).WorkflowSentPriority}}
 	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "nothing resolved: nothing sent")
 }
 
