@@ -14,6 +14,5 @@ limitations under the License.
 package pull
 
 import (
-	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/pull/activity"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/pull/workflow"
 )
