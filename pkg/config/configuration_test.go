@@ -1064,7 +1064,7 @@ func TestHasSchedulerConcurrencyLimits(t *testing.T) {
 		WorkflowConcurrencyLimits: []NamedConcurrencyLimit{{MaxConcurrent: i32(1)}, {Name: &name, MaxConcurrent: i32(1)}},
 	}).HasSchedulerConcurrencyLimits(), "one enforced entry among ignored ones counts")
 	require.False(t, (&WorkflowSpec{
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(DispatchModePull)}},
 	}).HasSchedulerConcurrencyLimits(), "a dispatch-only entry is not a scheduler-enforced limit")
 }
 
@@ -1078,13 +1078,13 @@ func TestActivityDispatchPull(t *testing.T) {
 	require.False(t, (&WorkflowSpec{}).ActivityDispatchPull(email))
 	require.False(t, (&WorkflowSpec{}).HasPullActivityDispatch())
 
-	appPull := &WorkflowSpec{ActivityDispatchMode: new(ActivityDispatchModePull)}
+	appPull := &WorkflowSpec{DispatchMode: new(DispatchModePull)}
 	require.True(t, appPull.ActivityDispatchPull(email))
 	require.True(t, appPull.HasPullActivityDispatch())
 
 	appPullOptOut := &WorkflowSpec{
-		ActivityDispatchMode:      new(ActivityDispatchModePull),
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(ActivityDispatchModeHashed)}},
+		DispatchMode:              new(DispatchModePull),
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(DispatchModeHashed)}},
 	}
 	require.False(t, appPullOptOut.ActivityDispatchPull(email), "per-name hashed overrides app-wide pull")
 	require.True(t, appPullOptOut.ActivityDispatchPull(transcode))
@@ -1093,13 +1093,39 @@ func TestActivityDispatchPull(t *testing.T) {
 	perName := &WorkflowSpec{
 		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{
 			{Name: &email, MaxConcurrent: new(int32(5))},
-			{Name: &transcode, DispatchMode: new(ActivityDispatchModePull)},
+			{Name: &transcode, DispatchMode: new(DispatchModePull)},
 		},
 	}
 	require.False(t, perName.ActivityDispatchPull(email), "an entry without dispatchMode inherits the app default")
 	require.True(t, perName.ActivityDispatchPull(transcode))
 	require.False(t, perName.ActivityDispatchPull("other"))
 	require.True(t, perName.HasPullActivityDispatch())
+}
+
+func TestHasPullDispatch(t *testing.T) {
+	email := "SendEmail"
+
+	var nilSpec *WorkflowSpec
+	require.False(t, nilSpec.HasPullDispatch())
+	require.False(t, (&WorkflowSpec{}).HasPullDispatch())
+	require.True(t, (&WorkflowSpec{DispatchMode: new(DispatchModePull)}).HasPullDispatch())
+	require.False(t, (&WorkflowSpec{DispatchMode: new(DispatchModeHashed)}).HasPullDispatch())
+	require.True(t, (&WorkflowSpec{
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(DispatchModePull)}},
+	}).HasPullDispatch(), "a per-name activity entry alone")
+}
+
+func TestHasPullWorkflowDispatch(t *testing.T) {
+	email := "SendEmail"
+
+	var nilSpec *WorkflowSpec
+	require.False(t, nilSpec.HasPullWorkflowDispatch())
+	require.False(t, (&WorkflowSpec{}).HasPullWorkflowDispatch())
+	require.True(t, (&WorkflowSpec{DispatchMode: new(DispatchModePull)}).HasPullWorkflowDispatch())
+	require.False(t, (&WorkflowSpec{DispatchMode: new(DispatchModeHashed)}).HasPullWorkflowDispatch())
+	require.False(t, (&WorkflowSpec{
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(DispatchModePull)}},
+	}).HasPullWorkflowDispatch(), "a per-name activity pull does not pull workflow turns")
 }
 
 func TestValidateWorkflowSpec(t *testing.T) {
@@ -1112,21 +1138,22 @@ func TestValidateWorkflowSpec(t *testing.T) {
 
 	require.NoError(t, conf(nil).validateWorkflowSpec())
 	require.NoError(t, conf(&WorkflowSpec{}).validateWorkflowSpec())
-	require.NoError(t, conf(&WorkflowSpec{ActivityDispatchMode: new(ActivityDispatchModeHashed)}).validateWorkflowSpec())
+	require.NoError(t, conf(&WorkflowSpec{DispatchMode: new(DispatchModeHashed)}).validateWorkflowSpec())
 	require.NoError(t, conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 2,
-		ActivityDispatchMode:             new(ActivityDispatchModePull),
+		MaxConcurrentWorkflowInvocations: 2,
+		DispatchMode:                     new(DispatchModePull),
 	}).validateWorkflowSpec())
 	require.NoError(t, conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 1,
-		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}},
-	}).validateWorkflowSpec())
+		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(DispatchModePull)}},
+	}).validateWorkflowSpec(), "a per-name activity pull needs no workflow cap")
 
-	err := conf(&WorkflowSpec{ActivityDispatchMode: new("random")}).validateWorkflowSpec()
-	require.ErrorContains(t, err, `invalid workflow activityDispatchMode "random"`)
+	err := conf(&WorkflowSpec{DispatchMode: new("random")}).validateWorkflowSpec()
+	require.ErrorContains(t, err, `invalid workflow dispatchMode "random"`)
 	// validate, which every loader calls, includes the workflow spec check.
-	err = conf(&WorkflowSpec{ActivityDispatchMode: new("random")}).validate()
-	require.ErrorContains(t, err, `invalid workflow activityDispatchMode "random"`)
+	err = conf(&WorkflowSpec{DispatchMode: new("random")}).validate()
+	require.ErrorContains(t, err, `invalid workflow dispatchMode "random"`)
 
 	err = conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 1,
@@ -1139,8 +1166,8 @@ func TestValidateWorkflowSpec(t *testing.T) {
 	}).validateWorkflowSpec(), "duplicate limits without a dispatchMode load as before")
 
 	for _, limits := range [][]ActivityConcurrencyLimit{
-		{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}, {Name: &name}},
-		{{Name: &name}, {Name: &name, DispatchMode: new(ActivityDispatchModeHashed)}},
+		{{Name: &name, DispatchMode: new(DispatchModePull)}, {Name: &name}},
+		{{Name: &name}, {Name: &name, DispatchMode: new(DispatchModeHashed)}},
 	} {
 		err = conf(&WorkflowSpec{
 			MaxConcurrentActivityInvocations: 1,
@@ -1151,26 +1178,38 @@ func TestValidateWorkflowSpec(t *testing.T) {
 
 	err = conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 1,
-		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{DispatchMode: new(DispatchModePull)}},
 	}).validateWorkflowSpec()
 	require.ErrorContains(t, err, `dispatchMode "pull" in workflow activityConcurrencyLimits requires a name`)
 	require.False(t, (&WorkflowSpec{
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{DispatchMode: new(DispatchModePull)}},
 	}).HasPullActivityDispatch(), "a nameless entry can never match an activity")
 
-	err = conf(&WorkflowSpec{ActivityDispatchMode: new(ActivityDispatchModePull)}).validateWorkflowSpec()
+	err = conf(&WorkflowSpec{DispatchMode: new(DispatchModePull)}).validateWorkflowSpec()
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations")
 
 	err = conf(&WorkflowSpec{
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(DispatchModePull)}},
 	}).validateWorkflowSpec()
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations")
 
 	err = conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 0,
-		ActivityDispatchMode:             new(ActivityDispatchModePull),
+		DispatchMode:                     new(DispatchModePull),
 	}).validateWorkflowSpec()
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations", "zero means unset")
+
+	err = conf(&WorkflowSpec{
+		MaxConcurrentActivityInvocations: 2,
+		DispatchMode:                     new(DispatchModePull),
+	}).validateWorkflowSpec()
+	require.ErrorContains(t, err, "requires maxConcurrentWorkflowInvocations", "pull needs both caps")
+	err = conf(&WorkflowSpec{
+		MaxConcurrentActivityInvocations: 2,
+		MaxConcurrentWorkflowInvocations: -1,
+		DispatchMode:                     new(DispatchModePull),
+	}).validateWorkflowSpec()
+	require.ErrorContains(t, err, "requires maxConcurrentWorkflowInvocations", "a cap below one is no cap")
 }
 
 func TestLoadStandaloneConfigurationRejectsPullWithoutSlots(t *testing.T) {
@@ -1181,7 +1220,7 @@ metadata:
   name: pull
 spec:
   workflow:
-    activityDispatchMode: pull
+    dispatchMode: pull
 `), 0o600))
 	_, err := LoadStandaloneConfiguration(path)
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations")
@@ -1193,7 +1232,20 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 3
-    activityDispatchMode: pull
+    dispatchMode: pull
+`), 0o600))
+	_, err = LoadStandaloneConfiguration(path)
+	require.ErrorContains(t, err, "requires maxConcurrentWorkflowInvocations")
+
+	require.NoError(t, os.WriteFile(path, []byte(`apiVersion: dapr.io/v1alpha1
+kind: Configuration
+metadata:
+  name: pull
+spec:
+  workflow:
+    maxConcurrentActivityInvocations: 3
+    maxConcurrentWorkflowInvocations: 2
+    dispatchMode: pull
     activityConcurrencyLimits:
       - name: SendEmail
         maxConcurrent: 5
