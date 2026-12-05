@@ -29,6 +29,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
 
@@ -60,23 +61,23 @@ func inboxPending(state *wfenginestate.State) bool {
 // permanent request error. The invocation context is the placement claim
 // context, which a dissemination round cancels regardless of the Scheduler's
 // health, so a context error must not abandon the row's only driver.
-func (o *orchestrator) armDetachedOnCreateError(reminderName string, start time.Time, wfName string, needed stillNeeded, err error) {
+func (o *orchestrator) armDetachedOnCreateError(reminderName string, start time.Time, wfName string, startPriority *protos.Priority, needed stillNeeded, err error) {
 	ctxErr := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	if !ctxErr && common.IsPermanentCreateError(err) {
 		return
 	}
 	log.Warnf("Workflow actor '%s': failed to create reminder '%s' after its inbox row was committed, retrying detached from the invocation: %v", o.actorID, reminderName, err)
-	o.armReminderDetached(reminderName, start, wfName, needed, "")
+	o.armReminderDetached(reminderName, start, wfName, startPriority, needed, "")
 }
 
 // armReminderDetached registers the deterministic wake-up reminder on the
 // detached runner, retrying while the durable state still needs it. Arms for
 // the same reminder collapse onto the one in flight, across residencies.
 // armedStatus, when set, is recorded once the reminder is actually created.
-func (o *orchestrator) armReminderDetached(reminderName string, start time.Time, wfName string, needed stillNeeded, armedStatus string) {
+func (o *orchestrator) armReminderDetached(reminderName string, start time.Time, wfName string, startPriority *protos.Priority, needed stillNeeded, armedStatus string) {
 	key := o.actorType + "||" + o.actorID + "||" + reminderName
 	started, inflight := o.detached.GoKeyed(key, func(ctx context.Context) {
-		o.armReminder(ctx, reminderName, start, wfName, needed, armedStatus)
+		o.armReminder(ctx, reminderName, start, wfName, startPriority, needed, armedStatus)
 	})
 	switch {
 	case started:
@@ -95,9 +96,9 @@ func (o *orchestrator) armReminderDetached(reminderName string, start time.Time,
 // are single creates with exponential backoff: ResourceExhausted and the
 // actor type not being hosted (an app reconnect gap) are retried here, unlike
 // in the bounded create, because the row is committed and both clear.
-func (o *orchestrator) armReminder(ctx context.Context, reminderName string, start time.Time, wfName string, needed stillNeeded, armedStatus string) {
+func (o *orchestrator) armReminder(ctx context.Context, reminderName string, start time.Time, wfName string, startPriority *protos.Priority, needed stillNeeded, armedStatus string) {
 	actorType := o.actorTypeBuilder.Workflow(o.appID)
-	req, err := o.buildReminderRequest(reminderName, nil, start, actorType, &wfName)
+	req, err := o.buildReminderRequest(reminderName, nil, start, actorType, &wfName, startPriority)
 	if err != nil {
 		log.Errorf("Workflow actor '%s': detached create of reminder '%s' gave up: %v", o.actorID, reminderName, err)
 		diag.DefaultWorkflowMonitoring.WorkflowLocalWake(context.Background(), diag.StatusArmDetachedFailed)
@@ -186,7 +187,7 @@ func (o *orchestrator) redriveOverduePendingStart(state *wfenginestate.State) {
 	due := pendingstart.DueTime(pending)
 	name := events.EventReminderName(reminderPrefixStart, pending)
 	log.Debugf("Workflow actor '%s': pending start due at %s has not run after %s, checking its start reminder", o.actorID, due.UTC().Format(time.RFC3339Nano), now.Sub(due).Round(time.Millisecond))
-	o.armReminderDetached(name, due, pending.GetExecutionStarted().GetName(), startStillPending(name), diag.StatusPendingStartRedriven)
+	o.armReminderDetached(name, due, pending.GetExecutionStarted().GetName(), pending.GetExecutionStarted().GetPriority(), startStillPending(name), diag.StatusPendingStartRedriven)
 }
 
 // redriveWhenOverdue re-checks a parked status wait once the pending start it

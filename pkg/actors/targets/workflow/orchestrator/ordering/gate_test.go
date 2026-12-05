@@ -128,7 +128,7 @@ func recorder(t *testing.T) (*Ordering, *[]keyactor.DoneRequest) {
 			return &internalsv1pb.InternalInvokeResponse{}, nil
 		}),
 		Save:         func(context.Context, *wfenginestate.State) error { return nil },
-		ArmDoneRetry: func(string) error { return nil },
+		ArmDoneRetry: func(string, *protos.Priority) error { return nil },
 	}
 	return o, &done
 }

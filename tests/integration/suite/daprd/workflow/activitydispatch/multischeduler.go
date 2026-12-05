@@ -57,7 +57,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 	m.schedulers = cluster.New(t, cluster.WithCount(3))
 	daprdOpts := func(i int) workflow.Option {

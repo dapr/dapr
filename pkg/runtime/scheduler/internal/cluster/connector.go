@@ -33,11 +33,9 @@ type connector struct {
 	actors   router.Interface
 	wfengine wfengine.Interface
 
-	// addr is the scheduler address of client. pull, pullActorType and
-	// supportsPullSlots are handed to each streamer; see streamer.pull.
 	addr              string
 	pull              *Pull
-	pullActorType     string
+	pullTypes         map[string]pullType
 	supportsPullSlots bool
 }
 
@@ -100,7 +98,7 @@ func (c *connector) run(ctx context.Context) error {
 
 			addr:              c.addr,
 			pull:              c.pull,
-			pullActorType:     c.pullActorType,
+			pullTypes:         c.pullTypes,
 			supportsPullSlots: c.supportsPullSlots,
 		}).run(ctx)
 		if err == nil {
@@ -129,8 +127,7 @@ func (c *connector) initial() *schedulerv1pb.WatchJobsRequest {
 		return c.req
 	}
 	req := proto.Clone(c.req).(*schedulerv1pb.WatchJobsRequest)
-	free, _ := c.wfengine.ActivityFreeSlots()
-	req.GetInitial().PullSlots = []*schedulerv1pb.PullSlots{{ActorType: c.pullActorType, Free: free}}
+	req.GetInitial().PullSlots = pullSlots(c.pullTypes)
 	req.GetInitial().InflightReminders = c.pull.refs(c.addr)
 	return req
 }

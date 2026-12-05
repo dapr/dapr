@@ -52,7 +52,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 	b.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
