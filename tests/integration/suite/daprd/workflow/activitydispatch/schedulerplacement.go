@@ -50,7 +50,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 	s.workflow = workflow.New(t,
 		workflow.WithSchedulerPlacement(),

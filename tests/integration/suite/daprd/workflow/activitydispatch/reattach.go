@@ -61,7 +61,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 	r.sched = scheduler.New(t)
 	r.proxy = proxy.New(t, r.sched, proxy.WithWatchJobsRequestFn(func(req *schedulerv1pb.WatchJobsRequest) {

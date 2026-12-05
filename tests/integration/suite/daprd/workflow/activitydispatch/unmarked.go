@@ -15,6 +15,7 @@ package activitydispatch
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,12 +62,16 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 	u.sched = scheduler.New(t)
 	u.proxy = proxy.New(t, u.sched, proxy.WithWatchJobsResponseFn(func(resp *schedulerv1pb.WatchJobsResponse) {
 		if resp.GetPull() {
-			u.stripped.Add(1)
+			// Workflow turns are pull too, only the activity is counted.
+			if strings.HasSuffix(resp.GetMetadata().GetTarget().GetActor().GetType(), ".activity") {
+				u.stripped.Add(1)
+			}
 			resp.Pull = nil
 		}
 	}))
