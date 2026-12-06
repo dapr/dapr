@@ -435,9 +435,17 @@ func (w *Workflow) BackendClient(t *testing.T, ctx context.Context) *client.Task
 func (w *Workflow) BackendClientN(t *testing.T, ctx context.Context, index int) *client.TaskHubGrpcClient {
 	t.Helper()
 	require.Less(t, index, len(w.daprds), "index out of range")
+	return w.BackendClientFor(t, ctx, w.daprds[index], w.RegistryN(index))
+}
 
-	backendClient := client.NewTaskHubGrpcClient(w.daprds[index].GRPCConn(t, ctx), logger.New(t))
-	require.NoError(t, backendClient.StartWorkItemListener(ctx, w.RegistryN(index)))
+// BackendClientFor starts a work item listener on d for registry and waits
+// until the sidecar hosts the workflow actor types and sees the worker. Use
+// it for a daprd built with NewDaprd; the indexed daprds use BackendClientN.
+func (w *Workflow) BackendClientFor(t *testing.T, ctx context.Context, d *daprd.Daprd, registry *task.TaskRegistry) *client.TaskHubGrpcClient {
+	t.Helper()
+
+	backendClient := client.NewTaskHubGrpcClient(d.GRPCConn(t, ctx), logger.New(t))
+	require.NoError(t, backendClient.StartWorkItemListener(ctx, registry))
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		// GetMetadata can return a partially-populated value if the underlying
@@ -445,7 +453,7 @@ func (w *Workflow) BackendClientN(t *testing.T, ctx context.Context, index int) 
 		// context with its own deadline). Guard each field access so a nil
 		// here causes the Eventually tick to retry rather than panic the
 		// whole test binary.
-		md := w.DaprN(index).GetMetadata(t, ctx)
+		md := d.GetMetadata(t, ctx)
 		if !assert.NotNil(c, md) {
 			return
 		}
@@ -516,6 +524,23 @@ func (w *Workflow) JoinOptions(t *testing.T) []daprd.Option {
 	return opts
 }
 
+// NewDaprd builds, without starting, a daprd that joins this harness's
+// cluster: the same actor state store, scheduler and placement as the
+// indexed daprds, plus JoinOptions. opts are applied last. The caller runs it
+// and connects a worker with BackendClientFor.
+func (w *Workflow) NewDaprd(t *testing.T, opts ...daprd.Option) *daprd.Daprd {
+	t.Helper()
+	all := []daprd.Option{
+		daprd.WithResourceFiles(w.db.GetComponent(t)),
+		daprd.WithSchedulerAddresses(w.sched.Address()),
+	}
+	if w.HasPlacement() {
+		all = append(all, daprd.WithPlacementAddresses(w.place.Address()))
+	}
+	all = append(all, w.JoinOptions(t)...)
+	return daprd.New(t, append(all, opts...)...)
+}
+
 // ClusteredDeployment reports whether every daprd in this workflow runs with
 // the WorkflowsClusteredDeployment feature flag enabled. Tests use this to
 // branch assertions which differ between the two modes.
@@ -553,15 +578,15 @@ func (w *Workflow) Signing() bool {
 }
 
 // ActorTypesCount returns the number of actor types a daprd in this workflow
-// registers when a worker is connected: workflow, activity and retentioner,
-// plus the executor rendezvous type in clustered deployment or staged
-// operations mode. It reads the harness-wide modes: a daprd overridden with
-// WithStagedOperationsN may differ.
+// registers when a worker is connected: workflow, activity, retentioner and
+// ordering, plus the executor rendezvous type in clustered deployment or
+// staged operations mode. It reads the harness-wide modes: a daprd overridden
+// with WithStagedOperationsN may differ.
 func (w *Workflow) ActorTypesCount() int {
 	if w.clustered || w.stagedOperations {
-		return 4
+		return 5
 	}
-	return 3
+	return 4
 }
 
 func (w *Workflow) Dapr() *daprd.Daprd {

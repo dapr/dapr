@@ -17,6 +17,8 @@ import (
 	"context"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/dapr/dapr/pkg/actors/router"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/pkg/retry"
@@ -30,6 +32,11 @@ type connector struct {
 	channels *channels.Channels
 	actors   router.Interface
 	wfengine wfengine.Interface
+
+	addr              string
+	pull              *Pull
+	pullTypes         map[string]pullType
+	supportsPullSlots bool
 }
 
 // run starts the scheduler connector, retrying on failures so that a single
@@ -59,7 +66,7 @@ func (c *connector) run(ctx context.Context) error {
 			}
 		}
 
-		if err = stream.Send(c.req); err != nil {
+		if err = stream.Send(c.initial()); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -88,6 +95,11 @@ func (c *connector) run(ctx context.Context) error {
 			channels: c.channels,
 			actors:   c.actors,
 			wfengine: c.wfengine,
+
+			addr:              c.addr,
+			pull:              c.pull,
+			pullTypes:         c.pullTypes,
+			supportsPullSlots: c.supportsPullSlots,
 		}).run(ctx)
 		if err == nil {
 			log.Infof("Scheduler stream disconnected")
@@ -105,4 +117,17 @@ func (c *connector) run(ctx context.Context) error {
 		case <-time.After(retry.Jitter(time.Second/2, time.Second/4)):
 		}
 	}
+}
+
+// initial returns the request that opens a stream. With pull dispatch it
+// carries the current free slots and the pull reminders this sidecar still
+// holds from earlier streams to the same scheduler.
+func (c *connector) initial() *schedulerv1pb.WatchJobsRequest {
+	if c.pull == nil {
+		return c.req
+	}
+	req := proto.Clone(c.req).(*schedulerv1pb.WatchJobsRequest)
+	req.GetInitial().PullSlots = pullSlots(c.pullTypes)
+	req.GetInitial().InflightReminders = c.pull.refs(c.addr)
+	return req
 }

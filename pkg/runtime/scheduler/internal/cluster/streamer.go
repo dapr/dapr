@@ -44,13 +44,133 @@ type streamer struct {
 	channels *channels.Channels
 	wfengine wfengine.Interface
 
+	// addr is the address of the scheduler this stream is connected to.
+	addr string
+	// pull is nil unless every scheduler supports pull. A pull-flagged job
+	// can still arrive by regular routing and must go to the placement owner.
+	pull      *Pull
+	pullTypes map[string]pullType
+	// supportsPullSlots is true when every scheduler supports pull dispatch.
+	// Only such a scheduler knows the NO_CAPACITY result status: an older one
+	// closes the stream on it.
+	supportsPullSlots bool
+
+	// pullCh carries pull messages to outgoing, which reports whether Send
+	// succeeded. done is closed when outgoing stops sending.
+	pullCh chan pullSend
+	done   chan struct{}
+
 	wg       sync.WaitGroup
 	inflight atomic.Int64
 }
 
 // run starts the streamer and blocks until the stream is closed or an error occurs.
 func (s *streamer) run(ctx context.Context) error {
-	return concurrency.NewRunnerManager(s.receive, s.outgoing).Run(ctx)
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
+	if s.pullCh == nil {
+		s.pullCh = make(chan pullSend)
+	}
+	runners := []concurrency.Runner{s.receive, s.outgoing}
+	if s.pull != nil {
+		s.pull.attach(s)
+		defer s.pull.detach(s)
+		runners = append(runners, s.reportPull)
+	}
+	return concurrency.NewRunnerManager(runners...).Run(ctx)
+}
+
+type pullSend struct {
+	req  *schedulerv1pb.WatchJobsRequest
+	sent chan bool
+}
+
+// send sends msg on the stream, returning whether it was sent.
+func (s *streamer) send(msg *schedulerv1pb.WatchJobsRequest) bool {
+	sent := make(chan bool, 1)
+	select {
+	case s.pullCh <- pullSend{req: msg, sent: sent}:
+		return <-sent
+	case <-s.done:
+		return false
+	}
+}
+
+// pullTypeOf returns the pull type of a pull delivery.
+func (s *streamer) pullTypeOf(job *schedulerv1pb.WatchJobsResponse) (pullType, bool) {
+	if s.pull == nil || !job.GetPull() {
+		return pullType{}, false
+	}
+	pt, ok := s.pullTypes[job.GetMetadata().GetTarget().GetActor().GetType()]
+	return pt, ok
+}
+
+// pullReportInterval is how often the reporting stream repeats the free slots
+// of every type. A stale count from another stream can land last, and the
+// repeat bounds how long work then stays parked.
+const pullReportInterval = 5 * time.Second
+
+// reportPull sends the results of pull reminders that finished while no
+// stream to this scheduler was connected, then reports free slots. Every change
+// is sent even when the count looks the same, so a delivery that starts and
+// finishes between two reports still gives its slot back. Only the changed
+// type is sent, so a count the scheduler lowered is not overwritten.
+func (s *streamer) reportPull(ctx context.Context) error {
+	if !s.pull.flush(s) {
+		return nil
+	}
+
+	ticker := time.NewTicker(pullReportInterval)
+	defer ticker.Stop()
+
+	types := sortedTypes(s.pullTypes)
+	all := true
+	// seen is the change channel last taken per type. A new one means the
+	// count changed since, however close together the changes came.
+	seen := make(map[string]<-chan struct{}, len(types))
+	for {
+		reporter, reporterChanged := s.pull.reporter(s)
+		var activityChanged, workflowChanged <-chan struct{}
+		var slots []*schedulerv1pb.PullSlots
+		for _, actorType := range types {
+			pt := s.pullTypes[actorType]
+			free, changed := pt.slots()
+			last, ok := seen[actorType]
+			seen[actorType] = changed
+			if pt.workflow != nil {
+				workflowChanged = changed
+			} else {
+				activityChanged = changed
+			}
+			if all || !ok || last != changed {
+				slots = append(slots, &schedulerv1pb.PullSlots{ActorType: actorType, Free: free})
+			}
+		}
+		all = false
+		if reporter {
+			for _, sl := range slots {
+				if !s.send(&schedulerv1pb.WatchJobsRequest{
+					WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullSlots{PullSlots: sl},
+				}) {
+					return nil
+				}
+			}
+		}
+
+		select {
+		case <-activityChanged:
+		case <-workflowChanged:
+		case <-reporterChanged:
+			all = true
+		case <-ticker.C:
+			all = true
+		case <-s.done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // receive is a long running blocking process which listens for incoming
@@ -75,6 +195,15 @@ func (s *streamer) receive(ctx context.Context) error {
 
 		if err != nil {
 			return err
+		}
+
+		// A pull reminder outlives this stream: it keeps running and its
+		// result goes back on whichever stream to this scheduler is live.
+		if pt, ok := s.pullTypeOf(resp); ok {
+			s.pull.run(s, resp.GetId(), resp.GetMetadata().GetTarget().GetActor(), resp.GetName(), func(ctx context.Context) schedulerv1pb.WatchJobsRequestResultStatus {
+				return s.handlePullJob(ctx, resp, pt)
+			})
+			continue
 		}
 
 		s.wg.Add(1)
@@ -108,6 +237,7 @@ func (s *streamer) receive(ctx context.Context) error {
 // message sends.
 // It is the only caller of Send and CloseSend.
 func (s *streamer) outgoing(ctx context.Context) error {
+	defer close(s.done)
 	defer s.stream.CloseSend()
 
 	for {
@@ -117,12 +247,33 @@ func (s *streamer) outgoing(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+		case m := <-s.pullCh:
+			err := s.stream.Send(m.req)
+			m.sent <- err == nil
+			if err != nil {
+				return err
+			}
 		case <-ctx.Done():
 			if s.inflight.Load() == 0 && len(s.resultCh) == 0 {
 				return ctx.Err()
 			}
 		}
 	}
+}
+
+// handlePullJob runs a pull delivery. A workflow turn holds a workflow slot
+// until it finishes, and is refused when none is free.
+func (s *streamer) handlePullJob(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, pt pullType) schedulerv1pb.WatchJobsRequestResultStatus {
+	if pt.workflow != nil {
+		// Turns of one workflow run one at a time on its owner, so they share a slot.
+		key := job.GetMetadata().GetTarget().GetActor().GetId()
+		if !pt.workflow.reserve(key) {
+			log.Debugf("Refused pull reminder %s for actor %s: every workflow slot is held", job.GetName(), job.GetMetadata().GetTarget().GetActor().GetId())
+			return schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY
+		}
+		defer pt.workflow.release(key)
+	}
+	return s.handleJob(ctx, job)
 }
 
 // handleJob invokes the appropriate app or actor reminder based on the job metadata.
@@ -155,6 +306,11 @@ func (s *streamer) handleJob(ctx context.Context, job *schedulerv1pb.WatchJobsRe
 		err := s.invokeActorReminder(ctx, job, t.Actor)
 		if err == nil {
 			return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
+		}
+
+		if s.supportsPullSlots && errors.Is(err, actorerrors.ErrNoCapacity) {
+			log.Debugf("Refused pull reminder %s for actor %s: %s", job.GetName(), t.Actor.GetId(), err)
+			return schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY
 		}
 
 		if errors.Is(err, context.Canceled) {
@@ -241,6 +397,12 @@ func (s *streamer) invokeApp(ctx context.Context, job *schedulerv1pb.WatchJobsRe
 	}
 }
 
+// executeLocally reports whether job runs on this sidecar's own actor table.
+func (s *streamer) executeLocally(job *schedulerv1pb.WatchJobsResponse) bool {
+	pt, ok := s.pullTypeOf(job)
+	return ok && pt.local()
+}
+
 // invokeActorReminder calls the actor ID with the given reminder data. The
 // actor target metadata has already been validated by handleJob.
 func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, actor *schedulerv1pb.TargetActorReminder) error {
@@ -256,9 +418,13 @@ func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.W
 		SkipLock:  actor.GetType() == s.wfengine.ActivityActorType(),
 		// Verified by the scheduler against the creator's SPIFFE ID at
 		// schedule time and echoed back on trigger.
-		SourceAppID: job.GetMetadata().GetAppId(),
+		SourceAppID:    job.GetMetadata().GetAppId(),
+		ExecuteLocally: s.executeLocally(job),
 	})
-	diag.DefaultMonitoring.ActorReminderFired(actor.GetType(), err == nil)
+	// A refused pull delivery ran nothing, so it is not a failed fire.
+	if !errors.Is(err, actorerrors.ErrNoCapacity) {
+		diag.DefaultMonitoring.ActorReminderFired(actor.GetType(), err == nil)
+	}
 
 	if err != nil {
 		return err

@@ -16,6 +16,7 @@ package pubsub
 import (
 	"context"
 	"slices"
+	"strings"
 
 	contribPubsub "github.com/dapr/components-contrib/pubsub"
 	rtv1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
@@ -84,4 +85,51 @@ func IsOperationAllowed(topic string, pubSub *PubsubItem, scopedTopics []string)
 	allowedScope := slices.Contains(scopedTopics, topic)
 
 	return allowedScope
+}
+
+// topicsPatternKey is subscription metadata which makes a component consume
+// from every topic matching a pattern instead of the subscribed topic.
+const topicsPatternKey = "topicsPattern"
+
+// IsSubscriptionAllowed returns whether the app may subscribe to topic with
+// the given subscription metadata. On top of IsOperationAllowed, it refuses
+// subscriptions whose reach cannot be checked against the topic restrictions
+// of the component: a topics pattern in the metadata, and wildcard topics
+// which could match a protected topic.
+func IsSubscriptionAllowed(topic string, metadata map[string]string, pubSub *PubsubItem) bool {
+	if !IsOperationAllowed(topic, pubSub, pubSub.ScopedSubscriptions) {
+		return false
+	}
+
+	if len(pubSub.AllowedTopics) > 0 || len(pubSub.ProtectedTopics) > 0 || len(pubSub.ScopedSubscriptions) > 0 {
+		for k, v := range metadata {
+			if v != "" && strings.EqualFold(k, topicsPatternKey) {
+				return false
+			}
+		}
+	}
+
+	// A wildcard topic is never in ProtectedTopics by name, so it must be
+	// scoped to the app explicitly.
+	if len(pubSub.ProtectedTopics) > 0 && isWildcardTopic(topic) {
+		return slices.Contains(pubSub.ScopedSubscriptions, topic)
+	}
+
+	return true
+}
+
+// IsDeliveryAllowed returns whether a message which the component reports as
+// coming from msgTopic may be delivered to a subscription on subscribedTopic.
+// It stops a subscription which expands to several topics from delivering
+// messages of a protected topic the app is not scoped to.
+func IsDeliveryAllowed(subscribedTopic, msgTopic string, pubSub *PubsubItem) bool {
+	return msgTopic == subscribedTopic ||
+		!slices.Contains(pubSub.ProtectedTopics, msgTopic) ||
+		slices.Contains(pubSub.ScopedSubscriptions, msgTopic)
+}
+
+// isWildcardTopic returns whether topic uses the wildcard or shared
+// subscription syntax of a supported broker (in-memory, MQTT, NATS, RabbitMQ).
+func isWildcardTopic(topic string) bool {
+	return strings.ContainsAny(topic, "*#+>") || strings.HasPrefix(topic, "$share/")
 }
