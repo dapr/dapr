@@ -15,7 +15,6 @@ package activity
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,6 +76,8 @@ type Options struct {
 	// of this app with a free slot instead of the placement owner. Nil means
 	// never.
 	DispatchPull func(activityName string) bool
+	// ReceivedPriority resolves an activity from what the calling app sent.
+	ReceivedPriority func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 
 	// Detached runs the work that must outlive a placement churn (the
 	// drive-failure escalations and the handed-off result publishes) on the
@@ -142,7 +143,8 @@ type factory struct {
 
 	// dispatchPull resolves the configured dispatch mode per activity name
 	// (see Options.DispatchPull). Nil means never.
-	dispatchPull func(activityName string) bool
+	dispatchPull     func(activityName string) bool
+	receivedPriority func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 
 	// drives is the churn-scoped runner carrying those local drives: HaltAll
 	// (which also fires on placement disconnection) aborts and drains it, then
@@ -156,7 +158,7 @@ type factory struct {
 	driveCancel context.CancelFunc
 
 	// rootCtx bounds the claim guard goroutines spawned on placement churn
-	// (see spawnClaimGuards).
+	// (see unsettledClaims).
 	rootCtx context.Context
 
 	// detached is the runtime-scoped runner for the host-agnostic work that
@@ -235,6 +237,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		fastPath:         opts.FastPath,
 		fallback:         opts.Fallback,
 		dispatchPull:     opts.DispatchPull,
+		receivedPriority: opts.ReceivedPriority,
 		executionHeld:    opts.ExecutionHeld,
 		registerResolver: opts.RegisterResolver,
 		staleClaimAfter:  2 * common.JanitorPeriod(),
@@ -305,6 +308,13 @@ func (f *factory) HaltAll(ctx context.Context) error {
 	return nil
 }
 
+// DeactivateAll halts every actor as HaltAll does. HaltAll records no
+// rebalance and leaves the factory serving, so it is also how this factory
+// deactivates the actors of a type which stays hosted.
+func (f *factory) DeactivateAll(ctx context.Context) error {
+	return f.HaltAll(ctx)
+}
+
 // newDriveScope returns a churn-scoped runner for the local activity drives,
 // with the cancel that aborts the drives already parked on it. Deliberately
 // not rooted in the registration context: a drive scope is retired and
@@ -331,12 +341,19 @@ func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorReq
 	f.lock.Lock()
 	defer f.lock.Unlock()
 
+	var claims map[string][]unsettledClaim
 	f.table.Range(func(key, val any) bool {
+		actorID := key.(string)
 		if !fn(&api.LookupActorRequest{
 			ActorType: f.actorType,
-			ActorID:   key.(string),
+			ActorID:   actorID,
 		}) {
-			f.spawnClaimGuards(ctx, key.(string))
+			if claims == nil {
+				claims = f.unsettledClaims()
+			}
+			for _, c := range claims[actorID] {
+				f.claims.Spawn(ctx, f.rootCtx, actorID, c.key, c.call)
+			}
 			val.(*activity).Deactivate(ctx)
 			f.table.Delete(key)
 		}
@@ -356,20 +373,33 @@ func (f *factory) Len() int {
 	return count
 }
 
-// spawnClaimGuards spawns a claim guard for every unsettled in-flight claim
-// of actorID, from HaltNonHosted (placement churn). Deliberately NOT from
-// HaltAll: at shutdown the execution dies with the process and a record
-// would only delay the new owner by the staleness grace.
-func (f *factory) spawnClaimGuards(ctx context.Context, actorID string) {
+// unsettledClaim is an in-flight execution claim not yet settled.
+type unsettledClaim struct {
+	key  string
+	call *inflight.Call
+}
+
+// unsettledClaims returns the unsettled in-flight claims grouped by actor ID,
+// for HaltNonHosted (placement churn) to spawn a claim guard for each claim of
+// an actor that moved. The inflight map is read once per halt rather than once
+// per moved actor, and not at all when none moved: both the table and the map
+// can be large, and the halt runs on the placement dissemination loop, which
+// placement drops after its dissemination timeout.
+// Deliberately NOT used by HaltAll: at shutdown the execution dies with the
+// process and a record would only delay the new owner by the staleness grace.
+func (f *factory) unsettledClaims() map[string][]unsettledClaim {
 	if !f.fastPath {
-		return
+		return nil
 	}
-	prefix := inflight.KeyPrefix(actorID)
+	claims := make(map[string][]unsettledClaim)
 	f.inflight.Range(func(key string, call *inflight.Call) bool {
-		if !strings.HasPrefix(key, prefix) || call.Settled() {
+		if call.Settled() {
 			return true
 		}
-		f.claims.Spawn(ctx, f.rootCtx, actorID, key, call)
+		if actorID, ok := inflight.ActorID(key); ok {
+			claims[actorID] = append(claims[actorID], unsettledClaim{key: key, call: call})
+		}
 		return true
 	})
+	return claims
 }

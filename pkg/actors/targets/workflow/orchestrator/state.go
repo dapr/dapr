@@ -147,7 +147,7 @@ func (o *orchestrator) tombstoneTamperedState(ctx context.Context, opts wfengine
 	o.cacheDurable(failed)
 
 	if o.eventSink != nil {
-		o.eventSink(o.ometa)
+		o.eventSink(o.ometa, o.getExecutionStartedEvent(failed).GetTags())
 	}
 	o.notifyStreams()
 
@@ -190,11 +190,18 @@ const commitTimeout = 30 * time.Second
 // state. This is the single entry point for all state persistence; callers
 // must never call saveInternalState directly.
 func (o *orchestrator) signAndSaveState(ctx context.Context, state *wfenginestate.State) error {
+	return o.signAndSaveTurn(ctx, state, nil)
+}
+
+// signAndSaveTurn is signAndSaveState for a save that commits a turn: it
+// settles turn as saved as soon as the store commits, so an error returned
+// after the commit does not report the turn as unsaved.
+func (o *orchestrator) signAndSaveTurn(ctx context.Context, state *wfenginestate.State, turn *todo.Durable) error {
 	if err := o.signing.SignNewEvents(state); err != nil {
 		o.invalidateCachedState()
 		return fmt.Errorf("failed to sign new history events: %w", err)
 	}
-	if err := o.saveInternalState(ctx, state); err != nil {
+	if err := o.saveInternalState(ctx, state, turn); err != nil {
 		o.invalidateCachedState()
 		return err
 	}
@@ -360,7 +367,7 @@ func (o *orchestrator) resetForPurgedInstance() {
 	o.foldFlush()
 }
 
-func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginestate.State) error {
+func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginestate.State, turn *todo.Durable) error {
 	// generate and run a state store operation that saves all changes
 	req, err := state.GetSaveRequest(o.actorID)
 	if err != nil {
@@ -394,6 +401,11 @@ func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginesta
 			log.Debugf("Workflow actor '%s': save aborted by peer write (etag mismatch); surfacing for retry", o.actorID)
 		}
 		return err
+	}
+
+	// The turn is saved, whatever the metadata refresh below returns.
+	if turn != nil {
+		turn.Settle(nil)
 	}
 
 	// ResetChangeTracking should always be called after a save operation succeeds
@@ -463,7 +475,7 @@ func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginesta
 
 	o.cacheDurable(state)
 	if o.eventSink != nil {
-		o.eventSink(o.ometa)
+		o.eventSink(o.ometa, o.getExecutionStartedEvent(state).GetTags())
 	}
 	o.notifyStreams()
 
@@ -616,6 +628,9 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
 		return api.ErrNotCompleted
 	}
+	if err = o.ordering.Purged(ctx, state); err != nil {
+		return err
+	}
 
 	s, ok := meta[todo.MetadataPurgeRetentionCall]
 	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
@@ -624,15 +639,8 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 }
 
 func (o *orchestrator) getExecutionStartedEvent(state *wfenginestate.State) *protos.ExecutionStartedEvent {
-	for _, e := range state.History {
-		if es := e.GetExecutionStarted(); es != nil {
-			return es
-		}
-	}
-	for _, e := range state.Inbox {
-		if es := e.GetExecutionStarted(); es != nil {
-			return es
-		}
+	if es := state.ExecutionStarted(); es != nil {
+		return es
 	}
 	return &protos.ExecutionStartedEvent{}
 }
