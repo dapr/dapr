@@ -58,8 +58,11 @@ func TryEncryptValue(storeName string, value []byte) ([]byte, error) {
 	encryptedStateStoresLock.RLock()
 	keys, ok := encryptedStateStores[storeName]
 	encryptedStateStoresLock.RUnlock()
-	if !ok || keys.Primary.cipherObj == nil {
+	if !ok {
 		return value, nil
+	}
+	if keys.Primary.cipherObj == nil {
+		return value, fmt.Errorf("could not encrypt data for state store %s: primary encryption cipher is not configured", storeName)
 	}
 
 	enc, err := encrypt(value, keys.Primary)

@@ -213,6 +213,23 @@ func TestTryEncryptValue(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, v, dr)
 	})
+
+	t.Run("registered store without primary cipher returns error", func(t *testing.T) {
+		t.Cleanup(func() {
+			encryptedStateStoresLock.Lock()
+			encryptedStateStores = map[string]ComponentEncryptionKeys{}
+			encryptedStateStoresLock.Unlock()
+		})
+
+		encryptedStateStoresLock.Lock()
+		encryptedStateStores = map[string]ComponentEncryptionKeys{}
+		encryptedStateStoresLock.Unlock()
+		AddEncryptedStateStore("broken-store", ComponentEncryptionKeys{})
+
+		_, err := TryEncryptValue("broken-store", []byte("secret"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "primary encryption cipher is not configured")
+	})
 }
 
 func TestTryDecryptValue(t *testing.T) {
@@ -291,6 +308,12 @@ func TestEncryptedStateStore(t *testing.T) {
 	})
 
 	t.Run("concurrent access is thread-safe", func(t *testing.T) {
+		t.Cleanup(func() {
+			encryptedStateStoresLock.Lock()
+			encryptedStateStores = map[string]ComponentEncryptionKeys{}
+			encryptedStateStoresLock.Unlock()
+		})
+
 		var wg sync.WaitGroup
 		for i := range 20 {
 			wg.Add(1)
