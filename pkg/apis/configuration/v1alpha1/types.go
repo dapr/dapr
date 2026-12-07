@@ -133,6 +133,31 @@ type ConfigurationSpec struct {
 	WasmSpec *WasmSpec `json:"wasm,omitempty"`
 	// +optional
 	WorkflowSpec *WorkflowSpec `json:"workflow,omitempty"`
+	// +optional
+	ActorsSpec *ActorsSpec `json:"actors,omitempty"`
+}
+
+// ActorsSpec defines the configuration for Dapr actors.
+type ActorsSpec struct {
+	// stateStores binds actor types to state stores other than the default
+	// actor state store. A bound actor type uses only its bound store and
+	// never falls back to the default one.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	StateStores []ActorStateStoreBinding `json:"stateStores,omitempty"`
+}
+
+// ActorStateStoreBinding binds a set of actor types to one state store.
+type ActorStateStoreBinding struct {
+	// name is the name of the state store component.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// actorTypes are the actor types whose state is kept in this store.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:MinLength=1
+	// +listType=set
+	ActorTypes []string `json:"actorTypes"`
 }
 
 // WorkflowSpec defines the configuration for Dapr workflows.
@@ -160,17 +185,19 @@ type WorkflowSpec struct {
 	// +optional
 	GlobalMaxConcurrentActivityInvocations *int32 `json:"globalMaxConcurrentActivityInvocations,omitempty"`
 
-	// activityDispatchMode selects how activities of this application are
-	// dispatched to its replicas. Unset means "hashed". "hashed" runs each
-	// activity on the replica its ID hashes to. "pull" lets the scheduler
-	// deliver each activity to any replica with a free slot, where a replica
-	// offers maxConcurrentActivityInvocations slots; that field is required
-	// when any activity uses pull. Per-name entries in activityConcurrencyLimits
-	// override this value. Changing it requires a sidecar restart. A replica's
-	// free slots count every activity it runs, pull or hashed.
+	// dispatchMode selects how activities and workflow turns of this application
+	// are dispatched to its replicas. Unset means "hashed". "hashed" runs each on the
+	// replica its ID hashes to. "pull" lets the scheduler deliver each activity to
+	// any replica with a free activity slot, and each workflow turn to a replica
+	// with a free workflow slot, to run on the replica that owns the workflow. A
+	// replica offers maxConcurrentActivityInvocations activity slots and
+	// maxConcurrentWorkflowInvocations workflow slots, and "pull" requires both.
+	// Per-name entries in activityConcurrencyLimits override this value for an
+	// activity. Changing it requires a sidecar restart. A replica's free activity
+	// slots count every activity it runs, pull or hashed.
 	// +kubebuilder:validation:Enum=hashed;pull
 	// +optional
-	ActivityDispatchMode *string `json:"activityDispatchMode,omitempty"`
+	DispatchMode *string `json:"dispatchMode,omitempty"`
 
 	// workflowConcurrencyLimits defines per-workflow-name concurrency limits
 	// enforced globally across all replicas by the scheduler.
@@ -192,6 +219,19 @@ type WorkflowSpec struct {
 	// instances will not be automatically purged.
 	// +optional
 	StateRetentionPolicy *WorkflowStateRetentionPolicy `json:"stateRetentionPolicy,omitempty"`
+
+	// stateStore is the name of the state store which holds the state of the
+	// app's workflow actor types: the workflow, activity, executor and
+	// retentioner actors. They are bound to it together, as an actor type is
+	// bound by spec.actors.stateStores, and never fall back to the default
+	// actor state store. If omitted, they use the default actor state store.
+	// Setting or changing it does not migrate state. The state of the workflows
+	// started with another store stays in that store, where daprd no longer
+	// reads, lists, purges or cleans it up, so those workflows are not found
+	// and do not continue. Set or change it only when the app has no workflows
+	// in progress, and to the same value on every replica of the app.
+	// +optional
+	StateStore string `json:"stateStore,omitempty"`
 }
 
 // NamedConcurrencyLimit defines a per-name concurrency limit for a specific
@@ -217,7 +257,7 @@ type ActivityConcurrencyLimit struct {
 	// that is maxConcurrentActivityInvocations.
 	// +optional
 	MaxConcurrent *int32 `json:"maxConcurrent,omitempty"`
-	// DispatchMode overrides the application's activityDispatchMode for this
+	// DispatchMode overrides the application's dispatchMode for this
 	// activity name: "hashed" or "pull". Unset inherits the application value.
 	// +kubebuilder:validation:Enum=hashed;pull
 	// +optional
