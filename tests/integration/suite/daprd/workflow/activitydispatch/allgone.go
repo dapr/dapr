@@ -52,7 +52,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 
 func (a *allgone) Setup(t *testing.T) []framework.Option {

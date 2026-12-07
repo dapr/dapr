@@ -16,6 +16,7 @@ package config
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -36,6 +37,7 @@ import (
 	"github.com/dapr/dapr/pkg/buildinfo"
 	env "github.com/dapr/dapr/pkg/config/env"
 	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/kit/logger"
 )
 
@@ -1062,7 +1064,7 @@ func TestHasSchedulerConcurrencyLimits(t *testing.T) {
 		WorkflowConcurrencyLimits: []NamedConcurrencyLimit{{MaxConcurrent: i32(1)}, {Name: &name, MaxConcurrent: i32(1)}},
 	}).HasSchedulerConcurrencyLimits(), "one enforced entry among ignored ones counts")
 	require.False(t, (&WorkflowSpec{
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(DispatchModePull)}},
 	}).HasSchedulerConcurrencyLimits(), "a dispatch-only entry is not a scheduler-enforced limit")
 }
 
@@ -1076,13 +1078,13 @@ func TestActivityDispatchPull(t *testing.T) {
 	require.False(t, (&WorkflowSpec{}).ActivityDispatchPull(email))
 	require.False(t, (&WorkflowSpec{}).HasPullActivityDispatch())
 
-	appPull := &WorkflowSpec{ActivityDispatchMode: new(ActivityDispatchModePull)}
+	appPull := &WorkflowSpec{DispatchMode: new(DispatchModePull)}
 	require.True(t, appPull.ActivityDispatchPull(email))
 	require.True(t, appPull.HasPullActivityDispatch())
 
 	appPullOptOut := &WorkflowSpec{
-		ActivityDispatchMode:      new(ActivityDispatchModePull),
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(ActivityDispatchModeHashed)}},
+		DispatchMode:              new(DispatchModePull),
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(DispatchModeHashed)}},
 	}
 	require.False(t, appPullOptOut.ActivityDispatchPull(email), "per-name hashed overrides app-wide pull")
 	require.True(t, appPullOptOut.ActivityDispatchPull(transcode))
@@ -1091,13 +1093,39 @@ func TestActivityDispatchPull(t *testing.T) {
 	perName := &WorkflowSpec{
 		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{
 			{Name: &email, MaxConcurrent: new(int32(5))},
-			{Name: &transcode, DispatchMode: new(ActivityDispatchModePull)},
+			{Name: &transcode, DispatchMode: new(DispatchModePull)},
 		},
 	}
 	require.False(t, perName.ActivityDispatchPull(email), "an entry without dispatchMode inherits the app default")
 	require.True(t, perName.ActivityDispatchPull(transcode))
 	require.False(t, perName.ActivityDispatchPull("other"))
 	require.True(t, perName.HasPullActivityDispatch())
+}
+
+func TestHasPullDispatch(t *testing.T) {
+	email := "SendEmail"
+
+	var nilSpec *WorkflowSpec
+	require.False(t, nilSpec.HasPullDispatch())
+	require.False(t, (&WorkflowSpec{}).HasPullDispatch())
+	require.True(t, (&WorkflowSpec{DispatchMode: new(DispatchModePull)}).HasPullDispatch())
+	require.False(t, (&WorkflowSpec{DispatchMode: new(DispatchModeHashed)}).HasPullDispatch())
+	require.True(t, (&WorkflowSpec{
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(DispatchModePull)}},
+	}).HasPullDispatch(), "a per-name activity entry alone")
+}
+
+func TestHasPullWorkflowDispatch(t *testing.T) {
+	email := "SendEmail"
+
+	var nilSpec *WorkflowSpec
+	require.False(t, nilSpec.HasPullWorkflowDispatch())
+	require.False(t, (&WorkflowSpec{}).HasPullWorkflowDispatch())
+	require.True(t, (&WorkflowSpec{DispatchMode: new(DispatchModePull)}).HasPullWorkflowDispatch())
+	require.False(t, (&WorkflowSpec{DispatchMode: new(DispatchModeHashed)}).HasPullWorkflowDispatch())
+	require.False(t, (&WorkflowSpec{
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &email, DispatchMode: new(DispatchModePull)}},
+	}).HasPullWorkflowDispatch(), "a per-name activity pull does not pull workflow turns")
 }
 
 func TestValidateWorkflowSpec(t *testing.T) {
@@ -1110,21 +1138,22 @@ func TestValidateWorkflowSpec(t *testing.T) {
 
 	require.NoError(t, conf(nil).validateWorkflowSpec())
 	require.NoError(t, conf(&WorkflowSpec{}).validateWorkflowSpec())
-	require.NoError(t, conf(&WorkflowSpec{ActivityDispatchMode: new(ActivityDispatchModeHashed)}).validateWorkflowSpec())
+	require.NoError(t, conf(&WorkflowSpec{DispatchMode: new(DispatchModeHashed)}).validateWorkflowSpec())
 	require.NoError(t, conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 2,
-		ActivityDispatchMode:             new(ActivityDispatchModePull),
+		MaxConcurrentWorkflowInvocations: 2,
+		DispatchMode:                     new(DispatchModePull),
 	}).validateWorkflowSpec())
 	require.NoError(t, conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 1,
-		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}},
-	}).validateWorkflowSpec())
+		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(DispatchModePull)}},
+	}).validateWorkflowSpec(), "a per-name activity pull needs no workflow cap")
 
-	err := conf(&WorkflowSpec{ActivityDispatchMode: new("random")}).validateWorkflowSpec()
-	require.ErrorContains(t, err, `invalid workflow activityDispatchMode "random"`)
+	err := conf(&WorkflowSpec{DispatchMode: new("random")}).validateWorkflowSpec()
+	require.ErrorContains(t, err, `invalid workflow dispatchMode "random"`)
 	// validate, which every loader calls, includes the workflow spec check.
-	err = conf(&WorkflowSpec{ActivityDispatchMode: new("random")}).validate()
-	require.ErrorContains(t, err, `invalid workflow activityDispatchMode "random"`)
+	err = conf(&WorkflowSpec{DispatchMode: new("random")}).validate()
+	require.ErrorContains(t, err, `invalid workflow dispatchMode "random"`)
 
 	err = conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 1,
@@ -1137,8 +1166,8 @@ func TestValidateWorkflowSpec(t *testing.T) {
 	}).validateWorkflowSpec(), "duplicate limits without a dispatchMode load as before")
 
 	for _, limits := range [][]ActivityConcurrencyLimit{
-		{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}, {Name: &name}},
-		{{Name: &name}, {Name: &name, DispatchMode: new(ActivityDispatchModeHashed)}},
+		{{Name: &name, DispatchMode: new(DispatchModePull)}, {Name: &name}},
+		{{Name: &name}, {Name: &name, DispatchMode: new(DispatchModeHashed)}},
 	} {
 		err = conf(&WorkflowSpec{
 			MaxConcurrentActivityInvocations: 1,
@@ -1149,26 +1178,38 @@ func TestValidateWorkflowSpec(t *testing.T) {
 
 	err = conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 1,
-		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits:        []ActivityConcurrencyLimit{{DispatchMode: new(DispatchModePull)}},
 	}).validateWorkflowSpec()
 	require.ErrorContains(t, err, `dispatchMode "pull" in workflow activityConcurrencyLimits requires a name`)
 	require.False(t, (&WorkflowSpec{
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{DispatchMode: new(DispatchModePull)}},
 	}).HasPullActivityDispatch(), "a nameless entry can never match an activity")
 
-	err = conf(&WorkflowSpec{ActivityDispatchMode: new(ActivityDispatchModePull)}).validateWorkflowSpec()
+	err = conf(&WorkflowSpec{DispatchMode: new(DispatchModePull)}).validateWorkflowSpec()
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations")
 
 	err = conf(&WorkflowSpec{
-		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(ActivityDispatchModePull)}},
+		ActivityConcurrencyLimits: []ActivityConcurrencyLimit{{Name: &name, DispatchMode: new(DispatchModePull)}},
 	}).validateWorkflowSpec()
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations")
 
 	err = conf(&WorkflowSpec{
 		MaxConcurrentActivityInvocations: 0,
-		ActivityDispatchMode:             new(ActivityDispatchModePull),
+		DispatchMode:                     new(DispatchModePull),
 	}).validateWorkflowSpec()
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations", "zero means unset")
+
+	err = conf(&WorkflowSpec{
+		MaxConcurrentActivityInvocations: 2,
+		DispatchMode:                     new(DispatchModePull),
+	}).validateWorkflowSpec()
+	require.ErrorContains(t, err, "requires maxConcurrentWorkflowInvocations", "pull needs both caps")
+	err = conf(&WorkflowSpec{
+		MaxConcurrentActivityInvocations: 2,
+		MaxConcurrentWorkflowInvocations: -1,
+		DispatchMode:                     new(DispatchModePull),
+	}).validateWorkflowSpec()
+	require.ErrorContains(t, err, "requires maxConcurrentWorkflowInvocations", "a cap below one is no cap")
 }
 
 func TestLoadStandaloneConfigurationRejectsPullWithoutSlots(t *testing.T) {
@@ -1179,7 +1220,7 @@ metadata:
   name: pull
 spec:
   workflow:
-    activityDispatchMode: pull
+    dispatchMode: pull
 `), 0o600))
 	_, err := LoadStandaloneConfiguration(path)
 	require.ErrorContains(t, err, "requires maxConcurrentActivityInvocations")
@@ -1191,7 +1232,20 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 3
-    activityDispatchMode: pull
+    dispatchMode: pull
+`), 0o600))
+	_, err = LoadStandaloneConfiguration(path)
+	require.ErrorContains(t, err, "requires maxConcurrentWorkflowInvocations")
+
+	require.NoError(t, os.WriteFile(path, []byte(`apiVersion: dapr.io/v1alpha1
+kind: Configuration
+metadata:
+  name: pull
+spec:
+  workflow:
+    maxConcurrentActivityInvocations: 3
+    maxConcurrentWorkflowInvocations: 2
+    dispatchMode: pull
     activityConcurrencyLimits:
       - name: SendEmail
         maxConcurrent: 5
@@ -1464,12 +1518,15 @@ func TestLoadKubernetesConfiguration(t *testing.T) {
 
 func TestActivityPriority(t *testing.T) {
 	var nilSpec *WorkflowSpec
-	level, weight := nilSpec.ActivityPriority("wf", "act")
+	level, weight := nilSpec.ActivityPriority("wf", "act", "", 0)
 	require.Empty(t, level)
 	require.Zero(t, weight)
-	level, weight = (&WorkflowSpec{}).ActivityPriority("wf", "act")
+	level, weight = (&WorkflowSpec{}).ActivityPriority("wf", "act", "", 0)
 	require.Empty(t, level)
 	require.Zero(t, weight)
+	level, weight = nilSpec.ActivityPriority("wf", "act", PriorityLevelLow, 4)
+	require.Equal(t, PriorityLevelLow, level, "no config: what the workflow was started with")
+	require.Equal(t, uint32(4), weight)
 
 	spec := &WorkflowSpec{Priority: &WorkflowPriority{
 		Default: &PriorityValues{PriorityLevel: new(PriorityLevelHigh), FairnessWeight: new(uint32(2))},
@@ -1483,18 +1540,131 @@ func TestActivityPriority(t *testing.T) {
 		},
 	}}
 
-	check := func(workflow, activity, wantLevel string, wantWeight uint32, msg string) {
+	check := func(workflow, activity, startLevel string, startWeight uint32, wantLevel string, wantWeight uint32, msg string) {
 		t.Helper()
-		level, weight := spec.ActivityPriority(workflow, activity)
+		level, weight := spec.ActivityPriority(workflow, activity, startLevel, startWeight)
 		require.Equal(t, wantLevel, level, msg)
 		require.Equal(t, wantWeight, weight, msg)
 	}
-	check("other-wf", "other", PriorityLevelHigh, 2, "nothing of its own: the default")
-	check("critical-wf", "other", PriorityLevelCritical, 2, "level from the calling workflow, weight from the default")
-	check("critical-wf", "weighted", PriorityLevelCritical, 3, "own weight, level from the calling workflow")
-	check("heavy-wf", "weighted", PriorityLevelHigh, 3, "own weight beats the workflow's weight")
-	check("heavy-wf", "other", PriorityLevelHigh, 7, "weight from the calling workflow")
-	check("critical-wf", "background", PriorityLevelBackground, 5, "own values beat the workflow's")
+	check("other-wf", "other", "", 0, PriorityLevelHigh, 2, "nothing of its own: the default")
+	check("critical-wf", "other", "", 0, PriorityLevelCritical, 2, "level from the calling workflow, weight from the default")
+	check("critical-wf", "weighted", "", 0, PriorityLevelCritical, 3, "own weight, level from the calling workflow")
+	check("heavy-wf", "weighted", "", 0, PriorityLevelHigh, 3, "own weight beats the workflow's weight")
+	check("heavy-wf", "other", "", 0, PriorityLevelHigh, 7, "weight from the calling workflow")
+	check("critical-wf", "background", "", 0, PriorityLevelBackground, 5, "own values beat the workflow's")
+
+	check("other-wf", "other", PriorityLevelLow, 4, PriorityLevelLow, 4, "started with values and no entries: they beat the default")
+	check("other-wf", "other", PriorityLevelLow, 0, PriorityLevelLow, 2, "started with a level only: weight from the default")
+	check("other-wf", "other", "", 4, PriorityLevelHigh, 4, "started with a weight only: level from the default")
+	check("critical-wf", "other", PriorityLevelLow, 4, PriorityLevelCritical, 4, "the workflow's entry beats what it was started with, field by field")
+	check("heavy-wf", "other", PriorityLevelLow, 4, PriorityLevelLow, 7, "the workflow's weight beats the started weight, the started level stays")
+	check("other-wf", "weighted", PriorityLevelLow, 4, PriorityLevelLow, 3, "the activity's entry beats what the workflow was started with")
+	check("other-wf", "background", PriorityLevelCritical, 4, PriorityLevelBackground, 5, "the activity's entry beats both started values")
+}
+
+func TestActivityReceivedPriority(t *testing.T) {
+	var nilSpec *WorkflowSpec
+	level, weight := nilSpec.ActivityReceivedPriority("act", PriorityLevelLow, 4)
+	require.Equal(t, PriorityLevelLow, level, "no config: what was sent")
+	require.Equal(t, uint32(4), weight)
+
+	spec := &WorkflowSpec{Priority: &WorkflowPriority{
+		Default:   &PriorityValues{PriorityLevel: new(PriorityLevelHigh), FairnessWeight: new(uint32(2))},
+		Workflows: []NamedPriorityValues{{Name: new("act"), PriorityLevel: new(PriorityLevelCritical)}},
+		Activities: []NamedPriorityValues{
+			{Name: new("weighted"), FairnessWeight: new(uint32(3))},
+			{Name: new("background"), PriorityLevel: new(PriorityLevelBackground), FairnessWeight: new(uint32(5))},
+		},
+	}}
+	check := func(activity, sentLevel string, sentWeight uint32, wantLevel string, wantWeight uint32, msg string) {
+		t.Helper()
+		level, weight := spec.ActivityReceivedPriority(activity, sentLevel, sentWeight)
+		require.Equal(t, wantLevel, level, msg)
+		require.Equal(t, wantWeight, weight, msg)
+	}
+	check("act", "", 0, PriorityLevelHigh, 2, "nothing sent and no entry: this app's default, not the workflow entry of the same name")
+	check("act", PriorityLevelLow, 4, PriorityLevelLow, 4, "what was sent beats this app's default")
+	check("act", PriorityLevelLow, 0, PriorityLevelLow, 2, "a sent level only: weight from this app's default")
+	check("weighted", PriorityLevelLow, 4, PriorityLevelLow, 3, "own entry beats what was sent, field by field")
+	check("background", PriorityLevelCritical, 9, PriorityLevelBackground, 5, "own entry beats both sent values")
+	check("act", "urgent", 5000, PriorityLevelHigh, 2, "invalid sent values are ignored")
+}
+
+func TestPriorityIgnoresInvalidStartValues(t *testing.T) {
+	spec := &WorkflowSpec{Priority: &WorkflowPriority{
+		Default: &PriorityValues{PriorityLevel: new(PriorityLevelHigh), FairnessWeight: new(uint32(2))},
+	}}
+	for _, l := range []string{"urgent", " high", "lo", "Critical", "CRITICAL"} {
+		level, _ := spec.WorkflowPriority("wf", l, 0)
+		require.Equal(t, PriorityLevelHigh, level, l)
+		level, _ = spec.ActivityPriority("wf", "act", l, 0)
+		require.Equal(t, PriorityLevelHigh, level, l)
+		level, _ = spec.ActivityReceivedPriority("act", l, 0)
+		require.Equal(t, PriorityLevelHigh, level, l)
+	}
+	level, _ := spec.WorkflowPriority("wf", PriorityLevelCritical, 0)
+	require.Equal(t, PriorityLevelCritical, level, "an exact name applies")
+	level, _ = spec.ActivityPriority("wf", "act", PriorityLevelCritical, 0)
+	require.Equal(t, PriorityLevelCritical, level)
+	level, _ = spec.ActivityReceivedPriority("act", PriorityLevelCritical, 0)
+	require.Equal(t, PriorityLevelCritical, level)
+	for _, w := range []uint32{1001, 5000, 4294967295} {
+		_, weight := spec.WorkflowPriority("wf", "", w)
+		require.Equal(t, uint32(2), weight, w)
+		_, weight = spec.ActivityPriority("wf", "act", "", w)
+		require.Equal(t, uint32(2), weight, w)
+	}
+	level, weight := spec.WorkflowPriority("wf", PriorityLevelLow, 1000)
+	require.Equal(t, PriorityLevelLow, level, "valid start values still apply")
+	require.Equal(t, uint32(1000), weight)
+}
+
+func TestWorkflowPriority(t *testing.T) {
+	var nilSpec *WorkflowSpec
+	level, weight := nilSpec.WorkflowPriority("wf", "", 0)
+	require.Empty(t, level)
+	require.Zero(t, weight)
+	level, weight = nilSpec.WorkflowPriority("wf", PriorityLevelLow, 4)
+	require.Equal(t, PriorityLevelLow, level, "no config: what the workflow was started with")
+	require.Equal(t, uint32(4), weight)
+
+	spec := &WorkflowSpec{Priority: &WorkflowPriority{
+		Default: &PriorityValues{PriorityLevel: new(PriorityLevelHigh), FairnessWeight: new(uint32(2))},
+		Workflows: []NamedPriorityValues{
+			{Name: new("critical-wf"), PriorityLevel: new(PriorityLevelCritical)},
+			{Name: new("heavy-wf"), FairnessWeight: new(uint32(7))},
+		},
+		Activities: []NamedPriorityValues{
+			{Name: new("critical-wf"), PriorityLevel: new(PriorityLevelBackground), FairnessWeight: new(uint32(5))},
+		},
+	}}
+
+	check := func(workflow, startLevel string, startWeight uint32, wantLevel string, wantWeight uint32, msg string) {
+		t.Helper()
+		level, weight := spec.WorkflowPriority(workflow, startLevel, startWeight)
+		require.Equal(t, wantLevel, level, msg)
+		require.Equal(t, wantWeight, weight, msg)
+	}
+	check("other-wf", "", 0, PriorityLevelHigh, 2, "nothing of its own: the default")
+	check("critical-wf", "", 0, PriorityLevelCritical, 2, "own level, weight from the default, the activity entry of the same name is ignored")
+	check("heavy-wf", "", 0, PriorityLevelHigh, 7, "own weight, level from the default")
+	check("other-wf", PriorityLevelLow, 4, PriorityLevelLow, 4, "started with values: they beat the default")
+	check("critical-wf", PriorityLevelLow, 4, PriorityLevelCritical, 4, "own level beats the started level, the started weight stays")
+	check("heavy-wf", PriorityLevelLow, 4, PriorityLevelLow, 7, "own weight beats the started weight, the started level stays")
+}
+
+func TestPriorityLevelEnums(t *testing.T) {
+	for _, name := range PriorityLevels {
+		got, ok := PriorityLevelOf(PriorityLevelEnum(name))
+		require.True(t, ok, name)
+		require.Equal(t, name, got, "every name round trips through its enum")
+	}
+	require.Equal(t, protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, PriorityLevelEnum("CRITICAL"), "names are case sensitive")
+	require.Equal(t, protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, PriorityLevelEnum("urgent"), "an unknown name is unspecified")
+	_, ok := PriorityLevelOf(protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED)
+	require.False(t, ok, "unspecified has no name")
+	_, ok = PriorityLevelOf(protos.PriorityLevel(42))
+	require.False(t, ok, "nor does a value the enum lacks")
 }
 
 func TestValidateWorkflowPriority(t *testing.T) {
@@ -1523,8 +1693,15 @@ func TestValidateWorkflowPriority(t *testing.T) {
 	err := conf(&WorkflowPriority{Default: &PriorityValues{PriorityLevel: new("urgent")}}).validateWorkflowSpec()
 	require.ErrorContains(t, err, `invalid priorityLevel "urgent" in workflow priority default: must be one of critical, high, normal, low, background`)
 
-	err = conf(&WorkflowPriority{Workflows: []NamedPriorityValues{{Name: new("a"), PriorityLevel: new("Critical")}}}).validateWorkflowSpec()
-	require.ErrorContains(t, err, `invalid priorityLevel "Critical" in workflow priority workflows entry "a"`)
+	err = conf(&WorkflowPriority{Workflows: []NamedPriorityValues{{Name: new("a"), PriorityLevel: new("urgent")}}}).validateWorkflowSpec()
+	require.ErrorContains(t, err, `invalid priorityLevel "urgent" in workflow priority workflows entry "a"`)
+
+	for _, level := range []string{"Critical", "HIGH", "Background"} {
+		err = conf(&WorkflowPriority{Default: &PriorityValues{PriorityLevel: new(level)}}).validateWorkflowSpec()
+		require.ErrorContains(t, err, fmt.Sprintf("invalid priorityLevel %q in workflow priority default", level), "names are case sensitive, as the CRD enum is")
+		err = conf(&WorkflowPriority{Workflows: []NamedPriorityValues{{Name: new("a"), PriorityLevel: new(level)}}}).validateWorkflowSpec()
+		require.ErrorContains(t, err, fmt.Sprintf(`invalid priorityLevel %q in workflow priority workflows entry "a"`, level))
+	}
 
 	err = conf(&WorkflowPriority{Default: &PriorityValues{FairnessWeight: new(uint32(0))}}).validateWorkflowSpec()
 	require.ErrorContains(t, err, "invalid fairnessWeight 0 in workflow priority default: must be between 1 and 1000")
@@ -1572,10 +1749,10 @@ spec:
 `), 0o600))
 	c, err := LoadStandaloneConfiguration(path)
 	require.NoError(t, err)
-	level, weight := c.Spec.WorkflowSpec.ActivityPriority("PaymentTransfer", "SendReceipt")
+	level, weight := c.Spec.WorkflowSpec.ActivityPriority("PaymentTransfer", "SendReceipt", "", 0)
 	require.Equal(t, PriorityLevelCritical, level)
 	require.InDelta(t, 3, weight, 1e-6)
-	level, weight = c.Spec.WorkflowSpec.ActivityPriority("Other", "Other")
+	level, weight = c.Spec.WorkflowSpec.ActivityPriority("Other", "Other", "", 0)
 	require.Equal(t, PriorityLevelHigh, level)
 	require.Zero(t, weight)
 

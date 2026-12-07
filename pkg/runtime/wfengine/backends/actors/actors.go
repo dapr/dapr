@@ -45,8 +45,10 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/retentioner"
 	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -79,6 +81,7 @@ const (
 	ActivityNameLabelKey    = "activity"
 	ExecutorNameLabelKey    = "executor"
 	RetentionerNameLabelKey = "retentioner"
+	OrderingNameLabelKey    = "ordering"
 )
 
 type Options struct {
@@ -113,16 +116,22 @@ type Options struct {
 	// keeps its context.
 	GracefulShutdownDuration time.Duration
 	// ActivityDispatchPull resolves whether an activity name is
-	// pull-dispatched (Configuration spec.workflow activityDispatchMode and
+	// pull-dispatched (Configuration spec.workflow dispatchMode and
 	// per-name overrides). Nil means never.
 	ActivityDispatchPull func(activityName string) bool
-	// ActivityPriority returns an activity's level name and weight. Nil means none.
-	ActivityPriority func(workflowName, activityName string) (string, uint32)
+	// ActivityPriority and WorkflowPriority resolve a level and weight.
+	ActivityPriority func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
+	WorkflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	// ActivityReceivedPriority resolves an activity from what the calling app sent.
+	ActivityReceivedPriority func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 
 	// MaxConcurrentActivityInvocations is the per-sidecar activity cap, the
 	// same value the engine's activity worker is limited to. 0 means no cap.
 	// It bounds the free slots reported for pull dispatch.
 	MaxConcurrentActivityInvocations int32
+
+	// WorkflowDispatchPull marks workflow turn reminders pull.
+	WorkflowDispatchPull bool
 
 	RetentionPolicy *config.WorkflowStateRetentionPolicy
 	Signer          *signer.Signer
@@ -143,6 +152,7 @@ type Actors struct {
 	activityActorType    string
 	retentionerActorType string
 	executorActorType    string
+	orderingActorType    string
 
 	pendingTasksBackend    *pendingtracker.Tracker
 	activityExecs          *activityExecutions
@@ -161,8 +171,15 @@ type Actors struct {
 	fallbackHosts                   bool
 	gracefulShutdownDuration        time.Duration
 	activityDispatchPull            func(activityName string) bool
-	activityPriority                func(workflowName, activityName string) (string, uint32)
+	activityPriority                func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
+	workflowPriority                func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	activityReceivedPriority        func(activityName, sentLevel string, sentWeight uint32) (string, uint32)
 	pendingCompletions              *pending.Pending
+	workflowDispatchPull            bool
+
+	// durables hands a completion call the Durable of the work item its
+	// result ended in; see completeDurably.
+	durables *todo.Durables
 
 	// activityCommitted counts activity work items handed to the engine and
 	// not yet completed or abandoned, against activityCap. See credits.go.
@@ -262,6 +279,7 @@ func New(opts Options) (*Actors, error) {
 
 	var pendingTasksBackend PendingTasksBackend
 	var pendingCompletions *pending.Pending
+	durables := todo.NewDurables()
 	if opts.EnableClusteredDeployment {
 		pendingCompletions = pending.New()
 		var err error
@@ -269,6 +287,7 @@ func New(opts Options) (*Actors, error) {
 			Actors:            opts.Actors,
 			ExecutorActorType: actorTypes.Executor,
 			Pending:           pendingCompletions,
+			Durables:          durables,
 		})
 		if err != nil {
 			return nil, err
@@ -293,10 +312,12 @@ func New(opts Options) (*Actors, error) {
 		activityActorType:         actorTypes.Activity,
 		executorActorType:         actorTypes.Executor,
 		retentionerActorType:      actorTypes.Retentioner,
+		orderingActorType:         actorTypes.Ordering,
 		actors:                    opts.Actors,
 		resiliency:                opts.Resiliency,
 		pendingTasksBackend:       trackedPendingTasksBackend,
 		activityExecs:             newActivityExecutions(),
+		durables:                  durables,
 		compStore:                 opts.ComponentStore,
 		orchestrationWorkItemChan: make(chan *backend.WorkflowWorkItem, 1),
 		activityWorkItemChan:      make(chan *backend.ActivityWorkItem, 1),
@@ -313,8 +334,11 @@ func New(opts Options) (*Actors, error) {
 		gracefulShutdownDuration:        opts.GracefulShutdownDuration,
 		activityDispatchPull:            opts.ActivityDispatchPull,
 		activityPriority:                opts.ActivityPriority,
+		workflowPriority:                opts.WorkflowPriority,
+		activityReceivedPriority:        opts.ActivityReceivedPriority,
 		pendingCompletions:              pendingCompletions,
 		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
+		workflowDispatchPull:            opts.WorkflowDispatchPull,
 	}, nil
 }
 
@@ -369,10 +393,12 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Signer:                 abe.signer,
 		MaxRequestBodySize:     abe.maxRequestBodySize,
 		WorkflowAccessPolicies: abe.workflowAccessPolicies,
+		WorkflowDispatchPull:   abe.workflowDispatchPull,
 		FastPath:               abe.workflowsFastPath,
 		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
 		ActivityPriority:       abe.activityPriority,
+		WorkflowPriority:       abe.workflowPriority,
 		Scheduler: func(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 			log.Debugf("%s: scheduling workflow execution with durabletask engine", wi.InstanceID)
 
@@ -434,6 +460,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Fallback:                        abe.fallbackFunc(),
 		GracefulShutdownDuration:        abe.gracefulShutdownDuration,
 		DispatchPull:                    abe.activityDispatchPull,
+		ReceivedPriority:                abe.activityReceivedPriority,
 		ExecutionHeld:                   abe.ActivityExecutionHeld,
 		RegisterResolver:                abe.RegisterActivityResolver,
 	}
@@ -445,6 +472,13 @@ func (abe *Actors) factoryOptions() workflow.Options {
 			Actors:            abe.actors,
 			WorkflowActorType: abe.workflowActorType,
 			ActorType:         abe.retentionerActorType,
+		},
+		Ordering: ordering.Options{
+			Actors:            abe.actors,
+			WorkflowActorType: abe.workflowActorType,
+			ActorType:         abe.orderingActorType,
+			DispatchPull:      abe.workflowDispatchPull,
+			WorkflowPriority:  abe.workflowPriority,
 		},
 		WorkflowActorType:  abe.workflowActorType,
 		ActivityActorType:  abe.activityActorType,
@@ -468,6 +502,7 @@ func (abe *Actors) UnRegisterActors(ctx context.Context) error {
 		abe.workflowActorType,
 		abe.activityActorType,
 		abe.retentionerActorType,
+		abe.orderingActorType,
 	}
 	// Under WorkflowsStagedOperations the executor actor type is registered
 	// apart from the others; the table ignores it if it is not registered.
@@ -666,6 +701,20 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 		if err := schedule.CheckCreate(ctx, es.GetName(), workflowInstanceID); err != nil {
 			return err
 		}
+		// An explicit unspecified level is the same as no level.
+		if p := es.GetPriority(); p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+			if _, ok := config.PriorityLevelOf(p.GetPriorityLevel()); !ok {
+				return status.Errorf(codes.InvalidArgument, "unknown priority level %d: must be one of %s", p.GetPriorityLevel(), strings.Join(config.PriorityLevels, ", "))
+			}
+		}
+		if o := es.GetOrdering(); o != nil {
+			if err := ordering.ValidateKey(o.GetKey()); err != nil {
+				return err
+			}
+			if err := ordering.ValidatePolicy(o.GetOnPredecessorFailure()); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Stamp the local app as the source before marshalling, mirroring the
@@ -856,6 +905,10 @@ func (abe *Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.Acti
 
 	log.Warnf("%s: aborting activity execution (::%d)", wi.InstanceID, wi.NewEvent.GetEventId())
 
+	// As for a workflow work item: a completion call waiting on this result
+	// sees the execution settle unsaved.
+	abe.fulfilActivityDurable(wi)
+
 	// Sending false signals the waiting activity actor to abort the activity execution.
 	if channel, ok := wi.Properties[todo.CallbackChannelProperty]; ok {
 		channel.(chan bool) <- false
@@ -866,8 +919,13 @@ func (abe *Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.Acti
 
 // AbandonWorkflowWorkItem implements backend.Backend. It gets called by durabletask-go when there is
 // an unexpected failure in the workflow orchestration execution pipeline.
-func (*Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+func (abe *Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 	log.Warnf("%s: aborting workflow execution", wi.InstanceID)
+
+	// A result whose processing failed ends here rather than in
+	// CompleteWorkflowWorkItem; the completion call then waits to see the
+	// turn settle unsaved.
+	abe.fulfilDurable(wi)
 
 	// Sending false signals the waiting workflow actor to abort the workflow execution.
 	// TODO: @joshvanl: remove
@@ -962,13 +1020,15 @@ func (abe *Actors) uniqueEventTimestamp() *timestamppb.Timestamp {
 func (abe *Actors) CompleteActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
 	defer abe.releaseActivity()
 
+	abe.fulfilActivityDurable(wi)
 	// Sending true signals the waiting activity actor to complete the execution normally.
 	wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
 	return nil
 }
 
 // CompleteWorkflowWorkItem implements backend.Backend
-func (*Actors) CompleteWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+func (abe *Actors) CompleteWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+	abe.fulfilDurable(wi)
 	// Sending true signals the waiting workflow actor to complete the execution normally.
 	wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
 	return nil
@@ -1290,36 +1350,83 @@ func (abe *Actors) StartSweep() (settled func()) {
 
 // CancelActivityTask implements backend.Backend.
 func (abe *Actors) CancelActivityTask(ctx context.Context, instanceID api.InstanceID, taskID int32) error {
-	return abe.callWithBackoff(ctx, func() error {
+	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
 		return abe.pendingTasksBackend.CancelActivityTask(ctx, instanceID, taskID)
-	})
+	}))
 }
 
 // CancelWorkflowTask implements backend.Backend.
 func (abe *Actors) CancelWorkflowTask(ctx context.Context, instanceID api.InstanceID) error {
-	return abe.callWithBackoff(ctx, func() error {
+	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
 		return abe.pendingTasksBackend.CancelWorkflowTask(ctx, instanceID)
-	})
+	}))
 }
 
-// CompleteActivityTask implements backend.Backend.
+// CompleteActivityTask implements backend.Backend. When the activity was
+// sent to a worker that advertised
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, it answers only once the
+// result is published to the parent workflow; see completeDurably and
+// fulfilActivityDurable.
 func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.ActivityResponse) error {
-	return abe.callWithBackoff(ctx, func() error {
+	key := common.ActivityActorID(response.GetInstanceId(), response.GetTaskId())
+	return abe.completeDurably(ctx, executor.TaskTypeActivity, key, response.GetCompletionToken(), func() error {
 		return abe.pendingTasksBackend.CompleteActivityTask(ctx, response)
 	})
 }
 
-// CompleteWorkflowTask implements backend.Backend.
+// CompleteWorkflowTask implements backend.Backend. It answers only once the
+// workflow turn computed from the response is saved; see completeDurably.
 func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
-	err := abe.callWithBackoff(ctx, func() error {
-		return abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
+	return abe.completeDurably(ctx, executor.TaskTypeWorkflow, response.GetInstanceId(), response.GetCompletionToken(), func() error {
+		err := abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
+		if err == nil {
+			abe.maybeDuplicateTurnCompletionForTest(response)
+		}
+		return err
 	})
-	if err == nil {
-		abe.maybeDuplicateTurnCompletionForTest(response)
+}
+
+// fulfilDurable hands the turn's Durable to the completion call whose result
+// the work item ended in.
+func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
+	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
+		abe.durables.Fulfil(executor.TaskTypeWorkflow, string(wi.InstanceID), wi.CompletionToken, durable)
+	}
+}
+
+// fulfilActivityDurable hands the activity execution's Durable to the
+// completion call whose result the work item ended in, when the worker
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE on the stream the
+// activity was sent on.
+//
+// Without it the call is answered at once: the wait lasts until the parent
+// workflow takes the result, which can be behind a turn that waits for the
+// worker. A worker that runs activities and workflows on one bounded pool of
+// threads could then block every thread on answers that wait for each other.
+func (abe *Actors) fulfilActivityDurable(wi *backend.ActivityWorkItem) {
+	if !wi.CompletionWaitsForSave {
+		return
+	}
+	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
+		key := common.ActivityActorID(string(wi.InstanceID), wi.NewEvent.GetEventId())
+		abe.durables.Fulfil(executor.TaskTypeActivity, key, wi.CompletionToken, durable)
+	}
+}
+
+func isUnknownTask(err error) bool {
+	return api.IsUnknownTaskIDError(err) || api.IsUnknownInstanceIDError(err)
+}
+
+func ignoreUnknownTask(err error) error {
+	if isUnknownTask(err) {
+		log.Warnf("Ignoring complete task which no longer exists: %s", err)
+		return nil
 	}
 	return err
 }
 
+// callWithBackoff retries fn until it succeeds, or fails with an error that
+// a retry cannot fix. An unknown task is returned as is.
 func (abe *Actors) callWithBackoff(ctx context.Context, fn func() error) error {
 	return backoff.Retry(func() error {
 		err := fn()
@@ -1328,11 +1435,7 @@ func (abe *Actors) callWithBackoff(ctx context.Context, fn func() error) error {
 		case err == nil:
 			return nil
 
-		case api.IsUnknownTaskIDError(err), api.IsUnknownInstanceIDError(err):
-			log.Warnf("Ignoring complete task which no longer exists: %s", err)
-			return nil
-
-		case errors.Is(err, local.ErrAmbiguousCompletion):
+		case isUnknownTask(err), errors.Is(err, local.ErrAmbiguousCompletion):
 			return backoff.Permanent(err)
 
 		case abe.stopped.Load():
@@ -1542,6 +1645,20 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 			return err
 		}
 		log.Warnf("Force purging workflow '%s' whose state failed signature verification or signing configuration checks: %v", id.String(), err)
+	}
+	// A force purged instance gives its ordering key back, in whatever
+	// status: a purged instance can never report that it completed.
+	if opts := s.OrderingOptions(); opts != nil {
+		router, rerr := abe.actors.Router(ctx)
+		if rerr != nil {
+			return rerr
+		}
+		if _, rerr = ordering.Call(ctx, router, abe.orderingActorType, ordering.DoneMethod, opts.GetKey(), ordering.DoneRequest{
+			Entry:   ordering.Entry{InstanceID: id.String(), CreateExecutionID: s.Ordering.GetCreateExecutionId()},
+			Outcome: ordering.OutcomePurged,
+		}); rerr != nil {
+			return rerr
+		}
 	}
 
 	reminders, err := abe.actors.Reminders(ctx)

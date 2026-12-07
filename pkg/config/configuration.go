@@ -40,6 +40,7 @@ import (
 	env "github.com/dapr/dapr/pkg/config/env"
 	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
 	"github.com/dapr/dapr/utils"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/kit/logger"
 )
 
@@ -301,11 +302,11 @@ type WorkflowSpec struct {
 	// If omitted, no global maximum will be enforced.
 	GlobalMaxConcurrentActivityInvocations *int32 `json:"globalMaxConcurrentActivityInvocations,omitempty" yaml:"globalMaxConcurrentActivityInvocations,omitempty"`
 
-	// activityDispatchMode is the application-wide activity dispatch mode:
-	// "hashed" or "pull"; nil means "hashed". See ActivityDispatchPull. The
-	// slots offered to the scheduler are MaxConcurrentActivityInvocations less
-	// every activity the replica runs, pull or hashed.
-	ActivityDispatchMode *string `json:"activityDispatchMode,omitempty" yaml:"activityDispatchMode,omitempty"`
+	// dispatchMode is the application-wide dispatch mode of activities and
+	// workflow turns: "hashed" or "pull", nil means "hashed". "pull" requires
+	// MaxConcurrentActivityInvocations and MaxConcurrentWorkflowInvocations, the
+	// slots each replica offers. See ActivityDispatchPull.
+	DispatchMode *string `json:"dispatchMode,omitempty" yaml:"dispatchMode,omitempty"`
 
 	// Per-workflow-name concurrency limits enforced globally by the scheduler.
 	WorkflowConcurrencyLimits []NamedConcurrencyLimit `json:"workflowConcurrencyLimits,omitempty" yaml:"workflowConcurrencyLimits,omitempty"`
@@ -376,7 +377,7 @@ type NamedConcurrencyLimit struct {
 
 // ActivityConcurrencyLimit defines per-activity-name settings. MaxConcurrent
 // is the global (cross-replica) limit; DispatchMode overrides the
-// application's ActivityDispatchMode for this name, nil inherits it.
+// application's DispatchMode for this name, nil inherits it.
 type ActivityConcurrencyLimit struct {
 	Name          *string `json:"name"                   yaml:"name"`
 	MaxConcurrent *int32  `json:"maxConcurrent"          yaml:"maxConcurrent"`
@@ -384,13 +385,13 @@ type ActivityConcurrencyLimit struct {
 }
 
 const (
-	// ActivityDispatchModeHashed runs each activity on the replica its actor ID
-	// hashes to. This is the default.
-	ActivityDispatchModeHashed = "hashed"
-	// ActivityDispatchModePull lets the scheduler deliver each activity to any
-	// replica with a free slot, where MaxConcurrentActivityInvocations is the
-	// per-replica slot count.
-	ActivityDispatchModePull = "pull"
+	// DispatchModeHashed runs each activity and workflow turn on the replica
+	// its actor ID hashes to. This is the default.
+	DispatchModeHashed = "hashed"
+	// DispatchModePull lets the scheduler deliver each activity and workflow
+	// turn to a replica with a free slot, where MaxConcurrentActivityInvocations
+	// and MaxConcurrentWorkflowInvocations are the per-replica slot counts.
+	DispatchModePull = "pull"
 )
 
 // WorkflowStateRetentionPolicy defines the retention policy of workflow state
@@ -512,7 +513,7 @@ func (w *WorkflowSpec) HasSchedulerConcurrencyLimits() bool {
 
 // ActivityDispatchPull reports whether activities with the given name are
 // pull-dispatched: a per-name entry with a DispatchMode wins, otherwise the
-// application-wide ActivityDispatchMode applies.
+// application-wide DispatchMode applies.
 func (w *WorkflowSpec) ActivityDispatchPull(name string) bool {
 	if w == nil {
 		return false
@@ -522,11 +523,11 @@ func (w *WorkflowSpec) ActivityDispatchPull(name string) bool {
 			return isPull(l.DispatchMode)
 		}
 	}
-	return isPull(w.ActivityDispatchMode)
+	return isPull(w.DispatchMode)
 }
 
 func isPull(mode *string) bool {
-	return mode != nil && *mode == ActivityDispatchModePull
+	return mode != nil && *mode == DispatchModePull
 }
 
 // HasPullActivityDispatch reports whether any activity of this application is
@@ -536,7 +537,7 @@ func (w *WorkflowSpec) HasPullActivityDispatch() bool {
 	if w == nil {
 		return false
 	}
-	if isPull(w.ActivityDispatchMode) {
+	if isPull(w.DispatchMode) {
 		return true
 	}
 	for _, l := range w.ActivityConcurrencyLimits {
@@ -547,6 +548,18 @@ func (w *WorkflowSpec) HasPullActivityDispatch() bool {
 	return false
 }
 
+// HasPullDispatch reports whether activities or workflow turns are
+// pull-dispatched.
+func (w *WorkflowSpec) HasPullDispatch() bool {
+	return w.HasPullActivityDispatch() || w.HasPullWorkflowDispatch()
+}
+
+// HasPullWorkflowDispatch reports whether workflow turns are pull-dispatched,
+// which is the application-wide mode. Validation requires the workflow cap.
+func (w *WorkflowSpec) HasPullWorkflowDispatch() bool {
+	return w != nil && isPull(w.DispatchMode)
+}
+
 // validateWorkflowSpec rejects dispatch settings the runtime cannot honour.
 func (c *Configuration) validateWorkflowSpec() error {
 	w := c.Spec.WorkflowSpec
@@ -555,10 +568,10 @@ func (c *Configuration) validateWorkflowSpec() error {
 	}
 
 	validMode := func(mode *string) bool {
-		return mode == nil || *mode == ActivityDispatchModeHashed || *mode == ActivityDispatchModePull
+		return mode == nil || *mode == DispatchModeHashed || *mode == DispatchModePull
 	}
-	if !validMode(w.ActivityDispatchMode) {
-		return fmt.Errorf("invalid workflow activityDispatchMode %q: must be %q or %q", *w.ActivityDispatchMode, ActivityDispatchModeHashed, ActivityDispatchModePull)
+	if !validMode(w.DispatchMode) {
+		return fmt.Errorf("invalid workflow dispatchMode %q: must be %q or %q", *w.DispatchMode, DispatchModeHashed, DispatchModePull)
 	}
 
 	// A name may repeat as before (the last limit wins), but not once a
@@ -566,7 +579,7 @@ func (c *Configuration) validateWorkflowSpec() error {
 	seen := make(map[string]bool, len(w.ActivityConcurrencyLimits))
 	for _, l := range w.ActivityConcurrencyLimits {
 		if !validMode(l.DispatchMode) {
-			return fmt.Errorf("invalid dispatchMode %q in workflow activityConcurrencyLimits: must be %q or %q", *l.DispatchMode, ActivityDispatchModeHashed, ActivityDispatchModePull)
+			return fmt.Errorf("invalid dispatchMode %q in workflow activityConcurrencyLimits: must be %q or %q", *l.DispatchMode, DispatchModeHashed, DispatchModePull)
 		}
 		if l.Name == nil {
 			if l.DispatchMode != nil {
@@ -584,6 +597,9 @@ func (c *Configuration) validateWorkflowSpec() error {
 	// count; without one the scheduler would deliver everything on arrival.
 	if w.HasPullActivityDispatch() && w.GetMaxConcurrentActivityInvocations() == nil {
 		return errors.New("workflow activity dispatchMode pull requires maxConcurrentActivityInvocations to be set to a positive value: it is the number of activity slots each sidecar offers to the scheduler")
+	}
+	if w.HasPullWorkflowDispatch() && w.GetMaxConcurrentWorkflowInvocations() == nil {
+		return errors.New("workflow dispatchMode pull requires maxConcurrentWorkflowInvocations to be set to a positive value: it is the number of workflow slots each sidecar offers to the scheduler")
 	}
 
 	return w.Priority.validate()
@@ -616,9 +632,43 @@ func (p *WorkflowPriority) validate() error {
 	return nil
 }
 
+// IsPriorityLevel reports whether level is exactly one of PriorityLevels. The
+// match is case sensitive, as the CRD enum is.
+func IsPriorityLevel(level string) bool {
+	return slices.Contains(PriorityLevels, level)
+}
+
+// priorityLevelEnums pairs each level name with its durabletask value.
+var priorityLevelEnums = map[string]protos.PriorityLevel{
+	PriorityLevelCritical:   protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL,
+	PriorityLevelHigh:       protos.PriorityLevel_PRIORITY_LEVEL_HIGH,
+	PriorityLevelNormal:     protos.PriorityLevel_PRIORITY_LEVEL_NORMAL,
+	PriorityLevelLow:        protos.PriorityLevel_PRIORITY_LEVEL_LOW,
+	PriorityLevelBackground: protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND,
+}
+
+// PriorityLevelOf returns the name of a durabletask level, and false when it
+// is unspecified or not one the runtime knows.
+func PriorityLevelOf(level protos.PriorityLevel) (string, bool) {
+	for name, l := range priorityLevelEnums {
+		if l == level {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// PriorityLevelEnum returns the durabletask level for a name, unspecified
+// when the name is not one of PriorityLevels.
+func PriorityLevelEnum(name string) protos.PriorityLevel {
+	return priorityLevelEnums[name]
+}
+
 func validatePriorityValues(where string, level *string, weight *uint32) error {
-	if level != nil && !slices.Contains(PriorityLevels, *level) {
-		return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+	if level != nil {
+		if !IsPriorityLevel(*level) {
+			return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+		}
 	}
 	if weight != nil && (*weight < MinFairnessWeight || *weight > MaxFairnessWeight) {
 		return fmt.Errorf("invalid fairnessWeight %d in %s: must be between %d and %d", *weight, where, MinFairnessWeight, MaxFairnessWeight)
@@ -626,13 +676,24 @@ func validatePriorityValues(where string, level *string, weight *uint32) error {
 	return nil
 }
 
-// ActivityPriority resolves an activity's level and weight: its own entry, else
-// the calling workflow's, else the default. Empty and zero mean unset.
-func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (level string, weight uint32) {
-	if w == nil || w.Priority == nil {
-		return "", 0
-	}
-	p := w.Priority
+// ActivityPriority is the activity's entry, else its workflow's entry, else
+// the workflow's start value, else the default, field by field.
+func (w *WorkflowSpec) ActivityPriority(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, workflowName, startLevel, startWeight)
+}
+
+// WorkflowPriority is the workflow's entry, else its start value, else the default.
+func (w *WorkflowSpec) WorkflowPriority(workflowName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority("", workflowName, startLevel, startWeight)
+}
+
+// ActivityReceivedPriority is the activity's entry, else what the caller sent,
+// else the default.
+func (w *WorkflowSpec) ActivityReceivedPriority(activityName, sentLevel string, sentWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, "", sentLevel, sentWeight)
+}
+
+func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel string, startWeight uint32) (level string, weight uint32) {
 	take := func(l *string, wt *uint32) {
 		if level == "" && l != nil {
 			level = *l
@@ -641,13 +702,28 @@ func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (leve
 			weight = *wt
 		}
 	}
-	if e := findPriority(p.Activities, activityName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	var p *WorkflowPriority
+	if w != nil {
+		p = w.Priority
 	}
-	if e := findPriority(p.Workflows, workflowName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	if p != nil && activityName != "" {
+		if e := findPriority(p.Activities, activityName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
 	}
-	if p.Default != nil {
+	if p != nil && workflowName != "" {
+		if e := findPriority(p.Workflows, workflowName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
+	}
+	if !IsPriorityLevel(startLevel) {
+		startLevel = ""
+	}
+	if startWeight > MaxFairnessWeight {
+		startWeight = 0
+	}
+	take(&startLevel, &startWeight)
+	if p != nil && p.Default != nil {
 		take(p.Default.PriorityLevel, p.Default.FairnessWeight)
 	}
 	return level, weight
