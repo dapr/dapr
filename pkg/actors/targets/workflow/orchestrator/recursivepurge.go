@@ -14,14 +14,17 @@ limitations under the License.
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -57,6 +60,16 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 		return nil, api.ErrInstanceNotFound
 	}
 
+	// A parent purging its children names itself. An instance recorded as a
+	// child in the caller's history which is not its child (a rerun copies
+	// child IDs its caller chose) is reported as gone and left alone.
+	// Instance IDs are per app: the caller must also be the parent's app.
+	if v := meta[todo.MetadataSenderInstanceID].GetValues(); len(v) > 0 && v[0] != "" &&
+		!o.isParent(state, v[0], o.senderAppID(workflowacl.CallerAppID(meta), namedAppID(meta))) {
+		log.Warnf("Workflow actor '%s': ignoring recursive purge from workflow '%s', which is not its parent", o.actorID, v[0])
+		return nil, api.ErrInstanceNotFound
+	}
+
 	if !force {
 		if o.rstate.Stalled != nil {
 			return nil, api.ErrStalled
@@ -85,6 +98,9 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 		}
 	}
 
+	if err = o.ordering.Purged(ctx, state); err != nil {
+		return nil, err
+	}
 	if err = o.cleanupWorkflowStateInternal(ctx, state, true); err != nil {
 		return nil, err
 	}
@@ -105,11 +121,14 @@ func (o *orchestrator) invokeRecursivePurge(ctx context.Context, actorType, inst
 		WithActor(actorType, instanceID).
 		WithContentType(invokev1.ProtobufContentType)
 
-	if force {
-		req = req.WithMetadata(map[string][]string{
-			todo.MetadataPurgeForce: {"true"},
-		})
+	md := map[string][]string{
+		todo.MetadataSenderInstanceID: {o.actorID},
+		todo.MetadataSenderAppID:      {o.appID},
 	}
+	if force {
+		md[todo.MetadataPurgeForce] = []string{"true"}
+	}
+	req = req.WithMetadata(md)
 
 	resp, err := o.router.Call(ctx, req)
 	if err != nil {
@@ -126,6 +145,7 @@ func (o *orchestrator) invokeRecursivePurge(ctx context.Context, actorType, inst
 type childRef struct {
 	instanceID  string
 	targetAppID string
+	name        string
 }
 
 // isRemoteApp reports whether appID names an app other than this one. An
@@ -158,11 +178,39 @@ func collectChildren(events []*backend.HistoryEvent) []childRef {
 			continue
 		}
 		seen[c.GetInstanceId()] = struct{}{}
-		ref := childRef{instanceID: c.GetInstanceId()}
+		ref := childRef{instanceID: c.GetInstanceId(), name: c.GetName()}
 		if r := e.GetRouter(); r != nil {
 			ref.targetAppID = r.GetTargetAppID()
 		}
 		out = append(out, ref)
 	}
 	return out
+}
+
+// isParent reports whether the workflow instanceID of the app callerAppID is
+// the parent recorded for this instance. An empty app is this app.
+func (o *orchestrator) isParent(state *wfenginestate.State, instanceID, callerAppID string) bool {
+	parent := o.getExecutionStartedEvent(state).GetParentInstance()
+	return parent != nil &&
+		parent.GetWorkflowInstance().GetInstanceId() == instanceID &&
+		cmp.Or(parent.GetAppID(), o.appID) == cmp.Or(callerAppID, o.appID)
+}
+
+// senderAppID returns the app of the workflow that sent a request. A caller
+// identity of another app was verified by mTLS and wins. One of this app is
+// what the actor router stamps on any request it dispatches locally, a remote
+// one without mTLS included, so the app the sender named is used instead.
+func (o *orchestrator) senderAppID(callerAppID, namedAppID string) string {
+	if callerAppID != "" && callerAppID != o.appID {
+		return callerAppID
+	}
+	return namedAppID
+}
+
+// namedAppID returns the app the sender of a request named as its own.
+func namedAppID(md map[string]*internalsv1pb.ListStringValue) string {
+	if v := md[todo.MetadataSenderAppID].GetValues(); len(v) > 0 {
+		return v[0]
+	}
+	return ""
 }

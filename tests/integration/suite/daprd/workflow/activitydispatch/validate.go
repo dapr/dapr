@@ -51,7 +51,7 @@ metadata:
   name: pullnoslots
 spec:
   workflow:
-    activityDispatchMode: pull
+    dispatchMode: pull
 `),
 		daprd.WithExecOptions(
 			exec.WithExitCode(1),
