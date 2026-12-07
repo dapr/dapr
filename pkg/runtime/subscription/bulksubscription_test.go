@@ -815,6 +815,109 @@ func TestBulkSubscribe(t *testing.T) {
 	})
 }
 
+func TestBulkSubscribeReturnsErrorWhenEntriesFailWithoutDLQ(t *testing.T) {
+	// When some entries of a bulk message fail before they reach the app and no
+	// dead-letter topic is configured, the handler must return a non-nil error so
+	// that the component does not ack the failed entries.
+	const (
+		testBulkSubscribePubsub = "bulkSubscribePubSub"
+		badEvent                = `{"data":`
+	)
+
+	tests := map[string]struct {
+		rules   func(t *testing.T) []*pubsub.Rule
+		entries []contribpubsub.BulkMessageEntry
+	}{
+		"blank entry id": {
+			entries: []contribpubsub.BulkMessageEntry{
+				{EntryId: "", Event: []byte(order1)},
+				{EntryId: "2222222b", Event: []byte(order2)},
+			},
+		},
+		"invalid event followed by a valid event": {
+			entries: []contribpubsub.BulkMessageEntry{
+				{EntryId: "1111111a", Event: []byte(badEvent)},
+				{EntryId: "2222222b", Event: []byte(order2)},
+			},
+		},
+		"routing rule evaluation error": {
+			rules: func(t *testing.T) []*pubsub.Rule {
+				rule, err := pubsub.CreateRoutingRule(`event.data.orderId == "2"`, "orders")
+				require.NoError(t, err)
+				return []*pubsub.Rule{rule}
+			},
+			entries: []contribpubsub.BulkMessageEntry{
+				// order9 has no "data" field, so evaluating the rule fails.
+				{EntryId: "9999999i", Event: []byte(order9)},
+				{EntryId: "2222222b", Event: []byte(order2)},
+			},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			comp := &mockSubscribePubSub{
+				features: []contribpubsub.Feature{contribpubsub.FeatureBulkPublish},
+			}
+			require.NoError(t, comp.Init(t.Context(), contribpubsub.Metadata{}))
+
+			mockAppChannel := new(channelt.MockAppChannel)
+			mockAppChannel.Init()
+
+			rules := []*pubsub.Rule{{Path: "orders"}}
+			if tc.rules != nil {
+				rules = tc.rules(t)
+			}
+
+			ps, err := New(Options{
+				Resiliency: resiliency.New(log),
+				Postman: http.New(http.Options{
+					Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+				}),
+				PubSub:     &pubsub.PubsubItem{Component: comp},
+				AppID:      TestRuntimeConfigID,
+				PubSubName: testBulkSubscribePubsub,
+				Topic:      "topic0",
+				Route: pubsub.Subscription{
+					Rules: rules,
+					BulkSubscribe: &pubsub.BulkSubscribe{
+						Enabled: true,
+					},
+				},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				ps.Stop()
+			})
+
+			appResp, err := json.Marshal(contribpubsub.AppBulkResponse{
+				AppResponses: []contribpubsub.AppBulkResponseEntry{
+					{EntryId: "2222222b", Status: "SUCCESS"},
+				},
+			})
+			require.NoError(t, err)
+			respInvoke := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+				WithRawDataBytes(appResp).
+				WithContentType("application/json")
+			defer respInvoke.Close()
+			mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), matchDaprRequestMethod("orders")).Return(respInvoke, nil)
+
+			_, err = comp.BulkPublish(t.Context(), &contribpubsub.BulkPublishRequest{
+				PubsubName: testBulkSubscribePubsub,
+				Topic:      "topic0",
+				Entries:    tc.entries,
+			})
+			require.NoError(t, err)
+
+			mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
+			require.Len(t, comp.bulkReponse.Statuses, 2)
+			require.Error(t, comp.bulkReponse.Statuses[0].Error)
+			require.NoError(t, comp.bulkReponse.Statuses[1].Error)
+			require.Error(t, comp.bulkReponse.Error)
+		})
+	}
+}
+
 func TestBulkSubscribeGRPC(t *testing.T) {
 	testBulkSubscribePubsub := "bulkSubscribePubSub"
 
