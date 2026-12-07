@@ -85,6 +85,7 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 					},
 					ParentTraceContext: createSO.ParentTraceContext,
 					Priority:           priority,
+					Tags:               createSO.Tags,
 				},
 			},
 		}
