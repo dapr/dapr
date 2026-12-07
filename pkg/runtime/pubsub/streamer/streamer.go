@@ -202,8 +202,11 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	connection, ok := s.subscribers[key][msg.SubscriberID]
 	s.lock.RUnlock()
 
+	// A stream that is gone or closing is a closed subscription, not a failed
+	// delivery: the subscription leaves the message for the broker to
+	// redeliver instead of settling it.
 	if !ok {
-		return nil, fmt.Errorf("no streamer subscribed to pubsub %q topic %q", msg.PubSub, msg.SubscriptionTopic)
+		return nil, fmt.Errorf("%w: no streamer subscribed to pubsub %q topic %q", rtpubsub.ErrSubscriptionClosed, msg.PubSub, msg.SubscriptionTopic)
 	}
 
 	if connection.closed.Load() {
@@ -213,7 +216,7 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	select {
 	case <-connection.ready:
 	case <-connection.closeCh:
-		return nil, errors.New("stream closed")
+		return nil, rtpubsub.ErrSubscriptionClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -269,7 +272,7 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	case <-ctx.Done():
 		err = ctx.Err()
 	case <-connection.closeCh:
-		err = errors.New("stream closed")
+		err = rtpubsub.ErrSubscriptionClosed
 	}
 	// The client may have acked just before the stream closed.
 	select {

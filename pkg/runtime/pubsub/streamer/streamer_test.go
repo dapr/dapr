@@ -261,3 +261,66 @@ func TestPublishDeliveredTopic(t *testing.T) {
 		require.Fail(t, "timed out waiting for Subscribe to return")
 	}
 }
+
+// A stream that closes while a message is in flight, or is gone by the time a
+// retry publishes, reports a closed subscription. The subscription then leaves
+// the message for the broker to redeliver, instead of settling it as a
+// failed delivery.
+func TestPublishOnClosedStreamIsSubscriptionClosed(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	s := New(t.Context(), Options{}).(*streamer)
+	stream := &fakeStream{
+		ctx:  ctx,
+		sent: make(chan *rtv1pb.SubscribeTopicEventsResponseAlpha1, 2),
+		recv: make(chan *rtv1pb.SubscribeTopicEventsRequestAlpha1),
+	}
+	req := &rtv1pb.SubscribeTopicEventsRequestInitialAlpha1{PubsubName: "mypub", Topic: "a"}
+
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- s.Subscribe(stream, req, 1, func() error { return nil })
+	}()
+	select {
+	case resp := <-stream.sent:
+		require.NotNil(t, resp.GetInitialResponse())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for initial response")
+	}
+
+	msg := &rtpubsub.SubscribedMessage{
+		CloudEvent:        map[string]any{"id": "msg1"},
+		Topic:             "a",
+		SubscriptionTopic: "a",
+		PubSub:            req.GetPubsubName(),
+		SubscriberID:      1,
+	}
+	pubErr := make(chan error, 1)
+	go func() {
+		_, err := s.Publish(t.Context(), msg)
+		pubErr <- err
+	}()
+	select {
+	case resp := <-stream.sent:
+		require.Equal(t, msg.CloudEvent["id"], resp.GetEventMessage().GetId())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for event message")
+	}
+
+	cancel()
+	select {
+	case err := <-pubErr:
+		require.ErrorIs(t, err, rtpubsub.ErrSubscriptionClosed)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for the in-flight publish")
+	}
+	select {
+	case <-subErr:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for Subscribe to return")
+	}
+
+	_, err := s.Publish(t.Context(), msg)
+	require.ErrorIs(t, err, rtpubsub.ErrSubscriptionClosed)
+}

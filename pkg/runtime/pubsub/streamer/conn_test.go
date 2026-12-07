@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	rtv1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
+	rtpubsub "github.com/dapr/dapr/pkg/runtime/pubsub"
 )
 
 func TestNotifyPublishResponse(t *testing.T) {
@@ -139,6 +140,6 @@ func TestRegisterPublishResponse(t *testing.T) {
 
 		close(c.closeCh)
 		_, _, err = c.registerPublishResponse(t.Context(), "a")
-		require.EqualError(t, err, "stream closed")
+		require.ErrorIs(t, err, rtpubsub.ErrSubscriptionClosed)
 	})
 }
