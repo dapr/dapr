@@ -238,6 +238,7 @@ func (c *cron) Run(ctx context.Context) error {
 					if !ok {
 						return nil
 					}
+					c.connectionPool.CronRestarted()
 					// nil on the loop is reserved for the pool's
 					// capability signal.
 					if anyhosts == nil {

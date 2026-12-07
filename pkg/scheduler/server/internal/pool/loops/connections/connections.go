@@ -137,6 +137,8 @@ func (c *connections) Handle(ctx context.Context, event loops.EventConn) error {
 		c.handleConcurrencyRelease(e)
 	case *loops.SchedulerInfoUpdate:
 		c.handleSchedulerInfoUpdate(e)
+	case *loops.CronRestart:
+		c.handleCronRestart()
 	case *loops.PullSlotsUpdate:
 		c.pull.HandleSlots(e)
 	case *loops.PullResult:
@@ -179,6 +181,20 @@ func (c *connections) handleSchedulerInfoUpdate(e *loops.SchedulerInfoUpdate) {
 		}
 	}
 	c.pull.Drain()
+}
+
+// handleCronRestart hands back the triggers waiting on a gate or a pull slot.
+func (c *connections) handleCronRestart() {
+	for key, gate := range c.concurrencyGates {
+		if gate.pendingLen() == 0 {
+			continue
+		}
+		for req := gate.dequeue(); req != nil; req = gate.dequeue() {
+			req.ResultFn(api.TriggerResponseResult_UNDELIVERABLE)
+		}
+		monitoring.RecordConcurrencyPending(key, 0)
+	}
+	c.pull.DropParked()
 }
 
 // handleAdd adds a connection to the pool for a given namespace/appID.
