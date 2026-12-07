@@ -25,6 +25,7 @@ import (
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -36,7 +37,11 @@ import (
 
 var log = logger.NewLogger("dapr.runtime.actors.targets.orchestrator")
 
-type EventSink func(*backend.WorkflowMetadata)
+// EventSink is handed a workflow's metadata after every save of its state,
+// the one that creates it included, with the tags of its ExecutionStarted
+// event, which the metadata does not carry. tags is the event's own map and
+// must not be modified.
+type EventSink func(ometa *backend.WorkflowMetadata, tags map[string]string)
 
 type orchestrator struct {
 	*factory
@@ -129,6 +134,7 @@ type orchestrator struct {
 
 	signing  *signing.Signing
 	messages *messages.Messages
+	ordering *ordering.Ordering
 }
 
 type streamFn struct {

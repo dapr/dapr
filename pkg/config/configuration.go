@@ -34,11 +34,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/dapr/dapr/pkg/actors/reserved"
 	configapi "github.com/dapr/dapr/pkg/apis/configuration/v1alpha1"
 	"github.com/dapr/dapr/pkg/buildinfo"
 	env "github.com/dapr/dapr/pkg/config/env"
 	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
 	"github.com/dapr/dapr/utils"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/kit/logger"
 )
 
@@ -184,6 +186,100 @@ type ConfigurationSpec struct {
 	LoggingSpec         *LoggingSpec        `json:"logging,omitempty"         yaml:"logging,omitempty"`
 	WasmSpec            *WasmSpec           `json:"wasm,omitempty"            yaml:"wasm,omitempty"`
 	WorkflowSpec        *WorkflowSpec       `json:"workflow,omitempty"        yaml:"workflow,omitempty"`
+	ActorsSpec          *ActorsSpec         `json:"actors,omitempty"          yaml:"actors,omitempty"`
+}
+
+// ActorsSpec defines the configuration for Dapr actors.
+type ActorsSpec struct {
+	// StateStores binds actor types to state stores other than the default
+	// actor state store. A bound actor type uses only its bound store and
+	// never falls back to the default one.
+	StateStores []ActorStateStoreBinding `json:"stateStores,omitempty" yaml:"stateStores,omitempty"`
+}
+
+// ActorStateStoreBinding binds a set of actor types to one state store.
+type ActorStateStoreBinding struct {
+	// Name is the name of the state store component.
+	Name string `json:"name" yaml:"name"`
+	// ActorTypes are the actor types whose state is kept in this store.
+	ActorTypes []string `json:"actorTypes" yaml:"actorTypes"`
+}
+
+// Validate returns every violation of the actor state store binding rules:
+// each binding names a store and at least one non-empty actor type, an actor
+// type is bound to at most one store, and internal actor types (dapr.internal
+// and dapr.internal.*) cannot be bound.
+func (a *ActorsSpec) Validate() error {
+	if a == nil {
+		return nil
+	}
+
+	var errs []error
+	storeByType := make(map[string]string)
+	for i, binding := range a.StateStores {
+		errs = append(errs, binding.validate(i, storeByType)...)
+	}
+	return errors.Join(errs...)
+}
+
+// validate returns the violations of the binding at index idx. It records the
+// binding's actor types in storeByType, which holds the store each actor type
+// was bound to by the earlier bindings, to report an actor type bound to more
+// than one store.
+func (b ActorStateStoreBinding) validate(idx int, storeByType map[string]string) []error {
+	var errs []error
+	if b.Name == "" {
+		errs = append(errs, fmt.Errorf("spec.actors.stateStores[%d]: name is required", idx))
+	}
+	if len(b.ActorTypes) == 0 {
+		errs = append(errs, fmt.Errorf("spec.actors.stateStores[%d] (%q): actorTypes is required", idx, b.Name))
+	}
+
+	seen := make(map[string]struct{}, len(b.ActorTypes))
+	for _, actorType := range b.ActorTypes {
+		if actorType == "" {
+			errs = append(errs, fmt.Errorf("spec.actors.stateStores[%d] (%q): actor type must not be empty", idx, b.Name))
+			continue
+		}
+		if reserved.IsInternalActorType(actorType) {
+			errs = append(errs, fmt.Errorf("spec.actors.stateStores[%d] (%q): actor type %q is reserved for Dapr internal actors", idx, b.Name, actorType))
+		}
+		if _, ok := seen[actorType]; ok {
+			errs = append(errs, fmt.Errorf("spec.actors.stateStores[%d] (%q): actor type %q is listed more than once", idx, b.Name, actorType))
+			continue
+		}
+		seen[actorType] = struct{}{}
+
+		if store, ok := storeByType[actorType]; ok && store != b.Name {
+			errs = append(errs, fmt.Errorf("spec.actors.stateStores: actor type %q is bound to more than one state store: %q and %q", actorType, store, b.Name))
+			continue
+		}
+		storeByType[actorType] = b.Name
+	}
+	return errs
+}
+
+// StateStoreByActorType returns the name of the state store bound to each
+// actor type. The map is a fresh copy owned by the caller, and is empty when
+// the spec is nil or has no bindings. It assumes the spec is valid: if an
+// actor type appeared in more than one binding, the last one would win.
+func (a *ActorsSpec) StateStoreByActorType() map[string]string {
+	if a == nil {
+		return map[string]string{}
+	}
+
+	var n int
+	for _, binding := range a.StateStores {
+		n += len(binding.ActorTypes)
+	}
+
+	stores := make(map[string]string, n)
+	for _, binding := range a.StateStores {
+		for _, actorType := range binding.ActorTypes {
+			stores[actorType] = binding.Name
+		}
+	}
+	return stores
 }
 
 // WorkflowSpec defines the configuration for Dapr workflows.
@@ -206,11 +302,11 @@ type WorkflowSpec struct {
 	// If omitted, no global maximum will be enforced.
 	GlobalMaxConcurrentActivityInvocations *int32 `json:"globalMaxConcurrentActivityInvocations,omitempty" yaml:"globalMaxConcurrentActivityInvocations,omitempty"`
 
-	// activityDispatchMode is the application-wide activity dispatch mode:
-	// "hashed" or "pull"; nil means "hashed". See ActivityDispatchPull. The
-	// slots offered to the scheduler are MaxConcurrentActivityInvocations less
-	// every activity the replica runs, pull or hashed.
-	ActivityDispatchMode *string `json:"activityDispatchMode,omitempty" yaml:"activityDispatchMode,omitempty"`
+	// dispatchMode is the application-wide dispatch mode of activities and
+	// workflow turns: "hashed" or "pull", nil means "hashed". "pull" requires
+	// MaxConcurrentActivityInvocations and MaxConcurrentWorkflowInvocations, the
+	// slots each replica offers. See ActivityDispatchPull.
+	DispatchMode *string `json:"dispatchMode,omitempty" yaml:"dispatchMode,omitempty"`
 
 	// Per-workflow-name concurrency limits enforced globally by the scheduler.
 	WorkflowConcurrencyLimits []NamedConcurrencyLimit `json:"workflowConcurrencyLimits,omitempty" yaml:"workflowConcurrencyLimits,omitempty"`
@@ -225,6 +321,18 @@ type WorkflowSpec struct {
 	// state once a workflow reaches a terminal state. If not set, workflow
 	// instances will not be automatically purged.
 	StateRetentionPolicy *WorkflowStateRetentionPolicy `json:"stateRetentionPolicy,omitempty" yaml:"stateRetentionPolicy,omitempty"`
+
+	// StateStore is the name of the state store which holds the state of the
+	// app's workflow actor types: the workflow, activity, executor and
+	// retentioner actors. They are bound to it together, as an actor type is
+	// bound by spec.actors.stateStores, and never fall back to the default
+	// actor state store. If omitted, they use the default actor state store.
+	// Setting or changing it does not migrate state. The state of the workflows
+	// started with another store stays in that store, where daprd no longer
+	// reads, lists, purges or cleans it up, so those workflows are not found
+	// and do not continue. Set or change it only when the app has no workflows
+	// in progress, and to the same value on every replica of the app.
+	StateStore string `json:"stateStore,omitempty" yaml:"stateStore,omitempty"`
 }
 
 // WorkflowPriority is the priority block of spec.workflow.
@@ -269,7 +377,7 @@ type NamedConcurrencyLimit struct {
 
 // ActivityConcurrencyLimit defines per-activity-name settings. MaxConcurrent
 // is the global (cross-replica) limit; DispatchMode overrides the
-// application's ActivityDispatchMode for this name, nil inherits it.
+// application's DispatchMode for this name, nil inherits it.
 type ActivityConcurrencyLimit struct {
 	Name          *string `json:"name"                   yaml:"name"`
 	MaxConcurrent *int32  `json:"maxConcurrent"          yaml:"maxConcurrent"`
@@ -277,13 +385,13 @@ type ActivityConcurrencyLimit struct {
 }
 
 const (
-	// ActivityDispatchModeHashed runs each activity on the replica its actor ID
-	// hashes to. This is the default.
-	ActivityDispatchModeHashed = "hashed"
-	// ActivityDispatchModePull lets the scheduler deliver each activity to any
-	// replica with a free slot, where MaxConcurrentActivityInvocations is the
-	// per-replica slot count.
-	ActivityDispatchModePull = "pull"
+	// DispatchModeHashed runs each activity and workflow turn on the replica
+	// its actor ID hashes to. This is the default.
+	DispatchModeHashed = "hashed"
+	// DispatchModePull lets the scheduler deliver each activity and workflow
+	// turn to a replica with a free slot, where MaxConcurrentActivityInvocations
+	// and MaxConcurrentWorkflowInvocations are the per-replica slot counts.
+	DispatchModePull = "pull"
 )
 
 // WorkflowStateRetentionPolicy defines the retention policy of workflow state
@@ -338,6 +446,15 @@ func (p *WorkflowStateRetentionPolicy) UnmarshalJSON(data []byte) error {
 	}
 
 	return nil
+}
+
+// GetStateStore returns the name of the state store bound to the workflow
+// actor types, or "" if they use the default actor state store.
+func (w *WorkflowSpec) GetStateStore() string {
+	if w == nil {
+		return ""
+	}
+	return w.StateStore
 }
 
 func (w *WorkflowSpec) GetMaxConcurrentWorkflowInvocations() *int32 {
@@ -396,7 +513,7 @@ func (w *WorkflowSpec) HasSchedulerConcurrencyLimits() bool {
 
 // ActivityDispatchPull reports whether activities with the given name are
 // pull-dispatched: a per-name entry with a DispatchMode wins, otherwise the
-// application-wide ActivityDispatchMode applies.
+// application-wide DispatchMode applies.
 func (w *WorkflowSpec) ActivityDispatchPull(name string) bool {
 	if w == nil {
 		return false
@@ -406,11 +523,11 @@ func (w *WorkflowSpec) ActivityDispatchPull(name string) bool {
 			return isPull(l.DispatchMode)
 		}
 	}
-	return isPull(w.ActivityDispatchMode)
+	return isPull(w.DispatchMode)
 }
 
 func isPull(mode *string) bool {
-	return mode != nil && *mode == ActivityDispatchModePull
+	return mode != nil && *mode == DispatchModePull
 }
 
 // HasPullActivityDispatch reports whether any activity of this application is
@@ -420,7 +537,7 @@ func (w *WorkflowSpec) HasPullActivityDispatch() bool {
 	if w == nil {
 		return false
 	}
-	if isPull(w.ActivityDispatchMode) {
+	if isPull(w.DispatchMode) {
 		return true
 	}
 	for _, l := range w.ActivityConcurrencyLimits {
@@ -431,6 +548,18 @@ func (w *WorkflowSpec) HasPullActivityDispatch() bool {
 	return false
 }
 
+// HasPullDispatch reports whether activities or workflow turns are
+// pull-dispatched.
+func (w *WorkflowSpec) HasPullDispatch() bool {
+	return w.HasPullActivityDispatch() || w.HasPullWorkflowDispatch()
+}
+
+// HasPullWorkflowDispatch reports whether workflow turns are pull-dispatched,
+// which is the application-wide mode. Validation requires the workflow cap.
+func (w *WorkflowSpec) HasPullWorkflowDispatch() bool {
+	return w != nil && isPull(w.DispatchMode)
+}
+
 // validateWorkflowSpec rejects dispatch settings the runtime cannot honour.
 func (c *Configuration) validateWorkflowSpec() error {
 	w := c.Spec.WorkflowSpec
@@ -439,10 +568,10 @@ func (c *Configuration) validateWorkflowSpec() error {
 	}
 
 	validMode := func(mode *string) bool {
-		return mode == nil || *mode == ActivityDispatchModeHashed || *mode == ActivityDispatchModePull
+		return mode == nil || *mode == DispatchModeHashed || *mode == DispatchModePull
 	}
-	if !validMode(w.ActivityDispatchMode) {
-		return fmt.Errorf("invalid workflow activityDispatchMode %q: must be %q or %q", *w.ActivityDispatchMode, ActivityDispatchModeHashed, ActivityDispatchModePull)
+	if !validMode(w.DispatchMode) {
+		return fmt.Errorf("invalid workflow dispatchMode %q: must be %q or %q", *w.DispatchMode, DispatchModeHashed, DispatchModePull)
 	}
 
 	// A name may repeat as before (the last limit wins), but not once a
@@ -450,7 +579,7 @@ func (c *Configuration) validateWorkflowSpec() error {
 	seen := make(map[string]bool, len(w.ActivityConcurrencyLimits))
 	for _, l := range w.ActivityConcurrencyLimits {
 		if !validMode(l.DispatchMode) {
-			return fmt.Errorf("invalid dispatchMode %q in workflow activityConcurrencyLimits: must be %q or %q", *l.DispatchMode, ActivityDispatchModeHashed, ActivityDispatchModePull)
+			return fmt.Errorf("invalid dispatchMode %q in workflow activityConcurrencyLimits: must be %q or %q", *l.DispatchMode, DispatchModeHashed, DispatchModePull)
 		}
 		if l.Name == nil {
 			if l.DispatchMode != nil {
@@ -468,6 +597,9 @@ func (c *Configuration) validateWorkflowSpec() error {
 	// count; without one the scheduler would deliver everything on arrival.
 	if w.HasPullActivityDispatch() && w.GetMaxConcurrentActivityInvocations() == nil {
 		return errors.New("workflow activity dispatchMode pull requires maxConcurrentActivityInvocations to be set to a positive value: it is the number of activity slots each sidecar offers to the scheduler")
+	}
+	if w.HasPullWorkflowDispatch() && w.GetMaxConcurrentWorkflowInvocations() == nil {
+		return errors.New("workflow dispatchMode pull requires maxConcurrentWorkflowInvocations to be set to a positive value: it is the number of workflow slots each sidecar offers to the scheduler")
 	}
 
 	return w.Priority.validate()
@@ -500,9 +632,43 @@ func (p *WorkflowPriority) validate() error {
 	return nil
 }
 
+// IsPriorityLevel reports whether level is exactly one of PriorityLevels. The
+// match is case sensitive, as the CRD enum is.
+func IsPriorityLevel(level string) bool {
+	return slices.Contains(PriorityLevels, level)
+}
+
+// priorityLevelEnums pairs each level name with its durabletask value.
+var priorityLevelEnums = map[string]protos.PriorityLevel{
+	PriorityLevelCritical:   protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL,
+	PriorityLevelHigh:       protos.PriorityLevel_PRIORITY_LEVEL_HIGH,
+	PriorityLevelNormal:     protos.PriorityLevel_PRIORITY_LEVEL_NORMAL,
+	PriorityLevelLow:        protos.PriorityLevel_PRIORITY_LEVEL_LOW,
+	PriorityLevelBackground: protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND,
+}
+
+// PriorityLevelOf returns the name of a durabletask level, and false when it
+// is unspecified or not one the runtime knows.
+func PriorityLevelOf(level protos.PriorityLevel) (string, bool) {
+	for name, l := range priorityLevelEnums {
+		if l == level {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// PriorityLevelEnum returns the durabletask level for a name, unspecified
+// when the name is not one of PriorityLevels.
+func PriorityLevelEnum(name string) protos.PriorityLevel {
+	return priorityLevelEnums[name]
+}
+
 func validatePriorityValues(where string, level *string, weight *uint32) error {
-	if level != nil && !slices.Contains(PriorityLevels, *level) {
-		return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+	if level != nil {
+		if !IsPriorityLevel(*level) {
+			return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+		}
 	}
 	if weight != nil && (*weight < MinFairnessWeight || *weight > MaxFairnessWeight) {
 		return fmt.Errorf("invalid fairnessWeight %d in %s: must be between %d and %d", *weight, where, MinFairnessWeight, MaxFairnessWeight)
@@ -510,13 +676,24 @@ func validatePriorityValues(where string, level *string, weight *uint32) error {
 	return nil
 }
 
-// ActivityPriority resolves an activity's level and weight: its own entry, else
-// the calling workflow's, else the default. Empty and zero mean unset.
-func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (level string, weight uint32) {
-	if w == nil || w.Priority == nil {
-		return "", 0
-	}
-	p := w.Priority
+// ActivityPriority is the activity's entry, else its workflow's entry, else
+// the workflow's start value, else the default, field by field.
+func (w *WorkflowSpec) ActivityPriority(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, workflowName, startLevel, startWeight)
+}
+
+// WorkflowPriority is the workflow's entry, else its start value, else the default.
+func (w *WorkflowSpec) WorkflowPriority(workflowName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority("", workflowName, startLevel, startWeight)
+}
+
+// ActivityReceivedPriority is the activity's entry, else what the caller sent,
+// else the default.
+func (w *WorkflowSpec) ActivityReceivedPriority(activityName, sentLevel string, sentWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, "", sentLevel, sentWeight)
+}
+
+func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel string, startWeight uint32) (level string, weight uint32) {
 	take := func(l *string, wt *uint32) {
 		if level == "" && l != nil {
 			level = *l
@@ -525,13 +702,28 @@ func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (leve
 			weight = *wt
 		}
 	}
-	if e := findPriority(p.Activities, activityName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	var p *WorkflowPriority
+	if w != nil {
+		p = w.Priority
 	}
-	if e := findPriority(p.Workflows, workflowName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	if p != nil && activityName != "" {
+		if e := findPriority(p.Activities, activityName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
 	}
-	if p.Default != nil {
+	if p != nil && workflowName != "" {
+		if e := findPriority(p.Workflows, workflowName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
+	}
+	if !IsPriorityLevel(startLevel) {
+		startLevel = ""
+	}
+	if startWeight > MaxFairnessWeight {
+		startWeight = 0
+	}
+	take(&startLevel, &startWeight)
+	if p != nil && p.Default != nil {
 		take(p.Default.PriorityLevel, p.Default.FairnessWeight)
 	}
 	return level, weight
@@ -974,7 +1166,11 @@ func LoadDefaultConfiguration() *Configuration {
 func LoadStandaloneConfiguration(configs ...string) (*Configuration, error) {
 	conf := LoadDefaultConfiguration()
 
-	// Load all config files and apply them on top of the default config
+	// Load all config files and apply them on top of the default config.
+	// Decoding a file replaces lists, so the actor state store bindings of
+	// each file are collected and set once all files are decoded: every
+	// file's bindings apply, and validation sees them together.
+	var bindings []ActorStateStoreBinding
 	for _, config := range configs {
 		_, err := os.Stat(config)
 		if err != nil {
@@ -989,18 +1185,26 @@ func LoadStandaloneConfiguration(configs ...string) (*Configuration, error) {
 		// Parse environment variables from yaml
 		b = []byte(os.ExpandEnv(string(b)))
 
+		if conf.Spec.ActorsSpec != nil {
+			conf.Spec.ActorsSpec.StateStores = nil
+		}
 		err = yaml.Unmarshal(b, conf)
 		if err != nil {
 			return nil, err
 		}
+		if conf.Spec.ActorsSpec != nil {
+			bindings = append(bindings, conf.Spec.ActorsSpec.StateStores...)
+		}
+	}
+	// A later file may set spec.actors to null, which drops the struct.
+	if len(bindings) > 0 && conf.Spec.ActorsSpec == nil {
+		conf.Spec.ActorsSpec = &ActorsSpec{}
+	}
+	if conf.Spec.ActorsSpec != nil {
+		conf.Spec.ActorsSpec.StateStores = bindings
 	}
 
-	err := conf.sortAndValidateSecretsConfiguration()
-	if err != nil {
-		return nil, err
-	}
-
-	if err = conf.validateWorkflowSpec(); err != nil {
+	if err := conf.validate(); err != nil {
 		return nil, err
 	}
 
@@ -1034,12 +1238,7 @@ func LoadKubernetesConfiguration(config string, namespace string, operatorClient
 		return nil, nil, err
 	}
 
-	err = conf.sortAndValidateSecretsConfiguration()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if err = conf.validateWorkflowSpec(); err != nil {
+	if err = conf.validate(); err != nil {
 		return nil, nil, err
 	}
 
@@ -1316,6 +1515,18 @@ func (c *Configuration) sortMetricsSpec() {
 	if c.Spec.MetricsSpec.RecordErrorCodes != nil {
 		c.Spec.MetricSpec.RecordErrorCodes = c.Spec.MetricsSpec.RecordErrorCodes
 	}
+}
+
+// validate validates a loaded configuration. It is the single validation
+// entry point shared by the standalone and Kubernetes loaders.
+func (c *Configuration) validate() error {
+	if err := c.sortAndValidateSecretsConfiguration(); err != nil {
+		return err
+	}
+	if err := c.validateWorkflowSpec(); err != nil {
+		return err
+	}
+	return c.Spec.ActorsSpec.Validate()
 }
 
 // Validate the secrets configuration and sort to the allowed and denied lists if present.
