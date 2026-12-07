@@ -565,4 +565,4 @@ replace (
 // This ensures that go.mod and go.sum are up-to-date for each go.mod file.
 
 // TODO: temporary, until dapr/components-contrib#4713 merges; replace with a components-contrib bump.
-replace github.com/dapr/components-contrib => github.com/arturotrenard/components-contrib v0.0.0-20261123071943-66ef49804cfe
+replace github.com/dapr/components-contrib => github.com/arturotrenard/components-contrib v0.0.0-20261207144240-edc52dc9ec40
