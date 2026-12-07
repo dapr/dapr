@@ -38,16 +38,16 @@ func TestChildStartPriority(t *testing.T) {
 
 	o := &orchestrator{factory: &factory{}}
 	got := o.childStartPriority(started)
-	assert.Equal(t, levelLow, got.GetPriorityLevel(), "no resolver: the parent's start value")
+	assert.Equal(t, levelLow, got.GetPriorityLevel(), "no spec: the parent's start value")
 	assert.Equal(t, uint32(4), got.GetFairnessWeight())
 	assert.NotSame(t, started.GetPriority(), got, "a copy, not the parent's")
-	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "no resolver and no start value")
+	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "no spec and no start value")
 
 	spec := &config.WorkflowSpec{Priority: &config.WorkflowPriority{
 		Default:   &config.PriorityValues{PriorityLevel: new(config.PriorityLevelHigh), FairnessWeight: new(uint32(2))},
 		Workflows: []config.NamedPriorityValues{{Name: new("parent"), PriorityLevel: new(config.PriorityLevelCritical)}},
 	}}
-	o = &orchestrator{factory: &factory{workflowSentPriority: spec.WorkflowSentPriority}}
+	o = &orchestrator{factory: &factory{priority: spec}}
 
 	got = o.childStartPriority(started)
 	require.NotNil(t, got)
@@ -59,9 +59,6 @@ func TestChildStartPriority(t *testing.T) {
 	got = o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other", Priority: &protos.Priority{PriorityLevel: levelLow.Enum()}})
 	assert.Equal(t, levelLow, got.GetPriorityLevel(), "the parent's start level")
 	assert.Nil(t, got.FairnessWeight, "no weight from the parent's default")
-
-	o = &orchestrator{factory: &factory{workflowSentPriority: (*config.WorkflowSpec)(nil).WorkflowSentPriority}}
-	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "nothing resolved: nothing sent")
 }
 
 func TestPriorityOf(t *testing.T) {

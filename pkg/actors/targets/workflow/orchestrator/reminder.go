@@ -372,7 +372,7 @@ func (o *orchestrator) pullTurn(req *actorapi.CreateReminderRequest, workflowNam
 	if !o.workflowDispatchPull || req.ActorType != o.actorType || !isTurnReminder(req.Name) {
 		return
 	}
-	common.PullTurn(req, o.workflowPriority, workflowName, startPriority)
+	common.PullTurn(req, o.priority.WorkflowPriority, workflowName, startPriority)
 }
 
 // deleteAllReminders deletes all reminders for the workflow and its

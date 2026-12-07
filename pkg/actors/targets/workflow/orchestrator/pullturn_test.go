@@ -79,10 +79,6 @@ var pullTurnSpec = &config.WorkflowSpec{Priority: &config.WorkflowPriority{
 	},
 }}
 
-func workflowPriorityOf(name, startLevel string, startWeight uint32) (string, uint32) {
-	return pullTurnSpec.WorkflowPriority(name, startLevel, startWeight)
-}
-
 // startedHigh5 is what a workflow started with api.WithPriority(HIGH, 5) carries.
 var startedHigh5 = &protos.Priority{
 	PriorityLevel:  protos.PriorityLevel_PRIORITY_LEVEL_HIGH.Enum(),
@@ -94,7 +90,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("turn reminders are pull with the workflow's priority", func(t *testing.T) {
 		t.Parallel()
-		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, Priority: pullTurnSpec})
 		own := o.actorTypeBuilder.Workflow("testapp")
 		payments := paymentsName
 
@@ -130,7 +126,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("a turn takes what its workflow was started with when it has no entry", func(t *testing.T) {
 		t.Parallel()
-		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, Priority: pullTurnSpec})
 		own := o.actorTypeBuilder.Workflow("testapp")
 		orders := "orders"
 
@@ -158,7 +154,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("the config entry beats what the workflow was started with", func(t *testing.T) {
 		t.Parallel()
-		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, Priority: pullTurnSpec})
 		payments := paymentsName
 		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments, startedHigh5)
 		require.NoError(t, err)
@@ -168,7 +164,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("reminders that run no turn stay unmarked", func(t *testing.T) {
 		t.Parallel()
-		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, Priority: pullTurnSpec})
 		own := o.actorTypeBuilder.Workflow("testapp")
 		payments := paymentsName
 
@@ -183,7 +179,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("another app's workflow keeps its regular routing", func(t *testing.T) {
 		t.Parallel()
-		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf})
+		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, Priority: pullTurnSpec})
 		payments := paymentsName
 		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("otherapp"), &payments, startedHigh5)
 		require.NoError(t, err)
@@ -193,7 +189,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("off unless configured", func(t *testing.T) {
 		t.Parallel()
-		o, creates := pullTurnOrchestrator(t, Options{WorkflowPriority: workflowPriorityOf})
+		o, creates := pullTurnOrchestrator(t, Options{Priority: pullTurnSpec})
 		payments := paymentsName
 		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments, startedHigh5)
 		require.NoError(t, err)
@@ -211,20 +207,20 @@ func Test_pullTurn(t *testing.T) {
 		}
 	})
 
-	t.Run("pull without a priority block leaves priority unset", func(t *testing.T) {
+	t.Run("pull without a priority block carries the start value", func(t *testing.T) {
 		t.Parallel()
 		o, _ := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true})
 		payments := paymentsName
 		req, err := o.buildReminderRequest("start-es-1", nil, time.Now(), o.actorTypeBuilder.Workflow("testapp"), &payments, startedHigh5)
 		require.NoError(t, err)
 		assert.True(t, req.Pull)
-		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, req.PriorityLevel)
-		assert.Zero(t, req.FairnessWeight)
+		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH, req.PriorityLevel)
+		assert.Equal(t, uint32(5), req.FairnessWeight)
 	})
 
 	t.Run("a cascade terminate carries what the child was started with", func(t *testing.T) {
 		t.Parallel()
-		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf, WorkflowSentPriority: pullTurnSpec.WorkflowSentPriority})
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, Priority: pullTurnSpec})
 		// The parent has the payments entry and no start value, so its child
 		// orders, which has no entry, was started with critical 6.
 		state := &wfenginestate.State{History: []*backend.HistoryEvent{
@@ -243,7 +239,7 @@ func Test_pullTurn(t *testing.T) {
 
 	t.Run("a cascade terminate of a child started with nothing takes the default", func(t *testing.T) {
 		t.Parallel()
-		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, WorkflowPriority: workflowPriorityOf, WorkflowSentPriority: pullTurnSpec.WorkflowSentPriority})
+		o, creates := pullTurnOrchestrator(t, Options{WorkflowDispatchPull: true, Priority: pullTurnSpec})
 		state := &wfenginestate.State{History: []*backend.HistoryEvent{
 			{EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{Name: "parent"}}},
 			{EventType: &protos.HistoryEvent_ChildWorkflowInstanceCreated{ChildWorkflowInstanceCreated: &protos.ChildWorkflowInstanceCreatedEvent{InstanceId: "child-1", Name: "orders"}}},
