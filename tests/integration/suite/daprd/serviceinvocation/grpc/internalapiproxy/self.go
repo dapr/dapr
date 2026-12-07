@@ -1,0 +1,58 @@
+/*
+Copyright 2026 The Dapr Authors
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package internalapiproxy
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	"github.com/dapr/dapr/tests/integration/framework"
+	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
+	"github.com/dapr/dapr/tests/integration/suite"
+)
+
+func init() {
+	suite.Register(new(self))
+}
+
+// self ensures an app cannot proxy an internal API method to its own daprd.
+type self struct {
+	daprd *daprd.Daprd
+}
+
+func (s *self) Setup(t *testing.T) []framework.Option {
+	s.daprd = daprd.New(t)
+
+	return []framework.Option{
+		framework.WithProcesses(s.daprd),
+	}
+}
+
+func (s *self) Run(t *testing.T, ctx context.Context) {
+	s.daprd.WaitUntilRunning(t, ctx)
+
+	pctx := metadata.AppendToOutgoingContext(ctx, "dapr-app-id", s.daprd.AppID())
+	client := internalv1pb.NewServiceInvocationClient(s.daprd.GRPCConn(t, ctx))
+
+	_, err := client.CallLocal(pctx, internalv1pb.NewInternalInvokeRequest("foo"))
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "err: %v", err)
+	assert.Contains(t, status.Convert(err).Message(), "internal API")
+}

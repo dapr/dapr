@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/actors/hostauthz"
+	"github.com/dapr/dapr/pkg/actors/reserved"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/pkg/scheduler/monitoring"
@@ -57,16 +58,30 @@ func (a *Authz) Metadata(ctx context.Context, meta *schedulerv1pb.JobMetadata) e
 // Job authorizes a request for a named job. An actor targeted job on a
 // reserved internal actor type (dapr.internal.<namespace>.<appid>.*) must
 // belong to the requesting app. The one exception is scheduling, without
-// overwrite, an activity result reminder on a workflow actor in the same
-// namespace, which is how an activity host delivers a result to the
+// overwrite, a one-shot activity result reminder on a workflow actor in the
+// same namespace, which is how an activity host delivers a result to the
 // workflow's app: reading, deleting or replacing such a job stays with the
 // owner.
 func (a *Authz) Job(ctx context.Context, req Request) error {
 	schedule, ok := req.(*schedulerv1pb.ScheduleJobRequest)
-	return a.job(ctx, req.GetName(), req.GetMetadata(), ok && !schedule.GetOverwrite())
+	return a.job(ctx, req.GetName(), req.GetMetadata(), ok && !schedule.GetOverwrite() && isOneShot(schedule.GetJob()))
 }
 
-func (a *Authz) job(ctx context.Context, name string, meta *schedulerv1pb.JobMetadata, createOnly bool) error {
+// isOneShot reports whether job has the shape of an activity result reminder
+// as the workflow engine creates it: due once, never repeated, and on failure
+// not retried faster than common.RetryForeverPolicy does. The workflow actor
+// acks such a job on its first fire so the Scheduler deletes it, whereas a
+// schedule or a zero retry interval would keep it firing at the workflow's
+// app for as long as it is stored, and only the owner can delete it.
+func isOneShot(job *schedulerv1pb.Job) bool {
+	if job != nil && (job.Schedule != nil || job.Repeats != nil) {
+		return false
+	}
+	constant := job.GetFailurePolicy().GetConstant()
+	return constant == nil || constant.GetInterval().AsDuration() >= common.RetryBackoffBase
+}
+
+func (a *Authz) job(ctx context.Context, name string, meta *schedulerv1pb.JobMetadata, oneShotCreate bool) error {
 	if err := a.authz(ctx, meta.GetNamespace(), meta.GetAppId()); err != nil {
 		return err
 	}
@@ -81,14 +96,23 @@ func (a *Authz) job(ctx context.Context, name string, meta *schedulerv1pb.JobMet
 		return nil
 	}
 
-	activityResult := createOnly &&
+	activityResult := oneShotCreate &&
 		strings.HasPrefix(name, common.ReminderPrefixActivityResult) &&
-		strings.HasPrefix(actor.GetType(), "dapr.internal."+meta.GetNamespace()+".") &&
+		strings.HasPrefix(actor.GetType(), reserved.InternalActorTypePrefix+meta.GetNamespace()+".") &&
 		strings.HasSuffix(actor.GetType(), ".workflow")
 	if !activityResult {
 		log.Debugf("internal actor type does not belong to app: type=%s, req=%s/%s", actor.GetType(), meta.GetNamespace(), meta.GetAppId())
 		monitoring.RecordSidecarAuthError()
 		return status.Errorf(codes.PermissionDenied, "actor type %s is not allowed for app ID %s in namespace %s", actor.GetType(), meta.GetAppId(), meta.GetNamespace())
+	}
+
+	// An activity result only writes the workflow's inbox, so it is never
+	// pulled. Pull or priority here would let the caller take the other
+	// app's workflow slots.
+	if meta.GetPull() || meta.GetPriority() != nil {
+		log.Debugf("activity result on another app's workflow with pull or priority: type=%s, req=%s/%s", actor.GetType(), meta.GetNamespace(), meta.GetAppId())
+		monitoring.RecordSidecarAuthError()
+		return status.Errorf(codes.PermissionDenied, "an activity result reminder on another app's workflow cannot be pull dispatched")
 	}
 
 	return nil

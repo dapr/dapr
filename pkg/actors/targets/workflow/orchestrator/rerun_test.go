@@ -35,17 +35,19 @@ import (
 
 func TestRerunChildWorkflow(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		parent   bool
-		status   protos.OrchestrationStatus
-		eventID  uint32
-		wantCode codes.Code
+		name       string
+		parent     bool
+		propagated bool
+		status     protos.OrchestrationStatus
+		eventID    uint32
+		wantCode   codes.Code
 	}{
-		{"completed child", true, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, 0, codes.OK},
-		{"failed child", true, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, 0, codes.OK},
-		{"running child", true, protos.OrchestrationStatus_ORCHESTRATION_STATUS_RUNNING, 0, codes.InvalidArgument},
-		{"missing child event", true, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, 99, codes.NotFound},
-		{"completed root", false, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, 0, codes.OK},
+		{"completed child", true, false, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, 0, codes.OK},
+		{"failed child", true, false, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, 0, codes.OK},
+		{"running child", true, false, protos.OrchestrationStatus_ORCHESTRATION_STATUS_RUNNING, 0, codes.InvalidArgument},
+		{"missing child event", true, false, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, 99, codes.NotFound},
+		{"child with propagated history", true, true, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, 0, codes.FailedPrecondition},
+		{"completed root", false, false, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, 0, codes.OK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const sourceID = "parent:0000"
@@ -78,6 +80,11 @@ func TestRerunChildWorkflow(t *testing.T) {
 			if tc.parent {
 				require.Equal(t, "parent", h.orch.ometa.ParentInstanceId)
 			}
+			if tc.propagated {
+				h.orch.state.SetIncomingHistory(&protos.PropagatedHistory{
+					Scope: protos.HistoryPropagationScope_HISTORY_PROPAGATION_SCOPE_LINEAGE,
+				})
+			}
 			h.persist(t)
 			data, err := proto.Marshal(&backend.RerunWorkflowFromEventRequest{
 				SourceInstanceID: sourceID, NewInstanceID: new("rerun"), EventID: tc.eventID,
@@ -85,6 +92,9 @@ func TestRerunChildWorkflow(t *testing.T) {
 			require.NoError(t, err)
 			_, err = h.orch.handleInvoke(t.Context(), internalsv1pb.NewInternalInvokeRequest(todo.ForkWorkflowHistory).WithData(data))
 			require.Equal(t, tc.wantCode, status.Code(err), "rerun returned %v", err)
+			if tc.propagated {
+				require.ErrorContains(t, err, "cannot rerun a child workflow with propagated history")
+			}
 			require.True(t, proto.Equal(originalStart, started), "fork must preserve the source's parent link")
 			if tc.wantCode != codes.OK {
 				require.Nil(t, forked)

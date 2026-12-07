@@ -89,7 +89,8 @@ func (f *Fork) Build() (*state.State, error) {
 		}
 
 		var err error
-		found, err = f.handleFound(i, his)
+		// Rerun metadata and input belong to the new instance, not the source.
+		found, err = f.handleFound(i, proto.CloneOf(his))
 		if err != nil {
 			return nil, err
 		}
@@ -118,9 +119,10 @@ func (f *Fork) Build() (*state.State, error) {
 
 	// Ensure incomplete child workflows are also rerun.
 	for _, unfin := range f.unfinishedChildWorkflows {
-		sub := unfin.GetChildWorkflowInstanceCreated()
-		sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, unfin.EventId)
-		f.newState.AddToInbox(unfin)
+		child := proto.CloneOf(unfin)
+		sub := child.GetChildWorkflowInstanceCreated()
+		sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, child.EventId)
+		f.newState.AddToInbox(child)
 	}
 
 	f.newState.AddToInbox(found)
@@ -142,9 +144,11 @@ func (f *Fork) handleBefore(his *backend.HistoryEvent) {
 		// A rerun is an independent instance. It must not send another
 		// completion to the source child's parent. Clone before detaching
 		// so the source history keeps its original parent relationship.
-		started := proto.Clone(his).(*protos.HistoryEvent)
-		started.GetExecutionStarted().ParentInstance = nil
-		f.newState.AddToHistory(started)
+		if his.GetExecutionStarted().GetParentInstance() != nil {
+			his = proto.CloneOf(his)
+			his.GetExecutionStarted().ParentInstance = nil
+		}
+		f.newState.AddToHistory(his)
 
 	case *protos.HistoryEvent_TaskScheduled:
 		f.unfinishedActivities[his.GetEventId()] = his

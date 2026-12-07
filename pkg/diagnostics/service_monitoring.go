@@ -9,6 +9,7 @@ import (
 	"go.opencensus.io/stats"
 	"go.opencensus.io/stats/view"
 	"go.opencensus.io/tag"
+	"google.golang.org/grpc/codes"
 
 	diagUtils "github.com/dapr/dapr/pkg/diagnostics/utils"
 	"github.com/dapr/dapr/pkg/security/spiffe"
@@ -621,10 +622,21 @@ func (s *serviceMetrics) ServiceInvocationRequestReceived(sourceAppID string) {
 	}
 }
 
+// invocationStatusLabel returns the value of the status tag for a service
+// invocation response. The code is chosen by the invoked app, so anything that
+// is neither a gRPC nor an HTTP status code shares one value, to keep the
+// number of time series bounded.
+func invocationStatusLabel(status int32) string {
+	if (status >= 0 && status <= int32(codes.Unauthenticated)) || (status >= 100 && status <= 599) {
+		return strconv.Itoa(int(status))
+	}
+	return "invalid"
+}
+
 // ServiceInvocationResponseSent records the number of service invocation responses sent.
 func (s *serviceMetrics) ServiceInvocationResponseSent(destinationAppID string, status int32) {
 	if s.enabled {
-		statusCode := strconv.Itoa(int(status))
+		statusCode := invocationStatusLabel(status)
 		stats.RecordWithOptions(
 			s.ctx,
 			stats.WithRecorder(s.meter),
@@ -640,7 +652,7 @@ func (s *serviceMetrics) ServiceInvocationResponseSent(destinationAppID string, 
 // ServiceInvocationResponseReceived records the number of service invocation responses received.
 func (s *serviceMetrics) ServiceInvocationResponseReceived(sourceAppID string, status int32, start time.Time) {
 	if s.enabled {
-		statusCode := strconv.Itoa(int(status))
+		statusCode := invocationStatusLabel(status)
 		stats.RecordWithOptions(
 			s.ctx,
 			stats.WithRecorder(s.meter),
@@ -667,7 +679,7 @@ func (s *serviceMetrics) ServiceInvocationResponseReceived(sourceAppID string, s
 // this is mainly targeted to recording errors for proxying gRPC streaming calls
 func (s *serviceMetrics) ServiceInvocationStreamingResponseReceived(sourceAppID string, status int32) {
 	if s.enabled {
-		statusCode := strconv.Itoa(int(status))
+		statusCode := invocationStatusLabel(status)
 		stats.RecordWithOptions(
 			s.ctx,
 			stats.WithRecorder(s.meter),
