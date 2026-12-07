@@ -314,7 +314,11 @@ type WorkflowSpec struct {
 	// plus optional per-name dispatch mode overrides.
 	ActivityConcurrencyLimits []ActivityConcurrencyLimit `json:"activityConcurrencyLimits,omitempty" yaml:"activityConcurrencyLimits,omitempty"`
 
-	// Priority orders this application's activities while they wait for a free sidecar slot under pull dispatch.
+	// Priority orders waiting activities under pull dispatch, and waiting
+	// workflow turns on the owning sidecar in any dispatch mode when
+	// maxConcurrentWorkflowInvocations is set. Turns held by
+	// globalMaxConcurrentWorkflowInvocations or workflowConcurrencyLimits run in
+	// arrival order.
 	Priority *WorkflowPriority `json:"priority,omitempty" yaml:"priority,omitempty"`
 
 	// StateRetentionPolicy defines the retention configuration for workflow

@@ -207,8 +207,11 @@ type WorkflowSpec struct {
 	// +optional
 	ActivityConcurrencyLimits []ActivityConcurrencyLimit `json:"activityConcurrencyLimits,omitempty"`
 
-	// Priority orders this application's activities while they wait for a free
-	// sidecar slot under pull dispatch.
+	// Priority orders waiting activities under pull dispatch, and waiting
+	// workflow turns on the owning sidecar in any dispatch mode when
+	// maxConcurrentWorkflowInvocations is set. Turns held by
+	// globalMaxConcurrentWorkflowInvocations or workflowConcurrencyLimits run in
+	// arrival order.
 	// +optional
 	Priority *WorkflowPriority `json:"priority,omitempty"`
 
@@ -279,13 +282,13 @@ type WorkflowPriority struct {
 
 // PriorityValues is a priority level and a fairness weight, either optional.
 type PriorityValues struct {
-	// PriorityLevel is the strict order between waiting activities: critical,
-	// high, normal, low or background. Unset means normal.
+	// PriorityLevel is the strict order between waiting activities or workflow
+	// turns: critical, high, normal, low or background. Unset means normal.
 	// +kubebuilder:validation:Enum=critical;high;normal;low;background
 	// +optional
 	PriorityLevel *string `json:"priorityLevel,omitempty"`
-	// FairnessWeight shares slots between activity names at the same level in
-	// proportion to their weights, 1 to 1000. Unset means 1.
+	// FairnessWeight shares slots between workflow or activity names at the
+	// same level in proportion to their weights, 1 to 1000. Unset means 1.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
@@ -296,13 +299,13 @@ type PriorityValues struct {
 type NamedPriorityValues struct {
 	// Name is the workflow or activity name the entry applies to.
 	Name *string `json:"name"`
-	// PriorityLevel is the strict order between waiting activities: critical,
-	// high, normal, low or background.
+	// PriorityLevel is the strict order between waiting activities or workflow
+	// turns: critical, high, normal, low or background.
 	// +kubebuilder:validation:Enum=critical;high;normal;low;background
 	// +optional
 	PriorityLevel *string `json:"priorityLevel,omitempty"`
-	// FairnessWeight shares slots between activity names at the same level in
-	// proportion to their weights, 1 to 1000.
+	// FairnessWeight shares slots between workflow or activity names at the
+	// same level in proportion to their weights, 1 to 1000.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional

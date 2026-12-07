@@ -15,6 +15,7 @@ package actors
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -126,7 +127,7 @@ func TestTurnQueue(t *testing.T) {
 			turnItem("b-6", "b", "normal", 1),
 			turnItem("b-7", "b", "normal", 1),
 		)
-		assert.Equal(t, []string{"a-2", "a-3", "b-6", "a-4", "b-7"}, takeIDs(t, q, 5))
+		assert.Equal(t, []string{"a-2", "b-6", "a-3", "b-7", "a-4"}, takeIDs(t, q, 5))
 	})
 
 	t.Run("a turn whose wait ends leaves the queue", func(t *testing.T) {
@@ -162,6 +163,24 @@ func TestTurnQueue(t *testing.T) {
 		require.True(t, ok, "a is ahead of startAt, so it is kept")
 		assert.Nil(t, n.turns)
 		assert.Equal(t, []string{"b-1"}, takeIDs(t, q, 1))
+	})
+
+	t.Run("idle names are dropped once others pass them", func(t *testing.T) {
+		t.Parallel()
+		q := newTurnQueue()
+		for i := range 1000 {
+			name := fmt.Sprintf("n-%d", i)
+			queueTurns(t, q, turnItem(name, name, "", 1))
+			takeIDs(t, q, 1)
+		}
+		for i := range 50 {
+			queueTurns(t, q, turnItem(fmt.Sprintf("busy-%d", i), "busy", "", 1))
+			takeIDs(t, q, 1)
+		}
+
+		q.lock.Lock()
+		defer q.lock.Unlock()
+		assert.Len(t, q.levels[2].names, 1)
 	})
 
 	t.Run("next waits for a turn", func(t *testing.T) {

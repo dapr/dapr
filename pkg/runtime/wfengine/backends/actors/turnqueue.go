@@ -136,7 +136,11 @@ func (q *turnQueue) take() *waitingTurn {
 			bestName string
 		)
 		for name, n := range lv.names {
-			if len(n.turns) > 0 && (best == nil || n.charged < best.charged || (n.charged == best.charged && n.seq < best.seq)) {
+			if len(n.turns) == 0 {
+				lv.forget(name, n)
+				continue
+			}
+			if best == nil || n.charged < best.charged || (n.charged == best.charged && n.seq < best.seq) {
 				best, bestName = n, name
 			}
 		}

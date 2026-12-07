@@ -697,8 +697,11 @@ spec:
                     type: integer
                   priority:
                     description: |-
-                      Priority orders this application's activities while they wait for a free
-                      sidecar slot under pull dispatch.
+                      Priority orders waiting activities under pull dispatch, and waiting
+                      workflow turns on the owning sidecar in any dispatch mode when
+                      maxConcurrentWorkflowInvocations is set. Turns held by
+                      globalMaxConcurrentWorkflowInvocations or workflowConcurrencyLimits run in
+                      arrival order.
                     properties:
                       activities:
                         description: Activities lists per-activity-name values.
@@ -708,8 +711,8 @@ spec:
                           properties:
                             fairnessWeight:
                               description: |-
-                                FairnessWeight shares slots between activity names at the same level in
-                                proportion to their weights, 1 to 1000.
+                                FairnessWeight shares slots between workflow or activity names at the
+                                same level in proportion to their weights, 1 to 1000.
                               format: int32
                               maximum: 1000
                               minimum: 1
@@ -720,8 +723,8 @@ spec:
                               type: string
                             priorityLevel:
                               description: |-
-                                PriorityLevel is the strict order between waiting activities: critical,
-                                high, normal, low or background.
+                                PriorityLevel is the strict order between waiting activities or workflow
+                                turns: critical, high, normal, low or background.
                               enum:
                               - critical
                               - high
@@ -740,16 +743,16 @@ spec:
                         properties:
                           fairnessWeight:
                             description: |-
-                              FairnessWeight shares slots between activity names at the same level in
-                              proportion to their weights, 1 to 1000. Unset means 1.
+                              FairnessWeight shares slots between workflow or activity names at the
+                              same level in proportion to their weights, 1 to 1000. Unset means 1.
                             format: int32
                             maximum: 1000
                             minimum: 1
                             type: integer
                           priorityLevel:
                             description: |-
-                              PriorityLevel is the strict order between waiting activities: critical,
-                              high, normal, low or background. Unset means normal.
+                              PriorityLevel is the strict order between waiting activities or workflow
+                              turns: critical, high, normal, low or background. Unset means normal.
                             enum:
                             - critical
                             - high
@@ -768,8 +771,8 @@ spec:
                           properties:
                             fairnessWeight:
                               description: |-
-                                FairnessWeight shares slots between activity names at the same level in
-                                proportion to their weights, 1 to 1000.
+                                FairnessWeight shares slots between workflow or activity names at the
+                                same level in proportion to their weights, 1 to 1000.
                               format: int32
                               maximum: 1000
                               minimum: 1
@@ -780,8 +783,8 @@ spec:
                               type: string
                             priorityLevel:
                               description: |-
-                                PriorityLevel is the strict order between waiting activities: critical,
-                                high, normal, low or background.
+                                PriorityLevel is the strict order between waiting activities or workflow
+                                turns: critical, high, normal, low or background.
                               enum:
                               - critical
                               - high
