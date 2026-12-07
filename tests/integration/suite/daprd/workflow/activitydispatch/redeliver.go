@@ -51,7 +51,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 	r.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
@@ -102,6 +103,11 @@ func (r *redeliver) Run(t *testing.T, ctx context.Context) {
 	}, time.Second*20, time.Millisecond*10)
 	survivor := 1 - victim
 	r.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "app_id:pull-redeliver")
+
+	// The turn that scheduled the activity must be acknowledged first: a
+	// replacement replica would otherwise run it again and schedule the
+	// activity a second time.
+	r.workflow.Scheduler().WaitJobKeyCount(t, ctx, "||start-", func(n int) bool { return n == 0 })
 
 	r.workflow.DaprN(victim).Kill(t)
 

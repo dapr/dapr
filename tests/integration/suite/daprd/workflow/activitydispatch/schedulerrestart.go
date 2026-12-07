@@ -51,7 +51,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `
 
 func (s *schedulerrestart) Setup(t *testing.T) []framework.Option {
