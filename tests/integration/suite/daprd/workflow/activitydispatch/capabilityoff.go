@@ -62,8 +62,7 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    maxConcurrentWorkflowInvocations: 10
-    dispatchMode: pull
+    activityDispatchMode: pull
 `
 	c.sched = scheduler.New(t)
 	c.proxy = proxy.New(t, c.sched, proxy.WithWatchHostsResponseFn(func(resp *schedulerv1pb.WatchHostsResponse) {
@@ -115,11 +114,11 @@ func (c *capabilityoff) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(col, int64(1), started.Load())
 	}, time.Second*20, time.Millisecond*10)
 	c.sched.WaitUntilPullInflight(t, ctx, 1, "app_id:"+capabilityoffAppID)
-	assert.False(t, c.logline.Contains("Pull dispatch is configured but not every scheduler"))
+	assert.False(t, c.logline.Contains("Pull activity dispatch is configured but not every scheduler"))
 
 	c.off.Store(true)
 	c.proxy.DropWatchHosts()
-	c.logline.EventuallyContains(t, "Pull dispatch is configured but not every scheduler", time.Second*20, time.Millisecond*10)
+	c.logline.EventuallyContains(t, "Pull activity dispatch is configured but not every scheduler", time.Second*20, time.Millisecond*10)
 
 	close(releaseCh)
 	c.logline.EventuallyContains(t, "Dropping the result of pull reminder", time.Second*20, time.Millisecond*10)

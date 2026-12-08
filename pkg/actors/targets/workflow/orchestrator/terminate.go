@@ -57,15 +57,13 @@ func (o *orchestrator) terminateChildren(ctx context.Context, state *wfenginesta
 		return nil
 	}
 
-	// What the child was started with, since its state is not loaded here.
-	startPriority := o.childStartPriority(o.getExecutionStartedEvent(state))
 	var errs []error
 	for _, child := range collectChildren(state.History) {
 		var err error
 		if o.isRemoteApp(child.targetAppID) {
 			err = o.terminateRemoteChild(ctx, child, term)
 		} else {
-			err = o.createCascadeTerminateReminder(ctx, child, term, startPriority)
+			err = o.createCascadeTerminateReminder(ctx, child, term)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("child %q: %w", child.instanceID, err))
@@ -78,8 +76,8 @@ func (o *orchestrator) terminateChildren(ctx context.Context, state *wfenginesta
 // same-app child's workflow actor, carrying the ExecutionTerminated event as
 // data. A reminder rather than an actor invocation so no actor lock is taken
 // under the parent's lock, and delivery keeps retrying while the child is
-// unavailable. It carries the child's name in both dispatch modes.
-func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child childRef, term *protos.ExecutionTerminatedEvent, startPriority *protos.Priority) error {
+// unavailable. It carries the child's name for its per-name limit.
+func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child childRef, term *protos.ExecutionTerminatedEvent) error {
 	data, err := anypb.New(cascadeTerminateEvent(term))
 	if err != nil {
 		return err
@@ -97,7 +95,6 @@ func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child
 	if child.name != "" {
 		req.ConcurrencyKey = &child.name
 	}
-	o.pullTurn(req, child.name, startPriority)
 	return common.CreateReminderWithRetry(ctx, o.reminders, req)
 }
 
