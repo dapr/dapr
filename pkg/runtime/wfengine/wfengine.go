@@ -211,9 +211,7 @@ func New(opts Options) (Interface, error) {
 		WorkflowDispatchPull:            opts.Spec.HasPullWorkflowDispatch(),
 		GracefulShutdownDuration:        opts.GracefulShutdownDuration,
 		ActivityDispatchPull:            opts.Spec.ActivityDispatchPull,
-		ActivityPriority:                opts.Spec.ActivityPriority,
-		WorkflowPriority:                opts.Spec.WorkflowPriority,
-		ActivityReceivedPriority:        opts.Spec.ActivityReceivedPriority,
+		Priority:                        opts.Spec,
 	}
 	if v := opts.Spec.GetMaxConcurrentActivityInvocations(); v != nil {
 		bopts.MaxConcurrentActivityInvocations = *v

@@ -34,18 +34,11 @@ import (
 	"github.com/dapr/durabletask-go/backend"
 )
 
-// childStartPriority is the parent's resolved priority, given to its children.
-// With no resolver the children get a copy of the parent's start value.
+// childStartPriority is the parent's entry, else its start value. The child's
+// app applies its own default.
 func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *protos.Priority {
-	if o.workflowPriority == nil {
-		if es.GetPriority() == nil {
-			return nil
-		}
-		return proto.Clone(es.GetPriority()).(*protos.Priority)
-	}
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
-	level, weight := o.workflowPriority(es.GetName(), startLevel, es.GetPriority().GetFairnessWeight())
-	return priorityOf(level, weight)
+	return priorityOf(o.priority.WorkflowSentPriority(es.GetName(), startLevel, es.GetPriority().GetFairnessWeight()))
 }
 
 // priorityOf is the durabletask form of a resolved level name and weight,
