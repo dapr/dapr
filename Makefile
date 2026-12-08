@@ -481,6 +481,33 @@ modtidy:
 	go mod tidy
 
 ################################################################################
+# Target: go-mod-download-retry                                                #
+################################################################################
+# Download module dependencies, retrying only transient network errors, so
+# that builds that follow do not hit the network. Other errors fail at once.
+GO_MOD_DOWNLOAD_TRANSIENT := stream error|INTERNAL_ERROR|connection reset|connection refused|i/o timeout|TLS handshake timeout|unexpected EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|server misbehaving|no such host
+
+.PHONY: go-mod-download-retry
+go-mod-download-retry: SHELL := $(shell which bash)
+go-mod-download-retry:
+	@for attempt in 1 2 3 4 5; do \
+		if out=$$(go mod download 2>&1); then \
+			exit 0; \
+		fi; \
+		echo "$$out"; \
+		if ! grep -qE '$(GO_MOD_DOWNLOAD_TRANSIENT)' <<< "$$out"; then \
+			echo "go mod download failed with a non-transient error, not retrying"; \
+			exit 1; \
+		fi; \
+		if [ $$attempt -eq 5 ]; then \
+			echo "go mod download failed after 5 attempts"; \
+			exit 1; \
+		fi; \
+		echo "go mod download attempt $$attempt hit a transient error, retrying in $$((attempt * 15))s..."; \
+		sleep $$((attempt * 15)); \
+	done
+
+################################################################################
 # Target: format                                                               #
 ################################################################################
 .PHONY: format
