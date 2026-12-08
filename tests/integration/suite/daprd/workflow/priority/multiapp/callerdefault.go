@@ -34,8 +34,8 @@ func init() {
 	suite.Register(new(callerdefault))
 }
 
-// callerdefault checks a child on another app inherits the calling app's
-// default, which beats that app's own default.
+// callerdefault checks a child on another app takes its own app's default,
+// not the caller's.
 type callerdefault struct {
 	workflow *workflow.Workflow
 }
@@ -110,9 +110,9 @@ func (c *callerdefault) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := c.workflow.ListActivityReminders(ctx, sched, 1)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// parent has no config entry on app 0, so app 0's default high 3 is inherited and beats app 1's default.
-			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_HIGH, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(3), meta.GetPriority().GetFairnessWeight())
+			// app 1's default, not app 0's.
+			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_LOW, meta.GetPriority().GetLevel())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 
