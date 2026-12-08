@@ -53,7 +53,6 @@ spec:
     maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
-    dispatchMode: pull
 `)),
 		workflow.WithDaprdOptions(1, daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
 kind: Configuration
@@ -64,7 +63,6 @@ spec:
     maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
-    dispatchMode: pull
     priority:
       default:
         priorityLevel: low
