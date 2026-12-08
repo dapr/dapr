@@ -57,8 +57,7 @@ func (o *orchestrator) terminateChildren(ctx context.Context, state *wfenginesta
 		return nil
 	}
 
-	// A child was started with the parent's resolved priority, which stands
-	// in for its start value since the child's state is not loaded here.
+	// What the child was started with, since its state is not loaded here.
 	startPriority := o.childStartPriority(o.getExecutionStartedEvent(state))
 	var errs []error
 	for _, child := range collectChildren(state.History) {
