@@ -59,6 +59,9 @@ const (
 	MetadataActivityPriorityLevel     = "priorityLevel"
 	MetadataActivityFairnessWeight    = "fairnessWeight"
 	MetadataPurgeRetentionCall        = "PurgeRetentionCall"
+	// MetadataPurgeRetentionExecutionID carries the execution ID of the run a
+	// retention purge was scheduled for. Ignored by older hosts.
+	MetadataPurgeRetentionExecutionID = "PurgeRetentionExecutionID"
 	MetadataPurgeForce                = "PurgeForce"
 	// Set on a WaitForRuntimeStatus call to request that a terminal workflow
 	// also verify all of its child workflows, recursively, are terminal
