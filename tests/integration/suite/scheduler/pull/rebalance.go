@@ -65,8 +65,19 @@ func (r *rebalance) Run(t *testing.T, ctx context.Context) {
 
 	r.cluster.SchedulerN(t, 2).RestartGraceful(t, ctx)
 	r.cluster.WaitUntilRunning(t, ctx)
-	// The engine fires its jobs again after the restart.
-	time.Sleep(time.Second * 3)
+	sched.WaitUntilLeadership(t, ctx, 3)
+	// Each engine restart on scheduler 0 hands its parked triggers back
+	// undeliverable, so wait until that count stops moving.
+	var last float64
+	var since time.Time
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		n := sched.Metrics(c, ctx).SumWithLabels("dapr_scheduler_jobs_undelivered_total", "type:actor")
+		if n != last {
+			last, since = n, time.Now()
+		}
+		assert.Positive(c, n)
+		assert.GreaterOrEqual(c, time.Since(since), time.Second*3)
+	}, time.Second*30, time.Millisecond*100)
 
 	stream.PullSlots(actorType, 100)
 	seen := map[string]int{first.GetName(): 1}
