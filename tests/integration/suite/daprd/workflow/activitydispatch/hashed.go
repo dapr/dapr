@@ -50,7 +50,7 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    dispatchMode: hashed
+    activityDispatchMode: hashed
 `
 	h.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
