@@ -108,4 +108,5 @@ func TestPriorityOf(t *testing.T) {
 		assert.Equal(t, tc.want, f.priorityOf(md(tc.level, tc.weight), new(tc.activity)), tc.msg)
 	}
 	assert.Equal(t, priority{level: critical, weight: 6}, f.priorityOf(md("critical", "6"), nil), "no name: what was sent")
+	assert.Equal(t, priority{level: critical, weight: 2}, f.priorityOf(md("critical", ""), nil), "no name: this app's default fills the rest")
 }
