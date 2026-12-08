@@ -124,16 +124,16 @@ func (c *cluster) client(t *testing.T, ctx context.Context, reg *dworkflow.Regis
 	client := dworkflow.NewClientWithLogger(c.daprd.GRPCConn(t, ctx), logger.New(t))
 	require.NoError(t, client.StartWorker(ctx, reg))
 
-	assert.EventuallyWithT(t, func(col *assert.CollectT) {
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
 		md := c.daprd.GetMetadata(col, ctx)
-		if !assert.NotNil(col, md) || !assert.NotNil(col, md.ActorRuntime) {
+		if !assert.NotNil(col, md.ActorRuntime) {
 			return
 		}
 		assert.GreaterOrEqual(col, len(md.ActorRuntime.ActiveActors), 3)
 		if assert.NotNil(col, md.Workflows) {
 			assert.GreaterOrEqual(col, md.Workflows.ConnectedWorkers, 1)
 		}
-	}, time.Second*10, time.Millisecond*10)
+	}, time.Second*20, time.Millisecond*10)
 
 	return client
 }

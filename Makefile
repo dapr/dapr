@@ -485,7 +485,7 @@ modtidy:
 ################################################################################
 # Download module dependencies, retrying only transient network errors, so
 # that builds that follow do not hit the network. Other errors fail at once.
-GO_MOD_DOWNLOAD_TRANSIENT := stream error|INTERNAL_ERROR|connection reset|connection refused|i/o timeout|TLS handshake timeout|unexpected EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|server misbehaving|no such host
+GO_MOD_DOWNLOAD_TRANSIENT := stream error|INTERNAL_ERROR|GOAWAY|connection reset|connection refused|connection timed out|broken pipe|i/o timeout|TLS handshake timeout|context deadline exceeded|Client.Timeout exceeded|unexpected EOF|: EOF|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|server misbehaving|no such host
 
 .PHONY: go-mod-download-retry
 go-mod-download-retry: SHELL := $(shell which bash)
