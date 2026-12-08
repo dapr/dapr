@@ -89,10 +89,10 @@ func Test_reminderRetryPoliciesAreJittered(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, o.createCascadeTerminateReminder(t.Context(),
-		childRef{instanceID: "child-1"}, &protos.ExecutionTerminatedEvent{}, nil))
+		childRef{instanceID: "child-1"}, &protos.ExecutionTerminatedEvent{}))
 
 	require.NoError(t, o.createTimerReminder(t.Context(), "timer",
-		wrapperspb.String("payload"), time.Now(), "", nil))
+		wrapperspb.String("payload"), time.Now(), ""))
 
 	mu.Lock()
 	require.Len(t, creates, 3)
@@ -102,7 +102,7 @@ func Test_reminderRetryPoliciesAreJittered(t *testing.T) {
 	mu.Unlock()
 
 	req, err := o.buildReminderRequest("wake-up", nil, time.Now(),
-		o.actorTypeBuilder.Workflow("testapp"), nil, nil)
+		o.actorTypeBuilder.Workflow("testapp"), nil)
 	require.NoError(t, err)
 	assertJitteredRetryForever(t, req)
 
@@ -111,7 +111,7 @@ func Test_reminderRetryPoliciesAreJittered(t *testing.T) {
 	seen := make(map[time.Duration]struct{})
 	for range 50 {
 		req, err := o.buildReminderRequest("wake-up", nil, time.Now(),
-			o.actorTypeBuilder.Workflow("testapp"), nil, nil)
+			o.actorTypeBuilder.Workflow("testapp"), nil)
 		require.NoError(t, err)
 		seen[assertJitteredRetryForever(t, req)] = struct{}{}
 	}
