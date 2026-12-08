@@ -54,7 +54,6 @@ spec:
     maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
-    dispatchMode: pull
     priority:
       default:
         priorityLevel: critical
@@ -69,7 +68,6 @@ spec:
     maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
-    dispatchMode: pull
     priority:
       default:
         priorityLevel: low

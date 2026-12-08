@@ -116,7 +116,7 @@ type Options struct {
 	// keeps its context.
 	GracefulShutdownDuration time.Duration
 	// ActivityDispatchPull resolves whether an activity name is
-	// pull-dispatched (Configuration spec.workflow dispatchMode and
+	// pull-dispatched (Configuration spec.workflow activityDispatchMode and
 	// per-name overrides). Nil means never.
 	ActivityDispatchPull func(activityName string) bool
 	Priority             *config.WorkflowSpec
@@ -125,9 +125,6 @@ type Options struct {
 	// same value the engine's activity worker is limited to. 0 means no cap.
 	// It bounds the free slots reported for pull dispatch.
 	MaxConcurrentActivityInvocations int32
-
-	// WorkflowDispatchPull marks workflow turn reminders pull.
-	WorkflowDispatchPull bool
 
 	RetentionPolicy *config.WorkflowStateRetentionPolicy
 	Signer          *signer.Signer
@@ -169,7 +166,6 @@ type Actors struct {
 	activityDispatchPull            func(activityName string) bool
 	priority                        *config.WorkflowSpec
 	pendingCompletions              *pending.Pending
-	workflowDispatchPull            bool
 
 	// durables hands a completion call the Durable of the work item its
 	// result ended in; see completeDurably.
@@ -181,8 +177,8 @@ type Actors struct {
 	activityCommitted atomic.Int64
 	activityFree      notifier
 
-	orchestrationWorkItemChan chan *backend.WorkflowWorkItem
-	activityWorkItemChan      chan *backend.ActivityWorkItem
+	turns                *turnQueue
+	activityWorkItemChan chan *backend.ActivityWorkItem
 
 	// lastEventNano is the highest external-event ingestion timestamp (unix
 	// nanoseconds) this backend has issued. It is used to hand out strictly
@@ -300,26 +296,26 @@ func New(opts Options) (*Actors, error) {
 	}
 
 	return &Actors{
-		appID:                     opts.AppID,
-		namespace:                 opts.Namespace,
-		workflowActorType:         actorTypes.Workflow,
-		activityActorType:         actorTypes.Activity,
-		executorActorType:         actorTypes.Executor,
-		retentionerActorType:      actorTypes.Retentioner,
-		orderingActorType:         actorTypes.Ordering,
-		actors:                    opts.Actors,
-		resiliency:                opts.Resiliency,
-		pendingTasksBackend:       trackedPendingTasksBackend,
-		activityExecs:             newActivityExecutions(),
-		durables:                  durables,
-		compStore:                 opts.ComponentStore,
-		orchestrationWorkItemChan: make(chan *backend.WorkflowWorkItem, 1),
-		activityWorkItemChan:      make(chan *backend.ActivityWorkItem, 1),
-		eventSink:                 opts.EventSink,
-		retentionPolicy:           opts.RetentionPolicy,
-		signer:                    opts.Signer,
-		maxRequestBodySize:        opts.MaxRequestBodySize,
-		workflowAccessPolicies:    opts.WorkflowAccessPolicies,
+		appID:                  opts.AppID,
+		namespace:              opts.Namespace,
+		workflowActorType:      actorTypes.Workflow,
+		activityActorType:      actorTypes.Activity,
+		executorActorType:      actorTypes.Executor,
+		retentionerActorType:   actorTypes.Retentioner,
+		orderingActorType:      actorTypes.Ordering,
+		actors:                 opts.Actors,
+		resiliency:             opts.Resiliency,
+		pendingTasksBackend:    trackedPendingTasksBackend,
+		activityExecs:          newActivityExecutions(),
+		durables:               durables,
+		compStore:              opts.ComponentStore,
+		turns:                  newTurnQueue(),
+		activityWorkItemChan:   make(chan *backend.ActivityWorkItem, 1),
+		eventSink:              opts.EventSink,
+		retentionPolicy:        opts.RetentionPolicy,
+		signer:                 opts.Signer,
+		maxRequestBodySize:     opts.MaxRequestBodySize,
+		workflowAccessPolicies: opts.WorkflowAccessPolicies,
 
 		enableClusteredDeployment:       opts.EnableClusteredDeployment,
 		workflowsRemoteActivityReminder: opts.WorkflowsRemoteActivityReminder,
@@ -330,7 +326,6 @@ func New(opts Options) (*Actors, error) {
 		priority:                        opts.Priority,
 		pendingCompletions:              pendingCompletions,
 		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
-		workflowDispatchPull:            opts.WorkflowDispatchPull,
 	}, nil
 }
 
@@ -385,7 +380,6 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Signer:                 abe.signer,
 		MaxRequestBodySize:     abe.maxRequestBodySize,
 		WorkflowAccessPolicies: abe.workflowAccessPolicies,
-		WorkflowDispatchPull:   abe.workflowDispatchPull,
 		FastPath:               abe.workflowsFastPath,
 		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
@@ -397,12 +391,8 @@ func (abe *Actors) factoryOptions() workflow.Options {
 				return err
 			}
 
-			select {
-			case <-ctx.Done(): // <-- engine is shutting down or a caller timeout expired
-				return ctx.Err()
-			case abe.orchestrationWorkItemChan <- wi: // blocks until the engine is ready to process the work item
-				return nil
-			}
+			// Waits, in priority order, until the engine has a workflow slot.
+			return abe.turns.wait(ctx, wi)
 		},
 		EventSink:        abe.eventSink,
 		ActorTypeBuilder: actorTypeBuilder,
@@ -468,8 +458,6 @@ func (abe *Actors) factoryOptions() workflow.Options {
 			Actors:            abe.actors,
 			WorkflowActorType: abe.workflowActorType,
 			ActorType:         abe.orderingActorType,
-			DispatchPull:      abe.workflowDispatchPull,
-			WorkflowPriority:  abe.priority.WorkflowPriority,
 		},
 		WorkflowActorType:  abe.workflowActorType,
 		ActivityActorType:  abe.activityActorType,
@@ -1295,13 +1283,12 @@ func (abe *Actors) loadInternalState(ctx context.Context, id api.InstanceID) (*s
 // NextWorkflowWorkItem implements backend.Backend
 func (abe *Actors) NextWorkflowWorkItem(ctx context.Context) (*backend.WorkflowWorkItem, error) {
 	// Wait for the workflow actor to signal us with some work to do
-	select {
-	case wi := <-abe.orchestrationWorkItemChan:
-		log.Debugf("Actor backend received a workflow task for workflow '%s'.", wi.InstanceID)
-		return wi, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	wi, err := abe.turns.next(ctx)
+	if err != nil {
+		return nil, err
 	}
+	log.Debugf("Actor backend received a workflow task for workflow '%s'.", wi.InstanceID)
+	return wi, nil
 }
 
 // NextActivityWorkItem implements backend.Backend

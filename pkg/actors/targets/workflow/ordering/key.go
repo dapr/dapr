@@ -23,9 +23,7 @@ import (
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
-	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/kit/events/loop"
-	"github.com/dapr/kit/ptr"
 )
 
 const queueKey = "queue"
@@ -151,9 +149,8 @@ func (k *key) save(ctx context.Context, q *queue, etag *string) error {
 
 // notify creates the reminder that releases or cancels h. A release is due
 // at its scheduled start and counts towards its workflow's concurrency
-// limits, and with pull dispatch it is pulled with the workflow's priority.
-// A cancel runs no workflow code, so it is due now and counts towards none.
-// A repeat overwrites the reminder by name.
+// limits; a cancel runs no workflow code, so it is due now and counts towards
+// none. A repeat overwrites the reminder by name.
 func (k *key) notify(ctx context.Context, h *head) error {
 	if h == nil {
 		return nil
@@ -181,9 +178,6 @@ func (k *key) notify(ctx context.Context, h *head) error {
 		}
 		if h.WorkflowName != "" {
 			req.ConcurrencyKey = &h.WorkflowName
-		}
-		if k.dispatchPull {
-			common.PullTurn(req, k.workflowPriority, h.WorkflowName, &protos.Priority{PriorityLevel: ptr.Of(h.PriorityLevel), FairnessWeight: ptr.Of(h.FairnessWeight)})
 		}
 	}
 	if err = k.reminders.Create(ctx, req); err != nil {
