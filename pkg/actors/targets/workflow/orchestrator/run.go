@@ -180,12 +180,14 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		NewEvents:  newEvents,
 		RetryCount: -1, // TODO
 		State:      rs,
-		Properties: make(map[string]any, 1),
+		Properties: make(map[string]any, 3),
 	}
 
 	wi.IncomingHistory = state.IncomingHistory
 
-	workflowName := o.getExecutionStartedEvent(state).GetName()
+	started := o.getExecutionStartedEvent(state)
+	workflowName := started.GetName()
+	wi.Properties[todo.TurnPriorityProperty] = o.turnPriority(started)
 	if done, committed, perr := o.guardPayloadSize(ctx, state, rs, folded, workflowName); done {
 		foldedCommitted = committed
 		return todo.RunCompletedFalse, perr
@@ -410,8 +412,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 
-		started := o.getExecutionStartedEvent(state)
-		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation, started.GetName(), started.GetPriority()); err != nil {
+		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation, o.getExecutionStartedEvent(state).GetName()); err != nil {
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 	}
