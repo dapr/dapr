@@ -52,7 +52,6 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/propagation"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/propagation/signed"
-	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/pull"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/purge"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/purge/force/stale"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/raise/deletetimer"

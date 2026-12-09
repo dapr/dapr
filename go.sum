@@ -519,8 +519,8 @@ github.com/cyphar/filepath-securejoin v0.6.1 h1:5CeZ1jPXEiYt3+Z6zqprSAgSWiggmpVy
 github.com/cyphar/filepath-securejoin v0.6.1/go.mod h1:A8hd4EnAeyujCJRrICiOWqjS1AX0a9kM5XL+NwKoYSc=
 github.com/dancannon/gorethink v4.0.0+incompatible h1:KFV7Gha3AuqT+gr0B/eKvGhbjmUv0qGF43aKCIKVE9A=
 github.com/dancannon/gorethink v4.0.0+incompatible/go.mod h1:BLvkat9KmZc1efyYwhz3WnybhRZtgF1K929FD8z1avU=
-github.com/dapr/components-contrib v1.19.1-0.20261126140908-2c9078d426b0 h1:uenr/wVCojvG8/bRk/4wggJVy1IbjCAGBfviHNxcMNQ=
-github.com/dapr/components-contrib v1.19.1-0.20261126140908-2c9078d426b0/go.mod h1:bqhLe5flhvy4n0jd0uns0RGHc0u5FyknHArjZBYNL+U=
+github.com/dapr/components-contrib v1.19.1-0.20261207113121-0f53a5c1cc10 h1:8ZRLXWbnDQ5mC6xKslJATpTSGRh/A3Xo2iDcUEjz2rE=
+github.com/dapr/components-contrib v1.19.1-0.20261207113121-0f53a5c1cc10/go.mod h1:bqhLe5flhvy4n0jd0uns0RGHc0u5FyknHArjZBYNL+U=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf h1:vRT6BytcXSseSg+VZthVm93niltGVOFbhLeRXbwyWKI=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf/go.mod h1:NawmfMN065wKn8Jk39E1iwwgWe3kti/MfHBy1jQmSZs=
 github.com/dapr/kit v0.19.1-0.20261030175054-be979ab98cc4 h1:VKGjNTbRKRSfhvDestGRoCmBa0zw53/oXNbP3HQp1PU=
