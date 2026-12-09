@@ -166,12 +166,15 @@ func (s *streamer) recvLoop(
 
 // TODO: @joshvanl: move diagnostics.
 func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage) (*rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1, error) {
+	// Look the stream up by the topic it subscribed with, not the topic the
+	// message arrived on: they differ for pattern, wildcard and shared
+	// subscriptions.
 	s.lock.RLock()
-	key := s.StreamerKey(msg.PubSub, msg.Topic)
+	key := s.StreamerKey(msg.PubSub, msg.SubscriptionTopic)
 	connection, ok := s.subscribers[key][msg.SubscriberID]
 	s.lock.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("no streamer subscribed to pubsub %q topic %q", msg.PubSub, msg.Topic)
+		return nil, fmt.Errorf("no streamer subscribed to pubsub %q topic %q", msg.PubSub, msg.SubscriptionTopic)
 	}
 
 	if connection.closed.Load() {
