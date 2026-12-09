@@ -180,7 +180,11 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 	case reminder.Name == janitorReminderName:
 		return o.runJanitor(ctx, reminder)
 
-	case isTurnReminder(reminder.Name):
+	case strings.HasPrefix(reminder.Name, reminderPrefixStart),
+		strings.HasPrefix(reminder.Name, reminderPrefixNewEvent),
+		strings.HasPrefix(reminder.Name, reminderPrefixTimer),
+		reminder.Name == reminderCascadeTerminate,
+		reminder.Name == reminderNameParentNotify:
 		return o.runWorkflowFromReminder(ctx, reminder)
 
 	case ordering.IsRelease(reminder.Name):

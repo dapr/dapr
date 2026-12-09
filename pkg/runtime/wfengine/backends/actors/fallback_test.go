@@ -71,6 +71,10 @@ func TestFallbackSchedulerFailsFast(t *testing.T) {
 		abe, _ := newFallbackTestBackend(t, true, false)
 		abe.SetExecutorAvailable(true)
 		opts := abe.factoryOptions()
+		go func() {
+			_, err := abe.NextWorkflowWorkItem(t.Context())
+			assert.NoError(t, err)
+		}()
 		require.NoError(t, opts.Orchestrator.Scheduler(t.Context(), wi))
 		require.NoError(t, opts.Activity.Scheduler(t.Context(), ai))
 	})
@@ -79,8 +83,7 @@ func TestFallbackSchedulerFailsFast(t *testing.T) {
 		abe, _ := newFallbackTestBackend(t, false, false)
 		abe.SetExecutorAvailable(false)
 		opts := abe.factoryOptions()
-		// The channel holds one work item; the second waits for the engine.
-		require.NoError(t, opts.Orchestrator.Scheduler(t.Context(), wi))
+		// A turn waits until the engine takes it.
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		require.ErrorIs(t, opts.Orchestrator.Scheduler(ctx, wi), context.DeadlineExceeded)
