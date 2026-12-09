@@ -17,4 +17,5 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/inherit"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/multiapp"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/startvalue"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/turnorder"
 )
