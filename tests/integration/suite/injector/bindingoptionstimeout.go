@@ -15,19 +15,10 @@ package injector
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
-	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	admissionv1 "k8s.io/api/admission/v1"
-	authenticationv1 "k8s.io/api/authentication/v1"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	procinjector "github.com/dapr/dapr/tests/integration/framework/process/injector"
@@ -86,40 +77,5 @@ func (b *bindingoptionstimeout) Run(t *testing.T, ctx context.Context) {
 func (b *bindingoptionstimeout) daprdArgs(t *testing.T, ctx context.Context, annotations map[string]string) []string {
 	t.Helper()
 
-	podBytes := buildPod("dapr-app", annotations)
-	review := admissionv1.AdmissionReview{
-		TypeMeta: metav1.TypeMeta{Kind: "AdmissionReview", APIVersion: "admission.k8s.io/v1"},
-		Request: &admissionv1.AdmissionRequest{
-			UID:       uuid.NewUUID(),
-			Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
-			Name:      "dapr-app",
-			Namespace: "dapr-system",
-			Operation: "CREATE",
-			UserInfo:  authenticationv1.UserInfo{Groups: []string{"system:masters"}},
-			Object:    runtime.RawExtension{Raw: podBytes},
-		},
-	}
-
-	ar := b.injector.SendAdmission(t, ctx, review)
-	require.NotNil(t, ar.Response)
-	require.True(t, ar.Response.Allowed)
-	require.NotEmpty(t, ar.Response.Patch, "should contain sidecar patch")
-
-	patch, err := jsonpatch.DecodePatch(ar.Response.Patch)
-	require.NoError(t, err)
-	patched, err := patch.Apply(podBytes)
-	require.NoError(t, err)
-
-	var pod corev1.Pod
-	require.NoError(t, json.Unmarshal(patched, &pod))
-
-	for _, c := range pod.Spec.Containers {
-		if c.Name == "daprd" {
-			return c.Args
-		}
-	}
-
-	require.Fail(t, "patched pod has no daprd container")
-
-	return nil
+	return injectDaprd(t, ctx, b.injector, annotations).Args
 }
