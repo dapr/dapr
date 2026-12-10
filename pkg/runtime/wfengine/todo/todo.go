@@ -18,11 +18,20 @@ import (
 	"errors"
 
 	"github.com/dapr/durabletask-go/backend"
+
+	"github.com/dapr/dapr/pkg/actors/reserved"
 )
 
 const (
 	// TODO: @joshvanl: remove
 	CallbackChannelProperty = "dapr.callback"
+	// PullProperty marks an activity work item delivered by pull dispatch. The
+	// backend refuses it, instead of queueing it, when the sidecar has no free
+	// activity slot.
+	PullProperty = "dapr.pull"
+	// TurnPriorityProperty is the resolved TurnPriority of a workflow work
+	// item, which orders it among the turns waiting for a workflow slot.
+	TurnPriorityProperty = "dapr.turnpriority"
 
 	CreateWorkflowInstanceMethod      = "CreateWorkflowInstance"
 	AddWorkflowEventMethod            = "AddWorkflowEvent"
@@ -50,7 +59,12 @@ const (
 	// on the execution-claim record so a body live on the previous owner is
 	// deferred to (WorkflowsFastPath). Ignored by older hosts.
 	MetadataActivityJanitorRedispatch = "janitorRedispatch"
+	MetadataActivityPriorityLevel     = "priorityLevel"
+	MetadataActivityFairnessWeight    = "fairnessWeight"
 	MetadataPurgeRetentionCall        = "PurgeRetentionCall"
+	// MetadataPurgeRetentionExecutionID carries the execution ID of the run a
+	// retention purge was scheduled for. Ignored by older hosts.
+	MetadataPurgeRetentionExecutionID = "PurgeRetentionExecutionID"
 	MetadataPurgeForce                = "PurgeForce"
 	// Set on a WaitForRuntimeStatus call to request that a terminal workflow
 	// also verify all of its child workflows, recursively, are terminal
@@ -72,8 +86,12 @@ const (
 	// completion delivered after the workflow continued as new is dropped:
 	// task IDs restart with each generation.
 	MetadataParentExecutionID = "ParentExecutionID"
+	// MetadataSenderAppID carries the app ID of the workflow terminating or
+	// purging its children, so a child can check the sender is its parent
+	// when the call carries no mTLS caller identity.
+	MetadataSenderAppID = "SenderAppID"
 
-	ActorTypePrefix = "dapr.internal."
+	ActorTypePrefix = reserved.InternalActorTypePrefix
 
 	// ActivityReminderName is the per-activity-actor execution reminder name.
 	// Shared so the orchestrator can reap an escalated reminder whose task
@@ -98,3 +116,12 @@ const (
 	RunCompletedFalse RunCompleted = false
 	RunCompletedTrue  RunCompleted = true
 )
+
+// TurnPriority is the resolved priority of a workflow turn: its workflow
+// name, level name and fairness weight. An empty level is normal and a zero
+// weight is 1.
+type TurnPriority struct {
+	Name   string
+	Level  string
+	Weight uint32
+}

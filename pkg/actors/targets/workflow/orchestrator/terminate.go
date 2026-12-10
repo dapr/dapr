@@ -76,14 +76,14 @@ func (o *orchestrator) terminateChildren(ctx context.Context, state *wfenginesta
 // same-app child's workflow actor, carrying the ExecutionTerminated event as
 // data. A reminder rather than an actor invocation so no actor lock is taken
 // under the parent's lock, and delivery keeps retrying while the child is
-// unavailable.
+// unavailable. It carries the child's name for its per-name limit.
 func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child childRef, term *protos.ExecutionTerminatedEvent) error {
 	data, err := anypb.New(cascadeTerminateEvent(term))
 	if err != nil {
 		return err
 	}
 
-	return common.CreateReminderWithRetry(ctx, o.reminders, &actorapi.CreateReminderRequest{
+	req := &actorapi.CreateReminderRequest{
 		ActorType: o.actorType,
 		ActorID:   child.instanceID,
 		Name:      reminderCascadeTerminate,
@@ -91,7 +91,11 @@ func (o *orchestrator) createCascadeTerminateReminder(ctx context.Context, child
 		DueTime:   time.Now().UTC().Format(time.RFC3339Nano),
 		// One shot, retry forever, jittered interval.
 		FailurePolicy: common.RetryForeverPolicy(),
-	})
+	}
+	if child.name != "" {
+		req.ConcurrencyKey = &child.name
+	}
+	return common.CreateReminderWithRetry(ctx, o.reminders, req)
 }
 
 // terminateRemoteChild delivers the ExecutionTerminated to a cross-app child
@@ -110,7 +114,11 @@ func (o *orchestrator) terminateRemoteChild(ctx context.Context, child childRef,
 		NewInternalInvokeRequest(todo.AddWorkflowEventMethod).
 		WithActor(o.actorTypeBuilder.Workflow(child.targetAppID), child.instanceID).
 		WithData(data).
-		WithContentType(invokev1.OctetStreamContentType))
+		WithContentType(invokev1.OctetStreamContentType).
+		WithMetadata(map[string][]string{
+			todo.MetadataSenderInstanceID: {o.actorID},
+			todo.MetadataSenderAppID:      {o.appID},
+		}))
 	return err
 }
 

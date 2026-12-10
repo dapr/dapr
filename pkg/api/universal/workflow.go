@@ -34,6 +34,7 @@ import (
 	"github.com/dapr/dapr/pkg/resiliency"
 	backendactors "github.com/dapr/dapr/pkg/runtime/wfengine/backends/actors"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
+	schedule "github.com/dapr/dapr/pkg/runtime/wfengine/inprocess/schedule/v1"
 	"github.com/dapr/durabletask-go/api"
 )
 
@@ -150,6 +151,10 @@ func (a *Universal) StartWorkflow(ctx context.Context, in *runtimev1pb.StartWork
 		a.logger.Debug(err)
 		return &runtimev1pb.StartWorkflowResponse{}, err
 	}
+	if err := schedule.CheckCreate(ctx, in.GetWorkflowName(), in.GetInstanceId()); err != nil {
+		a.logger.Debug(err)
+		return &runtimev1pb.StartWorkflowResponse{}, err
+	}
 	targetAppID, err := a.targetAppID(in.GetAppId())
 	if err != nil {
 		a.logger.Debug(err)
@@ -176,6 +181,15 @@ func (a *Universal) StartWorkflow(ctx context.Context, in *runtimev1pb.StartWork
 			return &runtimev1pb.StartWorkflowResponse{}, err
 		}
 		opts = append(opts, api.WithStartTime(startTime))
+	}
+	ordering, err := workflowOrdering(in.GetOptions())
+	if err != nil {
+		err = messages.ErrStartWorkflow.WithFormat(in.GetWorkflowName(), err)
+		a.logger.Debug(err)
+		return &runtimev1pb.StartWorkflowResponse{}, err
+	}
+	if ordering != nil {
+		opts = append(opts, api.WithOrdering(*ordering))
 	}
 
 	// The marker records whether a fallback host served the start, which the

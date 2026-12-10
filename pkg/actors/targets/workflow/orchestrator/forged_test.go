@@ -19,6 +19,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -99,6 +101,27 @@ func Test_handleReminder_activityResultDropsNonResultPayloads(t *testing.T) {
 				assert.NotContains(t, h.snapshotOps(), "save")
 			})
 		}
+	}
+
+	// A payload that never decodes cannot be helped by a retry: failing it
+	// would have the creator's retry-forever policy refire it indefinitely.
+	for _, sender := range []string{"other", "testapp", ""} {
+		t.Run("undecodable payload from '"+sender+"'", func(t *testing.T) {
+			t.Parallel()
+			h := newWakeHarness(t, "test-forged-undecodable", true)
+			h.primeRunning(t, "test-forged-undecodable", 7)
+			h.saved = true
+
+			require.NoError(t, h.orch.handleReminder(t.Context(), &actorapi.Reminder{
+				Name:        "activity-result-forged",
+				ActorType:   h.orch.actorType,
+				ActorID:     h.orch.actorID,
+				Data:        &anypb.Any{Value: []byte{0xff, 0xff, 0xff}},
+				SourceAppID: sender,
+			}), "the reminder is acked so the one-shot job is deleted")
+			assert.Empty(t, h.orch.state.Inbox)
+			assert.NotContains(t, h.snapshotOps(), "save")
+		})
 	}
 }
 
@@ -248,4 +271,90 @@ func Test_admitEvent_unauthorizedDropKeepsTheAwait(t *testing.T) {
 	assert.Nil(t, entry)
 	assert.Len(t, h.orch.state.Inbox, 1)
 	assert.False(t, h.orch.activityResultAwaited.Load(), "the real result settles the await")
+}
+
+// AddWorkflowEvent is reachable by any app in the namespace, with or without
+// an access policy, so only the event types a peer legitimately delivers may
+// enter the inbox on either entry. An ExecutionCompleted (or any other event
+// a turn alone writes) is refused rather than applied as the instance's own
+// terminal event.
+func Test_classifyEvent_refusesEventTypesOnlyATurnWrites(t *testing.T) {
+	t.Parallel()
+
+	forged := map[string]*protos.HistoryEvent{
+		"ExecutionCompleted": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionCompleted{
+			ExecutionCompleted: &protos.ExecutionCompletedEvent{WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED},
+		}},
+		"ExecutionStarted": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{
+			ExecutionStarted: &protos.ExecutionStartedEvent{Name: "evil"},
+		}},
+		"TaskScheduled": {EventId: 9, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_TaskScheduled{
+			TaskScheduled: &protos.TaskScheduledEvent{Name: "evil"},
+		}},
+		"TimerFired": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_TimerFired{
+			TimerFired: &protos.TimerFiredEvent{TimerId: 7},
+		}},
+		"ExecutionStalled": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStalled{
+			ExecutionStalled: &protos.ExecutionStalledEvent{},
+		}},
+		"ContinueAsNew": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ContinueAsNew{
+			ContinueAsNew: &protos.ContinueAsNewEvent{},
+		}},
+		"none": {EventId: -1, Timestamp: timestamppb.Now()},
+	}
+
+	for name, ev := range forged {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newWakeHarness(t, "test-undeliverable-"+name, true)
+			h.fact.fastPath = true
+			h.primeRunning(t, "test-undeliverable-"+name, 7)
+			h.saved = true
+
+			for _, canFold := range []bool{false, true} {
+				a := h.orch.classifyEvent(ev, h.orch.state, completionSender{}, canFold)
+				assert.Equal(t, codes.InvalidArgument, status.Code(a.err), "canFold=%v: %v", canFold, a.err)
+				assert.Equal(t, admitDrop, a.outcome, "canFold=%v", canFold)
+
+				entry, err := h.orch.admitEvent(t.Context(), ev, completionSender{}, canFold)
+				assert.Equal(t, codes.InvalidArgument, status.Code(err), "canFold=%v: %v", canFold, err)
+				assert.Nil(t, entry)
+			}
+			assert.Empty(t, h.orch.state.Inbox)
+			assert.Empty(t, h.orch.foldPending)
+			assert.NotContains(t, h.snapshotOps(), "save")
+		})
+	}
+
+	deliverable := map[string]*protos.HistoryEvent{
+		"EventRaised": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventRaised{
+			EventRaised: &protos.EventRaisedEvent{Name: "evt"},
+		}},
+		"ExecutionTerminated": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionTerminated{
+			ExecutionTerminated: &protos.ExecutionTerminatedEvent{},
+		}},
+		"ExecutionSuspended": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionSuspended{
+			ExecutionSuspended: &protos.ExecutionSuspendedEvent{},
+		}},
+		"ExecutionResumed": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionResumed{
+			ExecutionResumed: &protos.ExecutionResumedEvent{},
+		}},
+		"TaskCompleted": taskCompletedEvent(7),
+		"TaskFailed": {EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_TaskFailed{
+			TaskFailed: &protos.TaskFailedEvent{TaskScheduledId: 7},
+		}},
+	}
+
+	for name, ev := range deliverable {
+		t.Run(name+" is admitted", func(t *testing.T) {
+			t.Parallel()
+			h := newWakeHarness(t, "test-deliverable-"+name, true)
+			h.primeRunning(t, "test-deliverable-"+name, 7)
+			h.saved = true
+
+			a := h.orch.classifyEvent(ev, h.orch.state, completionSender{}, false)
+			require.NoError(t, a.err)
+			assert.Equal(t, admitInbox, a.outcome)
+		})
+	}
 }
