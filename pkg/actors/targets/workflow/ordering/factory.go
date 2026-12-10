@@ -31,10 +31,6 @@ type Options struct {
 	Actors            actors.Interface
 	WorkflowActorType string
 	ActorType         string
-	// DispatchPull marks a release reminder pull, with the priority that
-	// WorkflowPriority resolves from the workflow's name and start value.
-	DispatchPull     bool
-	WorkflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
 }
 
 type factory struct {
@@ -44,9 +40,6 @@ type factory struct {
 	state     state.Interface
 	reminders reminders.Interface
 	ctx       context.Context
-
-	dispatchPull     bool
-	workflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
 
 	// keys holds the loop of each key with calls in flight.
 	lock sync.Mutex
@@ -69,9 +62,6 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		reminders:   rem,
 		ctx:         ctx,
 		keys:        make(map[string]*key),
-
-		dispatchPull:     opts.DispatchPull,
-		workflowPriority: opts.WorkflowPriority,
 	}, nil
 }
 
