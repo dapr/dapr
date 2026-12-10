@@ -22,6 +22,9 @@ import (
 
 	"github.com/spiffe/go-spiffe/v2/spiffegrpc/grpccredentials"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 )
 
 // Parsed is a parsed SPIFFE ID according to the Dapr SPIFFE ID path format.
@@ -32,11 +35,34 @@ type Parsed struct {
 	appID     string
 }
 
-// FromGRPCContext parses a SPIFFE ID from a gRPC context.
+// FromGRPCContext parses the SPIFFE ID of the peer's leaf certificate.
+// ok is false only when the connection has no TLS peer certificate (mTLS is
+// off). A peer certificate without a usable Dapr SPIFFE ID is an error.
+// The certificate is not verified here, so this must only be called behind
+// credentials which verify the peer, such as
+// security.Handler.GRPCServerOptionMTLS. go-spiffe verifies with
+// InsecureSkipVerify and VerifyPeerCertificate, so State.VerifiedChains is
+// always empty and PeerCertificates[0] is the leaf it verified.
+// TLSInfo.SPIFFEID is not used: grpc leaves it nil for IDs that go-spiffe
+// accepts, such as a trust domain longer than 255 bytes.
 func FromGRPCContext(ctx context.Context) (*Parsed, bool, error) {
-	// Apply access control list filter
-	id, ok := grpccredentials.PeerIDFromContext(ctx)
+	p, ok := peer.FromContext(ctx)
 	if !ok {
+		return nil, false, nil
+	}
+
+	var id spiffeid.ID
+	if info, isTLS := p.AuthInfo.(credentials.TLSInfo); isTLS {
+		if len(info.State.PeerCertificates) == 0 {
+			return nil, false, nil
+		}
+		var err error
+		id, err = x509svid.IDFromCert(info.State.PeerCertificates[0])
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid peer certificate: %w", err)
+		}
+	} else if id, ok = grpccredentials.PeerIDFromPeer(p); !ok {
+		// go-spiffe's credentials wrapper is still used by the dapr/kit test PKI.
 		return nil, false, nil
 	}
 
