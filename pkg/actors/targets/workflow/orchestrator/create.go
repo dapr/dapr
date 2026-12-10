@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -34,15 +35,14 @@ import (
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
-func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byte) error {
-	var createWorkflowInstanceRequest backend.CreateWorkflowInstanceRequest
-	if err := proto.Unmarshal(request, &createWorkflowInstanceRequest); err != nil {
-		return fmt.Errorf("failed to unmarshal createWorkflowInstanceRequest: %w", err)
-	}
-
+func (o *orchestrator) createWorkflowInstance(ctx context.Context, createWorkflowInstanceRequest *backend.CreateWorkflowInstanceRequest) error {
 	startEvent := createWorkflowInstanceRequest.GetStartEvent()
 	if es := startEvent.GetExecutionStarted(); es == nil {
 		return errors.New("invalid execution start event")
+	} else if es.GetWorkflowInstance() == nil || (es.GetParentInstance() != nil && es.GetParentInstance().GetWorkflowInstance() == nil) {
+		// The workflow engine dereferences both when it runs the instance,
+		// so a start event without them must not be stored.
+		return errors.New("invalid execution start event: missing workflow instance")
 	} else {
 		if es.GetParentInstance() == nil {
 			log.Debugf("Workflow actor '%s': creating workflow '%s' with instanceId '%s'",
@@ -59,9 +59,10 @@ func (o *orchestrator) createWorkflowInstance(ctx context.Context, request []byt
 				es.GetParentInstance().GetWorkflowInstance().GetInstanceId(),
 			)
 		}
+		es.ParentTraceContext = common.ParsableTraceContext(es.GetParentTraceContext())
 	}
 
-	state, _, err := o.loadInternalState(ctx)
+	state, err := o.loadStateForCreate(ctx)
 	if err != nil {
 		return err
 	}
@@ -104,18 +105,14 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 			// If the child saved its state but its start reminder was never
 			// armed (the save-first create failed), this retry is the only
 			// driver: re-assert idempotently from the SAVED event.
-			if pending != nil && o.startReminderNeedsReassert(ctx, pending) {
-				return o.assertStartReminder(ctx, pending)
-			}
-			return nil
+			_, err := o.redrivePendingStart(ctx, state, pending)
+			return err
 		}
 
 		if o.isSameExecutionRetry(state, startEvent.GetExecutionStarted()) {
 			log.Debugf("Workflow actor '%s': ignoring create retry with matching execution ID", o.actorID)
-			if pending != nil && o.startReminderNeedsReassert(ctx, pending) {
-				return o.assertStartReminder(ctx, pending)
-			}
-			return nil
+			_, err := o.redrivePendingStart(ctx, state, pending)
+			return err
 		}
 
 		// A saved-but-never-run instance whose start reminder was never armed
@@ -130,10 +127,11 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 		// workflow, which keeps failing with AlreadyExists while the check
 		// can reach the scheduler: actor invocations serialize, so a healthy
 		// duplicate always observes the first create's reminder.
-		if pending != nil && isSameLogicalStart(pending.GetExecutionStarted(), startEvent.GetExecutionStarted()) &&
-			o.startReminderNeedsReassert(ctx, pending) {
-			log.Infof("Workflow actor '%s': re-driving pending start for saved-but-never-run workflow", o.actorID)
-			return o.assertStartReminder(ctx, pending)
+		if pending != nil && isSameLogicalStart(pending.GetExecutionStarted(), startEvent.GetExecutionStarted()) {
+			if stranded, err := o.redrivePendingStart(ctx, state, pending); stranded || err != nil {
+				log.Infof("Workflow actor '%s': re-driving pending start for saved-but-never-run workflow", o.actorID)
+				return err
+			}
 		}
 
 		if parentExecMismatch {
@@ -155,9 +153,13 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 	// The create asked for instance ID uniqueness: a completed instance blocks
 	// recreation just like an active one. The recovery paths above stay honoured
 	// regardless, as they are idempotent retries of the same create, not new
-	// creates.
+	// creates. So does the replay of the creation that produced a completed
+	// child, handled below: a retry whose first reply was lost must not fail
+	// the parent's task.
 	if enforceUnique {
-		return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
+		if same, _ := o.isSameParentCreation(state, startEvent); !same {
+			return status.Errorf(codes.AlreadyExists, "a workflow with ID '%s' already exists and the create enforces instance ID uniqueness", o.actorID)
+		}
 	}
 
 	if o.activityResultAwaited.Load() {
@@ -210,6 +212,12 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 		return status.Errorf(code, "cannot recreate workflow with ID '%s': %s", o.actorID, err.Error())
 	}
 
+	// The previous run must settle its ordering key first: the reset below
+	// forgets it.
+	if err := o.ordering.Recreate(ctx, state, startEvent.GetExecutionStarted()); err != nil {
+		return status.Errorf(codes.Unavailable, "cannot recreate workflow with ID '%s' until its previous run has settled its ordering key: %v", o.actorID, err)
+	}
+
 	log.Infof("Workflow actor '%s': workflow was previously completed and is being recreated", o.actorID)
 
 	state.Reset()
@@ -242,11 +250,20 @@ func (o *orchestrator) scheduleWorkflowStart(ctx context.Context, startEvent *ba
 	// running it on this thread, so the client is not blocked while the
 	// workflow logic runs.
 	state.KeepCreationInput(startEvent.GetExecutionStarted())
+	state.StartOrdering(startEvent.GetExecutionStarted())
 	state.AddToInbox(startEvent)
 	if err := o.signAndSaveState(ctx, state); err != nil {
 		return err
 	}
 
+	// A keyed instance is released by its ordering key instead.
+	if state.OrderingGated() {
+		if _, err := o.ordering.Enqueue(ctx, state); err != nil {
+			o.ordering.EnqueueDetached(state)
+			return err
+		}
+		return nil
+	}
 	return o.assertStartReminder(ctx, startEvent)
 }
 
@@ -305,6 +322,10 @@ func isSameLogicalStart(saved, incoming *protos.ExecutionStartedEvent) bool {
 		return false
 	}
 
+	if !proto.Equal(saved.GetOrdering(), incoming.GetOrdering()) {
+		return false
+	}
+
 	savedTS, incomingTS := saved.GetScheduledStartTimestamp(), incoming.GetScheduledStartTimestamp()
 	if (savedTS == nil) != (incomingTS == nil) {
 		return false
@@ -346,8 +367,11 @@ func (o *orchestrator) isSameParentCreation(state *wfenginestate.State, startEve
 		return false, false
 	}
 
+	// A parent on another app is another workflow, even under the same
+	// instance ID and task: its child must not stand in for this one.
 	if existingParent.GetWorkflowInstance().GetInstanceId() != newParent.GetWorkflowInstance().GetInstanceId() ||
-		existingParent.GetTaskScheduledId() != newParent.GetTaskScheduledId() {
+		existingParent.GetTaskScheduledId() != newParent.GetTaskScheduledId() ||
+		cmp.Or(existingParent.GetAppID(), o.appID) != cmp.Or(newParent.GetAppID(), o.appID) {
 		return false, false
 	}
 

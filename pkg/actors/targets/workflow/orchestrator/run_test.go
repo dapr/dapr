@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -40,6 +42,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
+	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	staterrors "github.com/dapr/dapr/pkg/runtime/wfengine/state/errors"
@@ -1912,7 +1915,7 @@ func Test_runWorkflowFromReminder_settledTerminalSkipsTheFullLoad(t *testing.T) 
 	assert.Nil(t, o.settled)
 
 	o.settled = &settledTerminal{etag: v2, generation: 1, historyLength: uint64(len(history))}
-	_, err = o.executeMethod(t.Context(), "unknown", nil, nil, nil)
+	_, _, err = o.executeMethod(t.Context(), "unknown", nil, nil, nil, nil)
 	require.Error(t, err)
 	assert.Nil(t, o.settled, "a method call must drop the settled record")
 
@@ -1986,4 +1989,182 @@ func Test_settledUnchanged_needsTheWholeRowAndNoOwedNotification(t *testing.T) {
 			assert.Zero(t, bulkGets.Load(), "the check must not read the history")
 		})
 	}
+}
+
+func Test_handleRetention_perWorkflowPrecedence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		order = "order"
+		audit = "audit"
+		legal = "legal"
+		other = "other"
+	)
+	d := func(v time.Duration) *time.Duration { return &v }
+	appWide := &config.WorkflowStateRetentionPolicy{
+		Completed:   d(time.Minute),
+		Failed:      d(2 * time.Minute),
+		AnyTerminal: d(time.Hour),
+		Workflows: []config.NamedWorkflowStateRetentionPolicy{
+			{Name: order, Completed: d(0), AnyTerminal: d(10 * time.Minute)},
+			{Name: audit, Failed: d(5 * time.Minute)},
+			{Name: legal, RetainForever: true},
+		},
+	}
+	namesOnly := &config.WorkflowStateRetentionPolicy{
+		Workflows: []config.NamedWorkflowStateRetentionPolicy{{Name: order, Completed: d(time.Second)}},
+	}
+
+	const (
+		completed  = protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED
+		failed     = protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED
+		terminated = protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED
+	)
+
+	tests := map[string]struct {
+		policy *config.WorkflowStateRetentionPolicy
+		name   string
+		status protos.OrchestrationStatus
+		want   *time.Duration
+		reused bool
+	}{
+		"per-name specific wins":                       {appWide, order, completed, d(0), false},
+		"per-name anyTerminal beats app-wide specific": {appWide, order, failed, d(10 * time.Minute), false},
+		"unset per-name falls to app-wide specific":    {appWide, audit, completed, d(time.Minute), false},
+		"unset per-name falls to app-wide anyTerminal": {appWide, audit, terminated, d(time.Hour), false},
+		"unknown name uses app-wide":                   {appWide, other, completed, d(time.Minute), false},
+		"nothing configured for the status":            {namesOnly, order, failed, nil, false},
+		"nothing configured, reused ID":                {namesOnly, order, failed, nil, true},
+		"retainForever entry ignores app-wide":         {appWide, legal, completed, nil, false},
+		"retainForever entry, reused ID":               {appWide, legal, failed, nil, true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var creates []*actorapi.CreateReminderRequest
+			var deletes []*actorapi.DeleteReminderRequest
+			o := &orchestrator{
+				factory: &factory{
+					retentionActorType: "dapr.internal.default.testapp.retentioner",
+					reminders: remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+						creates = append(creates, req)
+						return nil
+					}).WithDelete(func(_ context.Context, req *actorapi.DeleteReminderRequest) error {
+						deletes = append(deletes, req)
+						return nil
+					}),
+					retentionPolicy: tc.policy,
+				},
+				actorID: "wf-1",
+			}
+
+			completedAt := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
+			state := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+			if tc.reused {
+				state.Generation = 2
+			}
+			state.AddToHistory(&backend.HistoryEvent{EventType: &protos.HistoryEvent_ExecutionStarted{
+				ExecutionStarted: &protos.ExecutionStartedEvent{Name: tc.name},
+			}})
+			require.NoError(t, o.handleRetention(t.Context(), state, tc.status, completedAt))
+
+			if tc.want == nil {
+				assert.Empty(t, creates)
+				if !tc.reused {
+					assert.Empty(t, deletes, "a fresh instance cannot hold a previous run's reminder")
+					return
+				}
+				require.Len(t, deletes, 1)
+				assert.Equal(t, "retention", deletes[0].Name)
+				return
+			}
+			require.Len(t, creates, 1)
+			assert.Equal(t, "retention", creates[0].Name)
+			assert.Empty(t, deletes)
+			assert.Equal(t, completedAt.Add(*tc.want).Format(time.RFC3339Nano), creates[0].DueTime)
+		})
+	}
+}
+
+// Test_handleRetention_staleRun covers what keeps a previous run's retention
+// reminder from purging a later run of the same instance ID.
+func Test_handleRetention_staleRun(t *testing.T) {
+	t.Parallel()
+
+	const actorID = "wf-stale"
+	stateOf := func(executionID string, generation uint64) *wfenginestate.State {
+		state := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+		state.Generation = generation
+		es := &protos.ExecutionStartedEvent{Name: "wf", WorkflowInstance: &protos.WorkflowInstance{InstanceId: actorID}}
+		if executionID != "" {
+			es.WorkflowInstance.ExecutionId = wrapperspb.String(executionID)
+		}
+		state.AddToHistory(&backend.HistoryEvent{EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: es}})
+		return state
+	}
+	const completed = protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED
+
+	t.Run("a failed delete fails the settle, a missing reminder does not", func(t *testing.T) {
+		t.Parallel()
+		for name, tc := range map[string]struct {
+			err     error
+			wantErr bool
+		}{
+			"unavailable": {grpcstatus.Error(codes.Unavailable, "down"), true},
+			"not found":   {grpcstatus.Error(codes.NotFound, "gone"), false},
+			"deleted":     {nil, false},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				o := &orchestrator{
+					factory: &factory{
+						reminders: remindersfake.New().WithDelete(func(context.Context, *actorapi.DeleteReminderRequest) error {
+							return tc.err
+						}),
+						retentionPolicy: &config.WorkflowStateRetentionPolicy{},
+					},
+					actorID: actorID,
+				}
+				err := o.handleRetention(t.Context(), stateOf("run-2", 2), completed, time.Now())
+				assert.Equal(t, tc.wantErr, err != nil, "%v", err)
+			})
+		}
+	})
+
+	t.Run("the reminder carries the run's execution ID", func(t *testing.T) {
+		t.Parallel()
+		var creates []*actorapi.CreateReminderRequest
+		ttl := time.Minute
+		o := &orchestrator{
+			factory: &factory{
+				reminders: remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+					creates = append(creates, req)
+					return nil
+				}),
+				retentionPolicy: &config.WorkflowStateRetentionPolicy{AnyTerminal: &ttl},
+			},
+			actorID: actorID,
+		}
+		require.NoError(t, o.handleRetention(t.Context(), stateOf("run-1", 1), completed, time.Now()))
+		require.Len(t, creates, 1)
+		var got wrapperspb.StringValue
+		require.NoError(t, creates[0].Data.UnmarshalTo(&got))
+		assert.Equal(t, "run-1", got.GetValue())
+	})
+
+	t.Run("a purge for another run is stale", func(t *testing.T) {
+		t.Parallel()
+		o := &orchestrator{factory: &factory{}, actorID: actorID}
+		meta := func(id string) map[string]*internalsv1pb.ListStringValue {
+			return map[string]*internalsv1pb.ListStringValue{
+				todo.MetadataPurgeRetentionExecutionID: {Values: []string{id}},
+			}
+		}
+		assert.True(t, o.retentionPurgeIsStale(meta("run-1"), stateOf("run-2", 2)))
+		assert.False(t, o.retentionPurgeIsStale(meta("run-2"), stateOf("run-2", 2)))
+		assert.False(t, o.retentionPurgeIsStale(nil, stateOf("run-2", 2)), "a reminder from an older host carries no ID")
+		assert.False(t, o.retentionPurgeIsStale(meta("run-1"), stateOf("", 1)), "a run without an ID cannot be judged")
+	})
 }

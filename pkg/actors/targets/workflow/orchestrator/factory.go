@@ -32,6 +32,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
 	"github.com/dapr/dapr/pkg/resiliency"
@@ -80,15 +81,19 @@ type Options struct {
 
 	// Fallback, if set, reports whether this daprd hosts the workflow actor
 	// type as a fallback host (the WorkflowsStagedOperations preview): with no
-	// local executor. A fallback host serves every operation, and takes the
-	// durable reminder path for them rather than the WorkflowsFastPath local
-	// drives. Nil when the feature is off.
+	// local executor. A fallback host serves every operation, marks its
+	// responses with common.FallbackHeader so callers do not wait for the
+	// instance to advance, and takes the durable reminder path for them
+	// rather than the WorkflowsFastPath local drives. Nil when the feature
+	// is off.
 	Fallback func() bool
 
 	// Detached runs work that must outlive an invocation or claim context, on
 	// the runtime lifetime rather than this registration's. Nil creates one
 	// bounded by ctx.
 	Detached *detached.Runner
+
+	Priority *config.WorkflowSpec
 }
 
 type factory struct {
@@ -124,6 +129,7 @@ type factory struct {
 	// the Wait.
 	fastPath   bool
 	fallback   func() bool
+	priority   *config.WorkflowSpec
 	wakeLock   sync.Mutex
 	wakeCtx    context.Context
 	wakeCancel context.CancelFunc
@@ -212,6 +218,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		deactivateCh:           deactivateCh,
 		fastPath:               opts.FastPath,
 		fallback:               opts.Fallback,
+		priority:               opts.Priority,
 		reaperScanInterval:     reaperScanInterval,
 		reaperIdleTTL:          reaperIdleTTL,
 		deactivateCtx:          ctx,
@@ -281,6 +288,7 @@ func (f *factory) initOrchestrator(o any, actorID string) *orchestrator {
 	// missing-key tampering.
 	or.signing = &signing.Signing{
 		Signer:            f.signer,
+		AppID:             f.appID,
 		Namespace:         f.namespace,
 		ActorID:           actorID,
 		ActorType:         f.actorType,
@@ -296,6 +304,15 @@ func (f *factory) initOrchestrator(o any, actorID string) *orchestrator {
 		ActorTypeBuilder:      f.actorTypeBuilder,
 		Signer:                f.signer,
 		FailChildWorkflowTask: or.failChildWorkflowTask,
+	}
+
+	or.ordering = &ordering.Ordering{
+		ActorID:      actorID,
+		ActorType:    f.actorTypeBuilder.Ordering(f.appID),
+		Router:       f.router,
+		Detached:     f.detached,
+		Save:         or.signAndSaveState,
+		ArmDoneRetry: or.assertParentNotifyReminder,
 	}
 
 	// Reset the cache state to force a reload from the state store
@@ -340,6 +357,29 @@ func (f *factory) HaltAll(ctx context.Context) error {
 	}
 
 	return errors.Join(errs.Slice()...)
+}
+
+// DeactivateAll halts every actor as HaltAll does. HaltAll records no
+// rebalance and leaves the factory serving, so it is also how this factory
+// deactivates the actors of a type which stays hosted.
+func (f *factory) DeactivateAll(ctx context.Context) error {
+	return f.HaltAll(ctx)
+}
+
+// CancelWakes cancels the detached local wakes as HaltAll does, without
+// deactivating the actors, for a daprd turning into a fallback host in place.
+// It has no local executor left to drive them, and a wake parked in a stall
+// hold would keep its actor's turn until the wake times out, failing every
+// janitor delivery meanwhile. The janitor drives what they leave once a
+// daprd has an executor.
+func (f *factory) CancelWakes() {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+
+	f.wakeLock.Lock()
+	defer f.wakeLock.Unlock()
+	f.wakeCancel()
+	f.wakeCtx, f.wakeCancel = context.WithCancel(context.Background())
 }
 
 func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorRequest) bool) error {

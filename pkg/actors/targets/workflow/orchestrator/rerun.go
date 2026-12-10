@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -25,6 +26,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/fork"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -36,28 +39,45 @@ import (
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
-func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte) error {
+// forkWorkflowHistory forks this instance's history into the rerun's new
+// instance, and reports whether a fallback host staged the rerun there.
+func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte, meta map[string]*internalsv1pb.ListStringValue) (bool, error) {
 	var rerunReq backend.RerunWorkflowFromEventRequest
 	if err := proto.Unmarshal(request, &rerunReq); err != nil {
-		return fmt.Errorf("failed to unmarshal rerun workflow request: %w", err)
+		return false, fmt.Errorf("failed to unmarshal rerun workflow request: %w", err)
 	}
 
 	state, ometa, err := o.loadInternalState(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if state == nil {
 		defer o.deactivate(o)
-		return status.Errorf(codes.NotFound, "workflow instance does not exist with ID '%s'", o.actorID)
+		return false, status.Errorf(codes.NotFound, "workflow instance does not exist with ID '%s'", o.actorID)
 	}
 
 	if !api.WorkflowMetadataIsComplete(ometa) {
-		return status.Errorf(codes.InvalidArgument, "'%s' is not in a terminal state", o.actorID)
+		return false, status.Errorf(codes.InvalidArgument, "'%s' is not in a terminal state", o.actorID)
+	}
+
+	// A tombstoned workflow (unsigned tamper marker at the end of history) is
+	// loaded with signature verification bypassed so its FAILED status stays
+	// readable. Its history is untrusted and must not seed a new instance,
+	// which would sign the forged events with this app's key and act on them.
+	if state.HasTamperMarker() {
+		return false, status.Errorf(codes.FailedPrecondition, "'%s': cannot rerun a workflow that failed history tamper detection", o.actorID)
 	}
 
 	if len(ometa.ParentInstanceId) > 0 {
-		return status.Errorf(codes.InvalidArgument, "'%s': cannot rerun from child-workflows", o.actorID)
+		return false, status.Errorf(codes.InvalidArgument, "'%s': cannot rerun from child-workflows", o.actorID)
+	}
+
+	// A rerun replaces the input of the event it starts from. For a workflow
+	// daprd implements, that would let another app have it run with an input
+	// the checks inside the workflow never saw.
+	if callerAppID := workflowacl.CallerAppID(meta); callerAppID != "" && callerAppID != o.appID && strings.HasPrefix(ometa.GetName(), common.ReservedNamePrefix) {
+		return false, status.Errorf(codes.PermissionDenied, "'%s': app '%s' cannot rerun the built-in workflow '%s'", o.actorID, callerAppID, ometa.GetName())
 	}
 
 	defer o.deactivate(o)
@@ -80,23 +100,23 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte) 
 
 	newState, err := fork.Build()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	data, err := proto.Marshal(newState.ToWorkflowState())
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Call target instance ID to execute workflow rerun.
-	_, err = o.router.Call(ctx, internalsv1pb.
+	res, err := o.router.Call(ctx, internalsv1pb.
 		NewInternalInvokeRequest(todo.RerunWorkflowInstance).
 		WithActor(o.actorType, rerunReq.GetNewInstanceID()).
 		WithData(data).
 		WithContentType(invokev1.ProtobufContentType),
 	)
 
-	return err
+	return common.IsFallback(res), err
 }
 
 func (o *orchestrator) rerunWorkflowInstanceRequest(ctx context.Context, request []byte) error {
@@ -214,9 +234,9 @@ func (o *orchestrator) rerunWorkflowInstanceRequest(ctx context.Context, request
 	}
 
 	if err = errors.Join(
-		o.callChildWorkflows(ctx, startedEvent.GetName(), startedEvent.GetWorkflowInstance().GetExecutionId().GetValue(), childWFs, outgoingChildPropHist),
+		o.callChildWorkflows(ctx, startedEvent.GetName(), startedEvent.GetWorkflowInstance().GetExecutionId().GetValue(), o.childStartPriority(startedEvent), childWFs, outgoingChildPropHist, true),
 		actErr,
-		o.createTimers(ctx, timers, newState.Generation),
+		o.createTimers(ctx, timers, newState.Generation, startedEvent.GetName()),
 	); err != nil {
 		return err
 	}

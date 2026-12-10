@@ -18,10 +18,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
+	diag "github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/resiliency"
 	rtpubsub "github.com/dapr/dapr/pkg/runtime/pubsub"
 	"github.com/dapr/dapr/pkg/runtime/subscription/todo"
@@ -69,6 +71,12 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 	}
 
 	bulkHandler := func(ctx context.Context, msg *contribpubsub.BulkMessage) ([]contribpubsub.BulkSubscribeResponseEntry, error) {
+		if !s.deliveryAllowed(msg.Topic) {
+			log.Debugf("dropping messages from protected topic %s received by bulk subscription to topic %s on pubsub %s", msg.Topic, topic, psName)
+			diag.DefaultComponentMonitoring.BulkPubsubIngressEventEntries(ctx, psName, msg.Topic, string(contribpubsub.Drop), int64(len(msg.Entries)))
+			return nil, nil
+		}
+
 		if msg.Metadata == nil {
 			msg.Metadata = make(map[string]string, 1)
 		}
@@ -219,7 +227,35 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 		return bulkSubscriber.BulkSubscribe(ctx, req, bulkHandler)
 	}
 
-	return rtpubsub.NewDefaultBulkSubscriber(s.pubsub.Component).BulkSubscribe(ctx, req, bulkHandler)
+	return rtpubsub.NewDefaultBulkSubscriber(deliveryFilter{PubSub: s.pubsub.Component, s: s}).BulkSubscribe(ctx, req, bulkHandler)
+}
+
+// deliveryAllowed returns whether a message which the component reports as
+// coming from msgTopic may be delivered to this subscription.
+func (s *Subscription) deliveryAllowed(msgTopic string) bool {
+	if s.pubsub.NamespaceScoped {
+		msgTopic = strings.Replace(msgTopic, s.namespace, "", 1)
+	}
+	return rtpubsub.IsDeliveryAllowed(s.topic, msgTopic, s.pubsub)
+}
+
+// deliveryFilter drops messages which may not be delivered to the
+// subscription before the default bulk subscriber batches them, because a
+// batch no longer carries the topic of each entry.
+type deliveryFilter struct {
+	contribpubsub.PubSub
+	s *Subscription
+}
+
+func (f deliveryFilter) Subscribe(ctx context.Context, req contribpubsub.SubscribeRequest, handler contribpubsub.Handler) error {
+	return f.PubSub.Subscribe(ctx, req, func(ctx context.Context, msg *contribpubsub.NewMessage) error {
+		if !f.s.deliveryAllowed(msg.Topic) {
+			log.Debugf("dropping message from protected topic %s received by bulk subscription to topic %s on pubsub %s", msg.Topic, f.s.topic, f.s.pubsubName)
+			diag.DefaultComponentMonitoring.BulkPubsubIngressEventEntries(ctx, f.s.pubsubName, msg.Topic, string(contribpubsub.Drop), 1)
+			return nil
+		}
+		return handler(ctx, msg)
+	})
 }
 
 // sendBulkToDLQIfConfigured sends the message to the dead letter queue if configured.

@@ -80,10 +80,13 @@ func (a *api) CallLocal(ctx context.Context, in *internalv1pb.InternalInvokeRequ
 	if err != nil {
 		statusCode = int32(codes.Internal)
 		return nil, status.Errorf(codes.Internal, messages.ErrChannelInvoke, err)
-	} else {
-		statusCode = res.Status().GetCode()
+	}
+	if res == nil {
+		statusCode = int32(codes.Internal)
+		return nil, status.Errorf(codes.Internal, messages.ErrChannelInvoke, errors.New("no response received from stream"))
 	}
 	defer res.Close()
+	statusCode = res.Status().GetCode()
 
 	return res.ProtoWithData()
 }
@@ -461,7 +464,7 @@ func (a *api) callLocalValidateACL(ctx context.Context, req *invokev1.InvokeMeth
 		var httpVerb commonv1pb.HTTPExtension_Verb //nolint:nosnakecase
 		// Get the HTTP verb in case the application protocol is "http"
 		appProtocolIsHTTP := a.AppConnectionConfig().Protocol.IsHTTP()
-		if appProtocolIsHTTP && req.Metadata() != nil && len(req.Metadata()) > 0 {
+		if appProtocolIsHTTP {
 			httpExt := req.Message().GetHttpExtension()
 			if httpExt != nil {
 				httpVerb = httpExt.GetVerb()

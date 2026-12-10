@@ -128,9 +128,9 @@ func TestWorkflowOperationFromMethod(t *testing.T) {
 			wantOp: wfaclapi.WorkflowOperationRerun,
 		},
 		{
-			name:   "RerunWorkflowInstance is rerun",
+			name:   "RerunWorkflowInstance is not subject",
 			method: "RerunWorkflowInstance",
-			wantOp: wfaclapi.WorkflowOperationRerun,
+			wantOp: "",
 		},
 		{
 			name:   "unknown method is not subject",
@@ -165,6 +165,26 @@ func TestWorkflowOperationFromMethod(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantOp, op)
+		})
+	}
+}
+
+func TestIsCompletionEvent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ev   *backend.HistoryEvent
+		want bool
+	}{
+		"nil":             {ev: nil},
+		"empty":           {ev: &backend.HistoryEvent{}},
+		"event raised":    {ev: &backend.HistoryEvent{EventType: &protos.HistoryEvent_EventRaised{EventRaised: &protos.EventRaisedEvent{}}}},
+		"terminated":      {ev: &backend.HistoryEvent{EventType: &protos.HistoryEvent_ExecutionTerminated{ExecutionTerminated: &protos.ExecutionTerminatedEvent{}}}},
+		"task completed":  {ev: &backend.HistoryEvent{EventType: &protos.HistoryEvent_TaskCompleted{TaskCompleted: &protos.TaskCompletedEvent{}}}, want: true},
+		"task failed":     {ev: &backend.HistoryEvent{EventType: &protos.HistoryEvent_TaskFailed{TaskFailed: &protos.TaskFailedEvent{}}}, want: true},
+		"child completed": {ev: &backend.HistoryEvent{EventType: &protos.HistoryEvent_ChildWorkflowInstanceCompleted{ChildWorkflowInstanceCompleted: &protos.ChildWorkflowInstanceCompletedEvent{}}}, want: true},
+		"child failed":    {ev: &backend.HistoryEvent{EventType: &protos.HistoryEvent_ChildWorkflowInstanceFailed{ChildWorkflowInstanceFailed: &protos.ChildWorkflowInstanceFailedEvent{}}}, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsCompletionEvent(tc.ev))
 		})
 	}
 }

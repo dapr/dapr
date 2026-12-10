@@ -94,6 +94,12 @@ func New(t *testing.T, fopts ...Option) *Daprd {
 		fopt(&opts)
 	}
 
+	if opts.mode == string(modes.StandaloneMode) {
+		if f := nameResolutionConfig(t); f != "" {
+			opts.configs = append([]string{f}, opts.configs...)
+		}
+	}
+
 	dir := t.TempDir()
 	for i, file := range opts.resourceFiles {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, strconv.Itoa(i)+".yaml"), []byte(file), 0o600))
@@ -165,6 +171,9 @@ spec:
 	}
 	if len(opts.sentryRequestJwtAudiences) > 0 {
 		args = append(args, "--sentry-request-jwt-audiences="+strings.Join(opts.sentryRequestJwtAudiences, ","))
+	}
+	if opts.workloadKeyAlgorithm != "" {
+		args = append(args, "--workload-key-algorithm="+opts.workloadKeyAlgorithm)
 	}
 	if len(opts.controlPlaneAddress) > 0 {
 		args = append(args, "--control-plane-address="+opts.controlPlaneAddress)
@@ -370,6 +379,13 @@ func (d *Daprd) GRPCClient(t *testing.T, ctx context.Context) rtv1.DaprClient {
 // with a Sentry-issued identity for appID in namespace, otherwise plaintext.
 func (d *Daprd) InternalGRPCClient(t *testing.T, ctx context.Context, sen *sentry.Sentry, appID, namespace string) internalv1pb.ServiceInvocationClient {
 	t.Helper()
+	return internalv1pb.NewServiceInvocationClient(d.InternalGRPCConn(t, ctx, sen, appID, namespace))
+}
+
+// InternalGRPCConn returns a connection to the daprd internal gRPC server,
+// with the identity InternalGRPCClient describes.
+func (d *Daprd) InternalGRPCConn(t *testing.T, ctx context.Context, sen *sentry.Sentry, appID, namespace string) *grpc.ClientConn {
+	t.Helper()
 
 	dialOpt := grpc.WithTransportCredentials(insecure.NewCredentials())
 	if sen != nil {
@@ -403,7 +419,7 @@ func (d *Daprd) InternalGRPCClient(t *testing.T, ctx context.Context, sen *sentr
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 
-	return internalv1pb.NewServiceInvocationClient(conn)
+	return conn
 }
 
 func (d *Daprd) AppID() string {
@@ -560,6 +576,17 @@ func (d *Daprd) GetMetaActorRuntime(t assert.TestingT, ctx context.Context) *Met
 	return d.meta(t, ctx).ActorRuntime
 }
 
+// PlacementStatus returns the placement connection status the daprd reports,
+// such as "placement: connected". A failed metadata read fails t and returns
+// "".
+func (d *Daprd) PlacementStatus(t assert.TestingT, ctx context.Context) string {
+	rt := d.GetMetaActorRuntime(t, ctx)
+	if rt == nil {
+		return ""
+	}
+	return rt.Placement
+}
+
 func (d *Daprd) GetMetaResiliencies(t assert.TestingT, ctx context.Context) []*rtv1.MetadataResiliency {
 	return d.meta(t, ctx).Resiliencies
 }
@@ -606,6 +633,14 @@ type MetadataActorRuntime struct {
 	HostReady     bool                               `json:"hostReady"`
 	Placement     string                             `json:"placement"`
 	ActiveActors  []*MetadataActorRuntimeActiveActor `json:"activeActors"`
+	StateStores   []*MetadataActorRuntimeStateStore  `json:"stateStores"`
+}
+
+type MetadataActorRuntimeStateStore struct {
+	Name       string   `json:"name"`
+	ActorTypes []string `json:"actorTypes"`
+	Usable     bool     `json:"usable"`
+	Error      string   `json:"error,omitempty"`
 }
 
 type MetadataWorkflows struct {

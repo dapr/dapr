@@ -31,6 +31,7 @@ import (
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/messages"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
@@ -45,6 +46,13 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 	if req.GetMessage() == nil {
 		return nil, errors.New("message is nil in request")
 	}
+
+	// A worker may connect or disconnect while the method runs: every check
+	// in this call sees the same value, so the response's fallback header
+	// describes the path the method took.
+	_, unpin := o.pinFallback()
+	defer unpin()
+	o.dropFallbackCache(ctx)
 
 	method := req.GetMessage().GetMethod()
 	data := req.GetMessage().GetData().GetValue()
@@ -62,7 +70,24 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 		parsedAddEvent = &ev
 	}
 
+	// Likewise a CreateWorkflowInstance request, shared by
+	// createWorkflowInstance and the staged operation metric.
+	var parsedCreate *backend.CreateWorkflowInstanceRequest
+	if method == todo.CreateWorkflowInstanceMethod {
+		var cr backend.CreateWorkflowInstanceRequest
+		if err := proto.Unmarshal(data, &cr); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal createWorkflowInstanceRequest: %w", err)
+		}
+		parsedCreate = &cr
+	}
+
 	if err := o.checkAccessPolicy(ctx, method, data, parsedAddEvent, nil, req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if err := o.checkParentCaller(parsedCreate, req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if err := o.checkScheduleCaller(parsedCreate, req.GetMetadata()); err != nil {
 		return nil, err
 	}
 
@@ -77,12 +102,12 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 	policyRunner := resiliency.NewRunner[*internalsv1pb.InternalInvokeResponse](ctx, policyDef)
 	msg := imReq.Message()
 	return policyRunner(func(ctx context.Context) (*internalsv1pb.InternalInvokeResponse, error) {
-		resData, err := o.executeMethod(ctx, msg.GetMethod(), req.GetMetadata(), msg.GetData().GetValue(), parsedAddEvent)
+		resData, fallback, err := o.executeMethod(ctx, msg.GetMethod(), req.GetMetadata(), msg.GetData().GetValue(), parsedAddEvent, parsedCreate)
 		if err != nil {
 			return nil, err
 		}
 
-		return &internalsv1pb.InternalInvokeResponse{
+		res := &internalsv1pb.InternalInvokeResponse{
 			Status: &internalsv1pb.Status{
 				Code: http.StatusOK,
 			},
@@ -91,41 +116,58 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 					Value: resData,
 				},
 			},
-		}, nil
+		}
+
+		// Tell the caller the instance does not advance until it moves to a
+		// daprd with an executor, so it does not wait for a state change.
+		if fallback {
+			common.SetFallback(res)
+			o.fallbackServed(ctx, method, parsedCreate, parsedAddEvent)
+		}
+
+		return res, nil
 	})
 }
 
-func (o *orchestrator) executeMethod(ctx context.Context, methodName string, meta map[string]*internalsv1pb.ListStringValue, request []byte, parsedAddEvent *backend.HistoryEvent) ([]byte, error) {
+// executeMethod runs an invoked method, and reports whether a fallback host
+// served it: this daprd, or for a fork the daprd of the rerun's new instance.
+// A purge completes at once wherever it runs, so it is never reported.
+func (o *orchestrator) executeMethod(ctx context.Context, methodName string, meta map[string]*internalsv1pb.ListStringValue, request []byte, parsedAddEvent *backend.HistoryEvent, parsedCreate *backend.CreateWorkflowInstanceRequest) ([]byte, bool, error) {
 	log.Debugf("Workflow actor '%s': invoking method '%s'", o.actorID, methodName)
 
 	if o.actorState == nil {
-		return nil, messages.ErrActorRuntimeNotFound
+		return nil, false, messages.ErrActorRuntimeNotFound
 	}
 
 	// A create or purge can leave a row the settled record would match.
 	o.settled = nil
 
+	fallback := o.isFallback()
 	switch methodName {
 	case todo.CreateWorkflowInstanceMethod:
-		return nil, o.createWorkflowInstance(ctx, request)
+		return nil, fallback, o.createWorkflowInstance(ctx, parsedCreate)
 
 	case todo.AddWorkflowEventMethod:
-		return nil, o.addWorkflowEvent(ctx, parsedAddEvent, senderFromMetadata(meta))
+		return nil, fallback, o.addWorkflowEvent(ctx, parsedAddEvent, senderFromMetadata(meta))
 
 	case todo.PurgeWorkflowStateMethod:
-		return nil, o.purgeWorkflowState(ctx, meta)
+		return nil, false, o.purgeWorkflowState(ctx, meta)
 
 	case todo.RecursivePurgeWorkflowStateMethod:
-		return o.recursivePurgeWorkflowState(ctx, meta)
+		data, err := o.recursivePurgeWorkflowState(ctx, meta)
+		return data, false, err
 
 	case todo.ForkWorkflowHistory:
-		return nil, backoff.Permanent(o.forkWorkflowHistory(ctx, request))
+		// The caller waits on the new instance, which may be hosted by
+		// another daprd.
+		served, err := o.forkWorkflowHistory(ctx, request, meta)
+		return nil, served, backoff.Permanent(err)
 
 	case todo.RerunWorkflowInstance:
-		return nil, backoff.Permanent(o.rerunWorkflowInstanceRequest(ctx, request))
+		return nil, fallback, backoff.Permanent(o.rerunWorkflowInstanceRequest(ctx, request))
 
 	default:
-		return nil, fmt.Errorf("no such method: %s", methodName)
+		return nil, false, fmt.Errorf("no such method: %s", methodName)
 	}
 }
 
@@ -145,17 +187,34 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 		reminder.Name == reminderNameParentNotify:
 		return o.runWorkflowFromReminder(ctx, reminder)
 
+	case ordering.IsRelease(reminder.Name):
+		// Judged on the stored state: the cache may trail the life the
+		// release is for.
+		o.invalidateCachedState()
+		state, _, err := o.loadInternalState(ctx)
+		if err != nil {
+			return err
+		}
+		if live, rerr := o.ordering.Release(ctx, reminder, state); !live || rerr != nil {
+			return rerr
+		}
+		return o.runWorkflowFromReminder(ctx, reminder)
+
 	case strings.HasPrefix(reminder.Name, common.ReminderPrefixActivityResult):
 		var ev backend.HistoryEvent
-		if err := proto.Unmarshal(reminder.Data.GetValue(), &ev); err != nil {
-			return fmt.Errorf("failed to unmarshal activity-result HistoryEvent: %w", err)
-		}
 		// The Scheduler lets any app in the namespace create a reminder
 		// under this name on this actor. Only an activity result belongs
 		// here, plus the child failure this app synthesises for itself
 		// (failTaskViaReminder): anything else (a raised event, a
 		// termination, a timer firing that the persistable inbox cannot
-		// hold) is acked and dropped, whoever sent it.
+		// hold, a payload that is no HistoryEvent at all) is acked and
+		// dropped, whoever sent it. Failing it instead would have the
+		// retry-forever policy refire it for good, since no retry can
+		// change what the payload is.
+		if err := proto.Unmarshal(reminder.Data.GetValue(), &ev); err != nil {
+			log.Warnf("Workflow actor '%s': dropping activity-result reminder '%s' from app '%s': payload is not a HistoryEvent: %v", o.actorID, reminder.Name, reminder.SourceAppID, err)
+			return nil
+		}
 		_, _, isResolution := activityResolution(&ev)
 		isChild := ev.GetChildWorkflowInstanceCompleted() != nil || ev.GetChildWorkflowInstanceFailed() != nil
 		ownChild := isChild && (reminder.SourceAppID == "" || reminder.SourceAppID == o.appID)

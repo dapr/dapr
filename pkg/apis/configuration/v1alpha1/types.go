@@ -133,6 +133,31 @@ type ConfigurationSpec struct {
 	WasmSpec *WasmSpec `json:"wasm,omitempty"`
 	// +optional
 	WorkflowSpec *WorkflowSpec `json:"workflow,omitempty"`
+	// +optional
+	ActorsSpec *ActorsSpec `json:"actors,omitempty"`
+}
+
+// ActorsSpec defines the configuration for Dapr actors.
+type ActorsSpec struct {
+	// stateStores binds actor types to state stores other than the default
+	// actor state store. A bound actor type uses only its bound store and
+	// never falls back to the default one.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	StateStores []ActorStateStoreBinding `json:"stateStores,omitempty"`
+}
+
+// ActorStateStoreBinding binds a set of actor types to one state store.
+type ActorStateStoreBinding struct {
+	// name is the name of the state store component.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// actorTypes are the actor types whose state is kept in this store.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:MinLength=1
+	// +listType=set
+	ActorTypes []string `json:"actorTypes"`
 }
 
 // WorkflowSpec defines the configuration for Dapr workflows.
@@ -160,20 +185,54 @@ type WorkflowSpec struct {
 	// +optional
 	GlobalMaxConcurrentActivityInvocations *int32 `json:"globalMaxConcurrentActivityInvocations,omitempty"`
 
+	// activityDispatchMode selects how activities of this application are
+	// dispatched to its replicas. Unset means "hashed". "hashed" runs each
+	// activity on the replica its ID hashes to. "pull" lets the scheduler
+	// deliver each activity to any replica with a free slot, where a replica
+	// offers maxConcurrentActivityInvocations slots; that field is required
+	// when any activity uses pull. Per-name entries in activityConcurrencyLimits
+	// override this value. Changing it requires a sidecar restart. A replica's
+	// free slots count every activity it runs, pull or hashed.
+	// +kubebuilder:validation:Enum=hashed;pull
+	// +optional
+	ActivityDispatchMode *string `json:"activityDispatchMode,omitempty"`
+
 	// workflowConcurrencyLimits defines per-workflow-name concurrency limits
 	// enforced globally across all replicas by the scheduler.
 	// +optional
 	WorkflowConcurrencyLimits []NamedConcurrencyLimit `json:"workflowConcurrencyLimits,omitempty"`
-	// activityConcurrencyLimits defines per-activity-name concurrency limits
-	// enforced globally across all replicas by the scheduler.
+	// activityConcurrencyLimits defines per-activity-name settings: a
+	// concurrency limit enforced globally across all replicas by the scheduler,
+	// and an optional dispatch mode override.
 	// +optional
-	ActivityConcurrencyLimits []NamedConcurrencyLimit `json:"activityConcurrencyLimits,omitempty"`
+	ActivityConcurrencyLimits []ActivityConcurrencyLimit `json:"activityConcurrencyLimits,omitempty"`
+
+	// Priority orders waiting activities under pull dispatch, and waiting
+	// workflow turns on the owning sidecar in any dispatch mode when
+	// maxConcurrentWorkflowInvocations is set. Turns held by
+	// globalMaxConcurrentWorkflowInvocations or workflowConcurrencyLimits run in
+	// arrival order.
+	// +optional
+	Priority *WorkflowPriority `json:"priority,omitempty"`
 
 	// StateRetentionPolicy defines the retention configuration for workflow
 	// state once a workflow reaches a terminal state. If not set, workflow
 	// instances will not be automatically purged.
 	// +optional
 	StateRetentionPolicy *WorkflowStateRetentionPolicy `json:"stateRetentionPolicy,omitempty"`
+
+	// stateStore is the name of the state store which holds the state of the
+	// app's workflow actor types: the workflow, activity, executor and
+	// retentioner actors. They are bound to it together, as an actor type is
+	// bound by spec.actors.stateStores, and never fall back to the default
+	// actor state store. If omitted, they use the default actor state store.
+	// Setting or changing it does not migrate state. The state of the workflows
+	// started with another store stays in that store, where daprd no longer
+	// reads, lists, purges or cleans it up, so those workflows are not found
+	// and do not continue. Set or change it only when the app has no workflows
+	// in progress, and to the same value on every replica of the app.
+	// +optional
+	StateStore string `json:"stateStore,omitempty"`
 }
 
 // NamedConcurrencyLimit defines a per-name concurrency limit for a specific
@@ -186,6 +245,71 @@ type NamedConcurrencyLimit struct {
 	// replicas.
 	// +optional
 	MaxConcurrent *int32 `json:"maxConcurrent,omitempty"`
+}
+
+// ActivityConcurrencyLimit defines per-name settings for a specific activity
+// name.
+type ActivityConcurrencyLimit struct {
+	// Name is the activity name the entry applies to.
+	// +optional
+	Name *string `json:"name,omitempty"`
+	// MaxConcurrent is the maximum number of concurrent invocations across all
+	// replicas. It is not the per-replica slot count used by pull dispatch;
+	// that is maxConcurrentActivityInvocations.
+	// +optional
+	MaxConcurrent *int32 `json:"maxConcurrent,omitempty"`
+	// DispatchMode overrides the application's activityDispatchMode for this
+	// activity name: "hashed" or "pull". Unset inherits the application value.
+	// +kubebuilder:validation:Enum=hashed;pull
+	// +optional
+	DispatchMode *string `json:"dispatchMode,omitempty"`
+}
+
+// WorkflowPriority is the level and weight of the application's workflows and activities.
+type WorkflowPriority struct {
+	// Default applies to every workflow and activity without an entry of its
+	// own or of its calling workflow.
+	// +optional
+	Default *PriorityValues `json:"default,omitempty"`
+	// Workflows lists per-workflow-name values, inherited by the activities
+	// the workflow calls.
+	// +optional
+	Workflows []NamedPriorityValues `json:"workflows,omitempty"`
+	// Activities lists per-activity-name values.
+	// +optional
+	Activities []NamedPriorityValues `json:"activities,omitempty"`
+}
+
+// PriorityValues is a priority level and a fairness weight, either optional.
+type PriorityValues struct {
+	// PriorityLevel is the strict order between waiting activities or workflow
+	// turns: critical, high, normal, low or background. Unset means normal.
+	// +kubebuilder:validation:Enum=critical;high;normal;low;background
+	// +optional
+	PriorityLevel *string `json:"priorityLevel,omitempty"`
+	// FairnessWeight shares slots between workflow or activity names at the
+	// same level in proportion to their weights, 1 to 1000. Unset means 1.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000
+	// +optional
+	FairnessWeight *uint32 `json:"fairnessWeight,omitempty"`
+}
+
+// NamedPriorityValues is the PriorityValues of one workflow or activity name.
+type NamedPriorityValues struct {
+	// Name is the workflow or activity name the entry applies to.
+	Name *string `json:"name"`
+	// PriorityLevel is the strict order between waiting activities or workflow
+	// turns: critical, high, normal, low or background.
+	// +kubebuilder:validation:Enum=critical;high;normal;low;background
+	// +optional
+	PriorityLevel *string `json:"priorityLevel,omitempty"`
+	// FairnessWeight shares slots between workflow or activity names at the
+	// same level in proportion to their weights, 1 to 1000.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000
+	// +optional
+	FairnessWeight *uint32 `json:"fairnessWeight,omitempty"`
 }
 
 // WorkflowStateRetentionPolicy defines the retention policy of workflow state
@@ -212,6 +336,49 @@ type WorkflowStateRetentionPolicy struct {
 
 	// Terminated is the TTL for purging workflow instances that reach the
 	// Terminated terminal state.
+	// +optional
+	Terminated *metav1.Duration `json:"terminated,omitempty"`
+
+	// Workflows overrides the TTLs for specific workflow names. A matching
+	// entry is consulted first (its specific terminal state, then its
+	// anyTerminal); any TTL it leaves unset falls back to the app-wide values
+	// above.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Workflows []NamedWorkflowStateRetentionPolicy `json:"workflows,omitempty"`
+}
+
+// NamedWorkflowStateRetentionPolicy defines the retention policy of workflow
+// state for instances of a single workflow name.
+type NamedWorkflowStateRetentionPolicy struct {
+	// Name is the workflow name the entry applies to.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// RetainForever exempts the workflow from every retention duration, so its
+	// instances are never purged automatically. It cannot be combined with a
+	// duration.
+	// +optional
+	RetainForever bool `json:"retainForever,omitempty"`
+
+	// AnyTerminal is the TTL for purging instances that reach any terminal
+	// state.
+	// +optional
+	AnyTerminal *metav1.Duration `json:"anyTerminal,omitempty"`
+
+	// Completed is the TTL for purging instances that reach the Completed
+	// terminal state.
+	// +optional
+	Completed *metav1.Duration `json:"completed,omitempty"`
+
+	// Failed is the TTL for purging instances that reach the Failed terminal
+	// state.
+	// +optional
+	Failed *metav1.Duration `json:"failed,omitempty"`
+
+	// Terminated is the TTL for purging instances that reach the Terminated
+	// terminal state.
 	// +optional
 	Terminated *metav1.Duration `json:"terminated,omitempty"`
 }
@@ -387,9 +554,8 @@ type WorkflowMetrics struct {
 
 // MetricHTTP defines configuration for metrics for the HTTP server
 type MetricHTTP struct {
-	// If false, metrics for the HTTP server are collected with increased cardinality.
-	// The default is true in Dapr 1.13, but will be changed to false in 1.15+
-	// TODO: [MetricsCardinality] Change default in 1.15+
+	// If true (default), metrics for the HTTP server are collected with increased cardinality.
+	// Set to false, or use pathMatching, to reduce cardinality.
 	// +optional
 	IncreasedCardinality *bool `json:"increasedCardinality,omitempty"`
 	// +optional
