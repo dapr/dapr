@@ -172,14 +172,17 @@ func TestInputBindingResiliency(t *testing.T) {
 	// only just started, the consumers can take longer than a case's 5s window
 	// to join. Both bindings share a consumer group, so send through both
 	// before waiting: their joins then settle together, before any case.
+	// The first sends can fail while the broker creates the topic.
 	warmup := map[string]string{}
 	for _, binding := range []string{"dapr-resiliency-binding", "dapr-resiliency-binding-grpc"} {
-		message := createFailureMessage(nil, nil, nil)
-		b, _ := json.Marshal(message)
-		_, code, err := utils.HTTPPostWithStatus(fmt.Sprintf("%s/tests/invokeBinding/%s", externalURL, binding), b)
-		require.NoError(t, err)
-		require.Equal(t, 200, code)
-		warmup[binding] = message.ID
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			message := createFailureMessage(nil, nil, nil)
+			b, _ := json.Marshal(message)
+			_, code, err := utils.HTTPPostWithStatus(fmt.Sprintf("%s/tests/invokeBinding/%s", externalURL, binding), b)
+			if assert.NoError(c, err) && assert.Equal(c, 200, code) {
+				warmup[binding] = message.ID
+			}
+		}, time.Minute, time.Second)
 	}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for binding, id := range warmup {
