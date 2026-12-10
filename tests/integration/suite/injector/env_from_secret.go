@@ -60,7 +60,7 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	e.injector.WaitUntilRunning(t, ctx)
 
 	t.Run("happy path: valid secret references with name and key", func(t *testing.T) {
-		container := injectDaprd(t, ctx, e.injector, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{ //nolint:gosec
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "DB_PASS=db-secret:password,API_KEY=api-secret:token",
@@ -121,7 +121,7 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	})
 
 	t.Run("unhappy path: missing secret name or key does not create invalid secret ref", func(t *testing.T) {
-		container := injectDaprd(t, ctx, e.injector, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{ //nolint:gosec
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "NO_NAME=:somekey,NO_KEY=somename:",
@@ -138,7 +138,7 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	})
 
 	t.Run("unhappy path: empty colon reference or whitespace only", func(t *testing.T) {
-		container := injectDaprd(t, ctx, e.injector, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{ //nolint:gosec
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "COLON_ONLY=:,SPACES_COLON= : ,BLANK_VAL=   ",
@@ -168,7 +168,7 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	})
 
 	t.Run("unhappy path: secret reference with more than two parts adds no key", func(t *testing.T) {
-		container := injectDaprd(t, ctx, e.injector, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{ //nolint:gosec
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "GHOST=a:b:c",
@@ -179,7 +179,7 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	})
 
 	t.Run("mixed: valid secrets injected while invalid secrets are safely discarded without desyncing DAPR_ENV_KEYS", func(t *testing.T) {
-		container := injectDaprd(t, ctx, e.injector, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{ //nolint:gosec
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "VALID1=sec1:key1,INVALID_EMPTY=,VALID2=sec2:key2,INVALID_COLON=:,INVALID_NO_KEY=sec3:,VALID3=sec4",
