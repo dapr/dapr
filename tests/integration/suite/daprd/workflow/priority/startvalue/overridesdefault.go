@@ -84,7 +84,7 @@ func (s *overridesdefault) Run(t *testing.T, ctx context.Context) {
 	client := s.workflow.BackendClient(t, ctx)
 
 	id, err := client.ScheduleNewWorkflow(ctx, "wf",
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 4))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW))
 	require.NoError(t, err)
 
 	sched := s.workflow.SchedulerClientN(t, ctx, 0)
@@ -92,9 +92,9 @@ func (s *overridesdefault) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := s.workflow.ListActivityReminders(ctx, sched, 0)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// wf has no config entry, so the start value low 4 applies instead of the default's high 2.
+			// wf has no config entry, so the start level low applies instead of the default's high.
 			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_LOW, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(4), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 
