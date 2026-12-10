@@ -132,6 +132,8 @@ func (a *api) DecryptAlpha1(stream runtimev1pb.Dapr_DecryptAlpha1Server) (err er
 func (a *api) cryptoProcessStream(stream grpc.ServerStream, reqProto runtimev1pb.CryptoRequests, opts any) (err error) {
 	// Create a pipe to send the data to encrypt
 	inReader, inWriter := io.Pipe()
+	// If this method returns early, unblock the goroutine below, which may be waiting to write to the pipe
+	defer inReader.Close()
 
 	ctx := stream.Context()
 
