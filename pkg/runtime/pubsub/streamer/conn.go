@@ -15,7 +15,6 @@ package streamer
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -58,7 +57,7 @@ func (c *conn) registerPublishResponse(ctx context.Context, id string) (chan *rt
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
 		case <-c.closeCh:
-			return nil, nil, errors.New("stream closed")
+			return nil, nil, rtpubsub.ErrSubscriptionClosed
 		}
 
 		c.lock.Lock()
