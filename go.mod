@@ -12,8 +12,8 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cloudevents/sdk-go/v2 v2.15.2
 	github.com/coreos/go-oidc/v3 v3.17.0
-	github.com/dapr/components-contrib v1.19.1-0.20261126140908-2c9078d426b0
-	github.com/dapr/durabletask-go v0.16.1-0.20261207111654-4f03fa6fa7d6
+	github.com/dapr/components-contrib v1.19.1-0.20261207113121-0f53a5c1cc10
+	github.com/dapr/durabletask-go v0.16.1-0.20261209154902-3d8748f979ac
 	github.com/dapr/kit v0.19.1-0.20261030175054-be979ab98cc4
 	github.com/diagridio/go-etcd-cron v0.12.11-0.20261027123650-5a19e4812a75
 	github.com/evanphx/json-patch/v5 v5.9.0
@@ -564,4 +564,6 @@ replace (
 // Then, run `make modtidy-all` in this repository.
 // This ensures that go.mod and go.sum are up-to-date for each go.mod file.
 
-replace github.com/dapr/durabletask-go => github.com/cicoyle/durabletask-go v0.0.0-20261210211824-687fc476f8dd
+replace github.com/diagridio/go-etcd-cron => github.com/cicoyle/go-etcd-cron v0.0.0-20261209225824-e778fde9ddd3
+
+replace github.com/dapr/durabletask-go => github.com/cicoyle/durabletask-go v0.0.0-20261210221844-d7b6261b31c8
