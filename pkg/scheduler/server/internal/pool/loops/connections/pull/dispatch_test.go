@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 )
 
@@ -273,4 +274,47 @@ func TestDispatcher_OverwrittenJobDoesNotLeakInflight(t *testing.T) {
 	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, h.resultOf(t, first))
 	assert.Empty(t, h.d.inflight.counts)
 	assert.Equal(t, uint32(0), h.gates[testActorType+":act"].current)
+}
+
+func TestDispatcher_DropParkedLeavesDispatchedAlone(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, 1, 1)
+
+	running := h.trigger("wf::1::0", "act")
+	h.handle(running)
+	parked := h.trigger("wf::2::0", "act")
+	h.handle(parked)
+	require.Equal(t, 1, h.d.pending[testActorType].len())
+
+	h.d.DropParked()
+	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, h.resultOf(t, parked))
+	assert.NotContains(t, h.results, running, "a dispatched trigger stays with its sidecar")
+	assert.NotContains(t, h.d.pending, testActorType)
+
+	h.report(0, 1)
+	assert.Len(t, h.dispatched[0], 1, "nothing is left to take the freed slot")
+}
+
+func TestDispatcher_DropParkedHandsBackAClaimHeldTrigger(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, 0, 0)
+	h.dispatched = append(h.dispatched, nil)
+	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
+		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
+		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 0}},
+	})
+	h.gates[testActorType+":act"] = &gate{limit: 1, current: 1}
+
+	held := h.trigger("wf::1::0", "act")
+	h.handle(held)
+	require.Same(t, held, h.d.claims[key("wf::1::0")].req)
+
+	h.d.DropParked()
+	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, h.resultOf(t, held))
+	require.Contains(t, h.d.claims, key("wf::1::0"), "the claim stays for the trigger fired again")
+	assert.Nil(t, h.d.claims[key("wf::1::0")].req)
+
+	again := h.trigger("wf::1::0", "act")
+	h.handle(again)
+	assert.Same(t, again, h.d.claims[key("wf::1::0")].req)
 }

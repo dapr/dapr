@@ -110,6 +110,23 @@ func (d *Dispatcher) SetRotation(schedulerIdx int) {
 	d.rotate = schedulerIdx
 }
 
+// DropParked resolves every parked or claim-held pull trigger UNDELIVERABLE.
+func (d *Dispatcher) DropParked() {
+	for actorType, q := range d.pending {
+		q.drainAll(func(req *loops.TriggerRequest) {
+			d.backlog.add(req, -1)
+			req.ResultFn(api.TriggerResponseResult_UNDELIVERABLE)
+		})
+		delete(d.pending, actorType)
+	}
+	for _, c := range d.claims {
+		if req := c.req; req != nil {
+			c.req = nil
+			req.ResultFn(api.TriggerResponseResult_UNDELIVERABLE)
+		}
+	}
+}
+
 // Shutdown resolves every parked and dispatched pull trigger UNDELIVERABLE.
 // Called after every stream is closed.
 func (d *Dispatcher) Shutdown() {

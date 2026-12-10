@@ -182,3 +182,36 @@ func TestPullDispatch_HeldGatesSurviveTheStream(t *testing.T) {
 	assert.Equal(t, uint32(0), gate.current, "the gate is released when the activity resolves")
 	assert.NotContains(t, h.c.concurrencyGates, limit, "a gate no stream sets goes once no activity holds it")
 }
+
+func TestCronRestart_HandsBackHeldTriggers(t *testing.T) {
+	t.Parallel()
+	h := newPullHarness(t)
+	h.c.updateConcurrencyLimits(0, &schedulerv1pb.WatchJobsRequestInitial{
+		ConcurrencyLimits: []*schedulerv1pb.ConcurrencyLimit{{
+			MaxConcurrent: 1,
+			Target:        &schedulerv1pb.ConcurrencyLimit_Actor{Actor: &schedulerv1pb.ConcurrencyLimitActor{Type: pullActorType}},
+		}},
+	})
+
+	results := make(map[*loops.TriggerRequest]api.TriggerResponseResult)
+	held := func(req *loops.TriggerRequest) *loops.TriggerRequest {
+		req.ResultFn = func(r api.TriggerResponseResult) { results[req] = r }
+		return req
+	}
+	running := held(pullTrigger("wf::1::0", "act"))
+	h.c.handleTriggerRequest(running)
+	require.Len(t, h.dispatched, 1)
+
+	parked := held(pullTrigger("wf::2::0", "act"))
+	h.c.handleTriggerRequest(parked)
+	gated := held(makeTriggerRequest(pullActorType, "actor-1", ""))
+	h.c.handleTriggerRequest(gated)
+	require.Equal(t, 1, h.c.concurrencyGates[pullActorType].pendingLen())
+
+	require.NoError(t, h.c.Handle(context.Background(), new(loops.CronRestart)))
+	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, results[parked])
+	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, results[gated])
+	assert.NotContains(t, results, running, "a dispatched trigger stays with its sidecar")
+	assert.Equal(t, 0, h.c.concurrencyGates[pullActorType].pendingLen())
+	assert.Len(t, h.dispatched, 1)
+}

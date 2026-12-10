@@ -71,6 +71,16 @@ func (s *Stream) Recv() *schedulerv1pb.WatchJobsResponse {
 	}
 }
 
+// TryRecv returns the next trigger delivered on the stream within d, or false.
+func (s *Stream) TryRecv(d time.Duration) (*schedulerv1pb.WatchJobsResponse, bool) {
+	select {
+	case resp, ok := <-s.ch:
+		return resp, ok
+	case <-time.After(d):
+		return nil, false
+	}
+}
+
 // NoRecv fails if a trigger is delivered on the stream within d.
 func (s *Stream) NoRecv(d time.Duration) {
 	s.t.Helper()
