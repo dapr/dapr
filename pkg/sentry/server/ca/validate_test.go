@@ -625,7 +625,8 @@ func TestValidateKeyAlgorithmCompatibility(t *testing.T) {
 			name:      "Ed25519 key with EdDSA",
 			key:       edPrivateKey,
 			algorithm: jwa.EdDSA,
-			wantErr:   false,
+			wantErr:   true,
+			errMsg:    "unsupported signature algorithm: EdDSA",
 		},
 		{
 			name:      "Ed25519 key with ES256",
@@ -646,14 +647,14 @@ func TestValidateKeyAlgorithmCompatibility(t *testing.T) {
 			key:       rsaKey,
 			algorithm: jwa.EdDSA,
 			wantErr:   true,
-			errMsg:    "EdDSA algorithm requires an Ed25519 key",
+			errMsg:    "unsupported signature algorithm: EdDSA",
 		},
 		{
 			name:      "ECDSA key with EdDSA",
 			key:       ecdsaP256Key,
 			algorithm: jwa.EdDSA,
 			wantErr:   true,
-			errMsg:    "EdDSA algorithm requires an Ed25519 key",
+			errMsg:    "unsupported signature algorithm: EdDSA",
 		},
 		{
 			name:      "Unsupported algorithm",
