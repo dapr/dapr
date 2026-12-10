@@ -113,7 +113,8 @@ func (c *cluster) setup(t *testing.T, policy *configapi.WorkflowStateRetentionPo
 	}
 }
 
-// client waits for the cluster to be running and starts a worker for reg.
+// client waits for the cluster, then starts a worker for reg and waits for
+// daprd to see it.
 func (c *cluster) client(t *testing.T, ctx context.Context, reg *dworkflow.Registry) *dworkflow.Client {
 	c.oper.WaitUntilRunning(t, ctx)
 	c.sched.WaitUntilRunning(t, ctx)
@@ -122,6 +123,18 @@ func (c *cluster) client(t *testing.T, ctx context.Context, reg *dworkflow.Regis
 
 	client := dworkflow.NewClientWithLogger(c.daprd.GRPCConn(t, ctx), logger.New(t))
 	require.NoError(t, client.StartWorker(ctx, reg))
+
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		md := c.daprd.GetMetadata(col, ctx)
+		if !assert.NotNil(col, md.ActorRuntime) {
+			return
+		}
+		assert.GreaterOrEqual(col, len(md.ActorRuntime.ActiveActors), 3)
+		if assert.NotNil(col, md.Workflows) {
+			assert.GreaterOrEqual(col, md.Workflows.ConnectedWorkers, 1)
+		}
+	}, time.Second*20, time.Millisecond*10)
+
 	return client
 }
 

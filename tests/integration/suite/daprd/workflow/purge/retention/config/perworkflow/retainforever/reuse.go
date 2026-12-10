@@ -86,7 +86,9 @@ func (r *reuse) Run(t *testing.T, ctx context.Context) {
 	t.Run("from retainForever", func(t *testing.T) {
 		const id = api.InstanceID("from-keep")
 		run(t, "keep", id)
-		run(t, "fast", id)
+		// No completion wait: this run can be purged before the wait registers.
+		_, err := cl.ScheduleNewWorkflow(ctx, "fast", api.WithInstanceID(id))
+		require.NoError(t, err)
 		fworkflow.WaitPurged(t, rows, string(id), "the new name's TTL did not purge the reused ID")
 	})
 }
