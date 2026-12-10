@@ -72,9 +72,8 @@ func (r *reuseid) Run(t *testing.T, ctx context.Context) {
 	// Run 1 queues its 1h reminder.
 	r.workflow.Scheduler().WaitJobKeyCount(t, ctx, "||retention", func(n int) bool { return n == 1 })
 
+	// No completion wait: run 2 can be purged before the wait registers.
 	_, err = cl.ScheduleNewWorkflow(ctx, "fast", api.WithInstanceID(id))
-	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(id), "run 2's name did not govern the reused ID")
 	// Run 1 reminder is replaced by run 2, not left behind.
