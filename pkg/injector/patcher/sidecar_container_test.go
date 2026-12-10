@@ -348,28 +348,28 @@ func TestParseEnvFromSecret(t *testing.T) {
 			expKeys:      []string{},
 			expEnv:       []corev1.EnvVar{},
 		},
-		{
+		{ //nolint:gosec
 			testName:     "empty secret value is skipped",
 			envSecretStr: "KEY1=, KEY2= ",
 			expLen:       0,
 			expKeys:      []string{},
 			expEnv:       []corev1.EnvVar{},
 		},
-		{
+		{ //nolint:gosec
 			testName:     "secret with missing key or name is skipped",
 			envSecretStr: "KEY1=NAME:, KEY2=:KEY, KEY3=:, KEY4= : ",
 			expLen:       0,
 			expKeys:      []string{},
 			expEnv:       []corev1.EnvVar{},
 		},
-		{
+		{ //nolint:gosec
 			testName:     "malformed secret with more than two parts is skipped and excluded from keys",
 			envSecretStr: "KEY1=NAME:KEY:EXTRA",
 			expLen:       0,
 			expKeys:      []string{},
 			expEnv:       []corev1.EnvVar{},
 		},
-		{
+		{ //nolint:gosec
 			testName:     "valid secret mixed with invalid secret only includes valid one in env and keys",
 			envSecretStr: "KEY1=NAME1:SECRETKEY1, KEY2=INVALID:A:B, KEY3=NAME3:",
 			expLen:       1,

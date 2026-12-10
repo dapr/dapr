@@ -15,19 +15,12 @@ package injector
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
-	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	admissionv1 "k8s.io/api/admission/v1"
-	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	procinjector "github.com/dapr/dapr/tests/integration/framework/process/injector"
@@ -41,10 +34,10 @@ func init() {
 
 // envFromSecret verifies that the injector correctly validates and parses
 // dapr.io/env-from-secret annotations for both happy and unhappy paths:
-// - Valid secret key/name references are properly injected as SecretKeySelector env vars.
-// - DAPR_ENV_KEYS remains synchronized and only advertises successfully injected keys.
-// - Invalid, empty, or malformed secret references (e.g. empty name/key, colon only)
-//   do not produce invalid SecretKeySelectors and do not leak ghost keys into DAPR_ENV_KEYS.
+//   - Valid secret key/name references are properly injected as SecretKeySelector env vars.
+//   - DAPR_ENV_KEYS remains synchronized and only advertises successfully injected keys.
+//   - Invalid, empty, or malformed secret references (e.g. empty name/key, colon only)
+//     do not produce invalid SecretKeySelectors and do not leak ghost keys into DAPR_ENV_KEYS.
 type envFromSecret struct {
 	injector *procinjector.Injector
 }
@@ -67,7 +60,7 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	e.injector.WaitUntilRunning(t, ctx)
 
 	t.Run("happy path: valid secret references with name and key", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "DB_PASS=db-secret:password,API_KEY=api-secret:token",
@@ -82,13 +75,11 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(t, "api-secret", secretEnvs["API_KEY"].Name)
 		assert.Equal(t, "token", secretEnvs["API_KEY"].Key)
 
-		daprEnvKeys := getEnvValue(container.Env, "DAPR_ENV_KEYS")
-		assert.Contains(t, daprEnvKeys, "DB_PASS")
-		assert.Contains(t, daprEnvKeys, "API_KEY")
+		assert.Equal(t, "DB_PASS API_KEY", getEnvValue(container.Env, "DAPR_ENV_KEYS"))
 	})
 
 	t.Run("happy path: single-part secret reference defaults key to secret name", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "SECRET_TOKEN=vault-secret",
@@ -99,12 +90,11 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(t, "vault-secret", secretEnvs["SECRET_TOKEN"].Name)
 		assert.Equal(t, "vault-secret", secretEnvs["SECRET_TOKEN"].Key)
 
-		daprEnvKeys := getEnvValue(container.Env, "DAPR_ENV_KEYS")
-		assert.Contains(t, daprEnvKeys, "SECRET_TOKEN")
+		assert.Equal(t, "SECRET_TOKEN", getEnvValue(container.Env, "DAPR_ENV_KEYS"))
 	})
 
 	t.Run("happy path: whitespace around keys and values is trimmed", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "  TRIMMED_SECRET  =  my-secret : my-key  ",
@@ -115,12 +105,11 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(t, "my-secret", secretEnvs["TRIMMED_SECRET"].Name)
 		assert.Equal(t, "my-key", secretEnvs["TRIMMED_SECRET"].Key)
 
-		daprEnvKeys := getEnvValue(container.Env, "DAPR_ENV_KEYS")
-		assert.Contains(t, daprEnvKeys, "TRIMMED_SECRET")
+		assert.Equal(t, "TRIMMED_SECRET", getEnvValue(container.Env, "DAPR_ENV_KEYS"))
 	})
 
 	t.Run("unhappy path: empty secret value does not create invalid secret ref or ghost env key", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "EMPTY_VAL=",
@@ -132,7 +121,7 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	})
 
 	t.Run("unhappy path: missing secret name or key does not create invalid secret ref", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "NO_NAME=:somekey,NO_KEY=somename:",
@@ -149,39 +138,50 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 	})
 
 	t.Run("unhappy path: empty colon reference or whitespace only", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
-			"dapr.io/env-from-secret": "COLON_ONLY=:,SPACES_COLON= : ,EMPTY_KEY=   ",
+			"dapr.io/env-from-secret": "COLON_ONLY=:,SPACES_COLON= : ,BLANK_VAL=   ",
 		})
 
 		assertNoInvalidSecretKeySelectors(t, container.Env)
 		secretEnvs := getSecretEnvMap(container.Env)
 		assert.NotContains(t, secretEnvs, "COLON_ONLY")
 		assert.NotContains(t, secretEnvs, "SPACES_COLON")
-		assert.NotContains(t, secretEnvs, "EMPTY_KEY")
+		assert.NotContains(t, secretEnvs, "BLANK_VAL")
 
 		daprEnvKeys := getEnvValue(container.Env, "DAPR_ENV_KEYS")
 		assert.NotContains(t, daprEnvKeys, "COLON_ONLY")
 		assert.NotContains(t, daprEnvKeys, "SPACES_COLON")
-		assert.NotContains(t, daprEnvKeys, "EMPTY_KEY")
+		assert.NotContains(t, daprEnvKeys, "BLANK_VAL")
 	})
 
 	t.Run("unhappy path: empty env var name is skipped", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
 			"dapr.io/enabled":         "true",
 			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "=secret-name:secret-key",
 		})
 
 		assertNoInvalidSecretKeySelectors(t, container.Env)
-		assert.NotContains(t, getEnvValue(container.Env, "DAPR_ENV_KEYS"), "secret-name")
+		assert.NotContains(t, getSecretEnvMap(container.Env), "")
+	})
+
+	t.Run("unhappy path: secret reference with more than two parts adds no key", func(t *testing.T) {
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
+			"dapr.io/enabled":         "true",
+			"dapr.io/app-id":          "dapr-app",
+			"dapr.io/env-from-secret": "GHOST=a:b:c",
+		})
+
+		assert.NotContains(t, getSecretEnvMap(container.Env), "GHOST")
+		assert.NotContains(t, strings.Fields(getEnvValue(container.Env, "DAPR_ENV_KEYS")), "GHOST")
 	})
 
 	t.Run("mixed: valid secrets injected while invalid secrets are safely discarded without desyncing DAPR_ENV_KEYS", func(t *testing.T) {
-		container := e.daprdContainer(t, ctx, map[string]string{
-			"dapr.io/enabled": "true",
-			"dapr.io/app-id":  "dapr-app",
+		container := injectDaprd(t, ctx, e.injector, map[string]string{
+			"dapr.io/enabled":         "true",
+			"dapr.io/app-id":          "dapr-app",
 			"dapr.io/env-from-secret": "VALID1=sec1:key1,INVALID_EMPTY=,VALID2=sec2:key2,INVALID_COLON=:,INVALID_NO_KEY=sec3:,VALID3=sec4",
 		})
 
@@ -207,55 +207,8 @@ func (e *envFromSecret) Run(t *testing.T, ctx context.Context) {
 		assert.NotContains(t, secretEnvs, "INVALID_NO_KEY")
 
 		// DAPR_ENV_KEYS must only contain the valid entries
-		daprEnvKeys := getEnvValue(container.Env, "DAPR_ENV_KEYS")
-		envKeySlice := strings.Fields(daprEnvKeys)
-		assert.Contains(t, envKeySlice, "VALID1")
-		assert.Contains(t, envKeySlice, "VALID2")
-		assert.Contains(t, envKeySlice, "VALID3")
-		assert.NotContains(t, envKeySlice, "INVALID_EMPTY")
-		assert.NotContains(t, envKeySlice, "INVALID_COLON")
-		assert.NotContains(t, envKeySlice, "INVALID_NO_KEY")
+		assert.Equal(t, "VALID1 VALID2 VALID3", getEnvValue(container.Env, "DAPR_ENV_KEYS"))
 	})
-}
-
-func (e *envFromSecret) daprdContainer(t *testing.T, ctx context.Context, annotations map[string]string) corev1.Container {
-	t.Helper()
-
-	podBytes := buildPod("dapr-app", annotations)
-	review := admissionv1.AdmissionReview{
-		TypeMeta: metav1.TypeMeta{Kind: "AdmissionReview", APIVersion: "admission.k8s.io/v1"},
-		Request: &admissionv1.AdmissionRequest{
-			UID:       uuid.NewUUID(),
-			Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
-			Name:      "dapr-app",
-			Namespace: "dapr-system",
-			Operation: "CREATE",
-			UserInfo:  authenticationv1.UserInfo{Groups: []string{"system:masters"}},
-			Object:    runtime.RawExtension{Raw: podBytes},
-		},
-	}
-
-	ar := e.injector.SendAdmission(t, ctx, review)
-	require.NotNil(t, ar.Response)
-	require.True(t, ar.Response.Allowed)
-	require.NotEmpty(t, ar.Response.Patch, "should contain sidecar patch")
-
-	patch, err := jsonpatch.DecodePatch(ar.Response.Patch)
-	require.NoError(t, err)
-	patched, err := patch.Apply(podBytes)
-	require.NoError(t, err)
-
-	var pod corev1.Pod
-	require.NoError(t, json.Unmarshal(patched, &pod))
-
-	for _, c := range pod.Spec.Containers {
-		if c.Name == "daprd" {
-			return c
-		}
-	}
-
-	require.Fail(t, "patched pod has no daprd container")
-	return corev1.Container{}
 }
 
 func getSecretEnvMap(envs []corev1.EnvVar) map[string]*corev1.SecretKeySelector {
