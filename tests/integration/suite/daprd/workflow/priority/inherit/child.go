@@ -34,8 +34,8 @@ func init() {
 	suite.Register(new(child))
 }
 
-// child checks a child with no config entry inherits its parent's level and
-// weight instead of the default.
+// child checks a child with no config entry inherits its parent's level
+// instead of the default's.
 type child struct {
 	workflow *workflow.Workflow
 }
@@ -96,9 +96,9 @@ func (c *child) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := c.workflow.ListActivityReminders(ctx, sched, 0)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// child has no config entry, so parent's critical 6 is inherited.
+			// child has no config entry, so parent's critical is inherited, with the default's weight 2.
 			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_CRITICAL, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(6), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 

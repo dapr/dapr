@@ -30,15 +30,17 @@ import (
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
 
-// childStartPriority is the parent's entry, else its start value. The child's
+// childStartPriority is the parent's entry, else its start level. The child's
 // app applies its own default.
 func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *protos.Priority {
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
-	return priorityOf(o.priority.WorkflowSentPriority(es.GetName(), startLevel, es.GetPriority().GetFairnessWeight()))
+	level, _ := o.priority.WorkflowSentPriority(es.GetName(), startLevel)
+	return priorityOf(level)
 }
 
 // turnPriority is the workflow's resolved priority, which orders its turns
@@ -46,24 +48,30 @@ func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *pro
 func (o *orchestrator) turnPriority(es *protos.ExecutionStartedEvent) todo.TurnPriority {
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
 	tp := todo.TurnPriority{Name: es.GetName()}
-	tp.Level, tp.Weight = o.priority.WorkflowPriority(tp.Name, startLevel, es.GetPriority().GetFairnessWeight())
+	tp.Level, tp.Weight = o.priority.WorkflowPriority(tp.Name, startLevel)
 	return tp
 }
 
-// priorityOf is the durabletask form of a resolved level name and weight,
-// nil when both are unset.
-func priorityOf(level string, weight uint32) *protos.Priority {
-	if level == "" && weight == 0 {
+// priorityOf is the durabletask form of a resolved level name, nil when unset.
+func priorityOf(level string) *protos.Priority {
+	if level == "" {
 		return nil
 	}
-	p := new(protos.Priority)
-	if level != "" {
-		p.PriorityLevel = config.PriorityLevelEnum(level).Enum()
+	return &protos.Priority{PriorityLevel: config.PriorityLevelEnum(level).Enum()}
+}
+
+// createdPriorities maps each child's created event id to the call's
+// priority, nil when the call set none.
+func createdPriorities(rs *backend.WorkflowRuntimeState) map[int32]*protos.Priority {
+	created := make(map[int32]*protos.Priority)
+	for _, events := range [][]*backend.HistoryEvent{rs.GetOldEvents(), rs.GetNewEvents()} {
+		for _, e := range events {
+			if c := e.GetChildWorkflowInstanceCreated(); c != nil {
+				created[e.GetEventId()] = c.GetPriority()
+			}
+		}
 	}
-	if weight > 0 {
-		p.FairnessWeight = &weight
-	}
-	return p
+	return created
 }
 
 func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, priority *protos.Priority, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {
@@ -93,7 +101,7 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 						ExecutionId: wrapperspb.String(uuid.New().String()),
 					},
 					ParentTraceContext: createSO.ParentTraceContext,
-					Priority:           priority,
+					Priority:           api.ResolvePriority(createSO.GetPriority(), priority),
 					Tags:               createSO.Tags,
 				},
 			},

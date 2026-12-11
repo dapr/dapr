@@ -734,30 +734,32 @@ func validatePriorityValues(where string, level *string, weight *uint32) error {
 	return nil
 }
 
-// ActivitySentPriority is the activity's entry, else its workflow's entry,
-// else the workflow's start value. The receiving app applies its own default.
-func (w *WorkflowSpec) ActivitySentPriority(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32) {
-	return w.resolvePriority(activityName, workflowName, startLevel, startWeight, false)
+// ActivitySentPriority is the activity's entry, else the call's level, else
+// its workflow's entry, else the workflow's start level. The receiving app
+// applies its own default.
+func (w *WorkflowSpec) ActivitySentPriority(workflowName, activityName, callLevel, startLevel string) (string, uint32) {
+	return w.resolvePriority(activityName, callLevel, workflowName, startLevel, 0, false)
 }
 
-// WorkflowPriority is the workflow's entry, else its start value, else the default.
-func (w *WorkflowSpec) WorkflowPriority(workflowName, startLevel string, startWeight uint32) (string, uint32) {
-	return w.resolvePriority("", workflowName, startLevel, startWeight, true)
+// WorkflowPriority is the workflow's entry, else its start level, else the
+// default.
+func (w *WorkflowSpec) WorkflowPriority(workflowName, startLevel string) (string, uint32) {
+	return w.resolvePriority("", "", workflowName, startLevel, 0, true)
 }
 
-// WorkflowSentPriority is the workflow's entry, else its start value, without
+// WorkflowSentPriority is the workflow's entry, else its start level, without
 // the default.
-func (w *WorkflowSpec) WorkflowSentPriority(workflowName, startLevel string, startWeight uint32) (string, uint32) {
-	return w.resolvePriority("", workflowName, startLevel, startWeight, false)
+func (w *WorkflowSpec) WorkflowSentPriority(workflowName, startLevel string) (string, uint32) {
+	return w.resolvePriority("", "", workflowName, startLevel, 0, false)
 }
 
 // ActivityReceivedPriority is the activity's entry, else what the caller sent,
 // else the default.
 func (w *WorkflowSpec) ActivityReceivedPriority(activityName, sentLevel string, sentWeight uint32) (string, uint32) {
-	return w.resolvePriority(activityName, "", sentLevel, sentWeight, true)
+	return w.resolvePriority(activityName, "", "", sentLevel, sentWeight, true)
 }
 
-func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel string, startWeight uint32, withDefault bool) (level string, weight uint32) {
+func (w *WorkflowSpec) resolvePriority(activityName, callLevel, workflowName, startLevel string, sentWeight uint32, withDefault bool) (level string, weight uint32) {
 	take := func(l *string, wt *uint32) {
 		if level == "" && l != nil {
 			level = *l
@@ -775,6 +777,9 @@ func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel st
 			take(e.PriorityLevel, e.FairnessWeight)
 		}
 	}
+	if IsPriorityLevel(callLevel) {
+		take(&callLevel, nil)
+	}
 	if p != nil && workflowName != "" {
 		if e := findPriority(p.Workflows, workflowName); e != nil {
 			take(e.PriorityLevel, e.FairnessWeight)
@@ -783,10 +788,10 @@ func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel st
 	if !IsPriorityLevel(startLevel) {
 		startLevel = ""
 	}
-	if startWeight > MaxFairnessWeight {
-		startWeight = 0
+	if sentWeight > MaxFairnessWeight {
+		sentWeight = 0
 	}
-	take(&startLevel, &startWeight)
+	take(&startLevel, &sentWeight)
 	if withDefault && p != nil && p.Default != nil {
 		take(p.Default.PriorityLevel, p.Default.FairnessWeight)
 	}

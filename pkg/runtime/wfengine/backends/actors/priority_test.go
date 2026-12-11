@@ -52,9 +52,8 @@ func TestCreateWorkflowInstancePriority(t *testing.T) {
 	}{
 		"no priority":                    {priority: nil, accepted: true},
 		"a known level":                  {priority: &protos.Priority{PriorityLevel: protos.PriorityLevel_PRIORITY_LEVEL_HIGH.Enum()}, accepted: true},
-		"an explicit unspecified level":  {priority: &protos.Priority{PriorityLevel: protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED.Enum(), FairnessWeight: new(uint32(3))}, accepted: true},
+		"an explicit unspecified level":  {priority: &protos.Priority{PriorityLevel: protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED.Enum()}, accepted: true},
 		"a level the enum does not have": {priority: &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}, accepted: false},
-		"a weight with no level":         {priority: &protos.Priority{FairnessWeight: new(uint32(3))}, accepted: true},
 	}
 
 	for name, tc := range tests {

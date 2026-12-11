@@ -35,7 +35,7 @@ func init() {
 }
 
 // childlevelset checks a child on another app whose config entry there sets
-// only a level still inherits its parent's weight.
+// only a level takes its weight from that app's default, not its parent.
 type childlevelset struct {
 	workflow *workflow.Workflow
 }
@@ -113,9 +113,9 @@ func (c *childlevelset) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := c.workflow.ListActivityReminders(ctx, sched, 1)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// child's config entry on app 1 sets background but no weight, so parent's weight 6 is inherited instead of app 1's default's 2.
+			// child's config entry on app 1 sets background but no weight, so app 1's default's 2 applies, not parent's 6.
 			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_BACKGROUND, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(6), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 
