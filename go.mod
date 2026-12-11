@@ -15,7 +15,7 @@ require (
 	github.com/dapr/components-contrib v1.19.1-0.20261207113121-0f53a5c1cc10
 	github.com/dapr/durabletask-go v0.16.1-0.20261209154902-3d8748f979ac
 	github.com/dapr/kit v0.19.1-0.20261030175054-be979ab98cc4
-	github.com/diagridio/go-etcd-cron v0.12.11-0.20261027123650-5a19e4812a75
+	github.com/diagridio/go-etcd-cron v0.13.1-0.20261210190915-f4b8a4db32fc
 	github.com/evanphx/json-patch/v5 v5.9.0
 	github.com/go-chi/chi/v5 v5.3.2
 	github.com/go-chi/cors v1.2.1
@@ -563,7 +563,5 @@ replace (
 //
 // Then, run `make modtidy-all` in this repository.
 // This ensures that go.mod and go.sum are up-to-date for each go.mod file.
-
-replace github.com/diagridio/go-etcd-cron => github.com/cicoyle/go-etcd-cron v0.0.0-20261209225824-e778fde9ddd3
 
 replace github.com/dapr/durabletask-go => github.com/cicoyle/durabletask-go v0.0.0-20261210221844-d7b6261b31c8
