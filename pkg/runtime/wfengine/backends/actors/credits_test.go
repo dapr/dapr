@@ -31,18 +31,18 @@ func TestActivityCredits(t *testing.T) {
 	free, changed := abe.ActivityFreeSlots()
 	assert.Equal(t, uint32(2), free)
 
-	require.True(t, abe.reserveActivity(true))
+	require.True(t, abe.ReserveActivitySlot())
 	select {
 	case <-changed:
 	default:
 		require.Fail(t, "a reservation must signal a change")
 	}
 
-	require.True(t, abe.reserveActivity(false))
-	assert.False(t, abe.reserveActivity(true), "a pull delivery is refused at the cap")
-	require.True(t, abe.reserveActivity(false), "other deliveries are counted and queue as before")
+	abe.reserveActivity()
+	assert.False(t, abe.ReserveActivitySlot(), "no slot is granted at the cap")
+	abe.reserveActivity()
 	free, _ = abe.ActivityFreeSlots()
-	assert.Equal(t, uint32(0), free, "free never goes below zero")
+	assert.Equal(t, uint32(0), free, "a delivery holding no slot is counted past the cap, and free never goes below zero")
 
 	wi := func() *backend.ActivityWorkItem {
 		return &backend.ActivityWorkItem{
@@ -55,10 +55,10 @@ func TestActivityCredits(t *testing.T) {
 	free, _ = abe.ActivityFreeSlots()
 	assert.Equal(t, uint32(1), free, "completed and abandoned work items free their slots")
 
-	abe.releaseActivity()
+	abe.ReleaseActivitySlot()
 	free, _ = abe.ActivityFreeSlots()
 	assert.Equal(t, uint32(2), free)
 
 	uncapped := &Actors{}
-	assert.True(t, uncapped.reserveActivity(true), "without a cap nothing is refused")
+	assert.False(t, uncapped.ReserveActivitySlot(), "without a cap no slot is granted")
 }

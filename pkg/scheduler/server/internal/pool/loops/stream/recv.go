@@ -57,14 +57,12 @@ func (s *stream) recv() error {
 		return err
 	}
 
-	if ps := resp.GetPullSlots(); ps != nil {
-		s.nsLoop.Enqueue(&loops.PullSlotsUpdate{
-			Namespace:    s.ns,
-			StreamIDx:    s.idx,
-			AppID:        s.appID,
-			ActorAddress: s.address,
-			ActorType:    ps.GetActorType(),
-			Free:         ps.GetFree(),
+	if g := resp.GetPullGrant(); g != nil {
+		s.nsLoop.Enqueue(&loops.PullGrant{
+			Namespace: s.ns,
+			StreamIDx: s.idx,
+			ActorType: g.GetActorType(),
+			Count:     g.GetCount(),
 		})
 		return nil
 	}
@@ -103,12 +101,6 @@ func (s *stream) recv() error {
 		req.ResultFn(api.TriggerResponseResult_SUCCESS)
 	case schedulerv1pb.WatchJobsRequestResultStatus_FAILED:
 		req.ResultFn(api.TriggerResponseResult_FAILED)
-	case schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY:
-		if req.Repark != nil {
-			req.Repark()
-		} else {
-			req.ResultFn(api.TriggerResponseResult_FAILED)
-		}
 	default:
 		// Already removed from inflight: resolve it, or the trigger and the
 		// gates it holds leak.

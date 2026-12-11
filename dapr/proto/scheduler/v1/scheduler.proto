@@ -113,15 +113,19 @@ message JobMetadata {
   optional string concurrency_key = 4;
 
   // pull requests pull dispatch for an actor reminder trigger: the scheduler
-  // delivers it to a sidecar hosting the actor type that reported free slots
-  // (see PullSlots) and marks the delivery with WatchJobsResponse.pull. A
-  // scheduler without pull dispatch, or with no connected sidecar reporting
+  // delivers it against a slot a sidecar hosting the actor type granted it
+  // (see PullGrant) and marks the delivery with WatchJobsResponse.pull. A
+  // scheduler without pull dispatch, or with no connected sidecar granting
   // slots for the actor type, routes the trigger as a regular actor reminder.
   optional bool pull = 5;
 
   // priority orders a pull-dispatched trigger while it waits for a free slot
   // on the scheduler instance. Unset means NORMAL and weight 1.
   optional JobPriority priority = 6;
+
+  // group_key round robins waiting pull triggers of one concurrency_key, ex:
+  // the workflow instance ID of an activity. Unset means the actor ID.
+  optional string group_key = 7;
 }
 
 // JobPriority orders pull-dispatched triggers waiting for a free slot on the
@@ -155,10 +159,9 @@ message WatchJobsRequest {
     WatchJobsRequestInitial initial = 1;
     WatchJobsRequestResult result = 2;
 
-    // pull_slots updates the free pull slots this sidecar reports for an
-    // actor type. Only sent to schedulers advertising
-    // Host.supports_pull_slots.
-    PullSlots pull_slots = 3;
+    // pull_grant grants this scheduler free pull slots of an actor type. Only
+    // sent to schedulers advertising Host.supports_pull_grants.
+    PullGrant pull_grant = 3;
   }
 }
 
@@ -202,11 +205,9 @@ message WatchJobsRequestInitial {
   // advertisement while it runs.
   repeated string placement_addresses = 8;
 
-  // pull_slots are the free pull slots this sidecar offers per actor type when
-  // the stream opens. A sidecar is eligible for pull-dispatched triggers of an
-  // actor type only when it reports slots for it and lists it in actor_types.
-  // Later changes are sent as WatchJobsRequest.pull_slots.
-  repeated PullSlots pull_slots = 9;
+  // pull_actor_types are the actor types this sidecar grants pull slots for.
+  // Only types also in actor_types get pull-dispatched triggers.
+  repeated string pull_actor_types = 9;
 
   // inflight_reminders are the pull-dispatched actor reminders an earlier
   // stream of this sidecar to this scheduler delivered which are still
@@ -224,21 +225,35 @@ message ActorReminderRef {
   string name = 3;
 }
 
-// PullSlots reports the number of pull-dispatched actor reminder triggers of
-// actor_type a sidecar can accept right now. It is the sidecar's activity cap
-// minus all activity work it holds, so every scheduler sees the same count.
-// A scheduler takes a slot off its copy of the count for every delivery and
-// only puts one back on the next report, so the sidecar must send its current
-// count after every change (an activity accepted, finished or refused), even
-// when it equals the last count sent. Reports may be coalesced as long as the
-// latest count always goes out.
-message PullSlots {
-  // actor_type is the actor type the slots apply to (e.g., the activity actor
-  // type).
+// PullGrant gives a scheduler free slots of actor_type on the stream it is
+// sent on. The sidecar holds each slot until a granted delivery uses it, the
+// scheduler returns it with PullDemand.returned, or the stream closes. Grants
+// go to schedulers waiting for more than they hold, highest level first,
+// round robin within a level.
+message PullGrant {
+  // actor_type is the actor type the slots are for, the activity actor type.
   string actor_type = 1;
 
-  // free is the number of free slots.
-  uint32 free = 2;
+  // count is the number of slots granted.
+  uint32 count = 2;
+}
+
+// PullDemand tells a sidecar the pull-dispatched triggers of actor_type this
+// scheduler has waiting for a slot. Sent on each stream of a sidecar listing
+// the type in WatchJobsRequestInitial.pull_actor_types, whenever it changes.
+message PullDemand {
+  // actor_type is the actor type of the waiting triggers.
+  string actor_type = 1;
+
+  // waiting is the number of triggers waiting. It is 0 while none can be
+  // delivered, ex: a concurrency limit is full.
+  uint32 waiting = 2;
+
+  // level is the highest priority level among the waiting triggers.
+  PriorityLevel level = 3;
+
+  // returned gives back slots this stream was granted and can't use.
+  uint32 returned = 4;
 }
 
 // ConcurrencyLimit defines a global concurrency limit enforced by the
@@ -281,12 +296,6 @@ enum WatchJobsRequestResultStatus {
 
   // The job was processed with an error.
   FAILED = 1;
-
-  // NO_CAPACITY is sent for a pull-dispatched trigger the sidecar refused
-  // because it had no free slot left. The job was not executed: the scheduler
-  // queues it again without applying the failure policy. Only sent to
-  // schedulers advertising Host.supports_pull_slots.
-  NO_CAPACITY = 2;
 }
 
 // WatchJobsRequestResult is the result of a job execution to allow the job to
@@ -319,12 +328,20 @@ message WatchJobsResponse {
   // The metadata associated with the job.
   JobMetadata metadata = 4;
 
-  // pull marks a delivery the scheduler made against a free slot the sidecar
-  // reported (see PullSlots): the sidecar executes it locally instead of
-  // forwarding it to the placement owner, and answers NO_CAPACITY if the slot
-  // is gone. The stored JobMetadata.pull alone does not make a delivery pull:
-  // a scheduler without pull dispatch passes it through unchanged.
+  // pull marks a pull delivery: the sidecar executes it locally instead of
+  // forwarding it to the placement owner. The stored JobMetadata.pull alone
+  // does not make a delivery pull: a scheduler without pull dispatch passes
+  // it through unchanged.
   optional bool pull = 5;
+
+  // pull_demand updates the triggers this scheduler has waiting for the
+  // sidecar's slots. A response with it set carries no job.
+  optional PullDemand pull_demand = 6;
+
+  // granted marks a pull delivery that uses one of the slots the sidecar
+  // granted on this stream (see PullGrant). Unset on a reminder handed back
+  // to the sidecar already running it, which takes no slot.
+  optional bool granted = 7;
 }
 
 message ScheduleJobRequest {
@@ -423,11 +440,10 @@ message Host {
   // leader among capable hosts only, keeping mixed-version clusters safe.
   bool scheduler_placement_enabled = 3;
 
-  // supports_pull_slots is true when this scheduler accepts
-  // WatchJobsRequest.pull_slots, the NO_CAPACITY result status and
-  // reattachment of in-flight jobs. Sidecars only use pull dispatch while
-  // every scheduler host advertises it.
-  bool supports_pull_slots = 4;
+  // supports_pull_grants is true when this scheduler sends PullDemand,
+  // accepts WatchJobsRequest.pull_grant and reattachment of in-flight jobs.
+  // Sidecars only use pull dispatch while every scheduler host advertises it.
+  bool supports_pull_grants = 4;
 }
 
 // DeleteByMetadataRequest is the message used by the daprd sidecar to delete jobs by metadata.

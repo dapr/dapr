@@ -46,8 +46,8 @@ type Options struct {
 
 	// Addresses holds the scheduler address of each client.
 	Addresses []string
-	// SupportsPullSlots is true when every scheduler supports pull dispatch.
-	SupportsPullSlots bool
+	// SupportsPullGrants is true when every scheduler supports pull dispatch.
+	SupportsPullGrants bool
 	// Pull is the sidecar's pull dispatch state, kept across clusters.
 	Pull *Pull
 }
@@ -67,9 +67,9 @@ type Cluster struct {
 	channels *channels.Channels
 	wfengine wfengine.Interface
 
-	addresses         []string
-	supportsPullSlots bool
-	pull              *Pull
+	addresses          []string
+	supportsPullGrants bool
+	pull               *Pull
 }
 
 func New(opts Options) *Cluster {
@@ -86,7 +86,7 @@ func New(opts Options) *Cluster {
 		channels:           opts.Channels,
 		wfengine:           opts.WFEngine,
 		addresses:          opts.Addresses,
-		supportsPullSlots:  opts.SupportsPullSlots,
+		supportsPullGrants: opts.SupportsPullGrants,
 		pull:               opts.Pull,
 	}
 }
@@ -147,16 +147,23 @@ func (c *Cluster) watchJobs(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	runners := make([]concurrency.Runner, len(c.clients))
 	connectors := make([]*connector, len(c.clients))
 
 	pull, pullActorType := c.pull, ""
-	if c.supportsPullSlots && c.wfengine != nil && c.workflowSpec.HasPullActivityDispatch() && c.workflowSpec.GetMaxConcurrentActivityInvocations() != nil {
+	if c.supportsPullGrants && c.wfengine != nil && c.workflowSpec.HasPullActivityDispatch() && c.workflowSpec.GetMaxConcurrentActivityInvocations() != nil {
 		pullActorType = c.wfengine.ActivityActorType()
 	} else {
 		pull = nil
-		if !c.supportsPullSlots && c.workflowSpec.HasPullActivityDispatch() {
+		if !c.supportsPullGrants && c.workflowSpec.HasPullActivityDispatch() {
 			log.Warnf("Pull activity dispatch is configured but not every scheduler in %v supports it: activities use regular dispatch until they all do", c.addresses)
+		}
+	}
+
+	runners := make([]concurrency.Runner, len(c.clients), len(c.clients)+1)
+	if pull != nil {
+		runners = runners[:len(c.clients)+1]
+		runners[len(c.clients)] = func(ctx context.Context) error {
+			return pull.grant(ctx, c.wfengine, pullActorType)
 		}
 	}
 
@@ -170,9 +177,8 @@ func (c *Cluster) watchJobs(ctx context.Context) error {
 			actors:   router,
 			wfengine: c.wfengine,
 
-			pull:              pull,
-			pullActorType:     pullActorType,
-			supportsPullSlots: c.supportsPullSlots,
+			pull:          pull,
+			pullActorType: pullActorType,
 		}
 		if i < len(c.addresses) {
 			connectors[i].addr = c.addresses[i]

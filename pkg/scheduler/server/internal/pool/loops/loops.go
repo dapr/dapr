@@ -48,12 +48,12 @@ type TriggerRequest struct {
 	Job      *internalsv1pb.JobEvent
 	ResultFn func(api.TriggerResponseResult)
 
-	// Repark and Orphan are set on a pull-dispatched trigger. The stream calls
-	// Repark instead of ResultFn when the sidecar answers NO_CAPACITY, and
-	// Orphan instead of resolving the trigger UNDELIVERABLE when the stream
-	// closes with it in flight, so the sidecar can reattach to it.
-	Repark func()
-	Orphan func()
+	// Orphan is set on a pull-dispatched trigger. The stream calls it instead
+	// of resolving the trigger UNDELIVERABLE when the stream closes with it
+	// in flight, so the sidecar can reattach to it. Granted marks a pull
+	// delivery that uses a slot the sidecar granted on the stream.
+	Orphan  func()
+	Granted bool
 }
 
 // StreamShutdown is the event for shutting down the scheduler stream.
@@ -94,17 +94,21 @@ type ConcurrencyRelease struct {
 	GateKeys []string
 }
 
-// PullSlotsUpdate carries the free pull slots a sidecar reported on a stream,
-// with the stream's identity as it connected.
-type PullSlotsUpdate struct {
+// PullGrant carries the pull slots a sidecar granted on a stream.
+type PullGrant struct {
 	*nsbase
 	*connbase
-	Namespace    string
-	StreamIDx    uint64
-	AppID        string
-	ActorAddress string
-	ActorType    string
-	Free         uint32
+	Namespace string
+	StreamIDx uint64
+	ActorType string
+	Count     uint32
+}
+
+// PullDemand is sent on a stream to tell its sidecar what pull triggers wait
+// for its slots.
+type PullDemand struct {
+	*streambase
+	Demand *schedulerv1pb.PullDemand
 }
 
 // PullResult carries the result of a pull-dispatched reminder that a sidecar

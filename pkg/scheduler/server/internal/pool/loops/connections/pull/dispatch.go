@@ -23,10 +23,10 @@ import (
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 )
 
-// HandleTrigger dispatches a pull-flagged actor reminder trigger to a sidecar
-// with a free slot, or parks it until one frees. It returns false when pull
-// dispatch does not apply (not a pull trigger, not an actor target, or no
-// connected sidecar reports slots for the actor type), in which case the
+// HandleTrigger dispatches a pull-flagged actor reminder trigger against a
+// slot a sidecar granted, or parks it until one is. It returns false when
+// pull dispatch does not apply (not a pull trigger, not an actor target, or
+// no connected sidecar grants slots for the actor type), in which case the
 // caller routes the trigger as usual.
 func (d *Dispatcher) HandleTrigger(req *loops.TriggerRequest) bool {
 	meta := req.Job.GetMetadata()
@@ -47,57 +47,59 @@ func (d *Dispatcher) HandleTrigger(req *loops.TriggerRequest) bool {
 	}
 
 	if dispatched, throttledKey := d.tryDispatch(req); !dispatched {
-		d.park(req, throttledKey, false)
+		d.park(req, throttledKey)
 	}
 	return true
 }
 
-// park queues req until a sidecar has a free slot. At MaxParked a new trigger
-// of a higher level evicts the newest parked trigger of the lowest level that
-// has one not yet refused by a sidecar, and the evicted trigger is resolved
-// FAILED. Otherwise the new trigger is resolved FAILED. Either way the failure
-// policy retries it later. An admitted trigger, which a sidecar refused, is
-// parked regardless and is never evicted.
-func (d *Dispatcher) park(req *loops.TriggerRequest, throttledKey string, admitted bool) {
+// park queues req until a sidecar grants a slot. At MaxParked a higher level
+// req evicts the newest trigger of the lowest level, otherwise req is resolved
+// FAILED. Either way the failure policy retries the loser.
+func (d *Dispatcher) park(req *loops.TriggerRequest, throttledKey string) {
 	actor := req.Job.GetMetadata().GetTarget().GetActor()
 	q, ok := d.pending[actor.GetType()]
 	if !ok {
 		q = newQueue(d.opts.MaxParked)
 		d.pending[actor.GetType()] = q
 	}
-	evicted, ok := q.enqueue(req, admitted)
+	evicted, ok := q.enqueue(req)
 	if !ok {
 		req.ResultFn(api.TriggerResponseResult_FAILED)
 		return
 	}
+	d.markDirty(actor.GetType())
 	if evicted != nil {
 		log.Debugf("Evicted parked pull trigger %s for a higher priority one: %d waiting", evicted.Job.GetName(), q.len())
 		d.backlog.add(evicted, -1)
 		evicted.ResultFn(api.TriggerResponseResult_FAILED)
 	}
-	log.Debugf("Parked pull trigger %s for actor %s: no free slot on %d eligible sidecars (%d waiting)", req.Job.GetName(), actor.GetId(), len(d.pools[actor.GetType()]), q.len())
+	log.Debugf("Parked pull trigger %s for actor %s: no slot granted by %d eligible sidecars (%d waiting)", req.Job.GetName(), actor.GetId(), len(d.pools[actor.GetType()]), q.len())
 	// Waiting for a sidecar slot is the backlog gauge's job; only a shared
-	// type or per-name gate counts as a concurrency throttle.
+	// type or per-name gate counts as a concurrency throttle. A trigger that
+	// met a full gate had a granted slot, which any other parked trigger
+	// would have taken already, so the type is blocked.
 	if throttledKey != "" {
 		monitoring.RecordConcurrencyThrottled(throttledKey)
+		d.blocked[actor.GetType()] = true
+	} else {
+		delete(d.blocked, actor.GetType())
 	}
 	d.backlog.add(req, 1)
 }
 
-// tryDispatch hands req to the eligible sidecar with the most free slots once
-// the trigger's type and per-name gates are acquired. When it does not
-// dispatch it leaves no gate held and returns the gate key that was full, or
-// "" when no sidecar had a free slot.
+// tryDispatch hands req to the stream holding the most granted slots. If it
+// doesn't dispatch it holds no gate and returns the full gate key, or "" when
+// no stream holds a grant.
 func (d *Dispatcher) tryDispatch(req *loops.TriggerRequest) (dispatched bool, throttledKey string) {
-	p, ok := d.pickPool(req.Job.GetMetadata().GetTarget().GetActor().GetType())
+	p, g, ok := d.pickGrants(req.Job.GetMetadata().GetTarget().GetActor().GetType())
 	if !ok {
 		return false, ""
 	}
-	return d.dispatch(req, p, true)
+	return d.dispatch(req, p, g)
 }
 
 // takeClaimed resolves the trigger of a claimed reminder with the result its
-// sidecar already sent, or hands it to that sidecar without taking a slot,
+// sidecar already sent, or hands it to that sidecar without using a grant,
 // so it joins the running activity. Otherwise the trigger is held on the
 // claim, not parked: regular routing or another sidecar would run it a
 // second time, and resolving it undeliverable makes the cron fire it again
@@ -108,7 +110,7 @@ func (d *Dispatcher) takeClaimed(key string, c *claim, req *loops.TriggerRequest
 		return
 	}
 	if p := d.poolOf(req.Job.GetMetadata().GetTarget().GetActor().GetType(), c.sidecar); p != nil {
-		if dispatched, _ := d.dispatch(req, p, false); dispatched {
+		if dispatched, _ := d.dispatch(req, p, nil); dispatched {
 			delete(d.claims, key)
 			return
 		}
@@ -135,13 +137,15 @@ func (d *Dispatcher) dropClaim(key string, c *claim) {
 	d.opts.Idle()
 }
 
-// dispatch hands req to p's newest stream once its type and per-name gates
-// are acquired, taking one of p's slots when takeSlot, and tracks it until
-// resolved. When it does not dispatch it leaves no gate held and returns the
-// gate key that was full.
-func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, takeSlot bool) (dispatched bool, throttledKey string) {
-	// The sidecar's newest stream: an older one may be draining.
-	streamIDx := p.streams[len(p.streams)-1]
+// dispatch hands req to p once its gates are acquired and tracks it until
+// resolved. With g it uses one of g's slots and goes on g's stream. Without,
+// it goes on p's newest stream, since an older one may be draining. If it
+// doesn't dispatch it holds no gate and returns the full gate key.
+func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, g *grants) (dispatched bool, throttledKey string) {
+	streamIDx := p.streams[len(p.streams)-1].idx
+	if g != nil {
+		streamIDx = g.idx
+	}
 	streamLoop, ok := d.opts.StreamLoop(streamIDx)
 	if !ok {
 		return false, ""
@@ -150,9 +154,10 @@ func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, takeSlot bool)
 	if !ok {
 		return false, full
 	}
-	if takeSlot {
-		p.credit--
+	if g != nil {
+		g.credit--
 	}
+	req.Granted = g != nil
 
 	actor := req.Job.GetMetadata().GetTarget().GetActor()
 	f := &flight{
@@ -188,14 +193,6 @@ func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, takeSlot bool)
 		}})
 		cronFn(result)
 	}
-	req.Repark = func() {
-		if !f.done.CompareAndSwap(false, true) {
-			return
-		}
-		d.opts.Loop.Enqueue(&loops.ConnRun{Fn: func() {
-			d.repark(f, cronFn, gateKeys)
-		}})
-	}
 	req.Orphan = func() {
 		if f.done.Load() {
 			return
@@ -205,34 +202,39 @@ func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, takeSlot bool)
 		}})
 	}
 
-	log.Debugf("Dispatching pull trigger %s for actor %s to stream %d (sidecar %s, %d slots left)", req.Job.GetName(), actor.GetId(), streamIDx, p.sidecar, p.credit)
+	log.Debugf("Dispatching pull trigger %s for actor %s to stream %d (sidecar %s, granted %t)", req.Job.GetName(), actor.GetId(), streamIDx, p.sidecar, req.Granted)
 	streamLoop.Enqueue(req)
 	return true, ""
 }
 
-// pickPool returns the eligible sidecar pool for actorType with the most free
-// slots. Ties go to the first found from a rotating start, so equally loaded
-// sidecars take turns.
-func (d *Dispatcher) pickPool(actorType string) (*pool, bool) {
+// pickGrants returns the stream for actorType holding the most granted slots,
+// and its pool. Ties rotate so equally loaded sidecars take turns.
+func (d *Dispatcher) pickGrants(actorType string) (*pool, *grants, bool) {
 	pools := d.pools[actorType]
 	n := len(pools)
 	if n == 0 {
-		return nil, false
+		return nil, nil, false
 	}
-
 	d.rotate++
-	var best *pool
+	var (
+		bestPool *pool
+		best     *grants
+	)
 	for i := range n {
 		p := pools[(d.rotate+i)%n]
-		if len(p.streams) > 0 && p.credit > 0 && (best == nil || p.credit > best.credit) {
-			best = p
+		for _, g := range p.streams {
+			if g.credit > 0 && (best == nil || g.credit > best.credit) {
+				bestPool, best = p, g
+			}
 		}
 	}
-	return best, best != nil
+	return bestPool, best, best != nil
 }
 
 func (d *Dispatcher) hasCredit(actorType string) bool {
-	return slices.ContainsFunc(d.pools[actorType], func(p *pool) bool { return p.credit > 0 })
+	return slices.ContainsFunc(d.pools[actorType], func(p *pool) bool {
+		return slices.ContainsFunc(p.streams, func(g *grants) bool { return g.credit > 0 })
+	})
 }
 
 func (d *Dispatcher) poolOf(actorType, id string) *pool {
@@ -245,18 +247,25 @@ func (d *Dispatcher) poolOf(actorType, id string) *pool {
 }
 
 // Drain hands held claimed triggers to their sidecars, then dispatches as
-// many parked pull triggers as capacity allows, one group-fair rotation at a
-// time per actor type, until no sidecar has a free slot.
-// ponytail: while a per-name gate is full and a sidecar has a free slot,
-// every release retries the head of each parked group, O(groups) per
-// release; index parked triggers by the gate blocking them if that shows up.
+// many parked pull triggers as the granted slots allow, one group-fair
+// rotation at a time per actor type. A type left with parked triggers and
+// granted slots is blocked on a full gate. It asks for no slots until a gate
+// release runs Drain again, so slots aren't granted just to come back.
+// While a per-name gate is full and a slot is granted, every
+// release retries the head of each parked group, O(groups) per release.
+// Index parked triggers by the gate blocking them if that shows up.
 func (d *Dispatcher) Drain() {
 	for key, c := range d.claims {
 		if c.req != nil {
 			d.takeClaimed(key, c, c.req)
 		}
 	}
+	for actorType := range d.blocked {
+		delete(d.blocked, actorType)
+		d.markDirty(actorType)
+	}
 	for actorType, q := range d.pending {
+		d.markDirty(actorType)
 		if q.len() == 0 {
 			delete(d.pending, actorType)
 			continue
@@ -288,6 +297,8 @@ func (d *Dispatcher) Drain() {
 		}
 		if q.len() == 0 {
 			delete(d.pending, actorType)
+		} else if d.hasCredit(actorType) {
+			d.blocked[actorType] = true
 		}
 	}
 }

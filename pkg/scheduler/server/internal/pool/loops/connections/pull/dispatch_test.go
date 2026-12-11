@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 )
 
@@ -34,14 +35,15 @@ func TestDispatcher_FillsFreeSlotsAcrossSidecars(t *testing.T) {
 
 	for i := range 3 {
 		assert.Len(t, h.dispatched[i], 1, "each single-slot sidecar takes exactly one trigger")
-		assert.Equal(t, uint32(0), h.pool(i).credit)
+		assert.Equal(t, uint32(0), h.credit(i))
 	}
 }
 
-func TestDispatcher_PrefersMostFreeSlots(t *testing.T) {
+func TestDispatcher_PrefersMostGrantedSlots(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, 2, 4)
-	h.report(0, 1)
+	h := newHarness(t, 2, 0)
+	h.grant(0, 1)
+	h.grant(1, 4)
 
 	for i := range 3 {
 		h.handle(h.trigger("wf::"+strconv.Itoa(i)+"::0", "act"))
@@ -56,7 +58,7 @@ func TestDispatcher_PrefersMostFreeSlots(t *testing.T) {
 	assert.Len(t, h.dispatched[1], 4)
 }
 
-func TestDispatcher_CreditComesFromReportsOnly(t *testing.T) {
+func TestDispatcher_CreditComesFromGrantsOnly(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 2, 1)
 
@@ -75,12 +77,15 @@ func TestDispatcher_CreditComesFromReportsOnly(t *testing.T) {
 	h.ack(t, first)
 	assert.Equal(t, api.TriggerResponseResult_SUCCESS, h.resultOf(t, first))
 	assert.Equal(t, 2, h.totalDispatched(), "a completion alone frees nothing: the sidecar may still be full")
+	for idx := range uint64(2) {
+		d := h.lastDemand(t, idx)
+		assert.Equal(t, uint32(1), d.GetWaiting(), "each sidecar is told what waits")
+		assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, d.GetLevel())
+		assert.Equal(t, testActorType, d.GetActorType())
+	}
 
-	h.report(1, 0)
-	assert.Equal(t, 2, h.totalDispatched())
-
-	h.report(0, 1)
-	assert.Equal(t, 3, h.totalDispatched(), "the reported slot takes the parked trigger")
+	h.grant(0, 1)
+	assert.Equal(t, 3, h.totalDispatched(), "the granted slot takes the parked trigger")
 	assert.Same(t, third, h.dispatched[0][1])
 	assert.NotContains(t, h.d.pending, testActorType, "the emptied queue is dropped")
 }
@@ -101,9 +106,19 @@ func TestDispatcher_SharedGateFullParks(t *testing.T) {
 
 	assert.Equal(t, 2, h.totalDispatched(), "the second 'act' waits on the per-name gate; 'other' is unaffected")
 	assert.Equal(t, 1, h.d.pending[testActorType].len())
-	assert.Equal(t, uint32(8), h.pool(0).credit+h.pool(1).credit, "a failed shared-gate acquire takes no slot")
+	assert.Equal(t, uint32(8), h.credit(0)+h.credit(1), "a failed shared-gate acquire takes no slot")
 
+	// Blocked on the gate, the slots go back and nothing is asked for.
+	h.pump(t)
+	assert.Equal(t, uint32(0), h.credit(0)+h.credit(1))
+	assert.Equal(t, uint32(8), h.returned(0)+h.returned(1))
+	assert.Equal(t, uint32(0), h.lastDemand(t, 0).GetWaiting())
+
+	// The gate frees: the parked trigger asks for a slot again.
 	h.ack(t, first)
+	assert.Equal(t, 2, h.totalDispatched())
+	assert.Equal(t, uint32(1), h.lastDemand(t, 0).GetWaiting())
+	h.grant(1, 1)
 	assert.Equal(t, 3, h.totalDispatched())
 	assert.Equal(t, uint32(1), h.gates[testActorType+":act"].current)
 }
@@ -131,7 +146,7 @@ func TestDispatcher_RoundRobinsAcrossInstances(t *testing.T) {
 	// rather than serving all of A first.
 	finish := func(req *loops.TriggerRequest) {
 		h.ack(t, req)
-		h.report(0, 1)
+		h.grant(0, 1)
 	}
 	finish(running)
 	require.Len(t, h.dispatched[0], 2)
@@ -169,7 +184,7 @@ func TestDispatcher_NonPullTriggersIgnoreSlots(t *testing.T) {
 
 	assert.Equal(t, []*loops.TriggerRequest{plain}, h.routed)
 	assert.Len(t, h.dispatched[0], 1)
-	assert.Equal(t, uint32(0), h.pool(0).credit, "only the pull trigger took the slot")
+	assert.Equal(t, uint32(0), h.credit(0), "only the pull trigger took the slot")
 }
 
 // TestDispatcher_ThrottledKeyIsSharedGateOnly pins that tryDispatch names the
@@ -191,7 +206,7 @@ func TestDispatcher_ThrottledKeyIsSharedGateOnly(t *testing.T) {
 
 	// Room on the type gate again, but the sidecar has no slot left.
 	h.gates[testActorType].limit = 10
-	h.report(0, 0)
+	h.d.pools[testActorType][0].streams[0].credit = 0
 	dispatched, key = h.d.tryDispatch(h.trigger("wf-3::0::0", "act"))
 	assert.False(t, dispatched)
 	assert.Empty(t, key, "no free slot is not a concurrency throttle")
@@ -209,7 +224,7 @@ func TestDispatcher_FullNameGateDoesNotHoldBackOtherNames(t *testing.T) {
 	h.handle(fast)
 	require.Equal(t, 2, h.d.pending[testActorType].len())
 
-	h.report(0, 1)
+	h.grant(0, 1)
 	require.Len(t, h.dispatched[0], 1)
 	assert.Same(t, fast, h.dispatched[0][0], "Fast is not held back by Slow's gate")
 }
@@ -223,7 +238,7 @@ func TestDispatcher_DrainStopsWhenSlotsRunOut(t *testing.T) {
 	require.Equal(t, 5, h.d.pending[testActorType].len())
 
 	before := h.d.rotate
-	h.report(0, 1)
+	h.grant(0, 1)
 	require.Len(t, h.dispatched[0], 1)
 	assert.Equal(t, 1, h.d.rotate-before, "with the only slot taken, no other parked instance is tried")
 }
@@ -246,9 +261,15 @@ func TestDispatcher_DrainStopsWhenTypeGateFull(t *testing.T) {
 	assert.Equal(t, 1, h.acquires, "with the type gate full, the first refusal ends the rotation")
 	assert.Len(t, h.dispatched[0], 1)
 
+	// The released gate asks for the slots given back while it was full.
 	h.ack(t, running)
+	assert.Equal(t, uint32(9), h.returned(0))
+	assert.Equal(t, uint32(5), h.lastDemand(t, 0).GetWaiting())
+	h.grant(0, 3)
 	assert.Len(t, h.dispatched[0], 2, "the released gate admits one parked instance")
 	assert.Equal(t, 4, h.d.pending[testActorType].len())
+	h.pump(t)
+	assert.Equal(t, uint32(11), h.returned(0), "the slots the full gate leaves unused go back")
 }
 
 func TestDispatcher_OverwrittenJobDoesNotLeakInflight(t *testing.T) {
@@ -273,4 +294,44 @@ func TestDispatcher_OverwrittenJobDoesNotLeakInflight(t *testing.T) {
 	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, h.resultOf(t, first))
 	assert.Empty(t, h.d.inflight.counts)
 	assert.Equal(t, uint32(0), h.gates[testActorType+":act"].current)
+}
+
+func TestDispatcher_DemandIsSentOncePerBurst(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, 1, 0)
+	h.pump(t)
+	assert.Empty(t, h.demands[0], "nothing waits, nothing is sent")
+
+	for i := range 5 {
+		h.handle(h.trigger("wf-"+strconv.Itoa(i)+"::1::0", "act"))
+	}
+	h.pump(t)
+	require.Len(t, h.demands[0], 1, "a burst of parked triggers sends one demand")
+	assert.Equal(t, uint32(5), h.lastDemand(t, 0).GetWaiting())
+	assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, h.lastDemand(t, 0).GetLevel())
+
+	h.d.Drain()
+	h.pump(t)
+	assert.Len(t, h.demands[0], 1, "an unchanged demand is not sent again")
+
+	h.handle(prioritized(h.trigger("wf-c::1::0", "act"), critical, 1))
+	h.pump(t)
+	assert.Equal(t, uint32(6), h.lastDemand(t, 0).GetWaiting())
+	assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, h.lastDemand(t, 0).GetLevel())
+
+	h.grant(0, 1)
+	h.pump(t)
+	assert.Equal(t, uint32(5), h.lastDemand(t, 0).GetWaiting())
+	assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, h.lastDemand(t, 0).GetLevel(), "the critical trigger went first")
+	assert.Zero(t, h.returned(0))
+}
+
+func TestDispatcher_UnusedGrantGoesBack(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, 1, 0)
+	h.grant(0, 2)
+	h.pump(t)
+	assert.Zero(t, h.credit(0))
+	assert.Equal(t, uint32(2), h.returned(0), "nothing waits, so the grant goes back")
+	assert.Zero(t, h.lastDemand(t, 0).GetWaiting())
 }

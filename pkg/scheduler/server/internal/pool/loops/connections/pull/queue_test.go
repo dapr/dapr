@@ -44,7 +44,7 @@ func prioritized(req *loops.TriggerRequest, level schedulerv1pb.PriorityLevel, w
 // mustEnqueue parks a trigger that must fit without evicting another.
 func mustEnqueue(t testing.TB, q *queue, req *loops.TriggerRequest) {
 	t.Helper()
-	evicted, ok := q.enqueue(req, false)
+	evicted, ok := q.enqueue(req)
 	require.True(t, ok)
 	require.Nil(t, evicted)
 }
@@ -62,12 +62,16 @@ func nameOf(req *loops.TriggerRequest) string {
 	return req.Job.GetMetadata().GetConcurrencyKey()
 }
 
-func TestQueue_InstanceKey(t *testing.T) {
+func TestQueue_GroupOf(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "wf-1", instanceKey("wf-1::3::0"))
-	assert.Equal(t, "a::b", instanceKey("a::b::3::0"), "instance IDs may contain the separator")
-	assert.Equal(t, "plain", instanceKey("plain"))
-	assert.Equal(t, "one::two", instanceKey("one::two"), "fewer than two separators is not an activity ID")
+	meta := &schedulerv1pb.JobMetadata{Target: &schedulerv1pb.JobTargetMetadata{Type: &schedulerv1pb.JobTargetMetadata_Actor{
+		Actor: &schedulerv1pb.TargetActorReminder{Type: testActorType, Id: "wf-1::3::0"},
+	}}}
+	assert.Equal(t, "wf-1::3::0", groupOf(meta), "unset is the actor ID, never parsed")
+	meta.GroupKey = new("wf-1")
+	assert.Equal(t, "wf-1", groupOf(meta))
+	meta.GroupKey = new("")
+	assert.Empty(t, groupOf(meta), "an empty group key is one group")
 }
 
 func TestQueue_LevelOfAndWeightOf(t *testing.T) {
@@ -102,6 +106,7 @@ func TestQueue_TryDispatchOneRotates(t *testing.T) {
 			Target: &schedulerv1pb.JobTargetMetadata{Type: &schedulerv1pb.JobTargetMetadata_Actor{
 				Actor: &schedulerv1pb.TargetActorReminder{Type: testActorType, Id: id},
 			}},
+			GroupKey: new(testGroupKey(id)),
 		}}}
 	}
 	a1, a2, a3, b1, c1 := mk("a::1::0"), mk("a::2::0"), mk("a::3::0"), mk("b::1::0"), mk("c::1::0")
@@ -493,12 +498,9 @@ func TestQueue_Bound(t *testing.T) {
 	q := newQueue(1)
 	h := newHarness(t, 0, 0)
 	mustEnqueue(t, q, h.trigger("wf::1::0", "act"))
-	_, ok := q.enqueue(h.trigger("wf::2::0", "act"), false)
+	_, ok := q.enqueue(h.trigger("wf::2::0", "act"))
 	assert.False(t, ok, "a full queue refuses a new trigger of the same level")
-	evicted, ok := q.enqueue(h.trigger("wf::3::0", "act"), true)
-	assert.True(t, ok, "an admitted trigger parks past the bound")
-	assert.Nil(t, evicted)
-	assert.Equal(t, 2, q.len())
+	assert.Equal(t, 1, q.len())
 }
 
 func TestQueue_HigherLevelEvictsNewestOfLowest(t *testing.T) {
@@ -515,23 +517,23 @@ func TestQueue_HigherLevelEvictsNewestOfLowest(t *testing.T) {
 	// Full of low and background: a critical trigger evicts the newest
 	// background one, not the low one and not the oldest.
 	c := prioritized(h.trigger("c::1::0", "c"), critical, 1)
-	evicted, ok := q.enqueue(c, false)
+	evicted, ok := q.enqueue(c)
 	require.True(t, ok)
 	assert.Same(t, bg2, evicted)
 	assert.Equal(t, 3, q.len())
 
 	// A background trigger is refused while background is the lowest waiting.
-	_, ok = q.enqueue(prioritized(h.trigger("b::3::0", "bg"), background, 1), false)
+	_, ok = q.enqueue(prioritized(h.trigger("b::3::0", "bg"), background, 1))
 	assert.False(t, ok)
 
 	// Once no background is left, low is the lowest and a normal one evicts it.
-	evicted, ok = q.enqueue(prioritized(h.trigger("n::1::0", "n"), normal, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("n::1::0", "n"), normal, 1))
 	require.True(t, ok)
 	assert.Same(t, bg1, evicted)
-	evicted, ok = q.enqueue(prioritized(h.trigger("n::2::0", "n"), normal, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("n::2::0", "n"), normal, 1))
 	require.True(t, ok)
 	assert.Same(t, lo, evicted)
-	_, ok = q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1), false)
+	_, ok = q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1))
 	assert.False(t, ok, "normal cannot evict normal")
 
 	var order []*loops.TriggerRequest
@@ -694,33 +696,6 @@ func TestQueue_RemovedNameDoesNotStarveANewOne(t *testing.T) {
 	assert.Equal(t, map[string]int{"N": 5, "A": 5}, counts)
 }
 
-func TestQueue_AdmittedIsNeverEvicted(t *testing.T) {
-	t.Parallel()
-	q := newQueue(2)
-	h := newHarness(t, 0, 0)
-	bg1 := prioritized(h.trigger("b::1::0", "bg"), background, 1)
-	bg2 := prioritized(h.trigger("b::2::0", "bg"), background, 1)
-	mustEnqueue(t, q, bg1)
-	mustEnqueue(t, q, bg2)
-	refused := prioritized(h.trigger("b::3::0", "bg"), background, 1)
-	evicted, ok := q.enqueue(refused, true)
-	require.True(t, ok)
-	require.Nil(t, evicted)
-
-	// The admitted trigger is the newest at its level but is passed over.
-	evicted, ok = q.enqueue(prioritized(h.trigger("c::1::0", "c"), critical, 1), false)
-	require.True(t, ok)
-	assert.Same(t, bg2, evicted)
-	evicted, ok = q.enqueue(prioritized(h.trigger("c::2::0", "c"), critical, 1), false)
-	require.True(t, ok)
-	assert.Same(t, bg1, evicted)
-
-	// With only admitted triggers left below, a higher one is refused.
-	_, ok = q.enqueue(prioritized(h.trigger("c::3::0", "c"), critical, 1), false)
-	assert.False(t, ok)
-	assert.Same(t, refused, q.remove(key("b::3::0")))
-}
-
 func TestQueue_NamesShareBeforeInstances(t *testing.T) {
 	t.Parallel()
 	q := newQueue(1000)
@@ -778,24 +753,21 @@ func TestQueue_EvictSkipsTriggersThatLeft(t *testing.T) {
 	require.Same(t, bg3, q.remove(bg3.Job.GetKey()))
 	mustEnqueue(t, q, prioritized(h.trigger("n::1::0", "n"), normal, 1))
 	mustEnqueue(t, q, prioritized(h.trigger("n::2::0", "n"), normal, 1))
-	evicted, ok := q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1), false)
+	evicted, ok := q.enqueue(prioritized(h.trigger("n::3::0", "n"), normal, 1))
 	require.True(t, ok)
 	assert.Same(t, bg2, evicted, "the newest still parked, not the one already removed")
-	evicted, ok = q.enqueue(prioritized(h.trigger("n::4::0", "n"), normal, 1), false)
+	evicted, ok = q.enqueue(prioritized(h.trigger("n::4::0", "n"), normal, 1))
 	require.True(t, ok)
 	assert.Same(t, bg1, evicted)
 	assert.Equal(t, 2, q.lowestEvictable(), "only normal triggers are left")
 	assert.Empty(t, q.levels[levelOf(bg1)].evictable)
 }
 
-func TestQueue_LowestEvictableCountsOnlyNotAdmitted(t *testing.T) {
+func TestQueue_LowestEvictable(t *testing.T) {
 	t.Parallel()
 	q := newQueue(10)
 	h := newHarness(t, 0, 0)
 	assert.Equal(t, -1, q.lowestEvictable(), "empty")
-	_, ok := q.enqueue(prioritized(h.trigger("b::1::0", "bg"), background, 1), true)
-	require.True(t, ok)
-	assert.Equal(t, -1, q.lowestEvictable(), "an admitted trigger is not evictable")
 	lo := prioritized(h.trigger("l::1::0", "lo"), low, 1)
 	mustEnqueue(t, q, lo)
 	assert.Equal(t, 3, q.lowestEvictable())
@@ -869,7 +841,7 @@ func BenchmarkQueue_EnqueueEvictsAtBound(b *testing.B) {
 			q, evictions = fill(), 0
 			b.StartTimer()
 		}
-		if evicted, ok := q.enqueue(prioritized(h.trigger("x"+strconv.Itoa(i)+"::1::0", "x"), normal, 1), false); !ok || evicted == nil {
+		if evicted, ok := q.enqueue(prioritized(h.trigger("x"+strconv.Itoa(i)+"::1::0", "x"), normal, 1)); !ok || evicted == nil {
 			b.Fatal("a normal trigger must evict a background one")
 		}
 		evictions++
@@ -890,4 +862,18 @@ func BenchmarkQueue_DrainManyNames(b *testing.B) {
 		for q.tryDispatchOne(func(*loops.TriggerRequest) bool { return true }) {
 		}
 	}
+}
+
+func TestQueue_TopLevel(t *testing.T) {
+	t.Parallel()
+	q := newQueue(10)
+	h := newHarness(t, 0, 0)
+	assert.Equal(t, -1, q.topLevel(), "empty")
+	mustEnqueue(t, q, prioritized(h.trigger("l::1::0", "lo"), low, 1))
+	assert.Equal(t, levelOf(prioritized(h.trigger("x::1::0", "x"), low, 1)), q.topLevel())
+	c := prioritized(h.trigger("c::1::0", "c"), critical, 1)
+	mustEnqueue(t, q, c)
+	assert.Equal(t, 0, q.topLevel())
+	assert.Same(t, c, q.remove(key("c::1::0")))
+	assert.Equal(t, 3, q.topLevel(), "back to low once the critical trigger leaves")
 }

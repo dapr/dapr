@@ -30,21 +30,19 @@ func TestDispatcher_AddStreamEligibility(t *testing.T) {
 	addr := "10.0.0.1:50001"
 
 	h.d.AddStream(7, &schedulerv1pb.WatchJobsRequestInitial{
-		AppId:        testAppID,
-		ActorTypes:   []string{testActorType, "other"},
-		ActorAddress: &addr,
-		PullSlots: []*schedulerv1pb.PullSlots{
-			{ActorType: testActorType, Free: 2},
-			{ActorType: "nothosted", Free: 3},
-		},
+		AppId:          testAppID,
+		ActorTypes:     []string{testActorType, "other"},
+		ActorAddress:   &addr,
+		PullActorTypes: []string{testActorType, "nothosted"},
 	})
 
 	require.Len(t, h.d.pools[testActorType], 1)
 	p := h.d.pools[testActorType][0]
 	assert.Equal(t, "myapp/"+addr, p.sidecar)
-	assert.Equal(t, uint32(2), p.credit)
-	assert.Equal(t, []uint64{7}, p.streams)
-	assert.NotContains(t, h.d.pools, "nothosted", "slots for a type the stream does not host are ignored")
+	require.Len(t, p.streams, 1)
+	assert.Equal(t, uint64(7), p.streams[0].idx)
+	assert.Zero(t, p.streams[0].credit, "nothing is granted until the sidecar grants it")
+	assert.NotContains(t, h.d.pools, "nothosted", "a type the stream does not host is ignored")
 	assert.Equal(t, "myapp/"+addr, h.d.streams[7])
 
 	h.d.AddStream(9, &schedulerv1pb.WatchJobsRequestInitial{AppId: "otherapp", ActorAddress: &addr})
@@ -52,21 +50,22 @@ func TestDispatcher_AddStreamEligibility(t *testing.T) {
 
 	h.d.AddStream(8, &schedulerv1pb.WatchJobsRequestInitial{ActorTypes: []string{testActorType}})
 	assert.Equal(t, "idx:8", h.d.streams[8], "a stream without an actor address is its own sidecar")
-	assert.Len(t, h.d.pools[testActorType], 1, "no slots reported, no pool")
+	assert.Len(t, h.d.pools[testActorType], 1, "no pull actor types, no pool")
 }
 
-func TestDispatcher_SameSidecarStreamsShareSlots(t *testing.T) {
+func TestDispatcher_GrantsGoOnTheirOwnStream(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 1, 1)
 
 	// The same sidecar reconnects (actor types changed) and, for a while,
-	// holds two streams. They share the sidecar's slots.
+	// holds two streams in one pool. A delivery goes on the stream whose
+	// grant it uses.
 	h.dispatched = append(h.dispatched, nil)
 	second := h.addStreamFor(t, 1, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots: []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 1}},
+		PullActorTypes: []string{testActorType},
 	})
 	require.Len(t, h.d.pools[testActorType], 1, "one pool per sidecar, not per stream")
-	assert.Equal(t, []uint64{0, second}, h.pool(0).streams)
+	require.Len(t, h.pool(0).streams, 2)
 	assert.Equal(t, 2, h.d.sidecars[sidecarOf(0)].streams)
 
 	first := h.trigger("wf::1::0", "act")
@@ -74,20 +73,22 @@ func TestDispatcher_SameSidecarStreamsShareSlots(t *testing.T) {
 	h.handle(first)
 	h.handle(parked)
 
-	assert.Empty(t, h.dispatched[0], "delivery prefers the sidecar's newest stream")
-	assert.Len(t, h.dispatched[1], 1)
-	assert.Equal(t, 1, h.d.pending[testActorType].len(), "the second trigger waits for the sidecar's only slot")
+	assert.Len(t, h.dispatched[0], 1)
+	assert.True(t, first.Granted)
+	assert.Empty(t, h.dispatched[1], "the newer stream holds no grant")
+	assert.Equal(t, 1, h.d.pending[testActorType].len(), "the second trigger waits for a grant")
 
-	// The old stream closing does not remove the sidecar or its slots.
+	// The old stream closing does not remove the sidecar.
 	h.closeStream(t, 0)
 	require.Len(t, h.d.pools[testActorType], 1)
-	assert.Equal(t, []uint64{second}, h.pool(0).streams)
+	require.Len(t, h.pool(0).streams, 1)
+	assert.Equal(t, second, h.pool(0).streams[0].idx)
 	assert.Equal(t, 1, h.d.pending[testActorType].len())
 
 	h.ack(t, first)
-	h.report(0, 1)
-	assert.Len(t, h.dispatched[1], 2)
-	assert.Same(t, parked, h.dispatched[1][1])
+	h.grantOn(second, 1)
+	require.Len(t, h.dispatched[1], 1)
+	assert.Same(t, parked, h.dispatched[1][0])
 }
 
 func TestDispatcher_NewStreamDrainsPending(t *testing.T) {
@@ -128,17 +129,17 @@ func TestDispatcher_LastStreamClosingReturnsPending(t *testing.T) {
 	assert.NotNil(t, f.timer)
 }
 
-func TestDispatcher_ReportsApplyPerSidecar(t *testing.T) {
+func TestDispatcher_GrantsAddUpPerStream(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 1, 2)
 	h.handle(h.trigger("wf::1::0", "act"))
-	require.Equal(t, uint32(1), h.pool(0).credit)
+	require.Equal(t, uint32(1), h.credit(0))
 
-	h.d.HandleSlots(&loops.PullSlotsUpdate{AppID: testAppID, ActorAddress: "unknown", ActorType: testActorType, Free: 9})
-	h.d.HandleSlots(&loops.PullSlotsUpdate{AppID: testAppID, ActorAddress: addr(0), ActorType: "other", Free: 9})
-	assert.Equal(t, uint32(1), h.pool(0).credit)
-	h.report(0, 3)
-	assert.Equal(t, uint32(3), h.pool(0).credit)
+	h.d.HandleGrant(&loops.PullGrant{StreamIDx: 99, ActorType: testActorType, Count: 9})
+	h.d.HandleGrant(&loops.PullGrant{StreamIDx: 0, ActorType: "other", Count: 9})
+	assert.Equal(t, uint32(1), h.credit(0))
+	h.grant(0, 3)
+	assert.Equal(t, uint32(4), h.credit(0))
 }
 
 func TestDispatcher_ResultForUnknownReminderIsDropped(t *testing.T) {
@@ -169,20 +170,21 @@ func TestDispatcher_ResultAfterItsStreamClosed(t *testing.T) {
 	assert.Equal(t, api.TriggerResponseResult_SUCCESS, h.resultOf(t, running), "the sidecar still holds the flight")
 }
 
-func TestDispatcher_ReportFromClosedStreamIsIgnored(t *testing.T) {
+func TestDispatcher_GrantFromClosedStreamIsIgnored(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 1, 1)
 
-	// The sidecar reconnects; its old stream's last report arrives after the
-	// old stream has closed.
+	// The sidecar reconnects. Its old stream's last grant arrives after the
+	// old stream has closed, and the sidecar freed it.
 	h.dispatched = append(h.dispatched, nil)
-	h.addStreamFor(t, 1, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots: []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 1}},
+	second := h.addStreamFor(t, 1, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
+		PullActorTypes: []string{testActorType},
 	})
 	h.closeStream(t, 0)
-	h.reportOn(0, 0, 0)
-	assert.Equal(t, uint32(1), h.pool(0).credit, "a stale report from a closed stream is ignored")
+	assert.Zero(t, h.credit(0), "the closed stream's grants are gone with it")
+	h.grantOn(0, 5)
+	assert.Zero(t, h.credit(0), "a grant from a closed stream is ignored")
 
-	h.report(0, 2)
-	assert.Equal(t, uint32(2), h.pool(0).credit)
+	h.grantOn(second, 2)
+	assert.Equal(t, uint32(2), h.credit(0))
 }

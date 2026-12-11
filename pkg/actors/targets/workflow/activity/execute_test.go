@@ -15,6 +15,7 @@ package activity
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
-	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/inflight"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
@@ -275,79 +275,36 @@ func Test_claimStaleEviction(t *testing.T) {
 	})
 }
 
-// Test_executeActivity_pullNoCapacity pins that a pull delivery the engine
-// refuses for lack of a slot surfaces actorerrors.ErrNoCapacity unwrapped, so the
-// scheduler stream can queue it again, and leaves nothing cached: the next
-// delivery executes.
-func Test_executeActivity_followerOfRefusedPullOwnerRuns(t *testing.T) {
+// Test_executeActivity_pullSlot pins that a granted pull delivery hands the
+// slot it holds to its work item, and a regular delivery hands none.
+func Test_executeActivity_pullSlot(t *testing.T) {
 	t.Parallel()
 	f, scheduled := newExecHarness(t)
-	entered, refuse := make(chan struct{}), make(chan struct{})
-	f.scheduler = func(_ context.Context, wi *backend.ActivityWorkItem) error {
-		if pull, _ := wi.Properties[todo.PullProperty].(bool); pull {
-			close(entered)
-			<-refuse
-			return actorerrors.ErrNoCapacity
-		}
-		scheduled <- wi
-		return nil
-	}
-
 	a := f.GetOrCreate("wf::3::0").(*activity)
+
+	var taken atomic.Bool
 	pullReminder := testReminder()
 	pullReminder.ExecuteLocally = true
-	ownerErr := make(chan error, 1)
-	go func() {
-		ownerErr <- a.executeActivity(t.Context(), pullReminder, testInvocation())
-	}()
-	<-entered
-
-	// A regular delivery of the same activity parks behind the pull owner,
-	// which is then refused a slot.
-	followerErr := make(chan error, 1)
-	go func() {
-		followerErr <- a.executeActivity(t.Context(), testReminder(), testInvocation())
-	}()
-	time.Sleep(100 * time.Millisecond)
-	close(refuse)
-	require.ErrorIs(t, <-ownerErr, actorerrors.ErrNoCapacity)
-
-	// The follower runs the activity itself instead of reporting the
-	// owner's refusal.
-	completeWorkItem(t, recvWorkItem(t, scheduled))
-	select {
-	case err := <-followerErr:
-		require.NoError(t, err)
-	case <-time.After(time.Second * 5):
-		t.Fatal("timed out waiting for the follower")
-	}
-}
-
-func Test_executeActivity_pullNoCapacity(t *testing.T) {
-	t.Parallel()
-	f, scheduled := newExecHarness(t)
-	f.scheduler = func(_ context.Context, wi *backend.ActivityWorkItem) error {
-		if pull, _ := wi.Properties[todo.PullProperty].(bool); pull {
-			return actorerrors.ErrNoCapacity
-		}
-		scheduled <- wi
-		return nil
-	}
-
-	a := f.GetOrCreate("wf::3::0").(*activity)
-	pullReminder := testReminder()
-	pullReminder.ExecuteLocally = true
-
-	err := a.executeActivity(t.Context(), pullReminder, testInvocation())
-	require.ErrorIs(t, err, actorerrors.ErrNoCapacity)
-	assert.Equal(t, actorerrors.ErrNoCapacity, err, "returned unwrapped, not as a recoverable error")
-
+	pullReminder.PullSlot = func() bool { return taken.CompareAndSwap(false, true) }
 	done := make(chan error, 1)
+	go func() {
+		done <- a.executeActivity(t.Context(), pullReminder, testInvocation())
+	}()
+	wi := recvWorkItem(t, scheduled)
+	take, ok := wi.Properties[todo.PullSlotProperty].(func() bool)
+	require.True(t, ok)
+	assert.True(t, take())
+	assert.True(t, taken.Load())
+	completeWorkItem(t, wi)
+	require.NoError(t, <-done)
+
+	a = f.GetOrCreate("wf::4::0").(*activity)
 	go func() {
 		done <- a.executeActivity(t.Context(), testReminder(), testInvocation())
 	}()
-	wi := recvWorkItem(t, scheduled)
-	assert.Equal(t, false, wi.Properties[todo.PullProperty])
+	wi = recvWorkItem(t, scheduled)
+	take, _ = wi.Properties[todo.PullSlotProperty].(func() bool)
+	assert.Nil(t, take)
 	completeWorkItem(t, wi)
 	select {
 	case err := <-done:
