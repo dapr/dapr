@@ -899,6 +899,53 @@ func TestAppToken(t *testing.T) {
 		assert.False(t, hasToken)
 		testServer.Close()
 	})
+
+	t.Run("token with custom header name", func(t *testing.T) {
+		ctx := t.Context()
+		testServer := httptest.NewServer(&testHandlerHeaders{})
+		c := Channel{
+			baseAddress:        testServer.URL,
+			client:             http.DefaultClient,
+			appHeaderToken:     "token1",
+			appHeaderTokenName: "x-api-key",
+			compStore:          compstore.New(),
+			middleware:         httpMiddleware.New().BuildPipelineFromSpec("test", nil),
+		}
+
+		req := invokev1.NewInvokeMethodRequest("method").
+			WithHTTPExtension(http.MethodPost, "")
+		defer req.Close()
+
+		resp, err := c.InvokeMethod(ctx, req, "")
+
+		require.NoError(t, err)
+		defer resp.Close()
+		body, _ := resp.RawDataFull()
+
+		actual := map[string]string{}
+		json.Unmarshal(body, &actual)
+
+		assert.Equal(t, "token1", actual["X-Api-Key"])
+		_, hasDefaultHeader := actual["Dapr-Api-Token"]
+		assert.False(t, hasDefaultHeader)
+		testServer.Close()
+	})
+
+	t.Run("custom header name is wired through channel configuration", func(t *testing.T) {
+		c, err := CreateHTTPChannel(ChannelConfiguration{
+			Endpoint:          "http://localhost:3000",
+			Client:            http.DefaultClient,
+			CompStore:         compstore.New(),
+			AppAPIToken:       "token1",
+			AppAPITokenHeader: "x-api-key",
+		})
+		require.NoError(t, err)
+
+		channel := c.(*Channel)
+		assert.Equal(t, "token1", channel.appHeaderToken)
+		assert.Equal(t, "x-api-key", channel.appHeaderTokenName)
+		assert.Equal(t, "x-api-key", channel.appTokenHeaderName())
+	})
 }
 
 func TestHealthProbe(t *testing.T) {
