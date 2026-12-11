@@ -18,6 +18,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -37,7 +39,8 @@ func TestBuildTimers(t *testing.T) {
 			// Its creation moves to just before the firing, as an activity's
 			// scheduling moves to its result.
 			assert.Equal(t, []*backend.HistoryEvent{started, raised, created, fired}, forked.History)
-			assert.Equal(t, []*backend.HistoryEvent{target}, forked.Inbox)
+			require.Len(t, forked.Inbox, 1)
+			assertTaskRerun(t, target, forked.Inbox[0])
 		})
 
 	t.Run("a timer still running at the target is rerun",
@@ -48,7 +51,9 @@ func TestBuildTimers(t *testing.T) {
 			forked := build(t, 1, started, created, target)
 
 			assert.Equal(t, []*backend.HistoryEvent{started}, forked.History)
-			assert.Equal(t, []*backend.HistoryEvent{created, target}, forked.Inbox)
+			require.Len(t, forked.Inbox, 2)
+			assert.True(t, proto.Equal(created, forked.Inbox[0]), "pending timer changed in rerun")
+			assertTaskRerun(t, target, forked.Inbox[1])
 		})
 
 	t.Run("a firing with no timer before it stays where it is",
@@ -59,8 +64,18 @@ func TestBuildTimers(t *testing.T) {
 			forked := build(t, 1, started, fired, created, target)
 
 			assert.Equal(t, []*backend.HistoryEvent{started, fired}, forked.History)
-			assert.Equal(t, []*backend.HistoryEvent{created, target}, forked.Inbox)
+			require.Len(t, forked.Inbox, 2)
+			assert.True(t, proto.Equal(created, forked.Inbox[0]), "pending timer changed in rerun")
+			assertTaskRerun(t, target, forked.Inbox[1])
 		})
+}
+
+func assertTaskRerun(t *testing.T, source, got *backend.HistoryEvent) {
+	t.Helper()
+	require.Nil(t, source.GetTaskScheduled().GetRerunParentInstanceInfo(), "fork modified the source task")
+	want := proto.CloneOf(source)
+	want.GetTaskScheduled().RerunParentInstanceInfo = &protos.RerunParentInstanceInfo{InstanceID: "abc"}
+	assert.True(t, proto.Equal(got, want), "rerun task = %v, want %v", got, want)
 }
 
 func startedEvent() *backend.HistoryEvent {
@@ -111,4 +126,43 @@ func build(t *testing.T, target int32, history ...*backend.HistoryEvent) *state.
 	require.NoError(t, err)
 
 	return forked
+}
+
+func TestBuildChildAsIndependentWorkflow(t *testing.T) {
+	old := state.NewState(state.Options{})
+	started := startedEvent()
+	started.GetExecutionStarted().ParentInstance = &protos.ParentInstanceInfo{
+		TaskScheduledId:  4,
+		WorkflowInstance: &protos.WorkflowInstance{InstanceId: "parent"},
+	}
+	old.AddToHistory(started)
+	nested := &protos.HistoryEvent{
+		EventId: 1,
+		EventType: &protos.HistoryEvent_ChildWorkflowInstanceCreated{
+			ChildWorkflowInstanceCreated: &protos.ChildWorkflowInstanceCreatedEvent{InstanceId: "original-nested"},
+		},
+	}
+	target := taskScheduledEvent(2)
+	target.GetTaskScheduled().Input = wrapperspb.String("original-input")
+	old.AddToHistory(nested)
+	old.AddToHistory(target)
+	originalStart, originalNested, originalTarget := proto.CloneOf(started), proto.CloneOf(nested), proto.CloneOf(target)
+
+	// Repeated forks detach the new start and rewrite replay events without
+	// changing the source history on this host.
+	for _, id := range []string{"first", "second"} {
+		forked, err := New(Options{
+			InstanceID: "parent:0004", NewInstanceID: id, OldState: old,
+			TargetEventID: 2, OverwriteInput: true, Input: wrapperspb.String(id),
+		}).Build()
+		require.NoError(t, err)
+		require.Len(t, forked.History, 1)
+		assert.Nil(t, forked.History[0].GetExecutionStarted().GetParentInstance())
+		require.Len(t, forked.Inbox, 2)
+		assert.Equal(t, id+":0001", forked.Inbox[0].GetChildWorkflowInstanceCreated().GetInstanceId())
+		assert.Equal(t, id, forked.Inbox[1].GetTaskScheduled().GetInput().GetValue())
+		assert.True(t, proto.Equal(originalStart, old.History[0]), "fork changed the source parent relationship")
+		assert.True(t, proto.Equal(originalNested, old.History[1]), "fork changed the source nested workflow ID")
+		assert.True(t, proto.Equal(originalTarget, old.History[2]), "fork changed the source task or its metadata")
+	}
 }
