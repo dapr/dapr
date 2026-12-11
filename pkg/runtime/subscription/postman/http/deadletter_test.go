@@ -49,7 +49,7 @@ func TestSendToDeadLetter(t *testing.T) {
 		}).(*http)
 
 		msg := newMessage()
-		require.NoError(t, h.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "", false, pubsub.DeadLetterErrorDetailsConfig{}))
+		require.NoError(t, h.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "", pubsub.DeadLetterErrorDetailsConfig{}))
 
 		require.NotNil(t, got)
 		assert.Equal(t, "dlq", got.Topic)
@@ -69,7 +69,7 @@ func TestSendToDeadLetter(t *testing.T) {
 		}).(*http)
 
 		require.ErrorIs(t,
-			h.sendToDeadLetter(t.Context(), "testpubsub", newMessage(), "dlq", "", false, pubsub.DeadLetterErrorDetailsConfig{}),
+			h.sendToDeadLetter(t.Context(), "testpubsub", newMessage(), "dlq", "", pubsub.DeadLetterErrorDetailsConfig{}),
 			pubErr)
 	})
 
@@ -87,7 +87,7 @@ func TestSendToDeadLetter(t *testing.T) {
 		cancel()
 
 		require.ErrorIs(t,
-			h.sendToDeadLetter(ctx, "testpubsub", newMessage(), "dlq", "", false, pubsub.DeadLetterErrorDetailsConfig{}),
+			h.sendToDeadLetter(ctx, "testpubsub", newMessage(), "dlq", "", pubsub.DeadLetterErrorDetailsConfig{}),
 			context.Canceled)
 		assert.False(t, called, "publish must not be attempted on a canceled context")
 	})
@@ -117,7 +117,7 @@ func TestSendToDeadLetter(t *testing.T) {
 			Metadata:    map[string]string{},
 			ContentType: ptr.Of("application/cloudevents+json"),
 		}
-		require.NoError(t, h.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "app failed", false, pubsub.DeadLetterErrorDetailsConfig{
+		require.NoError(t, h.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "app failed", pubsub.DeadLetterErrorDetailsConfig{
 			Enabled: true,
 			MaxLen:  pubsub.DefaultDeadLetterErrorDetailsMaxLen,
 		}))
@@ -138,9 +138,10 @@ func TestSendToDeadLetter(t *testing.T) {
 		}).(*http)
 
 		msg := newMessage()
-		require.NoError(t, h.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "app failed", true, pubsub.DeadLetterErrorDetailsConfig{
-			Enabled: true,
-			MaxLen:  pubsub.DefaultDeadLetterErrorDetailsMaxLen,
+		require.NoError(t, h.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "app failed", pubsub.DeadLetterErrorDetailsConfig{
+			Enabled:    true,
+			MaxLen:     pubsub.DefaultDeadLetterErrorDetailsMaxLen,
+			RawPayload: true,
 		}))
 
 		assert.Equal(t, "app failed", got.Metadata[pubsub.RawErrorMetadataKey])

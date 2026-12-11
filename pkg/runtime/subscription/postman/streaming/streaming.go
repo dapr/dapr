@@ -69,7 +69,7 @@ func (s *streaming) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) 
 	case rtv1pb.TopicEventResponse_RETRY: //nolint:nosnakecase
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
 		return fmt.Errorf("RETRY status returned from app while processing pub/sub event %v: %w", msg.CloudEvent[contribpubsub.IDField],
-			rterrors.NewRetriable(pubsub.NewMessageError(nil, appMessage)))
+			pubsub.NewMessageError(rterrors.NewRetriable(nil), appMessage))
 	case rtv1pb.TopicEventResponse_DROP: //nolint:nosnakecase
 		log.Warnf("DROP status returned from app while processing pub/sub event %v", msg.CloudEvent[contribpubsub.IDField])
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Drop)), "", msg.Topic, elapsed)
@@ -78,8 +78,8 @@ func (s *streaming) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) 
 	default:
 		// Consider unknown status field as error and retry
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
-		return fmt.Errorf("unknown status returned from app while processing pub/sub event %v, status: %v, err: %w", msg.CloudEvent[contribpubsub.IDField], resp.GetStatus(),
-			rterrors.NewRetriable(pubsub.NewMessageError(nil, appMessage)))
+		return fmt.Errorf("unknown status returned from app while processing pub/sub event %v, status: %v, err: %w", msg.CloudEvent[contribpubsub.IDField], resp.GetStatus().GetStatus(),
+			pubsub.NewMessageError(rterrors.NewRetriable(nil), appMessage))
 	}
 }
 

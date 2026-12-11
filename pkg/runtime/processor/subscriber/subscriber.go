@@ -54,7 +54,7 @@ type Options struct {
 	AdapterStreamer                 rtpubsub.AdapterStreamer
 	ProgrammaticSubscriptionEnabled bool
 	// DeadLetterErrorDetailsEnabled is true when the
-	// Pubsub.DeadLetterErrorDetails preview feature is enabled.
+	// PubsubDeadLetterErrorDetails preview feature is enabled.
 	DeadLetterErrorDetailsEnabled bool
 }
 

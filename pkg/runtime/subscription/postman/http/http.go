@@ -51,22 +51,31 @@ var log = logger.NewLogger("dapr.runtime.processor.pubsub.subscription.http")
 // pkg/runtime/subscription and the gRPC postman.
 const deadLetterPublishTimeout = 30 * time.Second
 
-// appResponse is the HTTP subscriber response body. Message is decoded here
-// rather than via components-contrib AppResponse so the runtime can consume
-// optional error details before that field is released in contrib.
+// appResponse is the HTTP subscriber response body. Message is decoded as raw
+// JSON so a non-string value does not fail the whole decode (and change
+// status handling when the feature is off). Only JSON strings are used.
 type appResponse struct {
 	Status  contribpubsub.AppResponseStatus `json:"status"`
-	Message string                          `json:"message,omitempty"`
+	Message json.RawMessage                 `json:"message,omitempty"`
 }
 
 type appBulkResponseEntry struct {
 	EntryId string                          `json:"entryId"` //nolint:stylecheck
 	Status  contribpubsub.AppResponseStatus `json:"status"`
-	Message string                          `json:"message,omitempty"`
+	Message json.RawMessage                 `json:"message,omitempty"`
 }
 
 type appBulkResponse struct {
 	AppResponses []appBulkResponseEntry `json:"statuses"`
+}
+
+// appMessage returns the app's message only when it is a JSON string.
+func appMessage(raw json.RawMessage) string {
+	var s string
+	if len(raw) == 0 || json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return s
 }
 
 type Options struct {
@@ -173,18 +182,18 @@ func (h *http) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 		case contribpubsub.Retry:
 			diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
 			return fmt.Errorf("RETRY status returned from app while processing pub/sub event %v: %w", cloudEvent[contribpubsub.IDField],
-				rterrors.NewRetriable(pubsub.NewMessageError(nil, response.Message)))
+				pubsub.NewMessageError(rterrors.NewRetriable(nil), appMessage(response.Message)))
 		case contribpubsub.Drop:
 			diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Drop)), strings.ToLower(string(contribpubsub.Success)), msg.Topic, elapsed)
 			log.Warnf("DROP status returned from app while processing pub/sub event %v", cloudEvent[contribpubsub.IDField])
 
-			return pubsub.NewMessageDroppedError(response.Message)
+			return pubsub.NewMessageDroppedError(appMessage(response.Message))
 		}
 		// Consider unknown status field as error and retry
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
 
 		return fmt.Errorf("unknown status returned from app while processing pub/sub event %v, status: %v, err: %w", cloudEvent[contribpubsub.IDField], response.Status,
-			rterrors.NewRetriable(pubsub.NewMessageError(nil, response.Message)))
+			pubsub.NewMessageError(rterrors.NewRetriable(nil), appMessage(response.Message)))
 	}
 
 	body, _ := resp.RawDataFull()
@@ -206,7 +215,7 @@ func (h *http) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 	// return error status code for resiliency to decide on retry
 	// TODO: Update types to uint32
 	//nolint:gosec
-	return resiliency.NewCodeError(int32(statusCode), rterrors.NewRetriable(pubsub.NewMessageError(errors.New(errMsg), bodyDetails)))
+	return resiliency.NewCodeError(int32(statusCode), pubsub.NewMessageError(rterrors.NewRetriable(errors.New(errMsg)), bodyDetails))
 }
 
 // DeliverBulk publishes bulk message to a subscriber using HTTP and takes care
@@ -343,7 +352,7 @@ func (h *http) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 				case contribpubsub.Retry:
 					bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, 1)
 					todo.AddBulkResponseEntry(&bsrr.Entries, response.EntryId,
-						pubsub.NewMessageError(fmt.Errorf("RETRY required while processing bulk subscribe event for entry id: %v", response.EntryId), response.Message))
+						pubsub.NewMessageError(fmt.Errorf("RETRY required while processing bulk subscribe event for entry id: %v", response.EntryId), appMessage(response.Message)))
 
 					hasAnyError = true
 				case contribpubsub.Success:
@@ -360,13 +369,13 @@ func (h *http) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 							Topic:       bscData.Topic,
 							Metadata:    msg.Entry.Metadata,
 							ContentType: &msg.Entry.ContentType,
-						}, req.DeadLetterTopic, response.Message, req.RawPayload, req.DeadLetterErrorDetails)
+						}, req.DeadLetterTopic, appMessage(response.Message), req.DeadLetterErrorDetails)
 					}
 				default:
 					// Consider unknown status field as error and retry
 					bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, 1)
 					todo.AddBulkResponseEntry(&bsrr.Entries, response.EntryId,
-						pubsub.NewMessageError(fmt.Errorf("unknown status returned from app while processing bulk subscribe event %v: %v", response.EntryId, response.Status), response.Message))
+						pubsub.NewMessageError(fmt.Errorf("unknown status returned from app while processing bulk subscribe event %v: %v", response.EntryId, response.Status), appMessage(response.Message)))
 
 					hasAnyError = true
 				}
@@ -411,6 +420,8 @@ func (h *http) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 	}
 
 	// Every error from now on is a retriable error.
+	body, _ := resp.RawDataFull()
+	bodyDetails := string(body)
 	retriableErrorStr := fmt.Sprintf("Retriable error returned from app while processing bulk pub/sub event, topic: %v. status code returned: %v", psm.Topic, statusCode)
 	retriableError := errors.New(retriableErrorStr)
 	log.Warn(retriableErrorStr)
@@ -418,7 +429,7 @@ func (h *http) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 	bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, int64(len(rawMsgEntries)))
 	bscData.BulkSubDiag.SetElapsed(elapsed)
 
-	todo.PopulateBulkSubscribeResponsesWithError(psm, &bsrr.Entries, retriableError)
+	todo.PopulateBulkSubscribeResponsesWithError(psm, &bsrr.Entries, pubsub.NewMessageError(retriableError, bodyDetails))
 
 	return retriableError
 }
@@ -459,7 +470,7 @@ func (h *http) sendBulkToDeadLetter(ctx context.Context,
 	return err
 }
 
-func (h *http) sendToDeadLetter(ctx context.Context, name string, msg *contribpubsub.NewMessage, deadLetterTopic string, errorDetails string, rawPayload bool, cfg pubsub.DeadLetterErrorDetailsConfig) error {
+func (h *http) sendToDeadLetter(ctx context.Context, name string, msg *contribpubsub.NewMessage, deadLetterTopic string, errorDetails string, cfg pubsub.DeadLetterErrorDetailsConfig) error {
 	req := &contribpubsub.PublishRequest{
 		Data:        msg.Data,
 		PubsubName:  name,
@@ -467,7 +478,7 @@ func (h *http) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
-	pubsub.EnrichDeadLetterRequest(req, errorDetails, rawPayload, cfg)
+	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg)
 
 	// Skip the DLQ publish if the parent was explicitly canceled (e.g.
 	// shutdown); detaching the deadline below would otherwise let this block

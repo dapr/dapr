@@ -368,12 +368,11 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, -int64(len(data)))
 	}
 
-	rawPayload, _ := metadata.IsRawPayload(s.route.Metadata)
 	if s.deadLetterErrorDetails.Enabled && !sendAllEntries {
 		for i := range data {
 			entryID := (*bscData.EntryIdIndexMap)[data[i].EntryId]
 			details := rtpubsub.ErrorDetails((*bscData.BulkResponses)[entryID].Error)
-			rtpubsub.EnrichDeadLetterBulkEntry(&data[i], details, rawPayload, s.deadLetterErrorDetails)
+			rtpubsub.EnrichDeadLetterBulkEntry(&data[i], details, s.deadLetterErrorDetails)
 		}
 	}
 

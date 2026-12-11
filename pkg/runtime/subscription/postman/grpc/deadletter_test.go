@@ -49,7 +49,7 @@ func TestSendToDeadLetter(t *testing.T) {
 		}).(*grpc)
 
 		msg := newMessage()
-		require.NoError(t, g.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "", false, pubsub.DeadLetterErrorDetailsConfig{}))
+		require.NoError(t, g.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "", pubsub.DeadLetterErrorDetailsConfig{}))
 
 		require.NotNil(t, got)
 		assert.Equal(t, "dlq", got.Topic)
@@ -69,7 +69,7 @@ func TestSendToDeadLetter(t *testing.T) {
 		}).(*grpc)
 
 		require.ErrorIs(t,
-			g.sendToDeadLetter(t.Context(), "testpubsub", newMessage(), "dlq", "", false, pubsub.DeadLetterErrorDetailsConfig{}),
+			g.sendToDeadLetter(t.Context(), "testpubsub", newMessage(), "dlq", "", pubsub.DeadLetterErrorDetailsConfig{}),
 			pubErr)
 	})
 
@@ -87,7 +87,7 @@ func TestSendToDeadLetter(t *testing.T) {
 		cancel()
 
 		require.ErrorIs(t,
-			g.sendToDeadLetter(ctx, "testpubsub", newMessage(), "dlq", "", false, pubsub.DeadLetterErrorDetailsConfig{}),
+			g.sendToDeadLetter(ctx, "testpubsub", newMessage(), "dlq", "", pubsub.DeadLetterErrorDetailsConfig{}),
 			context.Canceled)
 		assert.False(t, called, "publish must not be attempted on a canceled context")
 	})
@@ -117,7 +117,7 @@ func TestSendToDeadLetter(t *testing.T) {
 			Metadata:    map[string]string{},
 			ContentType: ptr.Of("application/cloudevents+json"),
 		}
-		require.NoError(t, g.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "app failed", false, pubsub.DeadLetterErrorDetailsConfig{
+		require.NoError(t, g.sendToDeadLetter(t.Context(), "testpubsub", msg, "dlq", "app failed", pubsub.DeadLetterErrorDetailsConfig{
 			Enabled: true,
 			MaxLen:  pubsub.DefaultDeadLetterErrorDetailsMaxLen,
 		}))

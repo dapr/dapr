@@ -35,16 +35,13 @@ type MessageError struct {
 }
 
 // NewMessageError returns err annotated with app-provided details.
-// If details is empty, err is returned unchanged. If err is nil and details is
-// non-empty, details becomes the base error text. Error() preserves the base
+// If details is empty, err is returned unchanged. Error() preserves the base
 // error string so existing log/test expectations stay stable; callers that need
-// the app text should use Details() / ErrorDetails().
+// the app text should use Details() / ErrorDetails(). Wrap the retriable error
+// inside MessageError (not the reverse) so RetriableError.Error() stays stable.
 func NewMessageError(err error, details string) error {
 	if details == "" {
 		return err
-	}
-	if err == nil {
-		err = errors.New(details)
 	}
 	return &MessageError{err: err, details: details}
 }

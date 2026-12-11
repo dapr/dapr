@@ -53,7 +53,7 @@ type Options struct {
 	ConnectionID    rtpubsub.ConnectionID
 	Postman         postman.Interface
 	// DeadLetterErrorDetailsEnabled is true when the
-	// Pubsub.DeadLetterErrorDetails preview feature is enabled.
+	// PubsubDeadLetterErrorDetails preview feature is enabled.
 	DeadLetterErrorDetailsEnabled bool
 }
 
@@ -129,6 +129,9 @@ func New(opts Options) (*Subscription, error) {
 			opts.Route.Metadata, opts.DeadLetterErrorDetailsEnabled,
 		),
 	}
+	rtpubsub.WarnIfDeadLetterErrorDetailsRequestedWithoutFeature(
+		opts.Route.Metadata, opts.DeadLetterErrorDetailsEnabled, opts.PubSubName, opts.Topic,
+	)
 
 	name := s.pubsubName
 	route := s.route
@@ -603,8 +606,7 @@ func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *c
 		ContentType: msg.ContentType,
 	}
 
-	rawPayload, _ := metadata.IsRawPayload(s.route.Metadata)
-	rtpubsub.EnrichDeadLetterRequest(req, errorDetails, rawPayload, s.deadLetterErrorDetails)
+	rtpubsub.EnrichDeadLetterRequest(req, errorDetails, s.deadLetterErrorDetails)
 
 	// If the parent context was explicitly canceled (e.g. shutdown), skip
 	// the DLQ publish: detaching the deadline below would otherwise let this

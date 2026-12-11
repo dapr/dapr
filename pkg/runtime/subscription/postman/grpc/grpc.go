@@ -121,11 +121,11 @@ func (g *grpc) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 		}
 
 		details := ""
-		if hasErrStatus {
+		if hasErrStatus && isAppReturnedGRPCStatus(errStatus.Code()) {
 			details = errStatus.Message()
 		}
 		err = fmt.Errorf("error returned from app while processing pub/sub event %v: %w", cloudEvent[contribpubsub.IDField],
-			rterrors.NewRetriable(pubsub.NewMessageError(err, details)))
+			pubsub.NewMessageError(rterrors.NewRetriable(err), details))
 		log.Debug(err)
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
 
@@ -149,7 +149,7 @@ func (g *grpc) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 	case rtv1.TopicEventResponse_RETRY: //nolint:nosnakecase
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
 		return fmt.Errorf("RETRY status returned from app while processing pub/sub event %v: %w", cloudEvent[contribpubsub.IDField],
-			rterrors.NewRetriable(pubsub.NewMessageError(nil, res.GetMessage())))
+			pubsub.NewMessageError(rterrors.NewRetriable(nil), res.GetMessage()))
 	case rtv1.TopicEventResponse_DROP: //nolint:nosnakecase
 		log.Warnf("DROP status returned from app while processing pub/sub event %v", cloudEvent[contribpubsub.IDField])
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Drop)), strings.ToLower(string(contribpubsub.Success)), msg.Topic, elapsed)
@@ -161,7 +161,18 @@ func (g *grpc) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 	diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
 
 	return fmt.Errorf("unknown status returned from app while processing pub/sub event %v, status: %v, err: %w", cloudEvent[contribpubsub.IDField], res.GetStatus(),
-		rterrors.NewRetriable(pubsub.NewMessageError(nil, res.GetMessage())))
+		pubsub.NewMessageError(rterrors.NewRetriable(nil), res.GetMessage()))
+}
+
+// isAppReturnedGRPCStatus reports whether the code is likely from the app
+// rather than a local transport/deadline failure produced by grpc-go or daprd.
+func isAppReturnedGRPCStatus(code codes.Code) bool {
+	switch code {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+		return false
+	default:
+		return true
+	}
 }
 
 // DeliverBulk publishes bulk message to a subscriber using gRPC and takes care
@@ -284,13 +295,18 @@ func (g *grpc) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 			return nil
 		}
 
-		err = fmt.Errorf("error returned from app while processing bulk pub/sub event: %w", err)
+		details := ""
+		if hasErrStatus && isAppReturnedGRPCStatus(errStatus.Code()) {
+			details = errStatus.Message()
+		}
+		entryErr := pubsub.NewMessageError(err, details)
+		err = fmt.Errorf("error returned from app while processing bulk pub/sub event: %w", entryErr)
 		log.Debug(err)
 
 		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, int64(len(psm.PubSubMessages)))
 		bscData.BulkSubDiag.SetElapsed(elapsed)
 
-		todo.PopulateBulkSubscribeResponsesWithError(psm, bulkResponses, err)
+		todo.PopulateBulkSubscribeResponsesWithError(psm, bulkResponses, entryErr)
 
 		// return error status code for resiliency to decide on retry
 		if hasErrStatus {
@@ -334,7 +350,7 @@ func (g *grpc) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 						Topic:       bscData.Topic,
 						Metadata:    msg.Entry.Metadata,
 						ContentType: &msg.Entry.ContentType,
-					}, req.DeadLetterTopic, response.GetMessage(), req.RawPayload, req.DeadLetterErrorDetails)
+					}, req.DeadLetterTopic, response.GetMessage(), req.DeadLetterErrorDetails)
 				}
 			default:
 				// Consider unknown status field as error and retry
@@ -370,7 +386,7 @@ func (g *grpc) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 	}
 }
 
-func (g *grpc) sendToDeadLetter(ctx context.Context, name string, msg *contribpubsub.NewMessage, deadLetterTopic string, errorDetails string, rawPayload bool, cfg pubsub.DeadLetterErrorDetailsConfig) error {
+func (g *grpc) sendToDeadLetter(ctx context.Context, name string, msg *contribpubsub.NewMessage, deadLetterTopic string, errorDetails string, cfg pubsub.DeadLetterErrorDetailsConfig) error {
 	req := &contribpubsub.PublishRequest{
 		Data:        msg.Data,
 		PubsubName:  name,
@@ -378,7 +394,7 @@ func (g *grpc) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
-	pubsub.EnrichDeadLetterRequest(req, errorDetails, rawPayload, cfg)
+	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg)
 
 	// Skip the DLQ publish if the parent was explicitly canceled (e.g.
 	// shutdown); detaching the deadline below would otherwise let this block

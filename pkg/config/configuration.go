@@ -121,7 +121,7 @@ const (
 	// extension; raw payloads receive an __error metadata/header value.
 	// Details are truncated to deadLetterErrorDetailsMaxLen bytes
 	// (default 1024). Preview feature; disabled by default.
-	PubsubDeadLetterErrorDetails Feature = "Pubsub.DeadLetterErrorDetails"
+	PubsubDeadLetterErrorDetails Feature = "PubsubDeadLetterErrorDetails"
 )
 
 // end feature flags section
