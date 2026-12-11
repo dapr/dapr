@@ -112,7 +112,7 @@ func (r *refused) Run(t *testing.T, ctx context.Context) {
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int64(1), started.Load())
 		assert.GreaterOrEqual(c, r.sched.Metrics(c, ctx).SumWithLabels(
-			"dapr_scheduler_workflow_activity_refused_total", "app_id:"+refusedAppID), 1.0)
+			"dapr_scheduler_pull_refused_total", "actor_type:dapr.internal.default."+refusedAppID+".activity"), 1.0)
 	}, time.Second*20, time.Millisecond*10)
 	r.overstate.Store(false)
 

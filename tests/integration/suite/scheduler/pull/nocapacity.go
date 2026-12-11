@@ -73,7 +73,7 @@ func (n *nocapacity) Run(t *testing.T, ctx context.Context) {
 	stream.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_NO_CAPACITY)
 
 	refused := func(c assert.TestingT) float64 {
-		return n.scheduler.Metrics(c, ctx).SumWithLabels("dapr_scheduler_workflow_activity_refused_total", "app_id:"+appID, "activity_name:act")
+		return n.scheduler.Metrics(c, ctx).SumWithLabels("dapr_scheduler_pull_refused_total", "actor_type:"+actorType)
 	}
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.InDelta(c, 1.0, refused(c), 0)

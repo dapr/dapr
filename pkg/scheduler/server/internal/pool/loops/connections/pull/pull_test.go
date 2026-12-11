@@ -15,6 +15,7 @@ package pull
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/diagridio/go-etcd-cron/api"
@@ -217,6 +218,13 @@ func (h *harness) closeStream(t *testing.T, idx uint64, inflight ...*loops.Trigg
 	h.pump(t)
 }
 
+// testGroupKey is the workflow instance part of a test activity ID
+// "<instance>::<task>::<generation>", the group key daprd would send.
+func testGroupKey(actorID string) string {
+	group, _, _ := strings.Cut(actorID, "::")
+	return group
+}
+
 func (h *harness) trigger(actorID, name string) *loops.TriggerRequest {
 	req := &loops.TriggerRequest{Job: &internalsv1pb.JobEvent{
 		Key:  key(actorID),
@@ -225,6 +233,7 @@ func (h *harness) trigger(actorID, name string) *loops.TriggerRequest {
 			Namespace: "default",
 			AppId:     testAppID,
 			Pull:      new(true),
+			GroupKey:  new(testGroupKey(actorID)),
 			Target: &schedulerv1pb.JobTargetMetadata{Type: &schedulerv1pb.JobTargetMetadata_Actor{
 				Actor: &schedulerv1pb.TargetActorReminder{Type: testActorType, Id: actorID},
 			}},

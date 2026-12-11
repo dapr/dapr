@@ -280,6 +280,11 @@ func Test_createActivityReminder_pullFlag(t *testing.T) {
 	assert.False(t, create(t, func(string) bool { return true }, nil).Pull, "no activity name cannot resolve a mode")
 	assert.True(t, create(t, func(n string) bool { return n == name }, &name).Pull)
 	assert.False(t, create(t, func(n string) bool { return n == name }, &other).Pull)
+
+	pulled := create(t, func(string) bool { return true }, &name)
+	require.NotNil(t, pulled.GroupKey)
+	assert.Equal(t, "wf", *pulled.GroupKey, "a pull reminder groups by its workflow instance")
+	assert.Nil(t, create(t, nil, &name).GroupKey, "a hashed reminder has no group")
 }
 
 // Test_reminderRetryPoliciesAreJittered pins the retry failure policy on the

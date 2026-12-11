@@ -76,16 +76,16 @@ func (n *namegate) Run(t *testing.T, ctx context.Context) {
 	require.Equal(t, "slow-1", stream.Recv().GetName())
 
 	// It then parks a second Slow activity, and after it a Fast one.
-	backlog := func(activity string) float64 {
-		return n.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_backlog", "app_id:"+appID, "activity_name:"+activity)
+	backlog := func() float64 {
+		return n.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType)
 	}
 	schedule("slow-2", "2", "slow")
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 1.0, backlog("slow"), 0)
+		assert.InDelta(c, 1.0, backlog(), 0)
 	}, time.Second*10, time.Millisecond*10)
 	schedule("fast-1", "3", "fast")
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 1.0, backlog("fast"), 0)
+		assert.InDelta(c, 2.0, backlog(), 0)
 	}, time.Second*10, time.Millisecond*10)
 	stream.NoRecv(time.Second)
 
