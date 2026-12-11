@@ -174,7 +174,7 @@ func (w *WatchHosts) handleHosts(ctx context.Context, resp *schedulerv1pb.WatchH
 	// closes the stream on the messages it adds.
 	supportsPull := len(resp.GetHosts()) > 0
 	for _, host := range resp.GetHosts() {
-		if !host.GetSupportsPullSlots() {
+		if !host.GetSupportsPullGrants() {
 			supportsPull = false
 			log.Debugf("Scheduler host %s does not support pull dispatch", host.GetAddress())
 		}
@@ -202,8 +202,8 @@ func (w *WatchHosts) handleHosts(ctx context.Context, resp *schedulerv1pb.WatchH
 		}
 
 		w.loop.Enqueue(&loops.ReloadClients{
-			Addresses:         gotAddrs,
-			SupportsPullSlots: supportsPull,
+			Addresses:          gotAddrs,
+			SupportsPullGrants: supportsPull,
 		})
 		w.lastAddrs = sorted
 		w.lastSupportsPull = supportsPull

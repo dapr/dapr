@@ -20,7 +20,6 @@ import (
 	"github.com/diagridio/go-etcd-cron/api"
 
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
-	"github.com/dapr/dapr/pkg/scheduler/monitoring"
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 )
 
@@ -62,29 +61,6 @@ type flight struct {
 	orphaned  bool
 	confirmed bool
 	timer     *time.Timer
-}
-
-// repark queues a trigger the sidecar refused for lack of a slot again,
-// without resolving it to the cron. The sidecar was full, so its credit is
-// zero until it reports otherwise.
-func (d *Dispatcher) repark(f *flight, cronFn func(api.TriggerResponseResult), gateKeys []string) {
-	d.endFlight(f)
-	if p := d.poolOf(f.actorType, f.sidecar); p != nil {
-		p.credit = 0
-	}
-	d.opts.ReleaseGates(gateKeys)
-	meta := f.req.Job.GetMetadata()
-	monitoring.RecordWorkflowActivityRefused(meta.GetNamespace(), meta.GetAppId(), meta.GetConcurrencyKey())
-	// A fresh request: a closed stream may still hold the refused one, whose
-	// hooks are now no-ops.
-	req := &loops.TriggerRequest{Job: f.req.Job, ResultFn: cronFn}
-	if len(d.pools[f.actorType]) == 0 {
-		d.opts.Requeue(req)
-		return
-	}
-	if dispatched, throttledKey := d.tryDispatch(req); !dispatched {
-		d.park(req, throttledKey, true)
-	}
 }
 
 // orphan marks a flight whose stream closed. It is delivered again after the

@@ -331,7 +331,7 @@ func (s *Scheduler) WaitUntilPullInflight(t *testing.T, ctx context.Context, wan
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.InDelta(c, want, s.Metrics(c, ctx).SumWithLabels(
-			"dapr_scheduler_workflow_activity_inflight", labels...), 0)
+			"dapr_scheduler_pull_inflight", labels...), 0)
 	}, 20*time.Second, 10*time.Millisecond)
 }
 

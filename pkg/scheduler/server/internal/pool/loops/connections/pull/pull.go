@@ -64,12 +64,14 @@ type Options struct {
 }
 
 // Dispatcher holds the pull dispatch state of one namespace's connections
-// loop. pools lists, per actor type, the sidecars reporting pull slots; a
-// sidecar's several streams share one pool. pending parks pull triggers per
-// actor type while no pool has a free slot. sidecars holds each sidecar's
-// stream count and the pull triggers dispatched to it, which outlive the
-// stream that delivered them. rotate offsets the slot search so equally
-// loaded pools take turns.
+// loop. pools lists, per actor type, the sidecars granting pull slots, with
+// the slots each of their streams was granted. pending parks pull triggers
+// per actor type while no stream holds a grant. sidecars holds each
+// sidecar's stream count and the pull triggers dispatched to it, which
+// outlive the stream that delivered them. rotate offsets the slot search so
+// equally loaded streams take turns. blocked marks the actor types whose
+// parked triggers all wait on a full gate, and dirty those whose demand is
+// sent on the next flush.
 type Dispatcher struct {
 	opts  Options
 	grace time.Duration
@@ -82,6 +84,9 @@ type Dispatcher struct {
 	backlog  *gauge
 	inflight *gauge
 	rotate   int
+	blocked  map[string]bool
+	dirty    map[string]bool
+	flushing bool
 }
 
 func New(opts Options) *Dispatcher {
@@ -93,8 +98,10 @@ func New(opts Options) *Dispatcher {
 		pending:  make(map[string]*queue),
 		claims:   make(map[string]*claim),
 		sidecars: make(map[string]*sidecar),
-		backlog:  newGauge(monitoring.RecordWorkflowActivityBacklog),
-		inflight: newGauge(monitoring.RecordWorkflowActivityInflight),
+		blocked:  make(map[string]bool),
+		dirty:    make(map[string]bool),
+		backlog:  newGauge(monitoring.RecordPullBacklog),
+		inflight: newGauge(monitoring.RecordPullInflight),
 	}
 }
 

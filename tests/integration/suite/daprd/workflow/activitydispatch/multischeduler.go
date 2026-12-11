@@ -119,7 +119,7 @@ func (m *multischeduler) Run(t *testing.T, ctx context.Context) {
 		var sum float64
 		for i := range 3 {
 			sum += m.schedulers.SchedulerN(t, i).Metrics(t, ctx).SumWithLabels(
-				"dapr_scheduler_workflow_activity_"+name, "app_id:"+multischedulerAppID)
+				"dapr_scheduler_pull_"+name, "actor_type:dapr.internal.default."+multischedulerAppID+".activity")
 		}
 		return sum
 	}

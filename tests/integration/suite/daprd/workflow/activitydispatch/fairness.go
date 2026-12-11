@@ -122,7 +122,7 @@ func (f *fairness) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.InDelta(c, 4.0, f.workflow.Scheduler().Metrics(t, ctx).SumWithLabels(
-			"dapr_scheduler_workflow_activity_backlog", "app_id:pull-fairness"), 0)
+			"dapr_scheduler_pull_backlog", "actor_type:dapr.internal.default.pull-fairness.activity"), 0)
 	}, time.Second*20, time.Millisecond*10)
 
 	// Each release frees the slot. Round robin across instances serves A's

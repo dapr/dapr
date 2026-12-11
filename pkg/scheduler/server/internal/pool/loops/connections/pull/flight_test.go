@@ -25,45 +25,10 @@ import (
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 )
 
-func TestDispatcher_NoCapacityReparks(t *testing.T) {
-	t.Parallel()
-	h := newHarness(t, 2, 1)
-	h.gates[testActorType] = &gate{limit: 10}
-	h.report(1, 0)
-
-	req := h.trigger("wf::1::0", "act")
-	h.handle(req)
-	require.Len(t, h.dispatched[0], 1)
-	require.Equal(t, uint32(1), h.gates[testActorType].current)
-
-	// Another scheduler filled the sidecar's last slot first.
-	req.Repark()
-	h.pump(t)
-
-	assert.NotContains(t, h.results, req, "a refused trigger is not resolved to the cron")
-	assert.Equal(t, uint32(0), h.pool(0).credit, "the refusing sidecar is full until it reports otherwise")
-	assert.Equal(t, uint32(0), h.gates[testActorType].current, "the shared gate is released")
-	assert.Equal(t, 1, h.d.pending[testActorType].len())
-	assert.Empty(t, h.d.sidecars[sidecarOf(0)].flights)
-
-	// The hooks of the refused request are spent.
-	req.ResultFn(api.TriggerResponseResult_SUCCESS)
-	h.pump(t)
-	assert.NotContains(t, h.results, req)
-
-	h.report(1, 1)
-	require.Len(t, h.dispatched[1], 1, "the parked trigger goes to the sidecar that reports a slot")
-	again := h.dispatched[1][0]
-	assert.Same(t, req.Job, again.Job)
-	again.ResultFn(api.TriggerResponseResult_SUCCESS)
-	h.pump(t)
-	assert.Equal(t, api.TriggerResponseResult_SUCCESS, h.resultOf(t, req), "the cron callback travels with the requeued trigger")
-}
-
 func TestDispatcher_ReattachAfterReconnect(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, 2, 1)
-	h.report(1, 0)
+	h := newHarness(t, 2, 0)
+	h.grant(0, 1)
 
 	running := h.trigger("wf::1::0", "act")
 	h.handle(running)
@@ -75,12 +40,12 @@ func TestDispatcher_ReattachAfterReconnect(t *testing.T) {
 	require.NotNil(t, f.timer, "an orphaned flight waits a bounded time for its sidecar")
 
 	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 0}},
+		PullActorTypes:    []string{testActorType},
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
 	})
 	assert.True(t, f.confirmed)
 	assert.Nil(t, f.timer, "a sidecar that lists the reminder keeps it without a deadline")
-	h.report(1, 1)
+	h.grant(1, 1)
 	assert.Empty(t, h.dispatched[1], "the reattached trigger is not delivered elsewhere")
 
 	h.result(0, ref("wf::1::0"), schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS)
@@ -160,9 +125,9 @@ func TestDispatcher_UnlistedOrphanStartsTimer(t *testing.T) {
 
 func TestDispatcher_OrphanExpires(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, 2, 1)
+	h := newHarness(t, 2, 0)
 	h.d.grace = time.Millisecond
-	h.report(1, 0)
+	h.grant(0, 1)
 
 	running := h.trigger("wf::1::0", "act")
 	h.handle(running)
@@ -194,14 +159,13 @@ func TestDispatcher_AdoptsReminderListedAsRunning(t *testing.T) {
 	h := newHarness(t, 0, 0)
 
 	// This scheduler restarted: the sidecar lists a reminder it is running
-	// that this scheduler has no record of, and reports no free slot.
+	// that this scheduler has no record of, and grants no slot.
 	h.dispatched = append(h.dispatched, nil, nil)
 	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 0}},
+		PullActorTypes:    []string{testActorType},
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
 	})
-	h.addStream(t, 1, 1)
-	h.report(1, 0)
+	h.addStream(t, 1, 0)
 
 	// The cron fires it again: it goes back to the sidecar running it,
 	// without a slot, instead of waiting in the backlog.
@@ -209,7 +173,7 @@ func TestDispatcher_AdoptsReminderListedAsRunning(t *testing.T) {
 	h.handle(running)
 	require.Len(t, h.dispatched[0], 1)
 	assert.Same(t, running, h.dispatched[0][0])
-	assert.Equal(t, uint32(0), h.pool(0).credit)
+	assert.False(t, running.Granted, "it uses no grant")
 	assert.Empty(t, h.d.pending)
 
 	// A claim is used once.
@@ -225,13 +189,13 @@ func TestDispatcher_ClaimWaitsForItsSidecar(t *testing.T) {
 	h.dispatched = append(h.dispatched, nil, nil)
 	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
-		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 0}},
+		PullActorTypes:    []string{testActorType},
 	})
 	h.addStream(t, 1, 1)
 	h.gates[testActorType+":act"] = &gate{limit: 1, current: 1}
 
 	// The per-name gate is full: the claimed reminder waits for it rather
-	// than going to the sidecar with a free slot.
+	// than going to the sidecar with a granted slot.
 	req := h.trigger("wf::1::0", "act")
 	h.handle(req)
 	assert.Empty(t, h.dispatched[1])
@@ -252,14 +216,14 @@ func TestDispatcher_ClaimKeepsAnEarlyResult(t *testing.T) {
 	h.dispatched = append(h.dispatched, nil)
 	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
-		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 1}},
+		PullActorTypes:    []string{testActorType},
 	})
 
 	// The activity finishes before the cron fires it again.
 	h.result(0, ref("wf::1::0"), schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS)
 	// A later listing from the sidecar no longer includes it.
 	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots: []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 1}},
+		PullActorTypes: []string{testActorType},
 	})
 
 	req := h.trigger("wf::1::0", "act")
@@ -275,7 +239,7 @@ func TestDispatcher_HeldClaimResolvesWithItsResult(t *testing.T) {
 	h.dispatched = append(h.dispatched, nil)
 	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
-		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 0}},
+		PullActorTypes:    []string{testActorType},
 	})
 	h.gates[testActorType+":act"] = &gate{limit: 1, current: 1}
 
@@ -298,7 +262,7 @@ func TestDispatcher_ClaimResultOutlivesItsSidecar(t *testing.T) {
 	h.dispatched = append(h.dispatched, nil, nil)
 	idx := h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
-		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 0}},
+		PullActorTypes:    []string{testActorType},
 	})
 	h.addStream(t, 1, 1)
 
@@ -317,7 +281,7 @@ func TestDispatcher_ClaimedReminderWithoutPoolsIsNotRoutedElsewhere(t *testing.T
 	t.Parallel()
 	h := newHarness(t, 0, 0)
 
-	// The sidecar running it reconnects before it reports slots for the type.
+	// The sidecar running it reconnects before it grants slots for the type.
 	h.dispatched = append(h.dispatched, nil)
 	idx := h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
@@ -346,36 +310,16 @@ func TestDispatcher_ClaimTakesItsParkedTrigger(t *testing.T) {
 	require.Equal(t, 2, h.d.pending[testActorType].len())
 
 	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots:         []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 0}},
+		PullActorTypes:    []string{testActorType},
 		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
 	})
-	require.Len(t, h.dispatched[0], 1, "it goes to the sidecar running it, without a slot")
+	require.Len(t, h.dispatched[0], 1, "it goes to the sidecar running it, without a grant")
 	assert.Same(t, req, h.dispatched[0][0])
 	assert.Equal(t, 1, h.d.pending[testActorType].len())
 
-	h.report(1, 2)
+	h.grant(1, 2)
 	require.Len(t, h.dispatched[1], 1, "the other parked trigger is still served")
 	assert.Same(t, other, h.dispatched[1][0])
-}
-
-func TestDispatcher_RefusedClaimGoesElsewhere(t *testing.T) {
-	t.Parallel()
-	h := newHarness(t, 0, 0)
-	h.dispatched = append(h.dispatched, nil, nil)
-	h.addStreamFor(t, 0, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		InflightReminders: []*schedulerv1pb.ActorReminderRef{ref("wf::1::0")},
-	})
-	h.addStream(t, 1, 1)
-
-	req := h.trigger("wf::1::0", "act")
-	h.handle(req)
-	require.Zero(t, h.totalDispatched(), "held for the sidecar that claimed it")
-
-	// That sidecar is not running it after all.
-	h.result(0, ref("wf::1::0"), schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY)
-	require.Len(t, h.dispatched[1], 1, "the refused trigger goes to the sidecar with a free slot")
-	assert.Same(t, req, h.dispatched[1][0])
-	assert.Empty(t, h.d.claims)
 }
 
 func TestDispatcher_ClaimResultExpires(t *testing.T) {
@@ -405,26 +349,6 @@ func TestDispatcher_ClaimResultExpires(t *testing.T) {
 	assert.Equal(t, 1, h.idles, "the loop can close")
 }
 
-func TestDispatcher_NoCapacityAtTheBoundStillParks(t *testing.T) {
-	t.Parallel()
-	h := newHarness(t, 1, 1)
-	h.d.opts.MaxParked = 1
-
-	running := h.trigger("wf-a::1::0", "act")
-	h.handle(running)
-	parked := h.trigger("wf-b::1::0", "act")
-	h.handle(parked)
-	require.Len(t, h.dispatched[0], 1)
-	require.Equal(t, 1, h.d.pending[testActorType].len(), "the queue is at its bound")
-
-	// The sidecar refuses the dispatched trigger.
-	running.Repark()
-	h.pump(t)
-
-	assert.NotContains(t, h.results, running, "a refused trigger never reaches its failure policy, even with the queue full")
-	assert.Equal(t, 2, h.d.pending[testActorType].len())
-}
-
 func TestDispatcher_OverwrittenOrphanReleasesItsGates(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 1, 2)
@@ -436,9 +360,9 @@ func TestDispatcher_OverwrittenOrphanReleasesItsGates(t *testing.T) {
 	// the first delivery waits on its reattach timer.
 	h.closeStream(t, 0, first)
 	h.dispatched = append(h.dispatched, nil)
-	h.addStreamFor(t, 1, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots: []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: 2}},
-	})
+	h.grantOn(h.addStreamFor(t, 1, addr(0), &schedulerv1pb.WatchJobsRequestInitial{
+		PullActorTypes: []string{testActorType},
+	}), 2)
 	require.NotNil(t, h.d.sidecars[sidecarOf(0)].flights[key("wf::1::0")].timer)
 
 	// The overwritten job fires again before the timer.

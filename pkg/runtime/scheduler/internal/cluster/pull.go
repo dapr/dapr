@@ -16,9 +16,12 @@ package cluster
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
+	"github.com/dapr/dapr/pkg/runtime/wfengine"
 )
 
 // Pull is the sidecar's pull dispatch state, shared by all of its scheduler
@@ -28,7 +31,8 @@ import (
 // stream of the scheduler that delivered it: by id on the delivering stream,
 // or by reference on another. A reconnecting stream lists the reminders it
 // holds so the scheduler waits for them instead of delivering them again.
-// Pull also picks, per scheduler, the one stream that reports free slots.
+// Pull also grants the sidecar's free activity slots to the schedulers with
+// work waiting, each on the first stream to that scheduler.
 type Pull struct {
 	ctx context.Context
 
@@ -36,6 +40,8 @@ type Pull struct {
 	jobs    map[pullJobKey]*pullJob
 	streams map[string][]*streamer
 	changed chan struct{}
+	// next rotates grants between schedulers waiting at the same level.
+	next int
 	// retained holds the schedulers whose results are kept for a stream to
 	// take; nil until the first Retain keeps every scheduler's.
 	retained map[string]bool
@@ -89,9 +95,13 @@ func (p *Pull) attach(s *streamer) {
 	p.signalLocked()
 }
 
-func (p *Pull) detach(s *streamer) {
+// detach removes s and returns its unused granted slots for the caller to free.
+func (p *Pull) detach(s *streamer) uint32 {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	freed := s.granted
+	s.granted = 0
+	s.detached = true
 	n := len(p.streams[s.addr])
 	p.streams[s.addr] = slices.DeleteFunc(p.streams[s.addr], func(o *streamer) bool { return o == s })
 	if len(p.streams[s.addr]) == 0 {
@@ -100,6 +110,7 @@ func (p *Pull) detach(s *streamer) {
 	if n != len(p.streams[s.addr]) {
 		p.signalLocked()
 	}
+	return freed
 }
 
 func (p *Pull) signalLocked() {
@@ -107,13 +118,132 @@ func (p *Pull) signalLocked() {
 	p.changed = make(chan struct{})
 }
 
-// reporter reports whether s is the stream that reports free slots to its
-// scheduler, and returns a channel closed when that may change.
-func (p *Pull) reporter(s *streamer) (bool, <-chan struct{}) {
+// demand returns the slots the scheduler gave back on s, for the caller to free.
+func (p *Pull) demand(s *streamer, d *schedulerv1pb.PullDemand) uint32 {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	streams := p.streams[s.addr]
-	return len(streams) > 0 && streams[0] == s, p.changed
+	s.demand = d
+	returned := min(d.GetReturned(), s.granted)
+	s.granted -= returned
+	p.signalLocked()
+	return returned
+}
+
+// pullSlot is the activity slot a granted delivery holds until the activity
+// takes it over.
+type pullSlot struct {
+	taken   atomic.Bool
+	release func()
+}
+
+func (ps *pullSlot) take() bool {
+	return ps.taken.CompareAndSwap(false, true)
+}
+
+// free gives the slot back unless the activity took it.
+func (ps *pullSlot) free() {
+	if ps.take() {
+		ps.release()
+	}
+}
+
+// delivered moves one of the slots granted on s onto a granted delivery, or
+// returns nil when the delivery used no grant.
+func (p *Pull) delivered(s *streamer, granted bool) *pullSlot {
+	if !granted {
+		return nil
+	}
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	if s.granted == 0 {
+		return nil
+	}
+	s.granted--
+	return &pullSlot{release: s.wfengine.ReleaseActivitySlot}
+}
+
+// levelRank orders the levels highest first. Unspecified is normal.
+func levelRank(l schedulerv1pb.PriorityLevel) int {
+	if l < schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL || l > schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_BACKGROUND {
+		return int(schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL)
+	}
+	return int(l)
+}
+
+// pickLocked returns the first stream of a scheduler waiting for more than it
+// was granted, at the highest level, rotating within a level. Nil when none.
+func (p *Pull) pickLocked() *streamer {
+	best := make([]*streamer, 0, len(p.streams))
+	var rank int
+	for _, streams := range p.streams {
+		s := streams[0]
+		if s.demand.GetWaiting() <= s.granted {
+			continue
+		}
+		r := levelRank(s.demand.GetLevel())
+		switch {
+		case len(best) == 0 || r < rank:
+			best, rank = append(best[:0], s), r
+		case r == rank:
+			best = append(best, s)
+		}
+	}
+	if len(best) == 0 {
+		return nil
+	}
+	slices.SortFunc(best, func(a, b *streamer) int { return strings.Compare(a.addr, b.addr) })
+	p.next++
+	return best[p.next%len(best)]
+}
+
+// grant hands free activity slots to waiting schedulers until ctx ends. It
+// reruns whenever a slot frees, a demand arrives or a stream comes or goes.
+func (p *Pull) grant(ctx context.Context, wfe wfengine.Interface, actorType string) error {
+	for {
+		_, freed := wfe.ActivityFreeSlots()
+		p.lock.Lock()
+		changed := p.changed
+		p.lock.Unlock()
+
+		for {
+			p.lock.Lock()
+			s := p.pickLocked()
+			p.lock.Unlock()
+			// Reserving notifies, so it is only done for a stream to grant on.
+			if s == nil || !wfe.ReserveActivitySlot() {
+				break
+			}
+			p.lock.Lock()
+			if s.detached {
+				p.lock.Unlock()
+				wfe.ReleaseActivitySlot()
+				continue
+			}
+			s.granted++
+			p.lock.Unlock()
+			if !s.send(&schedulerv1pb.WatchJobsRequest{
+				WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullGrant{
+					PullGrant: &schedulerv1pb.PullGrant{ActorType: actorType, Count: 1},
+				},
+			}) {
+				// The stream is closing: its detach wakes this loop again.
+				p.lock.Lock()
+				if !s.detached {
+					s.granted--
+					wfe.ReleaseActivitySlot()
+				}
+				p.lock.Unlock()
+				break
+			}
+		}
+
+		select {
+		case <-freed:
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // run executes the pull reminder delivered on s as id under the Pull's
@@ -175,7 +305,9 @@ func (p *Pull) finish(job *pullJob, status schedulerv1pb.WatchJobsRequestResultS
 			p.remove(job)
 			return
 		}
-		p.detach(target)
+		for range p.detach(target) {
+			target.wfengine.ReleaseActivitySlot()
+		}
 	}
 }
 

@@ -25,12 +25,18 @@ import (
 )
 
 // pool is one sidecar's pull capacity for one actor type on this scheduler:
-// the free slots it last reported less those dispatched since, and its live
-// streams in connection order.
+// its live streams in connection order, each with its unused granted slots.
 type pool struct {
 	sidecar string
-	credit  uint32
-	streams []uint64
+	streams []*grants
+}
+
+// grants is the slots a sidecar granted on one stream for one actor type,
+// and the demand last sent on that stream.
+type grants struct {
+	idx    uint64
+	credit uint32
+	told   *schedulerv1pb.PullDemand
 }
 
 // sidecar is a sidecar's state on this scheduler: its live stream count and
@@ -66,30 +72,32 @@ func (d *Dispatcher) maybeDropSidecar(id string) {
 	}
 }
 
-// AddStream records a new stream's sidecar, the pull slots it offers for the
-// actor types it hosts, and the pull reminders it reports as running.
+// AddStream records a new stream's sidecar, the actor types it grants pull
+// slots for, and the pull reminders it reports as running.
 func (d *Dispatcher) AddStream(streamIDx uint64, req *schedulerv1pb.WatchJobsRequestInitial) {
 	id := sidecarID(streamIDx, req.GetAppId(), req.GetActorAddress())
 	d.streams[streamIDx] = id
 	sc := d.sidecarFor(id)
 	sc.streams++
 
-	// Slots first: a claim the listing below drops is routed again with them.
-	for _, ps := range req.GetPullSlots() {
-		// A sidecar reports slots before its workflow actor types are
-		// registered; it is eligible once it hosts the type (the stream
+	// Pools first: a claim the listing below drops is routed again to them.
+	for _, actorType := range req.GetPullActorTypes() {
+		// A sidecar can list a type before its workflow actor types are
+		// registered. It is eligible once it hosts the type (the stream
 		// reconnects when those change).
-		if !slices.Contains(req.GetActorTypes(), ps.GetActorType()) {
+		if !slices.Contains(req.GetActorTypes(), actorType) {
 			continue
 		}
-		p := d.poolOf(ps.GetActorType(), id)
+		p := d.poolOf(actorType, id)
 		if p == nil {
 			p = &pool{sidecar: id}
-			d.pools[ps.GetActorType()] = append(d.pools[ps.GetActorType()], p)
+			d.pools[actorType] = append(d.pools[actorType], p)
+		} else if p.has(streamIDx) {
+			continue
 		}
-		p.credit = ps.GetFree()
-		p.streams = append(p.streams, streamIDx)
-		log.Debugf("Stream %d of sidecar %s offers %d pull slots for actor type %s (%d eligible sidecars)", streamIDx, id, ps.GetFree(), ps.GetActorType(), len(d.pools[ps.GetActorType()]))
+		p.streams = append(p.streams, &grants{idx: streamIDx, told: &schedulerv1pb.PullDemand{}})
+		d.markDirty(actorType)
+		log.Debugf("Stream %d of sidecar %s grants pull slots for actor type %s (%d eligible sidecars)", streamIDx, id, actorType, len(d.pools[actorType]))
 	}
 
 	// The reminders listed as running, with their actor types.
@@ -123,17 +131,19 @@ func (d *Dispatcher) AddStream(streamIDx uint64, req *schedulerv1pb.WatchJobsReq
 		if q := d.pending[actorType]; q != nil {
 			if c.req = q.remove(key); c.req != nil {
 				d.backlog.add(c.req, -1)
+				d.markDirty(actorType)
 			}
 		}
 	}
 }
 
-// CloseStream removes a closed stream from the pull pools. When it was the
-// sidecar's last stream, its orphaned flights start their reattach timers.
+// CloseStream removes a closed stream from the pull pools, with the slots
+// granted on it: the sidecar frees them itself. When it was the sidecar's
+// last stream, its orphaned flights start their reattach timers.
 func (d *Dispatcher) CloseStream(streamIDx uint64) {
 	for actorType, pools := range d.pools {
 		pools = slices.DeleteFunc(pools, func(p *pool) bool {
-			p.streams = slices.DeleteFunc(p.streams, func(idx uint64) bool { return idx == streamIDx })
+			p.streams = slices.DeleteFunc(p.streams, func(g *grants) bool { return g.idx == streamIDx })
 			return len(p.streams) == 0
 		})
 		if len(pools) == 0 {
@@ -161,19 +171,32 @@ func (d *Dispatcher) CloseStream(streamIDx uint64) {
 	d.maybeDropSidecar(id)
 }
 
-// HandleSlots applies the free slots a sidecar reported.
-func (d *Dispatcher) HandleSlots(e *loops.PullSlotsUpdate) {
-	p := d.poolOf(e.ActorType, sidecarID(e.StreamIDx, e.AppID, e.ActorAddress))
-	// A report from a stream that has since closed is older than what the
-	// sidecar's live streams report.
-	if p == nil || !slices.Contains(p.streams, e.StreamIDx) {
+// HandleGrant adds a stream's granted slots and drains parked triggers into
+// them. Leftover slots go back with the next demand.
+func (d *Dispatcher) HandleGrant(e *loops.PullGrant) {
+	// A grant from a stream that has since closed was freed by its sidecar.
+	g := d.grantsOf(e.ActorType, e.StreamIDx)
+	if g == nil || e.Count == 0 {
 		return
 	}
-	grew := e.Free > p.credit
-	p.credit = e.Free
-	if grew {
-		d.Drain()
+	g.credit += e.Count
+	d.markDirty(e.ActorType)
+	d.Drain()
+}
+
+func (p *pool) has(idx uint64) bool {
+	return slices.ContainsFunc(p.streams, func(g *grants) bool { return g.idx == idx })
+}
+
+func (d *Dispatcher) grantsOf(actorType string, idx uint64) *grants {
+	for _, p := range d.pools[actorType] {
+		for _, g := range p.streams {
+			if g.idx == idx {
+				return g
+			}
+		}
 	}
+	return nil
 }
 
 // HandleResult resolves a pull reminder whose result the sidecar sent by
@@ -195,30 +218,18 @@ func (d *Dispatcher) HandleResult(e *loops.PullResult) {
 		log.Debugf("Dropping result for unknown pull reminder %s from sidecar %s", key, id)
 		return
 	}
-	switch e.Status {
-	case schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS:
+	if e.Status == schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS {
 		f.req.ResultFn(api.TriggerResponseResult_SUCCESS)
-	case schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY:
-		f.req.Repark()
-	default:
+	} else {
 		f.req.ResultFn(api.TriggerResponseResult_FAILED)
 	}
 }
 
-// claimResult applies a result the sidecar sent for a reminder it claimed. A
-// refusal sends the claimed trigger to another sidecar. Any other result
+// claimResult applies a result the sidecar sent for a reminder it claimed. It
 // resolves the held trigger, or is kept for when the cron fires the reminder
 // again.
 func (d *Dispatcher) claimResult(key string, c *claim, e *loops.PullResult) {
 	switch {
-	case e.Status == schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY:
-		if p := d.poolOf(e.Reminder.GetActorType(), c.sidecar); p != nil {
-			p.credit = 0
-		}
-		d.dropClaim(key, c)
-		if c.req != nil {
-			d.opts.Requeue(c.req)
-		}
 	case c.req != nil:
 		d.resolveClaim(key, c, c.req, e.Status)
 	case c.timer == nil:

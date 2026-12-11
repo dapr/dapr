@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
 	"github.com/dapr/dapr/pkg/actors/table"
 	"github.com/dapr/dapr/pkg/actors/targets/fake"
@@ -62,9 +61,13 @@ func TestFallbackSchedulerFailsFast(t *testing.T) {
 		require.ErrorIs(t, opts.Orchestrator.Scheduler(t.Context(), wi), errNoLocalExecutor)
 		require.ErrorIs(t, opts.Activity.Scheduler(t.Context(), ai), errNoLocalExecutor)
 
-		// A pull delivery is refused, so the scheduler picks another sidecar.
-		pai := &backend.ActivityWorkItem{InstanceID: "wf1", NewEvent: &protos.HistoryEvent{}, Properties: map[string]any{todo.PullProperty: true}}
-		require.ErrorIs(t, opts.Activity.Scheduler(t.Context(), pai), actorerrors.ErrNoCapacity)
+		// A granted pull delivery fails the same way and leaves its slot for
+		// the stream to free.
+		var taken bool
+		take := func() bool { taken = true; return true }
+		pai := &backend.ActivityWorkItem{InstanceID: "wf1", NewEvent: &protos.HistoryEvent{}, Properties: map[string]any{todo.PullSlotProperty: take}}
+		require.ErrorIs(t, opts.Activity.Scheduler(t.Context(), pai), errNoLocalExecutor)
+		assert.False(t, taken)
 	})
 
 	t.Run("with a local executor a turn is queued", func(t *testing.T) {

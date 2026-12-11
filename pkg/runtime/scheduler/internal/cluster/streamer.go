@@ -50,10 +50,12 @@ type streamer struct {
 	// can still arrive by regular routing and must go to the placement owner.
 	pull          *Pull
 	pullActorType string
-	// supportsPullSlots is true when every scheduler supports pull dispatch.
-	// Only such a scheduler knows the NO_CAPACITY result status: an older one
-	// closes the stream on it.
-	supportsPullSlots bool
+	// demand is the latest demand the scheduler sent on this stream, granted
+	// the slots granted on it and not yet used or given back, and detached
+	// whether the stream left the Pull. All three are guarded by the Pull.
+	demand   *schedulerv1pb.PullDemand
+	granted  uint32
+	detached bool
 
 	// pullCh carries pull messages to outgoing, which reports whether Send
 	// succeeded. done is closed when outgoing stops sending.
@@ -75,8 +77,12 @@ func (s *streamer) run(ctx context.Context) error {
 	runners := []concurrency.Runner{s.receive, s.outgoing}
 	if s.pull != nil {
 		s.pull.attach(s)
-		defer s.pull.detach(s)
-		runners = append(runners, s.reportPull)
+		defer func() {
+			for range s.pull.detach(s) {
+				s.wfengine.ReleaseActivitySlot()
+			}
+		}()
+		runners = append(runners, s.flushPull)
 	}
 	return concurrency.NewRunnerManager(runners...).Run(ctx)
 }
@@ -103,42 +109,17 @@ func (s *streamer) isPull(job *schedulerv1pb.WatchJobsResponse) bool {
 		job.GetMetadata().GetTarget().GetActor().GetType() == s.pullActorType
 }
 
-// pullReportInterval is how often the reporting stream repeats the free
-// slots. A stale count from another stream can land last, and the repeat
-// bounds how long work then stays parked.
-const pullReportInterval = 5 * time.Second
-
-// reportPull sends the results of pull reminders that finished while no
-// stream to this scheduler was connected, then reports free slots. Every change
-// is sent even when the count looks the same, so a delivery that starts and
-// finishes between two reports still gives its slot back.
-func (s *streamer) reportPull(ctx context.Context) error {
+// flushPull sends the results of pull reminders that finished while no
+// stream to this scheduler was connected.
+func (s *streamer) flushPull(ctx context.Context) error {
 	if !s.pull.flush(s) {
 		return nil
 	}
-
-	for {
-		free, freeChanged := s.wfengine.ActivityFreeSlots()
-		reporter, reporterChanged := s.pull.reporter(s)
-		if reporter {
-			if !s.send(&schedulerv1pb.WatchJobsRequest{
-				WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullSlots{
-					PullSlots: &schedulerv1pb.PullSlots{ActorType: s.pullActorType, Free: free},
-				},
-			}) {
-				return nil
-			}
-		}
-
-		select {
-		case <-freeChanged:
-		case <-reporterChanged:
-		case <-time.After(pullReportInterval):
-		case <-s.done:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -166,11 +147,25 @@ func (s *streamer) receive(ctx context.Context) error {
 			return err
 		}
 
+		if d := resp.GetPullDemand(); d != nil {
+			if s.pull != nil {
+				for range s.pull.demand(s, d) {
+					s.wfengine.ReleaseActivitySlot()
+				}
+			}
+			continue
+		}
+
 		// A pull reminder outlives this stream: it keeps running and its
 		// result goes back on whichever stream to this scheduler is live.
 		if s.isPull(resp) {
+			slot := s.pull.delivered(s, resp.GetGranted())
 			s.pull.run(s, resp.GetId(), resp.GetMetadata().GetTarget().GetActor(), resp.GetName(), func(ctx context.Context) schedulerv1pb.WatchJobsRequestResultStatus {
-				return s.handleJob(ctx, resp)
+				if slot == nil {
+					return s.handleJob(ctx, resp, nil)
+				}
+				defer slot.free()
+				return s.handleJob(ctx, resp, slot.take)
 			})
 			continue
 		}
@@ -184,7 +179,7 @@ func (s *streamer) receive(ctx context.Context) error {
 				s.inflight.Add(-1)
 			}()
 
-			result := s.handleJob(jobCtx, resp)
+			result := s.handleJob(jobCtx, resp, nil)
 			select {
 			case s.resultCh <- &schedulerv1pb.WatchJobsRequest{
 				WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_Result{
@@ -230,8 +225,9 @@ func (s *streamer) outgoing(ctx context.Context) error {
 	}
 }
 
-// handleJob invokes the appropriate app or actor reminder based on the job metadata.
-func (s *streamer) handleJob(ctx context.Context, job *schedulerv1pb.WatchJobsResponse) schedulerv1pb.WatchJobsRequestResultStatus {
+// handleJob invokes the appropriate app or actor reminder based on the job
+// metadata. pullSlot takes the activity slot a granted pull delivery holds.
+func (s *streamer) handleJob(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, pullSlot func() bool) schedulerv1pb.WatchJobsRequestResultStatus {
 	meta := job.GetMetadata()
 
 	switch t := meta.GetTarget().GetType().(type) {
@@ -257,14 +253,9 @@ func (s *streamer) handleJob(ctx context.Context, job *schedulerv1pb.WatchJobsRe
 
 		actorType := t.Actor.GetType()
 
-		err := s.invokeActorReminder(ctx, job, t.Actor)
+		err := s.invokeActorReminder(ctx, job, t.Actor, pullSlot)
 		if err == nil {
 			return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
-		}
-
-		if s.supportsPullSlots && errors.Is(err, actorerrors.ErrNoCapacity) {
-			log.Debugf("Refused pull reminder %s for actor %s: %s", job.GetName(), t.Actor.GetId(), err)
-			return schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY
 		}
 
 		if errors.Is(err, context.Canceled) {
@@ -353,7 +344,7 @@ func (s *streamer) invokeApp(ctx context.Context, job *schedulerv1pb.WatchJobsRe
 
 // invokeActorReminder calls the actor ID with the given reminder data. The
 // actor target metadata has already been validated by handleJob.
-func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, actor *schedulerv1pb.TargetActorReminder) error {
+func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.WatchJobsResponse, actor *schedulerv1pb.TargetActorReminder, pullSlot func() bool) error {
 	if s.actors == nil {
 		return errors.New("received actor reminder job but actor runtime is not initialized")
 	}
@@ -368,11 +359,9 @@ func (s *streamer) invokeActorReminder(ctx context.Context, job *schedulerv1pb.W
 		// schedule time and echoed back on trigger.
 		SourceAppID:    job.GetMetadata().GetAppId(),
 		ExecuteLocally: s.isPull(job),
+		PullSlot:       pullSlot,
 	})
-	// A refused pull delivery ran nothing, so it is not a failed fire.
-	if !errors.Is(err, actorerrors.ErrNoCapacity) {
-		diag.DefaultMonitoring.ActorReminderFired(actor.GetType(), err == nil)
-	}
+	diag.DefaultMonitoring.ActorReminderFired(actor.GetType(), err == nil)
 
 	if err != nil {
 		return err

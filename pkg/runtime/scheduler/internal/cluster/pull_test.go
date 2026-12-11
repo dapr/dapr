@@ -17,7 +17,6 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -196,81 +195,6 @@ func TestPull_RemindersOutliveTheirStream(t *testing.T) {
 	require.NoError(t, ctxErr, "a closed stream does not cancel the reminder")
 }
 
-func TestPull_OneReporterPerScheduler(t *testing.T) {
-	t.Parallel()
-	p := NewPull(t.Context())
-	a, b := testStreamer(p, "sched-0"), testStreamer(p, "sched-0")
-	c := testStreamer(p, "sched-1")
-	p.attach(a)
-	p.attach(b)
-	p.attach(c)
-
-	isA, changed := p.reporter(a)
-	isB, _ := p.reporter(b)
-	isC, _ := p.reporter(c)
-	assert.True(t, isA)
-	assert.False(t, isB)
-	assert.True(t, isC)
-
-	p.detach(a)
-	select {
-	case <-changed:
-	default:
-		require.Fail(t, "a reporter leaving must wake the others")
-	}
-	isB, _ = p.reporter(b)
-	assert.True(t, isB, "the next stream to the scheduler takes over")
-}
-
-func TestStreamer_ReportPull(t *testing.T) {
-	t.Parallel()
-
-	var lock sync.Mutex
-	free, changed := uint32(1), make(chan struct{})
-	set := func(n uint32) {
-		lock.Lock()
-		defer lock.Unlock()
-		free = n
-		close(changed)
-		changed = make(chan struct{})
-	}
-
-	p := NewPull(t.Context())
-	reporter := testStreamer(p, "sched-0")
-	reporter.wfengine = wfenginefake.New().WithActivityFreeSlots(func() (uint32, <-chan struct{}) {
-		lock.Lock()
-		defer lock.Unlock()
-		return free, changed
-	})
-	follower := testStreamer(p, "sched-0")
-	follower.wfengine = reporter.wfengine
-	p.attach(reporter)
-	p.attach(follower)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	errCh := make(chan error, 2)
-	go func() { errCh <- reporter.reportPull(ctx) }()
-	go func() { errCh <- follower.reportPull(ctx) }()
-
-	// A reporter resyncs when it starts reporting.
-	assert.Equal(t, uint32(1), next(t, reporter).GetPullSlots().GetFree())
-
-	set(0)
-	got := next(t, reporter).GetPullSlots()
-	assert.Equal(t, testActivityType, got.GetActorType())
-	assert.Equal(t, uint32(0), got.GetFree())
-
-	// The reporter leaves: the follower takes over and resyncs.
-	p.detach(reporter)
-	assert.Equal(t, uint32(0), next(t, follower).GetPullSlots().GetFree())
-	assert.Empty(t, reporter.resultCh)
-
-	cancel()
-	for range 2 {
-		<-errCh
-	}
-}
-
 func TestConnector_InitialCarriesPullState(t *testing.T) {
 	t.Parallel()
 	p := NewPull(t.Context())
@@ -287,19 +211,14 @@ func TestConnector_InitialCarriesPullState(t *testing.T) {
 		addr:          "sched-0",
 		pull:          p,
 		pullActorType: testActivityType,
-		wfengine: wfenginefake.New().WithActivityFreeSlots(func() (uint32, <-chan struct{}) {
-			return 3, nil
-		}),
 	}
 
 	req := c.initial()
 	assert.Equal(t, "myapp", req.GetInitial().GetAppId())
-	require.Len(t, req.GetInitial().GetPullSlots(), 1)
-	assert.Equal(t, uint32(3), req.GetInitial().GetPullSlots()[0].GetFree())
-	assert.Equal(t, testActivityType, req.GetInitial().GetPullSlots()[0].GetActorType())
+	assert.Equal(t, []string{testActivityType}, req.GetInitial().GetPullActorTypes())
 	require.Len(t, req.GetInitial().GetInflightReminders(), 1)
 	assert.True(t, proto.Equal(wantRef("wf::1::0"), req.GetInitial().GetInflightReminders()[0]))
-	assert.Empty(t, base.GetInitial().GetPullSlots(), "the shared request is not modified")
+	assert.Empty(t, base.GetInitial().GetPullActorTypes(), "the shared request is not modified")
 
 	c.pull = nil
 	req = c.initial()
@@ -335,35 +254,22 @@ func TestPull_FailedSendKeepsTheResult(t *testing.T) {
 		"a result the stream failed to send is held and listed on reconnect")
 }
 
-func TestStreamer_ReportPullResendsAnUnchangedCount(t *testing.T) {
+func TestPull_FailedSendFreesTheStreamsGrants(t *testing.T) {
 	t.Parallel()
-	var lock sync.Mutex
-	changed := make(chan struct{})
 	p := NewPull(t.Context())
-	s := testStreamer(p, "sched-0")
-	s.wfengine = wfenginefake.New().WithActivityFreeSlots(func() (uint32, <-chan struct{}) {
-		lock.Lock()
-		defer lock.Unlock()
-		return 1, changed
-	})
+	sl := newSlots(2)
+	s := testStreamerSending(p, "sched-0", false)
+	s.wfengine = sl.engine()
 	p.attach(s)
+	require.True(t, sl.engine().ReserveActivitySlot())
+	p.lock.Lock()
+	s.granted = 1
+	p.lock.Unlock()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	errCh := make(chan error, 1)
-	go func() { errCh <- s.reportPull(ctx) }()
-	assert.Equal(t, uint32(1), next(t, s).GetPullSlots().GetFree())
-
-	// An activity reserves and frees a slot before the reporter looks again:
-	// the count is unchanged, but the scheduler took a slot for the delivery
-	// and must hear back.
-	lock.Lock()
-	close(changed)
-	changed = make(chan struct{})
-	lock.Unlock()
-	assert.Equal(t, uint32(1), next(t, s).GetPullSlots().GetFree())
-
-	cancel()
-	<-errCh
+	close(runBlocked(p, s, 1, "wf::1::0", schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS))
+	waitHeld(t, p)
+	assert.Zero(t, grantedOn(p, s))
+	assert.Zero(t, sl.heldNow(), "the slot granted on a stream that failed a send is freed")
 }
 
 func TestPull_FlushSendsAHeldResultOnce(t *testing.T) {
@@ -460,25 +366,214 @@ func TestPull_ShutdownReportsNothing(t *testing.T) {
 	}
 }
 
-func TestStreamer_ReportPullRepeatsWithoutAChange(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		p := NewPull(t.Context())
-		s := testStreamer(p, "sched-0")
-		p.attach(s)
+// slots is a wfengine stand-in with an activity cap and a held slot count.
+type slots struct {
+	lock     sync.Mutex
+	cap      uint32
+	held     uint32
+	reserves int
+	changed  chan struct{}
+}
 
-		ctx, cancel := context.WithCancel(t.Context())
-		errCh := make(chan error, 1)
-		go func() { errCh <- s.reportPull(ctx) }()
-		assert.NotNil(t, (<-s.resultCh).GetPullSlots())
+func newSlots(capacity uint32) *slots {
+	return &slots{cap: capacity, changed: make(chan struct{})}
+}
 
-		// Nothing changes, so only the interval produces the next report.
-		start := time.Now()
-		assert.NotNil(t, (<-s.resultCh).GetPullSlots())
-		assert.Equal(t, pullReportInterval, time.Since(start))
+func (sl *slots) notifyLocked() {
+	close(sl.changed)
+	sl.changed = make(chan struct{})
+}
 
+func (sl *slots) engine() *wfenginefake.Fake {
+	return wfenginefake.New().
+		WithActivityFreeSlots(func() (uint32, <-chan struct{}) {
+			sl.lock.Lock()
+			defer sl.lock.Unlock()
+			return sl.cap - sl.held, sl.changed
+		}).
+		WithReserveActivitySlot(func() bool {
+			sl.lock.Lock()
+			defer sl.lock.Unlock()
+			sl.reserves++
+			if sl.held >= sl.cap {
+				return false
+			}
+			sl.held++
+			sl.notifyLocked()
+			return true
+		}).
+		WithReleaseActivitySlot(func() {
+			sl.lock.Lock()
+			defer sl.lock.Unlock()
+			sl.held--
+			sl.notifyLocked()
+		})
+}
+
+func (sl *slots) heldNow() uint32 {
+	sl.lock.Lock()
+	defer sl.lock.Unlock()
+	return sl.held
+}
+
+func grantStreamer(p *Pull, addr string, sl *slots) *streamer {
+	s := testStreamer(p, addr)
+	s.wfengine = sl.engine()
+	p.attach(s)
+	return s
+}
+
+func runGrants(t *testing.T, p *Pull, sl *slots) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() { errCh <- p.grant(ctx, sl.engine(), testActivityType) }()
+	t.Cleanup(func() {
 		cancel()
 		<-errCh
-		close(s.done)
 	})
+}
+
+func demandOf(waiting uint32, level schedulerv1pb.PriorityLevel, returned uint32) *schedulerv1pb.PullDemand {
+	return &schedulerv1pb.PullDemand{ActorType: testActivityType, Waiting: waiting, Level: level, Returned: returned}
+}
+
+func nextGrant(t *testing.T, s *streamer) *schedulerv1pb.PullGrant {
+	t.Helper()
+	g := next(t, s).GetPullGrant()
+	require.NotNil(t, g)
+	assert.Equal(t, testActivityType, g.GetActorType())
+	assert.Equal(t, uint32(1), g.GetCount())
+	return g
+}
+
+func assertNoMessage(t *testing.T, s *streamer) {
+	t.Helper()
+	select {
+	case msg := <-s.resultCh:
+		require.Fail(t, "unexpected message", "%v", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func grantedOn(p *Pull, s *streamer) uint32 {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	return s.granted
+}
+
+func TestPull_GrantsTheHighestLevelFirst(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(1)
+	low := grantStreamer(p, "sched-0", sl)
+	critical := grantStreamer(p, "sched-1", sl)
+	p.demand(low, demandOf(1, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_LOW, 0))
+	p.demand(critical, demandOf(1, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_CRITICAL, 0))
+	runGrants(t, p, sl)
+
+	nextGrant(t, critical)
+	assertNoMessage(t, low)
+	assert.Equal(t, uint32(1), sl.heldNow())
+
+	// The critical scheduler hands its slot back: it goes to the other one.
+	for range p.demand(critical, demandOf(0, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, 1)) {
+		sl.engine().ReleaseActivitySlot()
+	}
+	nextGrant(t, low)
+	assert.Equal(t, uint32(1), sl.heldNow())
+	assert.Equal(t, uint32(0), grantedOn(p, critical))
+	assert.Equal(t, uint32(1), grantedOn(p, low))
+}
+
+func TestPull_GrantsUpToWhatIsWaiting(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(5)
+	s := grantStreamer(p, "sched-0", sl)
+	p.demand(s, demandOf(2, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+	runGrants(t, p, sl)
+
+	nextGrant(t, s)
+	nextGrant(t, s)
+	assertNoMessage(t, s)
+	assert.Equal(t, uint32(2), sl.heldNow())
+}
+
+func TestPull_RotatesBetweenSchedulersAtOneLevel(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(4)
+	a := grantStreamer(p, "sched-0", sl)
+	b := grantStreamer(p, "sched-1", sl)
+	p.demand(a, demandOf(10, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH, 0))
+	p.demand(b, demandOf(10, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH, 0))
+	runGrants(t, p, sl)
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, uint32(4), sl.heldNow())
+	}, 5*time.Second, time.Millisecond)
+	assert.Equal(t, uint32(2), grantedOn(p, a))
+	assert.Equal(t, uint32(2), grantedOn(p, b))
+}
+
+func TestPull_GrantsOnlyOnTheFirstStreamToAScheduler(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(2)
+	first := grantStreamer(p, "sched-0", sl)
+	second := grantStreamer(p, "sched-0", sl)
+	p.demand(second, demandOf(2, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+	runGrants(t, p, sl)
+	assertNoMessage(t, first)
+
+	p.demand(first, demandOf(1, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+	nextGrant(t, first)
+	assertNoMessage(t, second)
+
+	// The first stream leaves and its grant is freed.
+	assert.Equal(t, uint32(1), p.detach(first))
+	sl.engine().ReleaseActivitySlot()
+	nextGrant(t, second)
+	nextGrant(t, second)
+}
+
+func TestPull_IdleWithNothingWaiting(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(3)
+	s := grantStreamer(p, "sched-0", sl)
+	runGrants(t, p, sl)
+	assertNoMessage(t, s)
+	sl.lock.Lock()
+	defer sl.lock.Unlock()
+	assert.Zero(t, sl.reserves, "no slot is reserved while nothing waits")
+}
+
+func TestPull_DeliveredMovesAGrantOntoTheDelivery(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(2)
+	s := grantStreamer(p, "sched-0", sl)
+	p.demand(s, demandOf(2, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+	runGrants(t, p, sl)
+	nextGrant(t, s)
+	nextGrant(t, s)
+	p.demand(s, demandOf(0, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, 0))
+
+	assert.Nil(t, p.delivered(s, false), "a delivery without a grant holds no slot")
+	assert.Equal(t, uint32(2), grantedOn(p, s))
+
+	taken := p.delivered(s, true)
+	require.NotNil(t, taken)
+	freed := p.delivered(s, true)
+	require.NotNil(t, freed)
+	assert.Equal(t, uint32(0), grantedOn(p, s))
+
+	// The activity took one slot over: it stays held. The other is freed.
+	assert.True(t, taken.take())
+	taken.free()
+	freed.free()
+	freed.free()
+	assert.Equal(t, uint32(1), sl.heldNow())
 }

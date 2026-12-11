@@ -55,6 +55,7 @@ var (
 // in-process executor.
 const ReservedWorkflowNamePrefix = "dapr.internal."
 
+//nolint:interfacebloat
 type Interface interface {
 	// Registrar is the consumer-side surface used by the processor to register
 	// internal workflows for managed resources (MCPServers, etc.).
@@ -70,6 +71,10 @@ type Interface interface {
 	// ActivityFreeSlots returns how many more activities this sidecar can take
 	// before its activity cap, and a channel closed on the next change.
 	ActivityFreeSlots() (free uint32, changed <-chan struct{})
+	// ReserveActivitySlot holds a free activity slot for a pull grant, or
+	// returns false at the activity cap. ReleaseActivitySlot gives it back.
+	ReserveActivitySlot() bool
+	ReleaseActivitySlot()
 }
 
 type Options struct {
@@ -615,6 +620,14 @@ func (wfe *engine) WorkflowActorType() string {
 
 func (wfe *engine) ActivityFreeSlots() (uint32, <-chan struct{}) {
 	return wfe.backend.ActivityFreeSlots()
+}
+
+func (wfe *engine) ReserveActivitySlot() bool {
+	return wfe.backend.ReserveActivitySlot()
+}
+
+func (wfe *engine) ReleaseActivitySlot() {
+	wfe.backend.ReleaseActivitySlot()
 }
 
 func (wfe *engine) RuntimeMetadata() *runtimev1pb.MetadataWorkflows {

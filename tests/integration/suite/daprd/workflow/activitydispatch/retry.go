@@ -100,7 +100,7 @@ func (r *retry) Run(t *testing.T, ctx context.Context) {
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int64(3), attempts.Load())
 	}, time.Second*20, time.Millisecond*10)
-	r.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "app_id:pull-retry")
+	r.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "actor_type:dapr.internal.default.pull-retry.activity")
 	close(releaseCh)
 
 	meta, err := client.WaitForWorkflowCompletion(ctx, id)
@@ -111,5 +111,5 @@ func (r *retry) Run(t *testing.T, ctx context.Context) {
 
 	// Failed attempts released their slots: the backlog is empty afterwards.
 	assert.InDelta(t, 0.0, r.workflow.Scheduler().Metrics(t, ctx).SumWithLabels(
-		"dapr_scheduler_workflow_activity_backlog", "app_id:pull-retry"), 0)
+		"dapr_scheduler_pull_backlog", "actor_type:dapr.internal.default.pull-retry.activity"), 0)
 }
