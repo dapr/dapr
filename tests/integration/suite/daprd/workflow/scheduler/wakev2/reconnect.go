@@ -56,6 +56,7 @@ func (r *reconnect) Setup(t *testing.T) []framework.Option {
 			// framework, so set the env var directly.
 			daprd.WithExecOptions(exec.WithEnvVars(t,
 				"DAPR_WORKFLOW_JANITOR_PERIOD", "2s",
+				"DAPR_WORKFLOW_PENDING_START_REDRIVE_GRACE", "1s",
 			)),
 		),
 	)

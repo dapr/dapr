@@ -523,8 +523,8 @@ github.com/dapr/components-contrib v1.19.1-0.20261208014437-0f97e67f0583 h1:DPdG
 github.com/dapr/components-contrib v1.19.1-0.20261208014437-0f97e67f0583/go.mod h1:bqhLe5flhvy4n0jd0uns0RGHc0u5FyknHArjZBYNL+U=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf h1:vRT6BytcXSseSg+VZthVm93niltGVOFbhLeRXbwyWKI=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf/go.mod h1:NawmfMN065wKn8Jk39E1iwwgWe3kti/MfHBy1jQmSZs=
-github.com/dapr/durabletask-go v0.16.1-0.20261207111654-4f03fa6fa7d6 h1:92RKSSQquyD8v3HD76CfjwExFKF5t9eFC4gslsDTgKc=
-github.com/dapr/durabletask-go v0.16.1-0.20261207111654-4f03fa6fa7d6/go.mod h1:+8ABEQn9JvRPRvPr1QNVxdkdLPgJgpJwcpie5ZDt7nk=
+github.com/dapr/durabletask-go v0.16.1-0.20261209154902-3d8748f979ac h1:V9pNwuIAE3z1foabRkHagGwSldytWafzEpndoHg3fJY=
+github.com/dapr/durabletask-go v0.16.1-0.20261209154902-3d8748f979ac/go.mod h1:+8ABEQn9JvRPRvPr1QNVxdkdLPgJgpJwcpie5ZDt7nk=
 github.com/dapr/kit v0.19.1-0.20261030175054-be979ab98cc4 h1:VKGjNTbRKRSfhvDestGRoCmBa0zw53/oXNbP3HQp1PU=
 github.com/dapr/kit v0.19.1-0.20261030175054-be979ab98cc4/go.mod h1:KCZPSqtPU2T2cUuQeGE9sNc8VdQ/ou6C2cX5TsdA/tQ=
 github.com/dave/jennifer v1.4.0/go.mod h1:fIb+770HOpJ2fmN9EPPKOqm1vMGhB+TwXKMZhrIygKg=
@@ -544,8 +544,8 @@ github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f/go.mod h1:cu
 github.com/dgryski/go-sip13 v0.0.0-20181026042036-e10d5fee7954/go.mod h1:vAd38F8PWV+bWy6jNmig1y/TA+kYO4g3RSRF0IAv0no=
 github.com/dgryski/trifles v0.0.0-20230903005119-f50d829f2e54 h1:SG7nF6SRlWhcT7cNTs5R6Hk4V2lcmLz2NsG2VnInyNo=
 github.com/dgryski/trifles v0.0.0-20230903005119-f50d829f2e54/go.mod h1:if7Fbed8SFyPtHLHbg49SI7NAdJiC5WIA09pe59rfAA=
-github.com/diagridio/go-etcd-cron v0.12.11-0.20261027123650-5a19e4812a75 h1:kW8F7Vz0ZujAKJPQA3gAjLIA/Ho9rksa4SeY7Kht7Ug=
-github.com/diagridio/go-etcd-cron v0.12.11-0.20261027123650-5a19e4812a75/go.mod h1:pkcsu8DFcUmoVMLPcwevKg5y2jRclOGUmTqkqhmebPE=
+github.com/diagridio/go-etcd-cron v0.13.1-0.20261210190915-f4b8a4db32fc h1:Vs4EUp6yK8xWTu0/e5DrNp+G6Ce9eaCpjgjqsQ32YHs=
+github.com/diagridio/go-etcd-cron v0.13.1-0.20261210190915-f4b8a4db32fc/go.mod h1:pkcsu8DFcUmoVMLPcwevKg5y2jRclOGUmTqkqhmebPE=
 github.com/didip/tollbooth/v7 v7.0.1 h1:TkT4sBKoQoHQFPf7blQ54iHrZiTDnr8TceU+MulVAog=
 github.com/didip/tollbooth/v7 v7.0.1/go.mod h1:VZhDSGl5bDSPj4wPsih3PFa4Uh9Ghv8hgacaTm5PRT4=
 github.com/dimfeld/httptreemux v5.0.1+incompatible h1:Qj3gVcDNoOthBAqftuD596rm4wg/adLLz5xh5CmpiCA=
