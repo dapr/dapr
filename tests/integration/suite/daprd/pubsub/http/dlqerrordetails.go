@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	nethttp "net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,27 +32,24 @@ import (
 )
 
 func init() {
-	suite.Register(new(dlqErrorDetails))
+	// One subscription per case: the in-memory test broker's PullMessages
+	// stream is shared, so two concurrent subscriptions race for publishes.
+	suite.Register(new(dlqErrorDetailsCE))
+	suite.Register(new(dlqErrorDetailsRaw))
 }
 
-// dlqErrorDetails covers attaching app DROP messages to dead-letter publishes
-// for CloudEvents (errordetails) and raw payloads (__error).
-type dlqErrorDetails struct {
+type dlqErrorDetailsCE struct {
 	daprd  *daprd.Daprd
 	broker *broker.Broker
 }
 
-func (d *dlqErrorDetails) Setup(t *testing.T) []framework.Option {
+func (d *dlqErrorDetailsCE) Setup(t *testing.T) []framework.Option {
 	frameworkos.SkipWindows(t)
 
 	appProc := app.New(t,
 		app.WithHandlerFunc("/orders", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"status":"DROP","message":"validation failed"}`))
-		}),
-		app.WithHandlerFunc("/raw", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"DROP","message":"raw validation failed"}`))
 		}),
 	)
 
@@ -72,8 +70,51 @@ spec:
   default: /orders
  metadata:
   deadLetterErrorDetails: "true"
----
-apiVersion: dapr.io/v2alpha1
+`),
+	)...)
+
+	return []framework.Option{
+		framework.WithProcesses(appProc, d.broker, d.daprd),
+	}
+}
+
+func (d *dlqErrorDetailsCE) Run(t *testing.T, ctx context.Context) {
+	d.daprd.WaitUntilRunning(t, ctx)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Len(c, d.daprd.GetMetaSubscriptions(c, ctx), 1)
+	}, 10*time.Second, 10*time.Millisecond)
+
+	d.broker.PublishCloudEvents(t, ctx, "orders", "ce-1")
+	req := d.broker.NextPublish(t, ctx)
+	assert.Equal(t, "deadletter", req.Topic)
+
+	var envelope map[string]any
+	require.NoError(t, json.Unmarshal(req.Data, &envelope))
+	assert.Equal(t, "validation failed", envelope["errordetails"])
+	assert.Equal(t, "ce-1", envelope["id"])
+}
+
+type dlqErrorDetailsRaw struct {
+	daprd  *daprd.Daprd
+	broker *broker.Broker
+}
+
+func (d *dlqErrorDetailsRaw) Setup(t *testing.T) []framework.Option {
+	frameworkos.SkipWindows(t)
+
+	appProc := app.New(t,
+		app.WithHandlerFunc("/raw", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"DROP","message":"raw validation failed"}`))
+		}),
+	)
+
+	d.broker = broker.New(t, broker.WithRecordPublishes())
+	d.daprd = daprd.New(t, d.broker.DaprdOptions(t, "mypub",
+		daprd.WithAppPort(appProc.Port()),
+		daprd.WithAppProtocol("http"),
+		daprd.WithFeatureEnabled(t, "PubsubDeadLetterErrorDetails"),
+		daprd.WithResourceFiles(`apiVersion: dapr.io/v2alpha1
 kind: Subscription
 metadata:
  name: raw
@@ -94,24 +135,14 @@ spec:
 	}
 }
 
-func (d *dlqErrorDetails) Run(t *testing.T, ctx context.Context) {
+func (d *dlqErrorDetailsRaw) Run(t *testing.T, ctx context.Context) {
 	d.daprd.WaitUntilRunning(t, ctx)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Len(c, d.daprd.GetMetaSubscriptions(c, ctx), 1)
+	}, 10*time.Second, 10*time.Millisecond)
 
-	t.Run("cloud event errordetails", func(t *testing.T) {
-		d.broker.PublishCloudEvents(t, ctx, "orders", "ce-1")
-		req := d.broker.NextPublish(t, ctx)
-		assert.Equal(t, "deadletter", req.Topic)
-
-		var envelope map[string]any
-		require.NoError(t, json.Unmarshal(req.Data, &envelope))
-		assert.Equal(t, "validation failed", envelope["errordetails"])
-		assert.Equal(t, "ce-1", envelope["id"])
-	})
-
-	t.Run("raw payload __error metadata", func(t *testing.T) {
-		d.broker.PublishCloudEvents(t, ctx, "raw", "raw-1")
-		req := d.broker.NextPublish(t, ctx)
-		assert.Equal(t, "deadletter-raw", req.Topic)
-		assert.Equal(t, "raw validation failed", req.Metadata["__error"])
-	})
+	d.broker.PublishCloudEvents(t, ctx, "raw", "raw-1")
+	req := d.broker.NextPublish(t, ctx)
+	assert.Equal(t, "deadletter-raw", req.Topic)
+	assert.Equal(t, "raw validation failed", req.Metadata["__error"])
 }
