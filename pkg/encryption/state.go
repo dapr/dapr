@@ -84,3 +84,9 @@ func TryDecryptValue(storeName string, value []byte) ([]byte, error) {
 
 	return decrypt(value[:ind], key)
 }
+
+// RemoveEncryptedStateStore removes the encryption keys of a state store, so
+// that a state store initialized again with the same name uses its new keys.
+func RemoveEncryptedStateStore(storeName string) {
+	delete(encryptedStateStores, storeName)
+}

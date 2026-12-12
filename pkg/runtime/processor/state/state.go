@@ -122,6 +122,10 @@ func (s *state) Init(ctx context.Context, comp compapi.Component) error {
 		return rterrors.NewInit(rterrors.CreateComponentFailure, fName, err)
 	}
 
+	// An earlier init of this name which failed is never closed, so drop any
+	// keys it left behind.
+	encryption.RemoveEncryptedStateStore(comp.Name)
+
 	if encKeys.Primary.Key != "" {
 		ok := encryption.AddEncryptedStateStore(comp.Name, encKeys)
 		if ok {
@@ -187,6 +191,10 @@ func (s *state) Init(ctx context.Context, comp compapi.Component) error {
 func (s *state) Close(comp compapi.Component) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+
+	// A reload closes and then initializes the store again under the same
+	// name, so the keys of the old spec must not outlive it.
+	encryption.RemoveEncryptedStateStore(comp.Name)
 
 	ss, ok := s.compStore.GetStateStore(comp.Name)
 	if !ok {
