@@ -16,6 +16,7 @@ package state_test
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -141,6 +142,117 @@ func TestInitState(t *testing.T) {
 		// assert
 		require.NoError(t, err)
 		assert.True(t, ok)
+	})
+}
+
+// A state store which is closed and initialized again with the same name, as
+// a hot reload update or a delete and re-create does, must use the encryption
+// keys of the new spec.
+func TestReloadStateEncryption(t *testing.T) {
+	reg := registry.New(registry.NewOptions().WithStateStores(stateLoader.NewRegistry()))
+	reg.StateStores().RegisterComponent(inmemory.NewInMemoryStateStore, "in-memory")
+	compStore := compstore.New()
+	compStore.AddSecretStore("mockSecretStore", &mock.SecretStore{})
+	proc := processor.New(processor.Options{
+		Registry:       reg,
+		ComponentStore: compStore,
+		GlobalConfig:   new(config.Configuration),
+		Meta:           meta.New(meta.Options{Mode: modes.StandaloneMode}),
+		Security:       fake.New(),
+		Outbox:         outboxfake.New(),
+	})
+
+	newKey := func() string {
+		bytes := make([]byte, 32)
+		rand.Read(bytes)
+		return hex.EncodeToString(bytes)
+	}
+
+	stateComponent := func(name, keyName, key string) compapi.Component {
+		comp := compapi.Component{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+			},
+			Spec: compapi.ComponentSpec{
+				Type:    "state.in-memory",
+				Version: "v1",
+			},
+			Auth: compapi.Auth{
+				SecretStore: "mockSecretStore",
+			},
+		}
+		if key != "" {
+			comp.Spec.Metadata = []common.NameValuePair{
+				{
+					Name: "primaryEncryptionKey",
+					Value: common.DynamicValue{
+						JSON: apiextv1.JSON{Raw: []byte(key)},
+					},
+					SecretKeyRef: common.SecretKeyRef{
+						Name: keyName,
+					},
+				},
+			}
+		}
+		return comp
+	}
+
+	t.Run("close removes the encryption keys", func(t *testing.T) {
+		comp := stateComponent("closed", "key-a", newKey())
+		require.NoError(t, proc.Init(t.Context(), comp))
+		require.True(t, encryption.EncryptedStateStore("closed"))
+
+		require.NoError(t, proc.Close(t.Context(), comp))
+
+		assert.False(t, encryption.EncryptedStateStore("closed"))
+	})
+
+	t.Run("reload with a new primary key encrypts with the new key", func(t *testing.T) {
+		oldComp := stateComponent("rotated", "key-a", newKey())
+		require.NoError(t, proc.Init(t.Context(), oldComp))
+		require.NoError(t, proc.Close(t.Context(), oldComp))
+		require.NoError(t, proc.Init(t.Context(), stateComponent("rotated", "key-b", newKey())))
+
+		enc, err := encryption.TryEncryptValue("rotated", []byte("value"))
+		require.NoError(t, err)
+		assert.True(t, strings.HasSuffix(string(enc), "||key-b"), "value was not encrypted with the new key: %s", enc)
+	})
+
+	t.Run("reload without a primary key disables encryption", func(t *testing.T) {
+		oldComp := stateComponent("disabled", "key-a", newKey())
+		require.NoError(t, proc.Init(t.Context(), oldComp))
+		require.NoError(t, proc.Close(t.Context(), oldComp))
+		require.NoError(t, proc.Init(t.Context(), stateComponent("disabled", "", "")))
+
+		assert.False(t, encryption.EncryptedStateStore("disabled"))
+	})
+
+	// A failed init is not followed by a Close, so the next init of the same
+	// name must not keep the keys it registered.
+	t.Run("init after a failed init uses the new keys", func(t *testing.T) {
+		oldKey := newKey()
+		failingStore := new(daprt.MockStateStore)
+		failingStore.On("Init", contribstate.Metadata{Base: metadata.Base{
+			Name: "reinit",
+			Properties: map[string]string{
+				"primaryEncryptionKey": oldKey,
+			},
+		}}).Return(assert.AnError)
+		reg.StateStores().RegisterComponent(
+			func(_ logger.Logger) contribstate.Store {
+				return failingStore
+			},
+			"failing",
+		)
+
+		oldComp := stateComponent("reinit", "key-a", oldKey)
+		oldComp.Spec.Type = "state.failing"
+		require.Error(t, proc.Init(t.Context(), oldComp))
+		require.NoError(t, proc.Init(t.Context(), stateComponent("reinit", "key-b", newKey())))
+
+		enc, err := encryption.TryEncryptValue("reinit", []byte("value"))
+		require.NoError(t, err)
+		assert.True(t, strings.HasSuffix(string(enc), "||key-b"), "value was not encrypted with the new key: %s", enc)
 	})
 }
 
