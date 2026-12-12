@@ -478,6 +478,83 @@ func TestOnNewPublishedMessage(t *testing.T) {
 		mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
 	})
 
+	t.Run("DROP with string message attaches details", func(t *testing.T) {
+		mockAppChannel := new(channelt.MockAppChannel)
+		h := New(Options{
+			Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+		})
+
+		fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+			WithRawDataString(`{"status":"DROP","message":"bad payload"}`).
+			WithContentType("application/json")
+		defer fakeResp.Close()
+
+		mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), fakeReq).Return(fakeResp, nil)
+
+		err := h.Deliver(t.Context(), testPubSubMessage)
+		require.ErrorIs(t, err, runtimePubsub.ErrMessageDropped)
+		assert.Equal(t, "bad payload", runtimePubsub.ErrorDetails(err))
+	})
+
+	t.Run("non-string DROP message is ignored and still drops", func(t *testing.T) {
+		mockAppChannel := new(channelt.MockAppChannel)
+		h := New(Options{
+			Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+		})
+
+		fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+			WithRawDataString(`{"status":"DROP","message":{"code":1}}`).
+			WithContentType("application/json")
+		defer fakeResp.Close()
+
+		mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), fakeReq).Return(fakeResp, nil)
+
+		err := h.Deliver(t.Context(), testPubSubMessage)
+		require.ErrorIs(t, err, runtimePubsub.ErrMessageDropped)
+		assert.Empty(t, runtimePubsub.ErrorDetails(err))
+	})
+
+	t.Run("non-string RETRY message is ignored and still retries", func(t *testing.T) {
+		mockAppChannel := new(channelt.MockAppChannel)
+		h := New(Options{
+			Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+		})
+
+		fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+			WithRawDataString(`{"status":"RETRY","message":42}`).
+			WithContentType("application/json")
+		defer fakeResp.Close()
+
+		mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), fakeReq).Return(fakeResp, nil)
+
+		err := h.Deliver(t.Context(), testPubSubMessage)
+		require.Error(t, err)
+		assert.Empty(t, runtimePubsub.ErrorDetails(err))
+		assert.Contains(t, err.Error(), "RETRY status returned")
+	})
+
+	t.Run("RETRY with string message attaches details without changing Error text", func(t *testing.T) {
+		mockAppChannel := new(channelt.MockAppChannel)
+		h := New(Options{
+			Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+		})
+
+		fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+			WithRawDataString(`{"status":"RETRY","message":"try again"}`).
+			WithContentType("application/json")
+		defer fakeResp.Close()
+
+		mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), fakeReq).Return(fakeResp, nil)
+
+		err := h.Deliver(t.Context(), testPubSubMessage)
+		require.Error(t, err)
+		assert.Equal(t, "try again", runtimePubsub.ErrorDetails(err))
+		var cloudEvent map[string]any
+		require.NoError(t, json.Unmarshal(testPubSubMessage.Data, &cloudEvent))
+		expected := fmt.Errorf("RETRY status returned from app while processing pub/sub event %v: %w", cloudEvent["id"].(string), rterrors.NewRetriable(nil))
+		assert.Equal(t, expected.Error(), err.Error())
+	})
+
 	t.Run("succeeded to publish message to user app but app returned unknown status code", func(t *testing.T) {
 		mockAppChannel := new(channelt.MockAppChannel)
 		h := New(Options{
@@ -563,7 +640,8 @@ func TestOnNewPublishedMessage(t *testing.T) {
 
 		err := h.Deliver(t.Context(), testPubSubMessage)
 
-		assert.Equal(t, runtimePubsub.ErrMessageDropped, err, "expected error to be ErrMessageDropped")
+		require.ErrorIs(t, err, runtimePubsub.ErrMessageDropped, "expected error to be ErrMessageDropped")
+		assert.Equal(t, "Not found", runtimePubsub.ErrorDetails(err))
 		mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
 	})
 
