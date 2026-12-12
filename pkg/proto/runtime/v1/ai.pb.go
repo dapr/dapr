@@ -208,9 +208,11 @@ type ConversationRequestAlpha2 struct {
 	// ref: https://github.com/openai/openai-go/blob/main/chatcompletion.go#L2131
 	MaxTokens *int64 `protobuf:"varint,12,opt,name=max_tokens,json=maxTokens,proto3,oneof" json:"max_tokens,omitempty"`
 	// Reasoning effort for reasoning models, trading cost against quality
-	// (e.g. `low`, `medium`, `high`). Passed through as is: each component maps it
-	// to its provider's equivalent parameter and ignores it when the provider or
-	// component does not support it. Must not be empty when set.
+	// (e.g. `low`, `medium`, `high`). Leading and trailing whitespace is trimmed,
+	// and a value that is empty after trimming is rejected with InvalidArgument.
+	// The trimmed value is forwarded to the component, which maps it to its
+	// provider's equivalent parameter and ignores it when the provider or
+	// component does not support it.
 	// inspired by openai.ChatCompletionNewParams.ReasoningEffort
 	// ref: https://github.com/openai/openai-go/blob/main/chatcompletion.go#L2224
 	ReasoningEffort *string `protobuf:"bytes,13,opt,name=reasoning_effort,json=reasoningEffort,proto3,oneof" json:"reasoning_effort,omitempty"`

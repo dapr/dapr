@@ -137,9 +137,11 @@ message ConversationRequestAlpha2 {
   optional int64 max_tokens = 12;
 
   // Reasoning effort for reasoning models, trading cost against quality
-  // (e.g. `low`, `medium`, `high`). Passed through as is: each component maps it
-  // to its provider's equivalent parameter and ignores it when the provider or
-  // component does not support it. Must not be empty when set.
+  // (e.g. `low`, `medium`, `high`). Leading and trailing whitespace is trimmed,
+  // and a value that is empty after trimming is rejected with InvalidArgument.
+  // The trimmed value is forwarded to the component, which maps it to its
+  // provider's equivalent parameter and ignores it when the provider or
+  // component does not support it.
   // inspired by openai.ChatCompletionNewParams.ReasoningEffort
   // ref: https://github.com/openai/openai-go/blob/main/chatcompletion.go#L2224
   optional string reasoning_effort = 13;
