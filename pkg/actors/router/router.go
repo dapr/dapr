@@ -39,6 +39,7 @@ import (
 	"github.com/dapr/dapr/pkg/api/grpc/manager"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	diagutils "github.com/dapr/dapr/pkg/diagnostics/utils"
+	"github.com/dapr/dapr/pkg/messages"
 	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/kit/logger"
@@ -125,13 +126,17 @@ func (r *router) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// closedError maps the cancellation of an in-flight call by a router shutdown
-// to a gRPC Unavailable status, so a client blocked on the call (for example a
-// workflow wait) retries against the next sidecar instead of seeing a final
-// Canceled. A cancellation from the caller's own context keeps its error.
+// closedError maps the cancellation of an in-flight stream by a router
+// shutdown to ErrActorRuntimeClosed (gRPC Unavailable), so a client blocked on a
+// workflow wait retries against the next sidecar instead of seeing a final
+// Canceled. Non-cancellation errors and caller-side cancellations keep their
+// original error.
 func closedError(ctx context.Context, err error) error {
-	if err != nil && errors.Is(context.Cause(ctx), errRouterClosed) {
-		return status.Error(codes.Unavailable, errRouterClosed.Error())
+	if err == nil || !errors.Is(context.Cause(ctx), errRouterClosed) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+		return messages.ErrActorRuntimeClosed
 	}
 	return err
 }
@@ -170,7 +175,7 @@ func (r *router) call(ctx context.Context, req *internalv1pb.InternalInvokeReque
 		err = errors.Unwrap(err)
 	}
 
-	return res, closedError(ctx, err)
+	return res, err
 }
 
 func (r *router) CallReminder(ctx context.Context, req *api.Reminder) error {
@@ -178,17 +183,17 @@ func (r *router) CallReminder(ctx context.Context, req *api.Reminder) error {
 	defer cancel()
 
 	if req.SkipLock || req.SkipRetries {
-		return closedError(ctx, r.callReminder(ctx, req))
+		return r.callReminder(ctx, req)
 	}
 
 	if r.resiliency.PolicyDefined(req.ActorType, resiliency.ActorPolicy{}) {
-		return closedError(ctx, r.callReminder(ctx, req))
+		return r.callReminder(ctx, req)
 	} else {
 		policyRunner := resiliency.NewRunner[struct{}](ctx, r.resiliency.BuiltInPolicy(resiliency.BuiltInActorNotFoundRetries))
 		_, err := policyRunner(func(ctx context.Context) (struct{}, error) {
 			return struct{}{}, r.callReminder(ctx, req)
 		})
-		return closedError(ctx, err)
+		return err
 	}
 }
 

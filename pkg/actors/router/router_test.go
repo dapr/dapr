@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -247,50 +248,147 @@ func TestCallCancelledClaimDoesNotCreateActor(t *testing.T) {
 	}
 }
 
-// TestCallRouterShutdownReturnsUnavailable covers a call that is in flight when
-// the actor runtime shuts down: the router cancels it, and the caller gets a
-// gRPC Unavailable rather than a Canceled that clients treat as final.
+// TestCallRouterShutdownReturnsUnavailable covers CallStream behavior around
+// actor runtime shutdown: in-flight and post-shutdown streams return
+// ErrActorRuntimeClosed (gRPC Unavailable), caller-side cancellations keep
+// context.Canceled, and non-cancellation errors are preserved.
 func TestCallRouterShutdownReturnsUnavailable(t *testing.T) {
 	t.Parallel()
 
-	for name, call := range map[string]func(context.Context, router.Interface, *internalv1pb.InternalInvokeRequest) error{
-		"method": func(ctx context.Context, r router.Interface, req *internalv1pb.InternalInvokeRequest) error {
-			_, err := r.Call(ctx, req)
+	noopStream := func(*internalv1pb.InternalInvokeResponse) (bool, error) { return true, nil }
+
+	awaitErr := func(t *testing.T, ch <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-ch:
 			return err
-		},
-		"stream": func(ctx context.Context, r router.Interface, req *internalv1pb.InternalInvokeRequest) error {
-			return r.CallStream(ctx, req, func(*internalv1pb.InternalInvokeResponse) (bool, error) { return true, nil })
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			var once sync.Once
-			waiting := make(chan struct{})
-			r := newLocalTimerRouter(t, func(ctx context.Context, _ int) (context.Context, error) {
-				once.Do(func() { close(waiting) })
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}, nil)
-
-			runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
-			runDone := make(chan error, 1)
-			go func() { runDone <- r.Run(runtimeCtx) }()
-
-			errCh := make(chan error, 1)
-			go func() {
-				errCh <- call(t.Context(), r, internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"))
-			}()
-
-			<-waiting
-			cancelRuntime()
-
-			err := <-errCh
-			require.Error(t, err)
-			assert.Equal(t, codes.Unavailable, status.Code(err), "got %v", err)
-			require.ErrorIs(t, <-runDone, context.Canceled)
-		})
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for goroutine result")
+			return nil
+		}
 	}
+
+	t.Run("in-flight stream cut by shutdown returns Unavailable", func(t *testing.T) {
+		t.Parallel()
+
+		var once sync.Once
+		waiting := make(chan struct{})
+		r := newLocalTimerRouter(t, func(ctx context.Context, _ int) (context.Context, error) {
+			once.Do(func() { close(waiting) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, nil)
+
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.CallStream(t.Context(), internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		}()
+
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStream to enter lookup")
+		}
+		cancelRuntime()
+
+		err := awaitErr(t, errCh)
+		require.ErrorIs(t, err, messages.ErrActorRuntimeClosed)
+		assert.Equal(t, codes.Unavailable, status.Code(err), "got %v", err)
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+	})
+
+	t.Run("caller cancellation while router running keeps Canceled", func(t *testing.T) {
+		t.Parallel()
+
+		var once sync.Once
+		waiting := make(chan struct{})
+		r := newLocalTimerRouter(t, func(ctx context.Context, _ int) (context.Context, error) {
+			once.Do(func() { close(waiting) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, nil)
+
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		defer cancelRuntime()
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		callerCtx, cancelCaller := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.CallStream(callerCtx, internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		}()
+
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStream to enter lookup")
+		}
+		cancelCaller()
+
+		err := awaitErr(t, errCh)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
+
+		cancelRuntime()
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+	})
+
+	t.Run("stream called after Run returns gets Unavailable", func(t *testing.T) {
+		t.Parallel()
+
+		r := newLocalTimerRouter(t, nil, nil)
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		cancelRuntime()
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+
+		err := r.CallStream(t.Context(), internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		require.ErrorIs(t, err, messages.ErrActorRuntimeClosed)
+		assert.Equal(t, codes.Unavailable, status.Code(err), "got %v", err)
+	})
+
+	t.Run("non-cancellation error during shutdown is preserved", func(t *testing.T) {
+		t.Parallel()
+
+		boom := errors.New("boom")
+		var once sync.Once
+		waiting := make(chan struct{})
+		release := make(chan struct{})
+		r := newLocalTimerRouter(t, func(ctx context.Context, _ int) (context.Context, error) {
+			once.Do(func() { close(waiting) })
+			<-release
+			return nil, backoff.Permanent(boom)
+		}, nil)
+
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.CallStream(t.Context(), internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		}()
+
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStream to enter lookup")
+		}
+		cancelRuntime()
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+		close(release)
+
+		err := awaitErr(t, errCh)
+		require.ErrorIs(t, err, boom)
+		assert.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
+	})
 }
 
 // TestCallWithoutRetriesReturnsLookupError covers the handoff's use of the

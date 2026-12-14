@@ -40,8 +40,7 @@ func init() {
 // shutdownWait verifies that when daprd shuts down while a client is waiting
 // for workflow completion, the wait RPC returns codes.Unavailable instead of
 // codes.Canceled, allowing the client to retry and succeed against the restarted
-// sidecar. It also verifies that client-side cancellation continues to return
-// codes.Canceled.
+// sidecar.
 type shutdownWait struct {
 	workflow *workflow.Workflow
 }
@@ -74,8 +73,8 @@ func (s *shutdownWait) Run(t *testing.T, ctx context.Context) {
 	// In-flight wait blocked on the gRPC endpoint while daprd shuts down
 	waitErrCh := make(chan error, 1)
 	go func() {
-		_, err := sidecar.WaitForInstanceCompletion(ctx, &protos.GetInstanceRequest{InstanceId: string(id)})
-		waitErrCh <- err
+		_, werr := sidecar.WaitForInstanceCompletion(ctx, &protos.GetInstanceRequest{InstanceId: string(id)})
+		waitErrCh <- werr
 	}()
 
 	// Allow the stream to establish with the actor router
@@ -84,11 +83,19 @@ func (s *shutdownWait) Run(t *testing.T, ctx context.Context) {
 	// Graceful restart of daprd initiates runtime shutdown
 	s.workflow.Dapr().RestartGraceful(t, ctx)
 
-	// Verify the in-flight wait returned codes.Unavailable instead of codes.Canceled
+	// Verify the in-flight wait returned codes.Unavailable from the router (or
+	// workflow actor deactivation) instead of codes.Canceled.
 	select {
-	case err := <-waitErrCh:
+	case err = <-waitErrCh:
 		require.Error(t, err)
 		assert.Equal(t, codes.Unavailable, status.Code(err), "expected codes.Unavailable on runtime shutdown, got %v", err)
+		msg := status.Convert(err).Message()
+		assert.True(
+			t,
+			msg == "actor runtime is closed" || msg == "actor is closed, cannot handle deactivated",
+			"unexpected shutdown error message: %q",
+			msg,
+		)
 	case <-time.After(time.Second * 15):
 		t.Fatal("timed out waiting for in-flight WaitForInstanceCompletion to unblock on daprd shutdown")
 	}
@@ -105,12 +112,4 @@ func (s *shutdownWait) Run(t *testing.T, ctx context.Context) {
 	meta, err := cRestarted.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
 	assert.Equal(t, api.RUNTIME_STATUS_COMPLETED, meta.GetRuntimeStatus())
-
-	// Verify that caller-initiated context cancellation still yields codes.Canceled
-	sidecarRestarted := protos.NewTaskHubSidecarServiceClient(s.workflow.Dapr().GRPCConn(t, ctx))
-	callerCtx, cancelCaller := context.WithCancel(ctx)
-	cancelCaller()
-	_, err = sidecarRestarted.WaitForInstanceCompletion(callerCtx, &protos.GetInstanceRequest{InstanceId: string(id)})
-	require.Error(t, err)
-	assert.Equal(t, codes.Canceled, status.Code(err), "expected codes.Canceled on caller cancellation, got %v", err)
 }
