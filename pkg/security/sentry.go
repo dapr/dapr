@@ -24,11 +24,11 @@ import (
 	middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	retry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
 	"github.com/lestrrat-go/jwx/v2/jwt"
-	"github.com/spiffe/go-spiffe/v2/spiffegrpc/grpccredentials"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/diagnostics"
@@ -77,7 +77,7 @@ func newRequestFn(opts Options, trustAnchors trustanchors.Interface, cptd spiffe
 
 	fn := func(ctx context.Context, csrDER []byte) (*spiffe.SVIDResponse, error) {
 		conn, err := dialSentry(ctx, sentryAddress, grpc.WithTransportCredentials(
-			grpccredentials.TLSClientCredentials(trustAnchors, tlsconfig.AuthorizeID(sentryID)),
+			credentials.NewTLS(tlsconfig.TLSClientConfig(trustAnchors, tlsconfig.AuthorizeID(sentryID))),
 		))
 		if err != nil {
 			diagnostics.DefaultMonitoring.MTLSWorkLoadCertRotationFailed("sentry_conn")
