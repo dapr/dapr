@@ -35,7 +35,7 @@ type connector struct {
 
 	addr              string
 	pull              *Pull
-	pullTypes         map[string]pullType
+	pullActorType     string
 	supportsPullSlots bool
 }
 
@@ -98,7 +98,7 @@ func (c *connector) run(ctx context.Context) error {
 
 			addr:              c.addr,
 			pull:              c.pull,
-			pullTypes:         c.pullTypes,
+			pullActorType:     c.pullActorType,
 			supportsPullSlots: c.supportsPullSlots,
 		}).run(ctx)
 		if err == nil {
@@ -127,7 +127,8 @@ func (c *connector) initial() *schedulerv1pb.WatchJobsRequest {
 		return c.req
 	}
 	req := proto.Clone(c.req).(*schedulerv1pb.WatchJobsRequest)
-	req.GetInitial().PullSlots = pullSlots(c.pullTypes)
+	free, _ := c.wfengine.ActivityFreeSlots()
+	req.GetInitial().PullSlots = []*schedulerv1pb.PullSlots{{ActorType: c.pullActorType, Free: free}}
 	req.GetInitial().InflightReminders = c.pull.refs(c.addr)
 	return req
 }

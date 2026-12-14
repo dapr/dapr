@@ -88,18 +88,12 @@ type Options struct {
 	// is off.
 	Fallback func() bool
 
-	// WorkflowDispatchPull marks this app's workflow turn reminders pull.
-	// Activities decide their own in the activity package.
-	WorkflowDispatchPull bool
-
 	// Detached runs work that must outlive an invocation or claim context, on
 	// the runtime lifetime rather than this registration's. Nil creates one
 	// bounded by ctx.
 	Detached *detached.Runner
 
-	// ActivityPriority and WorkflowPriority resolve a level and weight.
-	ActivityPriority func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
-	WorkflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
+	Priority *config.WorkflowSpec
 }
 
 type factory struct {
@@ -133,21 +127,17 @@ type factory struct {
 	// recreates the context for subsequent activations. wakeLock serializes
 	// spawns against that cancel/recreate cycle so the WaitGroup Add never races
 	// the Wait.
-	fastPath         bool
-	fallback         func() bool
-	activityPriority func(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32)
-	workflowPriority func(workflowName, startLevel string, startWeight uint32) (string, uint32)
-	wakeLock         sync.Mutex
-	wakeCtx          context.Context
-	wakeCancel       context.CancelFunc
-	wakeWG           sync.WaitGroup
+	fastPath   bool
+	fallback   func() bool
+	priority   *config.WorkflowSpec
+	wakeLock   sync.Mutex
+	wakeCtx    context.Context
+	wakeCancel context.CancelFunc
+	wakeWG     sync.WaitGroup
 
 	// In-place drive retry schedule; nil selects the default jittered
 	// schedule. A field only so unit tests can compress it per factory.
 	driveRetryBackoffs []time.Duration
-
-	// workflowDispatchPull marks this app's workflow turn reminders pull.
-	workflowDispatchPull bool
 
 	bgWG sync.WaitGroup
 
@@ -228,8 +218,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		deactivateCh:           deactivateCh,
 		fastPath:               opts.FastPath,
 		fallback:               opts.Fallback,
-		activityPriority:       opts.ActivityPriority,
-		workflowPriority:       opts.WorkflowPriority,
+		priority:               opts.Priority,
 		reaperScanInterval:     reaperScanInterval,
 		reaperIdleTTL:          reaperIdleTTL,
 		deactivateCtx:          ctx,
@@ -237,7 +226,6 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		wakeCancel:             wakeCancel,
 		rootCtx:                ctx,
 		detached:               det,
-		workflowDispatchPull:   opts.WorkflowDispatchPull,
 	}
 
 	// The worker pool and reaper are factory-lifetime: they exit when ctx, the

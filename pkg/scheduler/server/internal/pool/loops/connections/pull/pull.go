@@ -74,15 +74,14 @@ type Dispatcher struct {
 	opts  Options
 	grace time.Duration
 
-	namespace string
-	streams   map[uint64]string
-	pools     map[string][]*pool
-	pending   map[string]*queue
-	claims    map[string]*claim
-	sidecars  map[string]*sidecar
-	backlog   *gauge
-	inflight  *gauge
-	rotate    int
+	streams  map[uint64]string
+	pools    map[string][]*pool
+	pending  map[string]*queue
+	claims   map[string]*claim
+	sidecars map[string]*sidecar
+	backlog  *gauge
+	inflight *gauge
+	rotate   int
 }
 
 func New(opts Options) *Dispatcher {
@@ -94,8 +93,8 @@ func New(opts Options) *Dispatcher {
 		pending:  make(map[string]*queue),
 		claims:   make(map[string]*claim),
 		sidecars: make(map[string]*sidecar),
-		backlog:  newGauge(monitoring.RecordWorkflowActivityBacklog, monitoring.RecordWorkflowBacklog),
-		inflight: newGauge(monitoring.RecordWorkflowActivityInflight, monitoring.RecordWorkflowInflight),
+		backlog:  newGauge(monitoring.RecordWorkflowActivityBacklog),
+		inflight: newGauge(monitoring.RecordWorkflowActivityInflight),
 	}
 }
 

@@ -30,9 +30,8 @@ import (
 )
 
 const (
-	testActorType         = "dapr.internal.default.myapp.activity"
-	testWorkflowActorType = "dapr.internal.default.myapp.workflow"
-	testAppID             = "myapp"
+	testActorType = "dapr.internal.default.myapp.activity"
+	testAppID     = "myapp"
 )
 
 // harness is a Dispatcher with n pull-eligible sidecars, one stream each,
@@ -219,15 +218,6 @@ func (h *harness) closeStream(t *testing.T, idx uint64, inflight ...*loops.Trigg
 }
 
 func (h *harness) trigger(actorID, name string) *loops.TriggerRequest {
-	return h.triggerOf(testActorType, actorID, name)
-}
-
-// workflowTrigger is a pull workflow turn for the instance actorID.
-func (h *harness) workflowTrigger(actorID, name string) *loops.TriggerRequest {
-	return h.triggerOf(testWorkflowActorType, actorID, name)
-}
-
-func (h *harness) triggerOf(actorType, actorID, name string) *loops.TriggerRequest {
 	req := &loops.TriggerRequest{Job: &internalsv1pb.JobEvent{
 		Key:  key(actorID),
 		Name: "run-activity",
@@ -236,7 +226,7 @@ func (h *harness) triggerOf(actorType, actorID, name string) *loops.TriggerReque
 			AppId:     testAppID,
 			Pull:      new(true),
 			Target: &schedulerv1pb.JobTargetMetadata{Type: &schedulerv1pb.JobTargetMetadata_Actor{
-				Actor: &schedulerv1pb.TargetActorReminder{Type: actorType, Id: actorID},
+				Actor: &schedulerv1pb.TargetActorReminder{Type: testActorType, Id: actorID},
 			}},
 		},
 	}}

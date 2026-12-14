@@ -34,18 +34,20 @@ import (
 	"github.com/dapr/durabletask-go/backend"
 )
 
-// childStartPriority is the parent's resolved priority, given to its children.
-// With no resolver the children get a copy of the parent's start value.
+// childStartPriority is the parent's entry, else its start value. The child's
+// app applies its own default.
 func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *protos.Priority {
-	if o.workflowPriority == nil {
-		if es.GetPriority() == nil {
-			return nil
-		}
-		return proto.Clone(es.GetPriority()).(*protos.Priority)
-	}
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
-	level, weight := o.workflowPriority(es.GetName(), startLevel, es.GetPriority().GetFairnessWeight())
-	return priorityOf(level, weight)
+	return priorityOf(o.priority.WorkflowSentPriority(es.GetName(), startLevel, es.GetPriority().GetFairnessWeight()))
+}
+
+// turnPriority is the workflow's resolved priority, which orders its turns
+// waiting for a workflow slot.
+func (o *orchestrator) turnPriority(es *protos.ExecutionStartedEvent) todo.TurnPriority {
+	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
+	tp := todo.TurnPriority{Name: es.GetName()}
+	tp.Level, tp.Weight = o.priority.WorkflowPriority(tp.Name, startLevel, es.GetPriority().GetFairnessWeight())
+	return tp
 }
 
 // priorityOf is the durabletask form of a resolved level name and weight,
@@ -92,6 +94,7 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 					},
 					ParentTraceContext: createSO.ParentTraceContext,
 					Priority:           priority,
+					Tags:               createSO.Tags,
 				},
 			},
 		}

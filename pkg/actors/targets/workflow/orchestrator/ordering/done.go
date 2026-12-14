@@ -33,7 +33,7 @@ func (o *Ordering) Deliver(ctx context.Context, state *wfenginestate.State, arm 
 	}
 	if err := o.Done(ctx, state, outcome(state)); err != nil {
 		if arm {
-			if rerr := o.ArmDoneRetry(state.ExecutionStarted().GetName(), state.ExecutionStarted().GetPriority()); rerr != nil {
+			if rerr := o.ArmDoneRetry(state.ExecutionStarted().GetName()); rerr != nil {
 				err = fmt.Errorf("%w (and to arm the retry reminder: %v)", err, rerr)
 			}
 		}

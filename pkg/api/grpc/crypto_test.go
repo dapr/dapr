@@ -31,6 +31,7 @@ import (
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
 	daprt "github.com/dapr/dapr/pkg/testing"
+	encv1 "github.com/dapr/kit/schemes/enc/v1"
 )
 
 func TestCryptoAlpha1(t *testing.T) {
@@ -521,6 +522,58 @@ func TestCryptoAlpha1(t *testing.T) {
 			require.GreaterOrEqual(t, time.Since(start), cryptoFirstChunkTimeout)
 		})
 	})
+}
+
+// A failed decryption must not leave the goroutine that copies the request
+// into the pipe blocked, or api.Close (daprd shutdown) waits for it forever.
+func TestCryptoAlpha1FailureDoesNotBlockClose(t *testing.T) {
+	compStore := compstore.New()
+	compStore.AddCryptoProvider("myvault", &daprt.FakeSubtleCrypto{})
+	fakeAPI := &api{
+		logger: apiServerLogger,
+		Universal: universal.New(universal.Options{
+			Logger:     apiServerLogger,
+			Resiliency: resiliency.New(nil),
+			CompStore:  compStore,
+		}),
+		closeCh: make(chan struct{}),
+	}
+
+	lis := startDaprAPIServer(t, fakeAPI, "")
+	clientConn := createTestClient(lis)
+	defer clientConn.Close()
+	client := runtimev1pb.NewDaprClient(clientConn)
+
+	// Decrypt reads at most one segment looking for the header, then fails.
+	// The goroutine is still in the middle of writing this chunk to the pipe.
+	stream, err := client.DecryptAlpha1(t.Context())
+	require.NoError(t, err)
+	// Sent and received on this goroutine, so the test leaves none behind.
+	// The server may end the stream before the send returns, which SendMsg
+	// reports as io.EOF. RecvMsg has the real error.
+	err = stream.SendMsg(&runtimev1pb.DecryptRequest{
+		Options: &runtimev1pb.DecryptRequestOptions{
+			ComponentName: "myvault",
+		},
+		Payload: &commonv1pb.StreamPayload{
+			Seq:  0,
+			Data: make([]byte, 4*encv1.SegmentSize),
+		},
+	})
+	if err != nil {
+		require.ErrorIs(t, err, io.EOF)
+	}
+	err = stream.RecvMsg(&runtimev1pb.DecryptResponse{})
+	require.ErrorContains(t, err, "invalid header")
+
+	closed := make(chan error, 1)
+	go func() { closed <- fakeAPI.Close() }()
+	select {
+	case err = <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "Close blocked on a goroutine leaked by the failed DecryptAlpha1 call")
+	}
 }
 
 func cryptoSendRequest(stream grpc.ClientStream, send []runtimev1pb.CryptoRequests, recv runtimev1pb.CryptoResponses) ([]byte, error) {

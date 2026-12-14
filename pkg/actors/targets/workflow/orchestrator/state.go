@@ -628,6 +628,11 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
 		return api.ErrNotCompleted
 	}
+	// A reminder that fired for a previous run of this instance ID is not
+	// this run's to act on, however it got past that run's reminder delete.
+	if o.retentionPurgeIsStale(meta, state) {
+		return api.ErrNotCompleted
+	}
 	if err = o.ordering.Purged(ctx, state); err != nil {
 		return err
 	}
@@ -636,6 +641,14 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 
 	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
+}
+
+// retentionPurgeIsStale reports whether a retention purge names a different
+// run than the one stored. A side without an execution ID cannot be judged.
+func (o *orchestrator) retentionPurgeIsStale(meta map[string]*internalsv1pb.ListStringValue, state *wfenginestate.State) bool {
+	want := meta[todo.MetadataPurgeRetentionExecutionID].GetValues()
+	got := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
+	return len(want) > 0 && want[0] != "" && got != "" && want[0] != got
 }
 
 func (o *orchestrator) getExecutionStartedEvent(state *wfenginestate.State) *protos.ExecutionStartedEvent {

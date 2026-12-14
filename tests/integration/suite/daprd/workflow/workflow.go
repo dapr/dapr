@@ -15,6 +15,7 @@ package workflow
 
 import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/activitydispatch"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/admission"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/apphealth"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/attestation"
@@ -51,7 +52,6 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/propagation"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/propagation/signed"
-	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/pull"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/purge"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/purge/force/stale"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/raise/deletetimer"
@@ -78,6 +78,7 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/starttime"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/statefulhistory"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/statestore"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/tags"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/taskexecutionid"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/terminate"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/terminate/batched"
