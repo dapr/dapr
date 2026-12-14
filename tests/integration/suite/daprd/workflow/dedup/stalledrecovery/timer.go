@@ -80,9 +80,11 @@ func (s *timer) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(c, 1, fworkflow.CountHistoryEventsMatching(t, ctx, cl, id, fworkflow.IsTimerCreatedFor(1)))
 	}, 10*time.Second, 10*time.Millisecond)
 
-	// Craft the stalled shape: the firing sits BEFORE the gating event.
+	// Craft the stalled shape: the firing sits BEFORE the gating event. It
+	// is due after the timer, as a firing due before the timer's fire time
+	// does not resolve it.
 	fworkflow.InsertHistoryEvent(t, ctx, s.workflow.DB(), s.workflow.Dapr(), string(id),
-		fworkflow.TimerFiredEvent(1), fworkflow.IsEventRaisedFor("go"))
+		fworkflow.TimerFiredAtEvent(1, time.Now().Add(2*time.Hour)), fworkflow.IsEventRaisedFor("go"))
 
 	s.workflow.Dapr().Restart(t, ctx)
 	s.workflow.Dapr().WaitUntilRunning(t, ctx)

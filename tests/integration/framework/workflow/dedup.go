@@ -290,6 +290,14 @@ func TimerFiredEvent(timerID int32) *protos.HistoryEvent {
 	}}}
 }
 
+// TimerFiredAtEvent is a firing of timer timerID due at fireAt.
+func TimerFiredAtEvent(timerID int32, fireAt time.Time) *protos.HistoryEvent {
+	return &protos.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_TimerFired{TimerFired: &protos.TimerFiredEvent{
+		TimerId: timerID,
+		FireAt:  timestamppb.New(fireAt),
+	}}}
+}
+
 func ChildCompletedEvent(taskScheduledID int32, result string) *protos.HistoryEvent {
 	return &protos.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ChildWorkflowInstanceCompleted{ChildWorkflowInstanceCompleted: &protos.ChildWorkflowInstanceCompletedEvent{
 		TaskScheduledId: taskScheduledID,

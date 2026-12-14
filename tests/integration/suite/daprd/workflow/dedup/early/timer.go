@@ -20,7 +20,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
@@ -79,16 +78,10 @@ func (e *timer) Run(t *testing.T, ctx context.Context) {
 		}))
 	}, 10*time.Second, 10*time.Millisecond)
 
-	fworkflow.InjectInboxEvent(t, ctx, e.workflow.DB(), e.workflow.Dapr(), string(id), &protos.HistoryEvent{
-		EventId:   -1,
-		Timestamp: timestamppb.Now(),
-		EventType: &protos.HistoryEvent_TimerFired{
-			TimerFired: &protos.TimerFiredEvent{
-				TimerId: 1,
-				FireAt:  timestamppb.Now(),
-			},
-		},
-	})
+	// The firing is due after the timer the workflow creates, as a firing
+	// due before the timer's fire time does not resolve it.
+	fworkflow.InjectInboxEvent(t, ctx, e.workflow.DB(), e.workflow.Dapr(), string(id),
+		fworkflow.TimerFiredAtEvent(1, time.Now().Add(2*time.Hour)))
 
 	e.workflow.Dapr().Restart(t, ctx)
 	e.workflow.Dapr().WaitUntilRunning(t, ctx)
