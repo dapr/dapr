@@ -32,6 +32,15 @@ rules:
   - apiGroups: ["dapr.io"]
     resources: ["components"]
     verbs: [ "get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "statefulsets", "daemonsets"]
+    verbs: [ "get" ]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: [ "get" ]
+  - apiGroups: [""]
+    resources: ["replicationcontrollers"]
+    verbs: [ "get" ]
 {{- end }}
 ---
 kind: ClusterRoleBinding
@@ -69,6 +78,15 @@ rules:
   - apiGroups: ["dapr.io"]
     resources: ["components"]
     verbs: [ "get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "statefulsets", "daemonsets"]
+    verbs: [ "get" ]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: [ "get" ]
+  - apiGroups: [""]
+    resources: ["replicationcontrollers"]
+    verbs: [ "get" ]
 {{- end }}
   - apiGroups: ["dapr.io"]
     resources: ["configurations"]

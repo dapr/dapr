@@ -98,4 +98,20 @@ func (f *fields) Run(t *testing.T, ctx context.Context) {
 	require.NotNil(t, startEvent.GetScheduledStartTimestamp())
 	assert.WithinDuration(t, scheduledStart, startEvent.GetScheduledStartTimestamp().AsTime(), time.Second,
 		"ScheduledStartTimestamp must be propagated through to the spawned StartEvent")
+
+	parentHist, err := client.GetInstanceHistory(ctx, parentID)
+	require.NoError(t, err)
+
+	var created *protos.DetachedWorkflowInstanceCreatedEvent
+	for _, e := range parentHist.GetEvents() {
+		if dw := e.GetDetachedWorkflowInstanceCreated(); dw != nil {
+			created = dw
+			break
+		}
+	}
+	require.NotNil(t, created, "caller must have a DetachedWorkflowInstanceCreatedEvent")
+	assert.Equal(t, spawnedInstanceID, created.GetInstanceId())
+	assert.Equal(t, "Spawned", created.GetName(),
+		"caller's history must record the name of the workflow it started")
+	assert.Nil(t, created.GetVersion(), "no version was requested")
 }

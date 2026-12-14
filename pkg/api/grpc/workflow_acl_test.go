@@ -14,6 +14,7 @@ limitations under the License.
 package grpc
 
 import (
+	"cmp"
 	"context"
 	"testing"
 
@@ -57,14 +58,16 @@ func TestCallActorInternalActorTypeSameApp(t *testing.T) {
 		actorType string
 		expCode   codes.Code
 		expMsg    string
+		// Set when CallActorReminder is denied with a different message.
+		expReminderMsg string
 	}{
 		"executor: same app is allowed":          {ctx: sameApp, actorType: "dapr.internal.ns1.app1.executor", expCode: codes.OK},
 		"executor: other app is denied":          {ctx: otherApp, actorType: "dapr.internal.ns1.app1.executor", expCode: codes.PermissionDenied, expMsg: "reserved internal actor type 'dapr.internal.ns1.app1.executor' can only be called by a sidecar with the same app ID and namespace"},
-		"executor: other namespace is denied":    {ctx: otherNamespace, actorType: "dapr.internal.ns1.app1.executor", expCode: codes.PermissionDenied, expMsg: "access denied by workflow access policy"},
+		"executor: other namespace is denied":    {ctx: otherNamespace, actorType: "dapr.internal.ns1.app1.executor", expCode: codes.PermissionDenied, expMsg: "actors cannot be called across namespaces", expReminderMsg: "access denied by workflow access policy"},
 		"executor: no identity is allowed":       {ctx: t.Context(), actorType: "dapr.internal.ns1.app1.executor", expCode: codes.OK},
 		"retentioner: same app is allowed":       {ctx: sameApp, actorType: "dapr.internal.ns1.app1.retentioner", expCode: codes.OK},
 		"retentioner: other app is denied":       {ctx: otherApp, actorType: "dapr.internal.ns1.app1.retentioner", expCode: codes.PermissionDenied, expMsg: "reserved internal actor type 'dapr.internal.ns1.app1.retentioner' can only be called by a sidecar with the same app ID and namespace"},
-		"retentioner: other namespace is denied": {ctx: otherNamespace, actorType: "dapr.internal.ns1.app1.retentioner", expCode: codes.PermissionDenied, expMsg: "access denied by workflow access policy"},
+		"retentioner: other namespace is denied": {ctx: otherNamespace, actorType: "dapr.internal.ns1.app1.retentioner", expCode: codes.PermissionDenied, expMsg: "actors cannot be called across namespaces", expReminderMsg: "access denied by workflow access policy"},
 		"retentioner: no identity is allowed":    {ctx: t.Context(), actorType: "dapr.internal.ns1.app1.retentioner", expCode: codes.OK},
 		"user actor type is not checked":         {ctx: otherApp, actorType: "myactortype", expCode: codes.OK},
 	}
@@ -109,9 +112,98 @@ func TestCallActorInternalActorTypeSameApp(t *testing.T) {
 				Name:      "reminder",
 			})
 			assert.Equal(t, tc.expCode, status.Code(err), "CallActorReminder: %v", err)
-			if tc.expMsg != "" {
-				require.ErrorContains(t, err, tc.expMsg)
+			if msg := cmp.Or(tc.expReminderMsg, tc.expMsg); msg != "" {
+				require.ErrorContains(t, err, msg)
 			}
 		})
+	}
+}
+
+func TestCallActorOtherNamespace(t *testing.T) {
+	serverID := spiffeid.RequireFromString("spiffe://example.org/ns/ns1/app1")
+	callerCtx := func(id string) context.Context {
+		return test.GenPKI(t, test.PKIOptions{
+			LeafID:   serverID,
+			ClientID: spiffeid.RequireFromString(id),
+		}).ClientGRPCCtx(t)
+	}
+
+	noPolicy := &api{
+		logger: logger.NewLogger("test.api.grpc.workflowacl"),
+		Universal: universal.New(universal.Options{
+			AppID:     "app1",
+			Namespace: "ns1",
+		}),
+	}
+	withPolicy := &api{
+		logger:                 noPolicy.logger,
+		Universal:              noPolicy.Universal,
+		workflowAccessPolicies: workflowacl.NewHolder(),
+	}
+	withPolicy.workflowAccessPolicies.Store(workflowacl.Compile([]wfaclapi.WorkflowAccessPolicy{{}}))
+
+	otherNamespace := callerCtx("spiffe://example.org/ns/ns2/app2")
+	sameNamespace := callerCtx("spiffe://example.org/ns/ns1/app2")
+
+	for _, actorType := range []string{
+		"myactortype",
+		"dapr.internal.ns1.app1.workflow",
+		"dapr.internal.ns1.app1.activity",
+		"dapr.internal.ns1.app1.executor",
+		"dapr.internal.ns1.app1.retentioner",
+	} {
+		req := internalv1pb.NewInternalInvokeRequest("method").WithActor(actorType, "id")
+		for name, a := range map[string]*api{"no policy": noPolicy, "policy": withPolicy} {
+			err := a.callActorValidateWorkflowACL(otherNamespace, req)
+			assert.Equal(t, codes.PermissionDenied, status.Code(err), "%s %s: %v", name, actorType, err)
+			require.ErrorContains(t, err, "actors cannot be called across namespaces")
+		}
+	}
+
+	for _, actorType := range []string{"myactortype", "dapr.internal.ns1.app1.workflow", "dapr.internal.ns1.app1.activity"} {
+		req := internalv1pb.NewInternalInvokeRequest("method").WithActor(actorType, "id")
+		require.NoError(t, noPolicy.callActorValidateWorkflowACL(sameNamespace, req), actorType)
+		require.NoError(t, noPolicy.callActorValidateWorkflowACL(t.Context(), req), actorType)
+	}
+}
+
+func TestCallActorReminderWorkflowActorNoPolicy(t *testing.T) {
+	serverID := spiffeid.RequireFromString("spiffe://example.org/ns/ns1/app1")
+	callerCtx := func(id string) context.Context {
+		return test.GenPKI(t, test.PKIOptions{
+			LeafID:   serverID,
+			ClientID: spiffeid.RequireFromString(id),
+		}).ClientGRPCCtx(t)
+	}
+
+	a := &api{
+		logger: logger.NewLogger("test.api.grpc.workflowacl"),
+		Universal: universal.New(universal.Options{
+			AppID:     "app1",
+			Namespace: "ns1",
+		}),
+	}
+
+	tests := map[string]struct {
+		ctx     context.Context
+		expCode codes.Code
+	}{
+		"same app is allowed":       {ctx: callerCtx("spiffe://example.org/ns/ns1/app1"), expCode: codes.OK},
+		"other app is denied":       {ctx: callerCtx("spiffe://example.org/ns/ns1/app2"), expCode: codes.PermissionDenied},
+		"other namespace is denied": {ctx: callerCtx("spiffe://example.org/ns/ns2/app1"), expCode: codes.PermissionDenied},
+		"no identity is allowed":    {ctx: t.Context(), expCode: codes.OK},
+	}
+
+	for name, tc := range tests {
+		for _, actorType := range []string{"dapr.internal.ns1.app1.workflow", "dapr.internal.ns1.app1.activity"} {
+			t.Run(name+" "+actorType, func(t *testing.T) {
+				err := a.callActorReminderValidateWorkflowACL(tc.ctx, &internalv1pb.Reminder{
+					ActorType: actorType,
+					ActorId:   "id",
+					Name:      "timer-1",
+				})
+				assert.Equal(t, tc.expCode, status.Code(err), "%v", err)
+			})
+		}
 	}
 }

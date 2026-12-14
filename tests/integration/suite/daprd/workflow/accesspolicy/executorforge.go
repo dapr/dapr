@@ -316,7 +316,7 @@ func (e *executorforge) Run(t *testing.T, ctx context.Context) {
 
 	t.Run("same app from another namespace is denied", func(t *testing.T) {
 		_, err := otherNS.CallActor(ctx, req(executor.MethodComplete, liveActorID, executor.TaskTypeActivity, activityResult(t, live, "OTHER_NAMESPACE")))
-		deniedWith(t, err, "access denied by workflow access policy")
+		deniedWith(t, err, "actors cannot be called across namespaces")
 	})
 
 	t.Run("same app peer is allowed and its result consumed", func(t *testing.T) {

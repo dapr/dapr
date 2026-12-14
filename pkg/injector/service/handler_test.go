@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -399,6 +400,54 @@ func TestHandleRequest(t *testing.T) {
 	}
 }
 
+// The webhook only ever receives JSON from the API server. A YAML body sent
+// with a JSON Content-Type must not be sniffed and decoded as YAML, since YAML
+// aliases expand without bound and can exhaust the injector's memory.
+func TestHandleRequestRejectsYAMLBody(t *testing.T) {
+	i, err := NewInjector(Options{
+		Config: Config{
+			SidecarImage:            "test-image",
+			Namespace:               "test-ns",
+			ControlPlaneTrustDomain: "test-trust-domain",
+		},
+		DaprClient: fake.NewSimpleClientset(),
+		KubeClient: kubernetesfake.NewSimpleClientset(),
+		Healthz:    healthz.New(),
+	})
+	require.NoError(t, err)
+	injector := i.(*injector)
+
+	ts := httptest.NewServer(http.HandlerFunc(injector.handleRequest))
+	defer ts.Close()
+
+	yamlReview := `apiVersion: admission.k8s.io/v1
+kind: AdmissionReview
+request:
+  uid: 00000000-0000-0000-0000-000000000001
+  kind: {group: "", version: v1, kind: Pod}
+  operation: CREATE
+  userInfo: {groups: ["` + systemGroup + `"]}
+  object: {apiVersion: v1, kind: Pod, metadata: {name: test-app}}
+anchored: &a "` + strings.Repeat("x", 1024) + `"
+copies: [` + strings.Repeat("*a,", 64) + `]
+`
+
+	resp, err := http.Post(ts.URL, runtime.ContentTypeJSON, strings.NewReader(yamlReview))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	var ar admissionv1.AdmissionReview
+	require.NoError(t, json.Unmarshal(body, &ar))
+	require.NotNil(t, ar.Response)
+	assert.False(t, ar.Response.Allowed)
+	require.NotNil(t, ar.Response.Result)
+	assert.Contains(t, ar.Response.Result.Message, "json parse error")
+}
+
 func TestHandleRequestWithAllowedServiceAccountsByName(t *testing.T) {
 	i, err := NewInjector(Options{
 		Config: Config{
@@ -602,4 +651,35 @@ func TestHandleRequestWithGlobPatterns(t *testing.T) {
 			assert.Equal(t, tc.expectPatched, len(ar.Response.Patch) > 0)
 		})
 	}
+}
+
+func TestHandleRequestBodyTooLarge(t *testing.T) {
+	i, err := NewInjector(Options{
+		Config: Config{
+			SidecarImage:            "test-image",
+			Namespace:               "test-ns",
+			ControlPlaneTrustDomain: "test-trust-domain",
+		},
+		DaprClient: fake.NewSimpleClientset(),
+		KubeClient: kubernetesfake.NewSimpleClientset(),
+		Healthz:    healthz.New(),
+	})
+	require.NoError(t, err)
+	injector := i.(*injector)
+
+	ts := httptest.NewServer(http.HandlerFunc(injector.handleRequest))
+	t.Cleanup(ts.Close)
+
+	// One byte over the limit is rejected before the body is decoded.
+	body := bytes.Repeat([]byte("A"), maxRequestBodyBytes+1)
+	resp, err := http.Post(ts.URL, runtime.ContentTypeJSON, bytes.NewReader(body))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+
+	// An empty body is still a bad request.
+	resp, err = http.Post(ts.URL, runtime.ContentTypeJSON, http.NoBody)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }

@@ -233,6 +233,14 @@ func WithStatefulSetGet(t *testing.T, statefulset *appsv1.StatefulSet) Option {
 	return handleGetResource(t, "/apis/apps/v1", "statefulsets", statefulset.Namespace, statefulset.Name, statefulset)
 }
 
+func WithNamespacedDaprComponentList(t *testing.T, ns string, comps *compapi.ComponentList) Option {
+	return handleClusterListResource(t, "/apis/dapr.io/v1alpha1/namespaces/"+ns+"/components", comps)
+}
+
+func WithReplicaSetGet(t *testing.T, replicaset *appsv1.ReplicaSet) Option {
+	return handleGetResource(t, "/apis/apps/v1", "replicasets", replicaset.Namespace, replicaset.Name, replicaset)
+}
+
 func WithSecretList(t *testing.T, secrets *corev1.SecretList) Option {
 	return handleClusterListResource(t, "/api/v1/secrets", secrets)
 }
