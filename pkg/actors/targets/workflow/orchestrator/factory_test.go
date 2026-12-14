@@ -251,84 +251,91 @@ func mapLen(ff *factory) int {
 }
 
 func Test_Deactivate_streamDeactivationReasons(t *testing.T) {
-	t.Run("actor-lifecycle deactivation closes active streams with Unavailable", func(t *testing.T) {
-		const instanceID = "lifecycle-stream-wf"
-		h := newWakeHarness(t, instanceID, true)
-		h.primeRunning(t, instanceID, 0)
-
-		req := &internalsv1pb.InternalInvokeRequest{
-			Message: &commonv1pb.InvokeRequest{
-				Method: todo.WaitForRuntimeStatus,
+	tests := map[string]struct {
+		deactivate func(*orchestrator, context.Context) error
+		code       codes.Code
+	}{
+		"actor-lifecycle": {
+			deactivate: (*orchestrator).Deactivate,
+			code:       codes.Unavailable,
+		},
+		"workflow-driven": {
+			deactivate: func(o *orchestrator, ctx context.Context) error {
+				return o.deactivateWithReason(ctx, deactivationReasonWorkflowDriven)
 			},
-		}
+			code: codes.Unknown,
+		},
+	}
 
-		errCh := make(chan error, 1)
-		go func() {
-			err := h.orch.InvokeStream(t.Context(), req, func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
-				return false, nil
-			})
-			errCh <- err
-		}()
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := newWakeHarness(t, name+"-stream-wf", true)
+			h.primeRunning(t, name+"-stream-wf", 0)
 
-		assert.Eventually(t, func() bool {
-			unlock, err := h.orch.lock.ContextLock(t.Context())
-			if err != nil {
-				return false
+			req := &internalsv1pb.InternalInvokeRequest{
+				Message: &commonv1pb.InvokeRequest{
+					Method: todo.WaitForRuntimeStatus,
+				},
 			}
-			defer unlock()
-			return len(h.orch.streamFns) == 1
-		}, time.Second*5, time.Millisecond*10)
 
-		require.NoError(t, h.orch.Deactivate(t.Context()))
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- h.orch.InvokeStream(t.Context(), req, func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
+					return false, nil
+				})
+			}()
 
-		select {
-		case err := <-errCh:
-			require.Error(t, err)
-			assert.Equal(t, codes.Unavailable, status.Code(err))
-			assert.Contains(t, err.Error(), "actor is closed, cannot handle deactivated")
-		case <-time.After(time.Second * 5):
-			t.Fatal("timed out waiting for stream to close")
-		}
-	})
+			assert.Eventually(t, func() bool {
+				unlock, err := h.orch.lock.ContextLock(t.Context())
+				if err != nil {
+					return false
+				}
+				defer unlock()
+				return len(h.orch.streamFns) == 1
+			}, time.Second*5, time.Millisecond*10)
 
-	t.Run("workflow-driven deactivation preserves existing closed actor behavior", func(t *testing.T) {
-		const instanceID = "workflow-driven-stream-wf"
-		h := newWakeHarness(t, instanceID, true)
-		h.primeRunning(t, instanceID, 0)
+			require.NoError(t, tc.deactivate(h.orch, t.Context()))
 
-		req := &internalsv1pb.InternalInvokeRequest{
-			Message: &commonv1pb.InvokeRequest{
-				Method: todo.WaitForRuntimeStatus,
-			},
-		}
-
-		errCh := make(chan error, 1)
-		go func() {
-			err := h.orch.InvokeStream(t.Context(), req, func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
-				return false, nil
-			})
-			errCh <- err
-		}()
-
-		assert.Eventually(t, func() bool {
-			unlock, err := h.orch.lock.ContextLock(t.Context())
-			if err != nil {
-				return false
+			select {
+			case err := <-errCh:
+				require.Error(t, err)
+				assert.True(t, targeterrors.IsClosed(err))
+				assert.Equal(t, tc.code, status.Code(err))
+				assert.Contains(t, err.Error(), "actor is closed, cannot handle deactivated")
+			case <-time.After(time.Second * 5):
+				t.Fatal("timed out waiting for stream to close")
 			}
-			defer unlock()
-			return len(h.orch.streamFns) == 1
-		}, time.Second*5, time.Millisecond*10)
+		})
+	}
+}
 
-		require.NoError(t, h.orch.deactivateWithReason(t.Context(), deactivationReasonWorkflowDriven))
+func Test_ReapIdle_closesActiveStreamWithUnavailable(t *testing.T) {
+	t.Setenv("DAPR_WORKFLOW_REAPER_SCAN_INTERVAL", "10ms")
+	t.Setenv("DAPR_WORKFLOW_REAPER_IDLE_TTL", "10ms")
 
-		select {
-		case err := <-errCh:
-			require.Error(t, err)
-			assert.True(t, targeterrors.IsClosed(err))
-			assert.Equal(t, codes.Unknown, status.Code(err))
-			assert.Contains(t, err.Error(), "actor is closed, cannot handle deactivated")
-		case <-time.After(time.Second * 5):
-			t.Fatal("timed out waiting for stream to close")
-		}
-	})
+	h := newWakeHarness(t, "reap-stream-wf", true)
+	h.primeRunning(t, "reap-stream-wf", 0)
+
+	req := &internalsv1pb.InternalInvokeRequest{
+		Message: &commonv1pb.InvokeRequest{
+			Method: todo.WaitForRuntimeStatus,
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- h.orch.InvokeStream(t.Context(), req, func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
+			return false, nil
+		})
+	}()
+
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+		assert.True(t, targeterrors.IsClosed(err))
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+		assert.Contains(t, err.Error(), "actor is closed, cannot handle deactivated")
+	case <-time.After(time.Second * 5):
+		t.Fatal("timed out waiting for idle reaper to close stream")
+	}
 }

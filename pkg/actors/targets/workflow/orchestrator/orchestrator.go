@@ -21,9 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
@@ -321,12 +318,12 @@ func (o *orchestrator) deactivateWithReason(ctx context.Context, reason deactiva
 	o.retireLock.Unlock()
 	o.lock.Close()
 	o.foldFlush()
+	closeErr := targeterrors.NewClosed("deactivated")
+	if reason == deactivationReasonActorLifecycle {
+		closeErr = targeterrors.NewClosedUnavailable("deactivated")
+	}
 	for _, stream := range o.streamFns {
-		if reason == deactivationReasonActorLifecycle {
-			stream.errCh <- status.Error(codes.Unavailable, targeterrors.NewClosed("deactivated").Error())
-		} else {
-			stream.errCh <- targeterrors.NewClosed("deactivated")
-		}
+		stream.errCh <- closeErr
 	}
 	clear(o.streamFns)
 	o.signing.Reset()
