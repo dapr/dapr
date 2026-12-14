@@ -102,6 +102,11 @@ type connections struct {
 	// the coalesce window.
 	pendingTypes map[string]struct{}
 
+	// readyTypes are the pending types which are not locked by an in-flight
+	// round, i.e. those the next round covers. Kept apart from pendingTypes
+	// so starting a round does not scan types held by rounds in flight.
+	readyTypes map[string]struct{}
+
 	// oneshots tracks startup snapshot pushes by seq so their acks are not
 	// mistaken for round acks.
 	oneshots map[uint64]uint64
@@ -128,6 +133,7 @@ func New(opts Options) loop.Interface[loops.EventConnections] {
 		rounds:             make(map[uint64]*round),
 		lockedTypes:        make(map[string]uint64),
 		pendingTypes:       make(map[string]struct{}),
+		readyTypes:         make(map[string]struct{}),
 		oneshots:           make(map[uint64]uint64),
 	}
 
@@ -266,6 +272,7 @@ func (c *connections) removeStream(streamIDx uint64, err error) []uint64 {
 	if len(c.streams) == 0 {
 		// No one left to disseminate to.
 		clear(c.pendingTypes)
+		clear(c.readyTypes)
 	}
 
 	return affected
@@ -290,6 +297,7 @@ func (c *connections) handleShutdown(shutdown *loops.Shutdown) {
 	clear(c.rounds)
 	clear(c.lockedTypes)
 	clear(c.pendingTypes)
+	clear(c.readyTypes)
 	clear(c.oneshots)
 	c.store.DeleteAll()
 	c.timeoutQ.Close()

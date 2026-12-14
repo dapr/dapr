@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"strings"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
@@ -52,6 +54,16 @@ func New(opts Options) *Serializer {
 func (s *Serializer) FromRequest(ctx context.Context, req Request) (*Job, error) {
 	if err := s.authz.Job(ctx, req); err != nil {
 		return nil, err
+	}
+
+	// Only the actor type of a new job is validated so that a job already
+	// stored under such a type can still be read and deleted.
+	if _, ok := req.(*schedulerv1pb.ScheduleJobRequest); ok {
+		if actor := req.GetMetadata().GetTarget().GetActor(); actor != nil {
+			if err := validateActorType(actor.GetType()); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	meta, err := anypb.New(req.GetMetadata())
@@ -116,12 +128,29 @@ func (s *Serializer) FromWatch(stream schedulerv1pb.Scheduler_WatchJobsServer) (
 		return nil, err
 	}
 
+	for _, actorType := range initial.GetActorTypes() {
+		if err := validateActorType(actorType); err != nil {
+			return nil, err
+		}
+	}
+
 	typesImpl := make(map[schedulerv1pb.JobTargetType]struct{})
 	for _, t := range initial.GetAcceptJobTypes() {
 		if _, ok := typesImpl[t]; ok {
 			return nil, fmt.Errorf("duplicate target type specified: %s", t)
 		}
 		typesImpl[t] = struct{}{}
+	}
+
+	// Mirrors the prefix derivation in pool/loops/stream: a watch that maps
+	// to no deliverable prefix can never receive a job and the cron rejects
+	// its registration, so refuse it here where the caller is told why.
+	if len(typesImpl) > 0 {
+		_, jobs := typesImpl[schedulerv1pb.JobTargetType_JOB_TARGET_TYPE_JOB]
+		_, reminders := typesImpl[schedulerv1pb.JobTargetType_JOB_TARGET_TYPE_ACTOR_REMINDER]
+		if !jobs && (!reminders || len(initial.GetActorTypes()) == 0) {
+			return nil, errors.New("watch accepts no job type that can be delivered: actor reminders require at least one actor type")
+		}
 	}
 
 	return initial, nil
@@ -171,6 +200,23 @@ func buildJobName(req Request) (string, error) {
 // ActorReminderKey returns the stored job key of an actor reminder.
 func ActorReminderKey(namespace, actorType, actorID, name string) string {
 	return joinStrings("actorreminder", namespace, actorType, actorID, name)
+}
+
+// validateActorType rejects an actor type which cannot be delimited in a job
+// key. The type is followed by "||" both in the key of a reminder and in the
+// deliverable prefix a stream registers for each actor type it hosts, while
+// triggers are routed by the exact type. A type containing "||", or ending in
+// "|", makes those disagree: the key of a reminder on "T||x" or "T|" starts
+// with the prefix registered for "T", and a stream hosting "T||x" or "T|"
+// registers a prefix matching reminders on "T". Such a reminder is never
+// delivered but, as its prefix is registered, retried immediately, forever.
+// Actor IDs and names may contain "||" as neither prefix nor route depend on
+// them.
+func validateActorType(actorType string) error {
+	if strings.Contains(actorType, "||") || strings.HasSuffix(actorType, "|") {
+		return status.Errorf(codes.InvalidArgument, "actor type %q must not contain '||' or end with '|'", actorType)
+	}
+	return nil
 }
 
 func joinStrings(ss ...string) string {

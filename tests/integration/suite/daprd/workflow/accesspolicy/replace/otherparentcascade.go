@@ -1,0 +1,105 @@
+/*
+Copyright 2026 The Dapr Authors
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package replace
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dapr/dapr/tests/integration/framework"
+	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
+	"github.com/dapr/dapr/tests/integration/framework/process/exec"
+	"github.com/dapr/dapr/tests/integration/framework/process/logline"
+	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/suite"
+	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/task"
+)
+
+func init() {
+	suite.Register(new(otherparentcascade))
+}
+
+// otherparentcascade ensures a recursive terminate of a rerun does not
+// terminate, on its own app, the running child of a workflow of another app
+// which has the same instance ID as the rerun.
+type otherparentcascade struct {
+	workflow *workflow.Workflow
+	logline  *logline.LogLine
+}
+
+func (o *otherparentcascade) Setup(t *testing.T) []framework.Option {
+	o.logline = logline.New(t, logline.WithStdoutLineContains(
+		"dropping cascade-terminate reminder: not a child workflow of this app",
+	))
+
+	o.workflow = workflow.New(t,
+		workflow.WithDaprds(2),
+		workflow.WithDaprdOptions(0, daprd.WithExecOptions(exec.WithStdout(o.logline.Stdout()))),
+		workflow.WithAddOrchestrator(t, "Order", orderWorkflow(nil)),
+		workflow.WithAddOrchestrator(t, "Check", checkWorkflow),
+		workflow.WithAddOrchestrator(t, "Payment", paymentWorkflow),
+		workflow.WithAddWorkflowN(t, 1, "Checkout", func(ctx *task.WorkflowContext) (any, error) {
+			var out string
+			err := ctx.CallChildWorkflow("Payment",
+				task.WithChildWorkflowAppID(o.workflow.Dapr().AppID()),
+			).Await(&out)
+			return out, err
+		}),
+	)
+
+	return []framework.Option{
+		framework.WithProcesses(o.logline, o.workflow),
+	}
+}
+
+func (o *otherparentcascade) Run(t *testing.T, ctx context.Context) {
+	o.workflow.WaitUntilRunning(t, ctx)
+	client := o.workflow.BackendClient(t, ctx)
+	owner := o.workflow.BackendClientN(t, ctx, 1)
+
+	// The owner's order-2 has a running child on this app, order-2:0000.
+	_, err := owner.ScheduleNewWorkflow(ctx, "Checkout", api.WithInstanceID("order-2"))
+	require.NoError(t, err)
+	_, err = client.WaitForWorkflowStart(ctx, "order-2:0000")
+	require.NoError(t, err)
+
+	_, err = client.ScheduleNewWorkflow(ctx, "Order", api.WithInstanceID("order-1"))
+	require.NoError(t, err)
+	_, err = client.WaitForWorkflowCompletion(ctx, "order-1")
+	require.NoError(t, err)
+
+	// A rerun under the owner's instance ID records the same child ID.
+	_, err = client.RerunWorkflowFromEvent(ctx, "order-1", 0, api.WithRerunNewInstanceID("order-2"))
+	require.NoError(t, err)
+	_, err = client.WaitForWorkflowStart(ctx, "order-2")
+	require.NoError(t, err)
+
+	require.NoError(t, client.TerminateWorkflow(ctx, "order-2", api.WithRecursiveTerminate(true)))
+	_, err = client.WaitForWorkflowCompletion(ctx, "order-2")
+	require.NoError(t, err)
+
+	o.logline.EventuallyFoundAll(t)
+
+	require.NoError(t, client.RaiseEvent(ctx, "order-2:0000", "settle"))
+	meta, err := owner.WaitForWorkflowCompletion(ctx, "order-2", api.WithFetchPayloads(true))
+	require.NoError(t, err)
+	assert.Equal(t, api.RUNTIME_STATUS_COMPLETED, meta.GetRuntimeStatus())
+	assert.Equal(t, `"paid"`, meta.GetOutput().GetValue())
+}

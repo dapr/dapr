@@ -133,6 +133,31 @@ type ConfigurationSpec struct {
 	WasmSpec *WasmSpec `json:"wasm,omitempty"`
 	// +optional
 	WorkflowSpec *WorkflowSpec `json:"workflow,omitempty"`
+	// +optional
+	ActorsSpec *ActorsSpec `json:"actors,omitempty"`
+}
+
+// ActorsSpec defines the configuration for Dapr actors.
+type ActorsSpec struct {
+	// stateStores binds actor types to state stores other than the default
+	// actor state store. A bound actor type uses only its bound store and
+	// never falls back to the default one.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	StateStores []ActorStateStoreBinding `json:"stateStores,omitempty"`
+}
+
+// ActorStateStoreBinding binds a set of actor types to one state store.
+type ActorStateStoreBinding struct {
+	// name is the name of the state store component.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// actorTypes are the actor types whose state is kept in this store.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:MinLength=1
+	// +listType=set
+	ActorTypes []string `json:"actorTypes"`
 }
 
 // WorkflowSpec defines the configuration for Dapr workflows.
@@ -182,8 +207,11 @@ type WorkflowSpec struct {
 	// +optional
 	ActivityConcurrencyLimits []ActivityConcurrencyLimit `json:"activityConcurrencyLimits,omitempty"`
 
-	// Priority orders this application's activities while they wait for a free
-	// sidecar slot under pull dispatch.
+	// Priority orders waiting activities under pull dispatch, and waiting
+	// workflow turns on the owning sidecar in any dispatch mode when
+	// maxConcurrentWorkflowInvocations is set. Turns held by
+	// globalMaxConcurrentWorkflowInvocations or workflowConcurrencyLimits run in
+	// arrival order.
 	// +optional
 	Priority *WorkflowPriority `json:"priority,omitempty"`
 
@@ -192,6 +220,19 @@ type WorkflowSpec struct {
 	// instances will not be automatically purged.
 	// +optional
 	StateRetentionPolicy *WorkflowStateRetentionPolicy `json:"stateRetentionPolicy,omitempty"`
+
+	// stateStore is the name of the state store which holds the state of the
+	// app's workflow actor types: the workflow, activity, executor and
+	// retentioner actors. They are bound to it together, as an actor type is
+	// bound by spec.actors.stateStores, and never fall back to the default
+	// actor state store. If omitted, they use the default actor state store.
+	// Setting or changing it does not migrate state. The state of the workflows
+	// started with another store stays in that store, where daprd no longer
+	// reads, lists, purges or cleans it up, so those workflows are not found
+	// and do not continue. Set or change it only when the app has no workflows
+	// in progress, and to the same value on every replica of the app.
+	// +optional
+	StateStore string `json:"stateStore,omitempty"`
 }
 
 // NamedConcurrencyLimit defines a per-name concurrency limit for a specific
@@ -241,13 +282,13 @@ type WorkflowPriority struct {
 
 // PriorityValues is a priority level and a fairness weight, either optional.
 type PriorityValues struct {
-	// PriorityLevel is the strict order between waiting activities: critical,
-	// high, normal, low or background. Unset means normal.
+	// PriorityLevel is the strict order between waiting activities or workflow
+	// turns: critical, high, normal, low or background. Unset means normal.
 	// +kubebuilder:validation:Enum=critical;high;normal;low;background
 	// +optional
 	PriorityLevel *string `json:"priorityLevel,omitempty"`
-	// FairnessWeight shares slots between activity names at the same level in
-	// proportion to their weights, 1 to 1000. Unset means 1.
+	// FairnessWeight shares slots between workflow or activity names at the
+	// same level in proportion to their weights, 1 to 1000. Unset means 1.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
@@ -258,13 +299,13 @@ type PriorityValues struct {
 type NamedPriorityValues struct {
 	// Name is the workflow or activity name the entry applies to.
 	Name *string `json:"name"`
-	// PriorityLevel is the strict order between waiting activities: critical,
-	// high, normal, low or background.
+	// PriorityLevel is the strict order between waiting activities or workflow
+	// turns: critical, high, normal, low or background.
 	// +kubebuilder:validation:Enum=critical;high;normal;low;background
 	// +optional
 	PriorityLevel *string `json:"priorityLevel,omitempty"`
-	// FairnessWeight shares slots between activity names at the same level in
-	// proportion to their weights, 1 to 1000.
+	// FairnessWeight shares slots between workflow or activity names at the
+	// same level in proportion to their weights, 1 to 1000.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
@@ -295,6 +336,49 @@ type WorkflowStateRetentionPolicy struct {
 
 	// Terminated is the TTL for purging workflow instances that reach the
 	// Terminated terminal state.
+	// +optional
+	Terminated *metav1.Duration `json:"terminated,omitempty"`
+
+	// Workflows overrides the TTLs for specific workflow names. A matching
+	// entry is consulted first (its specific terminal state, then its
+	// anyTerminal); any TTL it leaves unset falls back to the app-wide values
+	// above.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Workflows []NamedWorkflowStateRetentionPolicy `json:"workflows,omitempty"`
+}
+
+// NamedWorkflowStateRetentionPolicy defines the retention policy of workflow
+// state for instances of a single workflow name.
+type NamedWorkflowStateRetentionPolicy struct {
+	// Name is the workflow name the entry applies to.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// RetainForever exempts the workflow from every retention duration, so its
+	// instances are never purged automatically. It cannot be combined with a
+	// duration.
+	// +optional
+	RetainForever bool `json:"retainForever,omitempty"`
+
+	// AnyTerminal is the TTL for purging instances that reach any terminal
+	// state.
+	// +optional
+	AnyTerminal *metav1.Duration `json:"anyTerminal,omitempty"`
+
+	// Completed is the TTL for purging instances that reach the Completed
+	// terminal state.
+	// +optional
+	Completed *metav1.Duration `json:"completed,omitempty"`
+
+	// Failed is the TTL for purging instances that reach the Failed terminal
+	// state.
+	// +optional
+	Failed *metav1.Duration `json:"failed,omitempty"`
+
+	// Terminated is the TTL for purging instances that reach the Terminated
+	// terminal state.
 	// +optional
 	Terminated *metav1.Duration `json:"terminated,omitempty"`
 }

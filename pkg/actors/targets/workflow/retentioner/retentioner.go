@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -42,11 +44,14 @@ func (r *retentioner) InvokeMethod(context.Context, *internalsv1pb.InternalInvok
 func (r *retentioner) InvokeReminder(ctx context.Context, reminder *actorapi.Reminder) error {
 	log.Debugf("Invoking retention purge reminder for workflow instance %s", r.actorID)
 
+	meta := map[string][]string{todo.MetadataPurgeRetentionCall: {"true"}}
+	var executionID wrapperspb.StringValue
+	if reminder.Data != nil && reminder.Data.UnmarshalTo(&executionID) == nil {
+		meta[todo.MetadataPurgeRetentionExecutionID] = []string{executionID.GetValue()}
+	}
 	req := internalsv1pb.
 		NewInternalInvokeRequest(todo.PurgeWorkflowStateMethod).
-		WithMetadata(map[string][]string{
-			todo.MetadataPurgeRetentionCall: {"true"},
-		}).
+		WithMetadata(meta).
 		WithActor(r.wfActorType, r.actorID)
 
 	start := time.Now()

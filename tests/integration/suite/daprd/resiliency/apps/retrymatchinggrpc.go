@@ -16,6 +16,7 @@ package apps
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,13 +29,11 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/anypb"
 
-	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
-	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/grpc/app"
+	testpb "github.com/dapr/dapr/tests/integration/framework/process/grpc/app/proto"
 	"github.com/dapr/dapr/tests/integration/suite"
 )
 
@@ -49,13 +48,12 @@ type retrymatchinggrpc struct {
 }
 
 func (d *retrymatchinggrpc) Setup(t *testing.T) []framework.Option {
-	onInvoke := func(ctx context.Context, in *commonv1.InvokeRequest) (*commonv1.InvokeResponse, error) {
-		key := in.GetMethod()
+	ping := func(ctx context.Context, in *testpb.PingRequest) (*testpb.PingResponse, error) {
+		key, dataStr, _ := strings.Cut(in.GetValue(), ",")
 		if key == "" {
 			return nil, status.Error(codes.InvalidArgument, "key is empty")
 		}
 
-		dataStr := string(in.GetData().GetValue())
 		responseStatusCode, err := strconv.Atoi(dataStr)
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -86,8 +84,8 @@ spec:
           gRPCStatusCodes: 1,2,5-7
           httpStatusCodes: 500-599
 `
-	srv1 := app.New(t, app.WithOnInvokeFn(onInvoke))
-	srv2 := app.New(t, app.WithOnInvokeFn(onInvoke))
+	srv1 := app.New(t, app.WithPingFn(ping))
+	srv2 := app.New(t, app.WithPingFn(ping))
 
 	d.daprd1 = daprd.New(t,
 		daprd.WithAppProtocol("grpc"),
@@ -167,14 +165,9 @@ func (d *retrymatchinggrpc) Run(t *testing.T, ctx context.Context) {
 			ctxWithMetadata := metadata.AppendToOutgoingContext(
 				ctx, "dapr-app-id", d.daprd2.AppID())
 
-			// Uses AppCallback API since it is already present in the codebase.
-			// This will make the sidecar use the gRPC proxy way, it just happens
-			// to be the AppCallback API (could be MyMadeUpService) but it does not
-			// make a difference here.
-			_, err := rtv1.NewAppCallbackClient(conn).OnInvoke(ctxWithMetadata, &commonv1.InvokeRequest{
-				Method: key,
-				Data:   &anypb.Any{Value: []byte(statusCodeStr)},
-			})
+			// Any service of the app is proxied; the Dapr app callback API is
+			// not.
+			_, err := testpb.NewTestServiceClient(conn).Ping(ctxWithMetadata, &testpb.PingRequest{Value: key + "," + statusCodeStr})
 			if scenario.statusCode == 0 {
 				require.NoError(t, err)
 			} else {

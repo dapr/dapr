@@ -59,6 +59,10 @@ type streamConn struct {
 	currentState v1pb.HostOperation
 	hasActors    bool
 
+	// cancel aborts the stream's RPC. It must be called before the stream loop
+	// is closed, see shutdownStream.
+	cancel context.CancelCauseFunc
+
 	// receivingTable is set to the version of a one-shot table push sent to this
 	// stream. Responses from the client for this version are ignored by the
 	// disseminator since they are not part of the namespace-wide dissemination
@@ -188,6 +192,7 @@ func (d *disseminator) addStream(ctx context.Context, add *loops.ConnAdd) uint64
 		loop:         streamLoop,
 		currentState: v1pb.HostOperation_REPORT,
 		hasActors:    len(add.InitialHost.GetEntities()) > 0,
+		cancel:       add.Cancel,
 	}
 
 	monitoring.RecordRuntimesCount(d.connCount.Add(1), add.InitialHost.GetNamespace())
@@ -262,20 +267,34 @@ func (d *disseminator) stopCoalesceTimer() {
 	}
 }
 
+// shutdownStream closes the stream loop and returns it to the cache. The RPC is
+// cancelled before the loop is closed: a client which stopped reading blocks
+// the stream loop in Send, and a blocked stream loop would block the
+// disseminator in Close. Cancelling the RPC ends the Send, so Close returns.
+func shutdownStream(s *streamConn, err error) {
+	if s.cancel != nil {
+		s.cancel(err)
+	}
+	s.loop.Close(&loops.StreamShutdown{
+		Error: err,
+	})
+	stream.StreamLoopFactory.CacheLoop(s.loop)
+}
+
 // handleShutdown handles the shutdown of the streams.
 func (d *disseminator) handleShutdown(shutdown *loops.Shutdown) {
-	defer d.wg.Wait()
+	// Only return the disseminator to the pool once its stream loops have
+	// exited: the namespaces loop no longer waits for this shutdown, so
+	// another namespace may take it from the pool straight away.
+	defer func() {
+		d.wg.Wait()
+		dissCache.Put(d)
+	}()
 
 	d.stopCoalesceTimer()
 
 	for _, s := range d.streams {
-		go func(s *streamConn) {
-			s.loop.Close(&loops.StreamShutdown{
-				Error: shutdown.Error,
-			})
-
-			stream.StreamLoopFactory.CacheLoop(s.loop)
-		}(s)
+		go shutdownStream(s, shutdown.Error)
 	}
 
 	for _, wait := range d.waitingToDisseminate {
@@ -290,8 +309,6 @@ func (d *disseminator) handleShutdown(shutdown *loops.Shutdown) {
 
 	monitoring.RecordRuntimesCount(0, d.namespace)
 	monitoring.RecordActorRuntimesCount(0, d.namespace)
-
-	dissCache.Put(d)
 }
 
 func (d *disseminator) handleTimeout(ctx context.Context, timeout *loops.DisseminationTimeout) {
@@ -326,10 +343,7 @@ func (d *disseminator) handleTimeout(ctx context.Context, timeout *loops.Dissemi
 		if s.hasActors {
 			monitoring.RecordActorRuntimesCount(d.actorConnCount.Add(-1), d.namespace)
 		}
-		s.loop.Close(&loops.StreamShutdown{
-			Error: err,
-		})
-		stream.StreamLoopFactory.CacheLoop(s.loop)
+		shutdownStream(s, err)
 		delete(d.streams, idx)
 	}
 
