@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/durabletask-go/backend/local"
 
 	"github.com/dapr/dapr/pkg/runtime/wfengine/backends/actors/pendingtracker"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 )
 
 func Test_activityExecutions(t *testing.T) {
@@ -66,6 +67,7 @@ func Test_onActivityCompletionMirrorsHeld(t *testing.T) {
 	abe := &Actors{
 		pendingTasksBackend: pendingtracker.New(local.NewTasksBackend()),
 		activityExecs:       newActivityExecutions(),
+		durables:            todo.NewDurables(),
 	}
 
 	req := &protos.ActivityRequest{
@@ -113,6 +115,7 @@ func Test_onActivityCompletionConcurrentExecutions(t *testing.T) {
 	abe := &Actors{
 		pendingTasksBackend: pendingtracker.New(local.NewTasksBackend()),
 		activityExecs:       newActivityExecutions(),
+		durables:            todo.NewDurables(),
 	}
 	req := &protos.ActivityRequest{
 		WorkflowInstance: &protos.WorkflowInstance{InstanceId: "wf1"},

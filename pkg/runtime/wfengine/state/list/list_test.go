@@ -27,9 +27,76 @@ import (
 
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/state"
-	"github.com/dapr/dapr/pkg/runtime/compstore"
+	actorstate "github.com/dapr/dapr/pkg/actors/state"
+	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/kit/ptr"
 )
+
+// keysStore is an actor state store which lists the given keys.
+type keysStore struct {
+	actorstate.Backend
+	keys    []string
+	pattern string
+}
+
+func (s *keysStore) KeysLike(_ context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	s.pattern = req.Pattern
+	return &state.KeysLikeResponse{Keys: s.keys}, nil
+}
+
+// resolverFunc resolves every actor type with a function.
+type resolverFunc func(actorType string) (string, actorstate.Backend, error)
+
+func (f resolverFunc) Resolve(actorType string) (string, actorstate.Backend, error) {
+	return f(actorType)
+}
+
+func TestListInstanceIDs(t *testing.T) {
+	const workflowType = "dapr.internal.ns.app.workflow"
+
+	t.Run("lists from the store resolved for the workflow actor type", func(t *testing.T) {
+		store := &keysStore{keys: []string{
+			"app||" + workflowType + "||id1||metadata",
+			"app||" + workflowType + "||id2||metadata",
+		}}
+		var resolved string
+		resp, err := ListInstanceIDs(t.Context(), ListOptions{
+			StoreResolver: resolverFunc(func(actorType string) (string, actorstate.Backend, error) {
+				resolved = actorType
+				return "wallet-workflows", store, nil
+			}),
+			WorkflowActorType: workflowType,
+			AppID:             "app",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, workflowType, resolved)
+		assert.Equal(t, "app||"+workflowType+"||%||metadata", store.pattern)
+		assert.Equal(t, []string{"id1", "id2"}, resp.Keys)
+	})
+
+	t.Run("a store that cannot be resolved fails with its error", func(t *testing.T) {
+		notFound := messages.ErrActorStateStoreNotFound.WithFormat(workflowType, "wallet-workflows")
+		_, err := ListInstanceIDs(t.Context(), ListOptions{
+			StoreResolver: resolverFunc(func(string) (string, actorstate.Backend, error) {
+				return "", nil, notFound
+			}),
+			WorkflowActorType: workflowType,
+			AppID:             "app",
+		})
+		require.ErrorIs(t, err, notFound)
+	})
+
+	t.Run("a store that cannot list keys fails", func(t *testing.T) {
+		_, err := ListInstanceIDs(t.Context(), ListOptions{
+			StoreResolver: resolverFunc(func(string) (string, actorstate.Backend, error) {
+				return "wallet-workflows", struct{ actorstate.Backend }{}, nil
+			}),
+			WorkflowActorType: workflowType,
+			AppID:             "app",
+		})
+		require.ErrorContains(t, err, "state store wallet-workflows does not support listing keys")
+	})
+}
 
 const (
 	testAppID     = "app"
@@ -137,6 +204,10 @@ func (f *fakeStore) BulkDelete(context.Context, []state.DeleteRequest, state.Bul
 	return errors.New("write not allowed")
 }
 
+func (f *fakeStore) Multi(context.Context, *state.TransactionalStateRequest) error {
+	return errors.New("write not allowed")
+}
+
 // likeRegexp compiles a LIKE pattern, with "\" as its escape character.
 func likeRegexp(pattern string) (*regexp.Regexp, error) {
 	var b strings.Builder
@@ -165,11 +236,16 @@ func metadataKey(appID, namespace, id string) string {
 	return appID + "||dapr.internal." + namespace + "." + appID + ".workflow||" + id + "||metadata"
 }
 
-func compStoreFor(t testing.TB, s *fakeStore) *compstore.ComponentStore {
-	t.Helper()
-	cs := compstore.New()
-	require.NoError(t, cs.AddStateStoreActor("fake", s))
-	return cs
+// workflowActorType returns the workflow actor type of an app.
+func workflowActorType(appID, namespace string) string {
+	return "dapr.internal." + namespace + "." + appID + ".workflow"
+}
+
+// resolverFor resolves every actor type to s.
+func resolverFor(s *fakeStore) actorstate.StoreResolver {
+	return resolverFunc(func(string) (string, actorstate.Backend, error) {
+		return "fake", s, nil
+	})
 }
 
 // listAllIDs calls ListInstanceIDs until the token is nil.
@@ -188,7 +264,7 @@ func listAllIDs(t *testing.T, opts ListOptions) []string {
 	}
 }
 
-func TestListInstanceIDs(t *testing.T) {
+func TestListInstanceIDsPagesAndScope(t *testing.T) {
 	t.Parallel()
 
 	t.Run("pages and the prefix filter", func(t *testing.T) {
@@ -199,17 +275,17 @@ func TestListInstanceIDs(t *testing.T) {
 			s.put(metadataKey(testAppID, testNamespace, id), []byte("m"))
 			s.put(strings.TrimSuffix(metadataKey(testAppID, testNamespace, id), "metadata")+"history-000000", []byte("h"))
 		}
-		cs := compStoreFor(t, s)
+		res := resolverFor(s)
 
 		resp, err := ListInstanceIDs(t.Context(), ListOptions{
-			ComponentStore: cs, Namespace: testNamespace, AppID: testAppID, PageSize: ptr.Of(uint32(3)),
+			StoreResolver: res, WorkflowActorType: workflowActorType(testAppID, testNamespace), AppID: testAppID, PageSize: ptr.Of(uint32(3)),
 		})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"inst-0", "inst-1", "inst-2"}, resp.Keys)
 		require.NotNil(t, resp.ContinuationToken)
 
 		resp, err = ListInstanceIDs(t.Context(), ListOptions{
-			ComponentStore: cs, Namespace: testNamespace, AppID: testAppID, ContinuationToken: resp.ContinuationToken,
+			StoreResolver: res, WorkflowActorType: workflowActorType(testAppID, testNamespace), AppID: testAppID, ContinuationToken: resp.ContinuationToken,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"inst-3", "inst-4", "instAx", "inst_x"}, resp.Keys)
@@ -217,12 +293,12 @@ func TestListInstanceIDs(t *testing.T) {
 
 		// The pattern stops at "_"; the prefix filter drops "instAx".
 		assert.Equal(t, []string{"inst_x"}, listAllIDs(t, ListOptions{
-			ComponentStore: cs, Namespace: testNamespace, AppID: testAppID, IDPrefix: "inst_",
+			StoreResolver: res, WorkflowActorType: workflowActorType(testAppID, testNamespace), AppID: testAppID, IDPrefix: "inst_",
 		}))
 
 		// An empty page is an empty list.
 		resp, err = ListInstanceIDs(t.Context(), ListOptions{
-			ComponentStore: cs, Namespace: testNamespace, AppID: testAppID, IDPrefix: "nothing",
+			StoreResolver: res, WorkflowActorType: workflowActorType(testAppID, testNamespace), AppID: testAppID, IDPrefix: "nothing",
 		})
 		require.NoError(t, err)
 		assert.NotNil(t, resp.Keys)
@@ -252,19 +328,19 @@ func TestListInstanceIDs(t *testing.T) {
 			// An activity row of the app.
 			s.put(a.appID+"||dapr.internal."+a.namespace+"."+a.appID+".activity||act-"+string(rune('0'+i))+"||metadata", []byte("m"))
 		}
-		cs := compStoreFor(t, s)
+		res := resolverFor(s)
 
 		for _, a := range apps {
 			t.Run(a.appID+"/"+a.namespace, func(t *testing.T) {
 				w := want[a.appID+"/"+a.namespace]
 				for _, pageSize := range []*uint32{nil, ptr.Of(uint32(1)), ptr.Of(uint32(2))} {
 					got := listAllIDs(t, ListOptions{
-						ComponentStore: cs, Namespace: a.namespace, AppID: a.appID, PageSize: pageSize,
+						StoreResolver: res, WorkflowActorType: workflowActorType(a.appID, a.namespace), AppID: a.appID, PageSize: pageSize,
 					})
 					assert.ElementsMatch(t, w, got)
 				}
 				got := listAllIDs(t, ListOptions{
-					ComponentStore: cs, Namespace: a.namespace, AppID: a.appID, IDPrefix: w[1],
+					StoreResolver: res, WorkflowActorType: workflowActorType(a.appID, a.namespace), AppID: a.appID, IDPrefix: w[1],
 				})
 				assert.Equal(t, w[1:2], got)
 			})

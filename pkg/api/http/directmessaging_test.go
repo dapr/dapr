@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	epb "google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -33,6 +34,7 @@ import (
 	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
+	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
 	daprt "github.com/dapr/dapr/pkg/testing"
@@ -81,6 +83,36 @@ func TestV1DirectMessagingEndpoints(t *testing.T) {
 		mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
 		assert.Equal(t, 200, resp.StatusCode)
 		assert.Equal(t, "fakeDirectMessageResponse", string(resp.RawBody))
+	})
+
+	t.Run("Invoke direct messaging with a response the status of which cannot be written - 500", func(t *testing.T) {
+		for name, st := range map[string]*internalv1pb.Status{
+			"no status":      nil,
+			"code over 999":  {Code: 1000},
+			"negative code":  {Code: -1},
+			"code under 100": {Code: 99},
+		} {
+			res, err := invokev1.InternalInvokeResponse(&internalv1pb.InternalInvokeResponse{Status: st})
+			require.NoError(t, err, name)
+
+			mockDirectMessaging.Calls = nil // reset call count
+			mockDirectMessaging.
+				On(
+					"Invoke",
+					mock.MatchedBy(matchContextInterface),
+					mock.MatchedBy(func(b string) bool {
+						return b == "fakeAppID"
+					}),
+					mock.AnythingOfType("*v1.InvokeMethodRequest"),
+				).
+				Return(res, nil).
+				Once()
+
+			resp := fakeServer.DoRequest("POST", "v1.0/invoke/fakeAppID/method/fakeMethod", []byte("fakeData"), nil)
+
+			mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+			assert.Equal(t, 500, resp.StatusCode, name)
+		}
 	})
 
 	t.Run("Invoke direct messaging without querystring for external invocation - 200 OK", func(t *testing.T) {
@@ -970,6 +1002,26 @@ func TestV1DirectMessagingEndpointsWithResiliency(t *testing.T) {
 
 		assert.Equal(t, 450, resp.StatusCode)
 		assert.Equal(t, 2, failingDirectMessaging.Failure.CallCount("failingKey2"))
+		assert.Equal(t, string(fakeData), string(resp.RawBody))
+		assert.Equal(t, "val1", resp.RawHeader.Get("header1"))
+		assert.Equal(t, "application/json", resp.ContentType)
+	})
+
+	t.Run("Test invoke direct message streams unsuccessful response larger than max body size without retrying", func(t *testing.T) {
+		failingDirectMessaging.SuccessStatusCode = 450
+		testAPI.maxRequestBodySize = 8
+		defer func() {
+			failingDirectMessaging.SuccessStatusCode = 0
+			testAPI.maxRequestBodySize = 0
+		}()
+		apiPath := "v1.0/invoke/failingApp/method/fakeMethod"
+		fakeData := []byte("errorBodyTooLarge")
+
+		// act
+		resp := fakeServer.DoRequest("POST", apiPath, fakeData, nil, "header1", "val1")
+
+		assert.Equal(t, 450, resp.StatusCode)
+		assert.Equal(t, 1, failingDirectMessaging.Failure.CallCount("errorBodyTooLarge"))
 		assert.Equal(t, string(fakeData), string(resp.RawBody))
 		assert.Equal(t, "val1", resp.RawHeader.Get("header1"))
 		assert.Equal(t, "application/json", resp.ContentType)
