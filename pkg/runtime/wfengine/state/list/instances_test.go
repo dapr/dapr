@@ -36,7 +36,7 @@ import (
 
 	"github.com/dapr/components-contrib/state"
 	"github.com/dapr/dapr/pkg/actors/api"
-	"github.com/dapr/dapr/pkg/runtime/compstore"
+	actorstate "github.com/dapr/dapr/pkg/actors/state"
 	wfstate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/state/errors"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -229,13 +229,13 @@ func newTestStore(t testing.TB, n int, kinds []instanceKind, legacyEvery int) (*
 	return s, insts
 }
 
-func listOpts(cs *compstore.ComponentStore, derive DeriveFunc, req *protos.ListInstancesRequest) ListInstancesOptions {
+func listOpts(rs actorstate.StoreResolver, derive DeriveFunc, req *protos.ListInstancesRequest) ListInstancesOptions {
 	return ListInstancesOptions{
-		ComponentStore: cs,
-		Namespace:      testNamespace,
-		AppID:          testAppID,
-		Request:        req,
-		Derive:         derive,
+		StoreResolver:     rs,
+		WorkflowActorType: testActorType,
+		AppID:             testAppID,
+		Request:           req,
+		Derive:            derive,
 	}
 }
 
@@ -245,13 +245,13 @@ type walkResult struct {
 }
 
 // walk calls ListInstances until the token is nil.
-func walk(t *testing.T, cs *compstore.ComponentStore, derive DeriveFunc, req *protos.ListInstancesRequest) walkResult {
+func walk(t *testing.T, rs actorstate.StoreResolver, derive DeriveFunc, req *protos.ListInstancesRequest) walkResult {
 	t.Helper()
 	var res walkResult
 	for {
 		res.calls++
 		require.Less(t, res.calls, 10_000, "walk does not end")
-		resp, err := ListInstances(t.Context(), listOpts(cs, derive, req))
+		resp, err := ListInstances(t.Context(), listOpts(rs, derive, req))
 		require.NoError(t, err)
 		res.pages = append(res.pages, resp.GetInstances())
 		if resp.ContinuationToken == nil {
@@ -308,11 +308,11 @@ func TestListInstances_Pages(t *testing.T) {
 	t.Parallel()
 
 	s, insts := newTestStore(t, 50, allKinds, 0)
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 
 	t.Run("all instances, page size 7", func(t *testing.T) {
 		t.Parallel()
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(7))})
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(7))})
 		for i, p := range res.pages {
 			if i < len(res.pages)-1 {
 				assert.Len(t, p, 7)
@@ -325,7 +325,7 @@ func TestListInstances_Pages(t *testing.T) {
 
 	t.Run("selective filter, page size 3", func(t *testing.T) {
 		t.Parallel()
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{
 			PageSize: ptr.Of(uint32(3)),
 			Filter: &protos.ListInstancesFilter{RuntimeStatus: []protos.OrchestrationStatus{
 				protos.OrchestrationStatus_ORCHESTRATION_STATUS_SUSPENDED,
@@ -339,7 +339,7 @@ func TestListInstances_Pages(t *testing.T) {
 
 	t.Run("summaries equal the derivation from history", func(t *testing.T) {
 		t.Parallel()
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{})
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{})
 		require.Len(t, res.pages, 1)
 		require.Len(t, res.pages[0], len(insts))
 		for i, got := range res.pages[0] {
@@ -356,7 +356,7 @@ func TestListInstances_Pages(t *testing.T) {
 
 	t.Run("created range and prefix", func(t *testing.T) {
 		t.Parallel()
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{
 			InstanceIdPrefix: ptr.Of("inst-001"),
 			Filter: &protos.ListInstancesFilter{
 				CreatedTimeFrom: ts(12),
@@ -369,7 +369,7 @@ func TestListInstances_Pages(t *testing.T) {
 
 	t.Run("completed range excludes instances without completedAt", func(t *testing.T) {
 		t.Parallel()
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{
 			Filter: &protos.ListInstancesFilter{CompletedTimeFrom: ts(0)},
 		})
 		assert.Equal(t, idsOf(insts, func(in testInstance) bool {
@@ -383,17 +383,17 @@ func TestListInstances_Pages(t *testing.T) {
 	t.Run("duration uses the time of the call for an instance that did not complete", func(t *testing.T) {
 		t.Parallel()
 		done := func(in testInstance) bool { return in.kind == kindCompleted || in.kind == kindFailed }
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{
 			Filter: &protos.ListInstancesFilter{MinDuration: durationpb.New(time.Hour)},
 		})
 		assert.Equal(t, idsOf(insts, func(in testInstance) bool { return !done(in) }), res.ids())
 
-		res = walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{
+		res = walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{
 			Filter: &protos.ListInstancesFilter{MaxDuration: durationpb.New(time.Hour)},
 		})
 		assert.Equal(t, idsOf(insts, done), res.ids())
 
-		res = walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{
+		res = walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{
 			Filter: &protos.ListInstancesFilter{MinDuration: durationpb.New(3 * time.Second), MaxDuration: durationpb.New(4 * time.Second)},
 		})
 		assert.Equal(t, idsOf(insts, done), res.ids())
@@ -413,11 +413,11 @@ func TestListInstances_StorePagesAndBudget(t *testing.T) {
 		h, in := historyFor(kindRunning, "wf", 99, 0)
 		putInstance(t, s, id, h, in, false)
 	}
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 
 	t.Run("a budget stop returns an empty page with a token", func(t *testing.T) {
 		s.keysLikeCalls.Store(0)
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(2)), Filter: runningFilter})
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(2)), Filter: runningFilter})
 		assert.Equal(t, instIDs(38, 39), res.ids())
 		// 38 keys that do not match, in store pages of 2. The first call
 		// reads maxStorePages store pages and finds no match.
@@ -427,7 +427,7 @@ func TestListInstances_StorePagesAndBudget(t *testing.T) {
 	})
 
 	t.Run("pages across store pages are exact and complete", func(t *testing.T) {
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(3))})
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(3))})
 		for i, p := range res.pages {
 			if i < len(res.pages)-1 {
 				assert.Len(t, p, 3)
@@ -437,7 +437,7 @@ func TestListInstances_StorePagesAndBudget(t *testing.T) {
 	})
 
 	t.Run("the page size can change between calls", func(t *testing.T) {
-		first, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(3))}))
+		first, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(3))}))
 		require.NoError(t, err)
 		require.Len(t, first.GetInstances(), 3)
 		storeToken, err := decodeToken(first.GetContinuationToken())
@@ -445,7 +445,7 @@ func TestListInstances_StorePagesAndBudget(t *testing.T) {
 		// The token is the store token: the last key of the store page.
 		assert.Equal(t, rowKey("inst-0002", wfstate.MetadataKey), *storeToken)
 
-		res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{
+		res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{
 			PageSize: ptr.Of(uint32(20)), ContinuationToken: first.ContinuationToken,
 		})
 		assert.Equal(t, idsOf(insts, all), append(idsOfPage(first.GetInstances()), res.ids()...))
@@ -468,13 +468,13 @@ func TestListInstances_ListThenPurge(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s, _ := newTestStore(t, 8, []instanceKind{kindCompleted}, 0)
-			cs := compStoreFor(t, s)
-			first, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(3))}))
+			rs := resolverFor(s)
+			first, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(3))}))
 			require.NoError(t, err)
 			require.Equal(t, instIDs(0, 1, 2), idsOfPage(first.GetInstances()))
 
 			s.remove(purge)
-			second, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), &protos.ListInstancesRequest{
+			second, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), &protos.ListInstancesRequest{
 				PageSize: ptr.Of(uint32(3)), ContinuationToken: first.ContinuationToken,
 			}))
 			require.NoError(t, err)
@@ -485,12 +485,12 @@ func TestListInstances_ListThenPurge(t *testing.T) {
 	t.Run("list-and-purge loop", func(t *testing.T) {
 		t.Parallel()
 		s, insts := newTestStore(t, 10, []instanceKind{kindCompleted}, 0)
-		cs := compStoreFor(t, s)
+		rs := resolverFor(s)
 		req := &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(3))}
 		var seen []string
 		for calls := 0; ; calls++ {
 			require.Less(t, calls, 100, "walk does not end")
-			resp, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), req))
+			resp, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), req))
 			require.NoError(t, err)
 			for _, in := range resp.GetInstances() {
 				seen = append(seen, in.GetInstanceId())
@@ -513,7 +513,7 @@ func TestListInstances_LegacyRows(t *testing.T) {
 	t.Parallel()
 
 	s, insts := newTestStore(t, 30, allKinds, 3)
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 
 	before := make(map[string][]byte)
 	s.mu.Lock()
@@ -528,7 +528,7 @@ func TestListInstances_LegacyRows(t *testing.T) {
 		return loadDerive(s)(ctx, id)
 	}
 
-	res := walk(t, cs, derive, &protos.ListInstancesRequest{})
+	res := walk(t, rs, derive, &protos.ListInstancesRequest{})
 	require.Len(t, res.pages, 1)
 	require.Len(t, res.pages[0], len(insts))
 	for i, got := range res.pages[0] {
@@ -563,7 +563,7 @@ func TestListInstances_SkipsVanishedInstances(t *testing.T) {
 		}
 		return ""
 	}
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 
 	var derived []string
 	var mu sync.Mutex
@@ -578,7 +578,7 @@ func TestListInstances_SkipsVanishedInstances(t *testing.T) {
 		return loadDerive(s)(ctx, id)
 	}
 
-	res := walk(t, cs, derive, &protos.ListInstancesRequest{})
+	res := walk(t, rs, derive, &protos.ListInstancesRequest{})
 	assert.Equal(t, instIDs(0, 1, 3, 4, 5), res.ids())
 	assert.ElementsMatch(t, []string{instID(0), instID(2), "inst-0003b", instID(4), instID(5)}, derived,
 		"an empty row is not loaded")
@@ -632,8 +632,8 @@ func TestListInstances_SkipsUnreadableInstances(t *testing.T) {
 			// All rows are legacy, so the list loads each instance in full.
 			s, _ := newTestStore(t, 6, []instanceKind{kindCompleted}, 1)
 			damage(t, s)
-			cs := compStoreFor(t, s)
-			res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(2))})
+			rs := resolverFor(s)
+			res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(2))})
 			assert.Equal(t, instIDs(0, 1, 3, 4, 5), res.ids())
 			assert.Zero(t, s.writes.Load())
 		})
@@ -671,14 +671,14 @@ func TestListInstances_FailedLoadFailsTheCall(t *testing.T) {
 		fail.Store(true)
 		// inst-0003 is legacy, so the list loads it in full.
 		s.getErr = historyErr("inst-0003", &fail)
-		cs := compStoreFor(t, s)
+		rs := resolverFor(s)
 
 		req := &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(2))}
 		var ids []string
 		var failures int
 		for calls := 0; ; calls++ {
 			require.Less(t, calls, 100, "walk does not end")
-			resp, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), req))
+			resp, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), req))
 			if err != nil {
 				failures++
 				assert.Nil(t, resp)
@@ -713,9 +713,9 @@ func TestListInstances_FailedLoadFailsTheCall(t *testing.T) {
 			}
 			return ""
 		}
-		cs := compStoreFor(t, s)
+		rs := resolverFor(s)
 
-		_, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), &protos.ListInstancesRequest{}))
+		_, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), &protos.ListInstancesRequest{}))
 		require.Error(t, err)
 		assert.Equal(t, codes.Unavailable, status.Code(err))
 		assert.Contains(t, err.Error(), "inst-0001")
@@ -735,8 +735,8 @@ func TestListInstances_FailedLoadFailsTheCall(t *testing.T) {
 		var cerr *wferrors.ConfigurationError
 		require.ErrorAs(t, err, &cerr)
 
-		cs := compStoreFor(t, s)
-		resp, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), &protos.ListInstancesRequest{}))
+		rs := resolverFor(s)
+		resp, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), &protos.ListInstancesRequest{}))
 		require.Error(t, err)
 		assert.Nil(t, resp)
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
@@ -747,9 +747,10 @@ func TestListInstances_FailedLoadFailsTheCall(t *testing.T) {
 		t.Parallel()
 
 		s, _ := newTestStore(t, 2, []instanceKind{kindCompleted}, 0)
-		cs := compstore.New()
-		require.NoError(t, cs.AddStateStoreActor("fake", failingKeys{s}))
-		_, err := ListInstances(t.Context(), listOpts(cs, loadDerive(s), &protos.ListInstancesRequest{}))
+		rs := resolverFunc(func(string) (string, actorstate.Backend, error) {
+			return "fake", failingKeys{s}, nil
+		})
+		_, err := ListInstances(t.Context(), listOpts(rs, loadDerive(s), &protos.ListInstancesRequest{}))
 		require.Error(t, err)
 		assert.Equal(t, codes.Unavailable, status.Code(err))
 	})
@@ -758,9 +759,9 @@ func TestListInstances_FailedLoadFailsTheCall(t *testing.T) {
 		t.Parallel()
 
 		s, _ := newTestStore(t, 6, []instanceKind{kindRunning}, 2)
-		cs := compStoreFor(t, s)
+		rs := resolverFor(s)
 		ctx, cancel := context.WithCancel(t.Context())
-		_, err := ListInstances(ctx, listOpts(cs, func(context.Context, string) (*backend.BackendWorkflowSummary, error) {
+		_, err := ListInstances(ctx, listOpts(rs, func(context.Context, string) (*backend.BackendWorkflowSummary, error) {
 			cancel()
 			return nil, context.Canceled
 		}, &protos.ListInstancesRequest{}))
@@ -784,7 +785,7 @@ func TestListInstances_SlowPageReturnsProgress(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, 64, []instanceKind{kindCompleted}, 1) // all legacy
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 	slow := func(ctx context.Context, id string) (*backend.BackendWorkflowSummary, error) {
 		select {
 		case <-time.After(50 * time.Millisecond):
@@ -798,7 +799,7 @@ func TestListInstances_SlowPageReturnsProgress(t *testing.T) {
 	tokens := make([]string, 0, 3)
 	for range 3 {
 		ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
-		resp, err := ListInstances(ctx, listOpts(cs, slow, req))
+		resp, err := ListInstances(ctx, listOpts(rs, slow, req))
 		cerr := ctx.Err()
 		cancel()
 		require.NoError(t, err, "a call under a deadline returns its progress and a token")
@@ -824,9 +825,9 @@ func TestListInstances_LongNames(t *testing.T) {
 		h, in := historyFor(kindRunning, name, i, 0)
 		putInstance(t, s, fmt.Sprintf("inst-%04d", i), h, in, false)
 	}
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 
-	res := walk(t, cs, loadDerive(s), &protos.ListInstancesRequest{})
+	res := walk(t, rs, loadDerive(s), &protos.ListInstancesRequest{})
 	require.Len(t, res.pages, 1)
 	require.Len(t, res.pages[0], 2)
 	assert.Equal(t, names[0], res.pages[0][0].GetName())
@@ -837,7 +838,7 @@ func TestListInstances_BoundedParallelism(t *testing.T) {
 	t.Parallel()
 
 	s, insts := newTestStore(t, 64, []instanceKind{kindCompleted}, 1)
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 
 	var cur, peak atomic.Int64
 	derive := func(ctx context.Context, id string) (*backend.BackendWorkflowSummary, error) {
@@ -853,7 +854,7 @@ func TestListInstances_BoundedParallelism(t *testing.T) {
 		return loadDerive(s)(ctx, id)
 	}
 
-	res := walk(t, cs, derive, &protos.ListInstancesRequest{})
+	res := walk(t, rs, derive, &protos.ListInstancesRequest{})
 	assert.Len(t, res.ids(), len(insts))
 	assert.LessOrEqual(t, peak.Load(), int64(deriveConcurrency))
 	assert.Greater(t, peak.Load(), int64(1))
@@ -865,7 +866,7 @@ func TestListInstances_InvalidToken(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, 2, []instanceKind{kindRunning}, 0)
-	cs := compStoreFor(t, s)
+	rs := resolverFor(s)
 
 	for name, tok := range map[string]string{
 		"ListInstanceIDs token":     "12",
@@ -878,7 +879,7 @@ func TestListInstances_InvalidToken(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, err := ListInstances(t.Context(), listOpts(cs, nil, &protos.ListInstancesRequest{ContinuationToken: ptr.Of(tok)}))
+			_, err := ListInstances(t.Context(), listOpts(rs, nil, &protos.ListInstancesRequest{ContinuationToken: ptr.Of(tok)}))
 			require.Error(t, err)
 			assert.Equal(t, codes.InvalidArgument, status.Code(err))
 		})

@@ -221,4 +221,20 @@ func TestKeyDiscriminatesSchedulings(t *testing.T) {
 		assert.False(t, strings.HasPrefix(inflight.Key("wf::5::0::2::0", e), inflight.KeyPrefix("wf::5::0")),
 			"actor wf::5::0's prefix must not match actor wf::5::0::2::0's keys")
 	})
+
+	t.Run("actor ID is recovered from the key", func(t *testing.T) {
+		e := newEvent("exec-1", timestamppb.New(time.Unix(10, 5)))
+		for _, actorID := range []string{"wf::5::0", "wf::5::0::2::0", "a|b::c", ""} {
+			got, ok := inflight.ActorID(inflight.Key(actorID, e))
+			assert.True(t, ok)
+			assert.Equal(t, actorID, got)
+			got, ok = inflight.ActorID(inflight.Key(actorID, newEvent("", nil)))
+			assert.True(t, ok)
+			assert.Equal(t, actorID, got)
+		}
+		for _, key := range []string{"", "wf::5::0", "x|wf::5::0::", "-1|wf::", "9|wf::5::0::", "3|wf::5::0::"} {
+			_, ok := inflight.ActorID(key)
+			assert.False(t, ok, key)
+		}
+	})
 }

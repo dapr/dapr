@@ -17,7 +17,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/dapr/dapr/pkg/runtime/compstore"
+	actorstate "github.com/dapr/dapr/pkg/actors/state"
 	wfstate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend/runtimestate"
@@ -30,14 +30,14 @@ const (
 	benchExtraEvents = 36
 )
 
-func benchStore(b *testing.B) (*fakeStore, *compstore.ComponentStore) {
+func benchStore(b *testing.B) (*fakeStore, actorstate.StoreResolver) {
 	b.Helper()
 	s := newFakeStore()
 	for i := range benchInstances {
 		h, in := historyFor(allKinds[i%len(allKinds)], "wf", i%60, benchExtraEvents)
 		putInstance(b, s, fmt.Sprintf("inst-%05d", i), h, in, false)
 	}
-	return s, compStoreFor(b, s)
+	return s, resolverFor(s)
 }
 
 var benchFilter = &protos.ListInstancesFilter{RuntimeStatus: []protos.OrchestrationStatus{
@@ -49,7 +49,7 @@ var benchFilter = &protos.ListInstancesFilter{RuntimeStatus: []protos.Orchestrat
 // ListInstances reads one metadata row per instance; the client loop today
 // lists the IDs and loads each instance in full to read its status.
 func BenchmarkListFiltered10k(b *testing.B) {
-	s, cs := benchStore(b)
+	s, rs := benchStore(b)
 	want := benchInstances * 2 / len(allKinds)
 
 	b.Run("ListInstances", func(b *testing.B) {
@@ -62,7 +62,7 @@ func BenchmarkListFiltered10k(b *testing.B) {
 			var tok *string
 			for {
 				resp, err := ListInstances(b.Context(), ListInstancesOptions{
-					ComponentStore: cs, Namespace: testNamespace, AppID: testAppID, Derive: loadDerive(s),
+					StoreResolver: rs, WorkflowActorType: testActorType, AppID: testAppID, Derive: loadDerive(s),
 					Request: &protos.ListInstancesRequest{Filter: benchFilter, ContinuationToken: tok},
 				})
 				if err != nil {
@@ -91,7 +91,7 @@ func BenchmarkListFiltered10k(b *testing.B) {
 			var tok *string
 			for {
 				resp, err := ListInstanceIDs(b.Context(), ListOptions{
-					ComponentStore: cs, Namespace: testNamespace, AppID: testAppID,
+					StoreResolver: rs, WorkflowActorType: testActorType, AppID: testAppID,
 					PageSize: ptr.Of(uint32(1024)), ContinuationToken: tok,
 				})
 				if err != nil {

@@ -15,12 +15,14 @@ package injector
 
 import (
 	"github.com/dapr/dapr/tests/integration/framework/process/exec"
+	"github.com/dapr/dapr/tests/integration/framework/process/kubernetes"
 	"github.com/dapr/dapr/tests/integration/framework/process/sentry"
 )
 
 // options contains the options for running Injector in integration tests.
 type options struct {
 	execOpts []exec.Option
+	kubeOpts []kubernetes.Option
 
 	logLevel      string
 	namespace     *string
@@ -95,5 +97,11 @@ func WithAllowedServiceAccounts(accounts string) Option {
 func WithSentry(sentry *sentry.Sentry) Option {
 	return func(o *options) {
 		o.sentry = sentry
+	}
+}
+
+func WithKubernetesOptions(kubeOpts ...kubernetes.Option) Option {
+	return func(o *options) {
+		o.kubeOpts = append(o.kubeOpts, kubeOpts...)
 	}
 }

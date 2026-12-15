@@ -15,20 +15,23 @@ package list
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/dapr/components-contrib/state"
-	"github.com/dapr/dapr/pkg/runtime/compstore"
+	actorstate "github.com/dapr/dapr/pkg/actors/state"
 	wfstate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
-	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 )
 
 type ListOptions struct {
-	ComponentStore *compstore.ComponentStore
-	Namespace      string
-	AppID          string
+	// StoreResolver resolves the state store of the workflow actor type,
+	// which is the default actor state store unless spec.workflow.stateStore
+	// binds another.
+	StoreResolver actorstate.StoreResolver
+	// WorkflowActorType is the app's workflow actor type, whose state store
+	// holds the instances.
+	WorkflowActorType string
+	AppID             string
 	// IDPrefix, when set, lists only the instance IDs starting with it.
 	IDPrefix string
 
@@ -42,15 +45,15 @@ type ListInstanceIDsResult struct {
 }
 
 func ListInstanceIDs(ctx context.Context, opts ListOptions) (*ListInstanceIDsResult, error) {
-	_, ks, err := actorStore(opts.ComponentStore)
+	_, ks, err := actorStore(opts.StoreResolver, opts.WorkflowActorType)
 	if err != nil {
 		return nil, err
 	}
 
 	page, err := keysPage(ctx, ks, scope{
-		namespace: opts.Namespace,
-		appID:     opts.AppID,
-		idPrefix:  opts.IDPrefix,
+		workflowActorType: opts.WorkflowActorType,
+		appID:             opts.AppID,
+		idPrefix:          opts.IDPrefix,
 	}, opts.ContinuationToken, opts.PageSize)
 	if err != nil {
 		return nil, err
@@ -67,16 +70,17 @@ func ListInstanceIDs(ctx context.Context, opts ListOptions) (*ListInstanceIDsRes
 	}, nil
 }
 
-// actorStore returns the actor state store, which must support KeysLike.
-func actorStore(cs *compstore.ComponentStore) (state.Store, state.KeysLiker, error) {
-	store, _, ok := cs.GetStateStoreActor()
-	if !ok {
-		return nil, nil, errors.New("no state store with actor support found")
+// actorStore returns the state store of the workflow actor type, which must
+// support KeysLike.
+func actorStore(resolver actorstate.StoreResolver, workflowActorType string) (state.Store, state.KeysLiker, error) {
+	storeName, store, err := resolver.Resolve(workflowActorType)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	ks, ok := store.(state.KeysLiker)
 	if !ok {
-		return nil, nil, fmt.Errorf("state store %T does not support listing keys", store)
+		return nil, nil, fmt.Errorf("state store %s does not support listing keys", storeName)
 	}
 
 	return store, ks, nil
@@ -84,9 +88,9 @@ func actorStore(cs *compstore.ComponentStore) (state.Store, state.KeysLiker, err
 
 // scope is the set of workflow instances that a list call covers.
 type scope struct {
-	namespace string
-	appID     string
-	idPrefix  string
+	workflowActorType string
+	appID             string
+	idPrefix          string
 }
 
 // keyEntry is the metadata row key of one instance in a page of keys.
@@ -111,7 +115,7 @@ func keysPage(ctx context.Context, ks state.KeysLiker, sc scope, token *string, 
 	if i := strings.IndexAny(likePrefix, `%_\`); i >= 0 {
 		likePrefix = likePrefix[:i]
 	}
-	keyPrefix := sc.appID + "||" + todo.ActorTypePrefix + sc.namespace + "." + sc.appID + ".workflow||"
+	keyPrefix := sc.appID + "||" + sc.workflowActorType + "||"
 	keySuffix := "||" + wfstate.MetadataKey
 	like := keyPrefix + likePrefix + "%" + keySuffix
 

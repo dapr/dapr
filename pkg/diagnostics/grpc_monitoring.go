@@ -21,6 +21,7 @@ import (
 	"go.opencensus.io/stats/view"
 	"go.opencensus.io/tag"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -231,6 +232,17 @@ func (g *grpcMetrics) getPayloadSize(payload any) int {
 	return proto.Size(payload.(proto.Message))
 }
 
+// GRPCStatusLabel returns the value of the status tag for err. The code can come
+// from a remote peer, so codes gRPC does not define share the Unknown value, to
+// keep the number of time series bounded.
+func GRPCStatusLabel(err error) string {
+	code := status.Code(err)
+	if code > codes.Unauthenticated {
+		code = codes.Unknown
+	}
+	return code.String()
+}
+
 // UnaryServerInterceptor is a gRPC server-side interceptor for Unary RPCs.
 func (g *grpcMetrics) UnaryServerInterceptor() func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -240,7 +252,7 @@ func (g *grpcMetrics) UnaryServerInterceptor() func(ctx context.Context, req any
 		if err == nil {
 			size = g.getPayloadSize(resp)
 		}
-		g.ServerRequestSent(ctx, info.FullMethod, status.Code(err).String(), int64(g.getPayloadSize(req)), int64(size), start)
+		g.ServerRequestSent(ctx, info.FullMethod, GRPCStatusLabel(err), int64(g.getPayloadSize(req)), int64(size), start)
 
 		if err != nil {
 			RecordErrorCode(err)
@@ -261,9 +273,9 @@ func (g *grpcMetrics) UnaryClientInterceptor() func(ctx context.Context, method 
 		}
 
 		if method == appHealthCheckMethod {
-			g.AppHealthProbeCompleted(ctx, status.Code(err).String(), start)
+			g.AppHealthProbeCompleted(ctx, GRPCStatusLabel(err), start)
 		} else {
-			g.ClientRequestReceived(ctx, method, status.Code(err).String(), int64(g.getPayloadSize(req)), int64(resSize), start)
+			g.ClientRequestReceived(ctx, method, GRPCStatusLabel(err), int64(g.getPayloadSize(req)), int64(resSize), start)
 		}
 
 		if err != nil {
@@ -285,7 +297,7 @@ func (g *grpcMetrics) StreamingServerInterceptor() grpc.StreamServerInterceptor 
 
 		now := time.Now()
 		err := handler(srv, ss)
-		g.StreamServerRequestSent(ctx, info.FullMethod, status.Code(err).String(), now)
+		g.StreamServerRequestSent(ctx, info.FullMethod, GRPCStatusLabel(err), now)
 
 		if err != nil {
 			RecordErrorCode(err)
@@ -306,7 +318,7 @@ func (g *grpcMetrics) StreamingClientInterceptor() grpc.StreamServerInterceptor 
 
 		now := time.Now()
 		err := handler(srv, ss)
-		g.StreamClientRequestSent(ctx, info.FullMethod, status.Code(err).String(), now)
+		g.StreamClientRequestSent(ctx, info.FullMethod, GRPCStatusLabel(err), now)
 
 		if err != nil {
 			RecordErrorCode(err)

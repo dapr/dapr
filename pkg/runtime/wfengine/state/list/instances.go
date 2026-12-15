@@ -29,7 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dapr/components-contrib/state"
-	"github.com/dapr/dapr/pkg/runtime/compstore"
+	actorstate "github.com/dapr/dapr/pkg/actors/state"
 	wfstate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/state/errors"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -79,11 +79,14 @@ const (
 type DeriveFunc func(ctx context.Context, instanceID string) (*backend.BackendWorkflowSummary, error)
 
 type ListInstancesOptions struct {
-	ComponentStore *compstore.ComponentStore
-	Namespace      string
-	AppID          string
-	Request        *protos.ListInstancesRequest
-	Derive         DeriveFunc
+	// StoreResolver resolves the state store of the workflow actor type.
+	StoreResolver actorstate.StoreResolver
+	// WorkflowActorType is the app's workflow actor type, whose state store
+	// holds the instances.
+	WorkflowActorType string
+	AppID             string
+	Request           *protos.ListInstancesRequest
+	Derive            DeriveFunc
 }
 
 // ListInstances lists the workflow instances that match the filter of the
@@ -117,7 +120,7 @@ type ListInstancesOptions struct {
 // A failed call returns no token. The client calls again with the same token
 // and loses no instance.
 func ListInstances(ctx context.Context, opts ListInstancesOptions) (*protos.ListInstancesResponse, error) {
-	store, ks, err := actorStore(opts.ComponentStore)
+	store, ks, err := actorStore(opts.StoreResolver, opts.WorkflowActorType)
 	if err != nil {
 		return nil, err
 	}
@@ -152,9 +155,9 @@ func ListInstances(ctx context.Context, opts ListInstancesOptions) (*protos.List
 		now:    now,
 	}
 	sc := scope{
-		namespace: opts.Namespace,
-		appID:     opts.AppID,
-		idPrefix:  req.GetInstanceIdPrefix(),
+		workflowActorType: opts.WorkflowActorType,
+		appID:             opts.AppID,
+		idPrefix:          req.GetInstanceIdPrefix(),
 	}
 
 	for pages := 0; ; pages++ {

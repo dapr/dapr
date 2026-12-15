@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -112,8 +113,13 @@ func (p *proxy) handler(fromApp bool) grpc.StreamHandler {
 		},
 		grpcProxy.DirectorConnectionFactory(p.connectionFactory),
 		p.maxRequestBodySize,
+		fromApp,
 	)
 }
+
+// appCallbackPrefix matches the AppCallback, AppCallbackAlpha and
+// AppCallbackHealthCheck services.
+const appCallbackPrefix = "/dapr.proto.runtime.v1.AppCallback"
 
 func nopTeardown(destroy bool) {
 	// Nop
@@ -133,6 +139,22 @@ func (p *proxy) intercept(ctx context.Context, fullName string, fromApp bool) (c
 
 	appID := v[0]
 
+	// The internal API is for daprd to daprd calls. Relaying it for the app
+	// would let the app make those calls under this daprd's identity.
+	if fromApp && strings.HasPrefix(fullName, "/dapr.proto.internals.") {
+		log.Debugf("Refusing to relay internal API method %s to app %s", fullName, appID)
+		return ctx, nil, nil, nopTeardown, status.Error(codes.PermissionDenied, "the Dapr internal API cannot be called through the gRPC proxy")
+	}
+
+	// The app callback services are for daprd to call its own app, after it
+	// has applied the access policy, scopes and subscriptions to what it
+	// delivers. Proxied, a peer would deliver invocations, topic events,
+	// binding events and job triggers that none of those have checked.
+	if strings.HasPrefix(fullName, appCallbackPrefix) {
+		log.Debugf("Refusing to proxy app callback method %s to app %s", fullName, appID)
+		return ctx, nil, nil, nopTeardown, status.Error(codes.PermissionDenied, "the Dapr app callback API cannot be called through the gRPC proxy")
+	}
+
 	if p.remoteAppFn == nil {
 		return ctx, nil, nil, nopTeardown, errors.New("failed to proxy request: proxy not initialized. daprd startup may be incomplete")
 	}
@@ -150,12 +172,21 @@ func (p *proxy) intercept(ctx context.Context, fullName string, fromApp bool) (c
 	}
 
 	if isLocal {
-		// Normalize the method before ACL evaluation and dispatch.
+		// The proxy handler opens the stream to the app with the method name
+		// as received, so the ACL must evaluate that same string. A gRPC full
+		// method name (/package.Service/Method) is already in normalized form:
+		// reject one that NormalizeMethod would change rather than check a
+		// name other than the one the app routes.
 		normalizedName, normErr := method.NormalizeMethod(fullName)
 		if normErr != nil {
 			return ctx, nil, nil, nopTeardown, status.Errorf(codes.InvalidArgument, "invalid method: %v", normErr)
 		}
-		fullName = normalizedName
+		// A percent-encoded name is refused for the same reason: a server
+		// which decodes the path would route a method other than the one
+		// checked, and protobuf identifiers never contain a percent sign.
+		if normalizedName != fullName || strings.ContainsRune(fullName, '%') {
+			return ctx, nil, nil, nopTeardown, status.Errorf(codes.InvalidArgument, "invalid method: not in normalized form: %q", fullName)
+		}
 
 		// proxy locally to the app
 		if p.acl != nil {
