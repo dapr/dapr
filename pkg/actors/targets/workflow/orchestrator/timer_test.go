@@ -16,17 +16,26 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/fake"
 	remindersfake "github.com/dapr/dapr/pkg/actors/reminders/fake"
+	actorstate "github.com/dapr/dapr/pkg/actors/state"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/durabletask-go/backend"
 )
 
 func Test_timerReminderName(t *testing.T) {
@@ -880,4 +889,116 @@ func Test_deleteCancelledEventTimers(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, deleteCalled)
 	})
+}
+
+// Test_runWorkflow_staleTimerFiring verifies that a timer reminder's firing
+// is fed to a turn only when it resolves a timer history is waiting on. A
+// firing of a timer history has not created, or has created due at another
+// time, is what a turn whose save failed leaves armed, and the turn that runs
+// again would otherwise get its new timer completed early. Each drop is acked
+// without running a turn, after the cache it was judged on is confirmed.
+func Test_runWorkflow_staleTimerFiring(t *testing.T) {
+	t.Parallel()
+
+	const instanceID = "wf-stale-timer-firing"
+	const timerID int32 = 0
+	fireAt := timestamppb.New(time.Now().Add(time.Hour))
+	earlier := timestamppb.New(fireAt.AsTime().Add(-time.Second))
+
+	base := terminalHistory(instanceID)[:2]
+	with := func(events ...*backend.HistoryEvent) []*backend.HistoryEvent {
+		return append(append([]*backend.HistoryEvent{}, base...), events...)
+	}
+	created := func(at *timestamppb.Timestamp) *backend.HistoryEvent {
+		return &backend.HistoryEvent{
+			EventId: timerID, Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_TimerCreated{TimerCreated: &protos.TimerCreatedEvent{FireAt: at}},
+		}
+	}
+	fired := func(at *timestamppb.Timestamp) *backend.HistoryEvent {
+		return &backend.HistoryEvent{
+			EventId: -1, Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_TimerFired{TimerFired: &protos.TimerFiredEvent{TimerId: timerID, FireAt: at}},
+		}
+	}
+
+	tests := map[string]struct {
+		cached []*backend.HistoryEvent
+		// stored is the history in the store; nil means the cached one.
+		stored    []*backend.HistoryEvent
+		firingAt  *timestamppb.Timestamp
+		expDriven bool
+		expRetry  bool
+	}{
+		"a firing of the timer history waits on drives a turn": {
+			cached: with(created(fireAt)), firingAt: fireAt, expDriven: true,
+		},
+		"a firing of a timer with no fire time is matched by ID": {
+			cached: with(created(nil)), firingAt: fireAt, expDriven: true,
+		},
+		"a firing due at another time than the timer is dropped": {
+			cached: with(created(fireAt)), firingAt: earlier,
+		},
+		"a firing of a timer history has not created is dropped": {
+			cached: base, firingAt: earlier,
+		},
+		"a firing of a timer that has already fired is dropped": {
+			cached: with(created(fireAt), fired(fireAt)), firingAt: fireAt,
+		},
+		"a drop judged on a stale cache is retried, not acked": {
+			cached: base, stored: with(created(earlier)), firingAt: earlier, expRetry: true,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			stored, storedETag := test.cached, "meta-v1"
+			if test.stored != nil {
+				stored, storedETag = test.stored, "meta-v2"
+			}
+
+			var bulkGets atomic.Int32
+			var driven []*backend.HistoryEvent
+			fact, err := New(t.Context(), Options{
+				AppID:             "testapp",
+				WorkflowActorType: "workflow",
+				ActivityActorType: "activity",
+				ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
+				Scheduler: func(_ context.Context, wi *backend.WorkflowWorkItem) error {
+					driven = wi.NewEvents
+					wi.Properties[todo.CallbackChannelProperty].(chan bool) <- false
+					return nil
+				},
+				Actors: fake.New().WithState(func(context.Context) (actorstate.Interface, error) {
+					return etagStore(t, storedETag, 1, stored, nil, &bulkGets), nil
+				}),
+			})
+			require.NoError(t, err)
+
+			o := fact.GetOrCreate(instanceID).(*orchestrator)
+			o.state = cachedWithETag(test.cached, "meta-v1")
+			o.primeCachedState(o.state, nil)
+
+			data, err := anypb.New(&backend.DurableTimer{TimerEvent: fired(test.firingAt), Generation: o.state.Generation})
+			require.NoError(t, err)
+			completed, err := o.runWorkflow(t.Context(), &actorapi.Reminder{Name: timerReminderName(timerID), Data: data})
+			assert.Equal(t, todo.RunCompletedFalse, completed)
+
+			switch {
+			case test.expDriven:
+				require.Error(t, err, "the abandoned turn keeps the reminder")
+				require.Len(t, driven, 1)
+				assert.Equal(t, timerID, driven[0].GetTimerFired().GetTimerId())
+			case test.expRetry:
+				require.Error(t, err)
+				assert.True(t, wferrors.IsRecoverable(err), "a stale cache must be retried: %v", err)
+				assert.Nil(t, driven, "no turn may run on the stale cache")
+			default:
+				require.NoError(t, err, "the firing must be acked")
+				assert.Nil(t, driven, "a dropped firing must not reach a turn")
+			}
+		})
+	}
 }

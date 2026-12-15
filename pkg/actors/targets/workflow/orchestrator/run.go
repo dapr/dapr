@@ -90,7 +90,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	// delivered one.
 	wasCompleted := runtimestate.IsCompleted(o.rstate)
 
-	if done, c, terr := o.injectTimerReminderEvent(reminder, state); done {
+	if done, c, terr := o.injectTimerReminderEvent(ctx, reminder, state, fresh); done {
 		return c, terr
 	}
 
@@ -584,9 +584,11 @@ func (o *orchestrator) signOutgoingHistories(wi *backend.WorkflowWorkItem, creat
 	return nil
 }
 
-// injectTimerReminderEvent feeds a fired durable timer into the inbox.
+// injectTimerReminderEvent feeds a fired durable timer into the inbox, or
+// acks a firing of a timer the history is not waiting on (see
+// staleTimerFiring). fresh reports whether state was loaded by this call.
 // Reports whether the caller must return, and with what.
-func (o *orchestrator) injectTimerReminderEvent(reminder *actorapi.Reminder, state *wfenginestate.State) (bool, todo.RunCompleted, error) {
+func (o *orchestrator) injectTimerReminderEvent(ctx context.Context, reminder *actorapi.Reminder, state *wfenginestate.State, fresh bool) (bool, todo.RunCompleted, error) {
 	if !strings.HasPrefix(reminder.Name, "timer-") || runtimestate.IsCompleted(o.rstate) {
 		return false, todo.RunCompletedFalse, nil
 	}
@@ -607,6 +609,20 @@ func (o *orchestrator) injectTimerReminderEvent(reminder *actorapi.Reminder, sta
 	// reminder could contain arbitrary event types to inject into the inbox.
 	if timerEvent.GetTimerFired() == nil {
 		return true, todo.RunCompletedTrue, fmt.Errorf("workflow actor '%s': timer reminder contains non-TimerFired event type %T", o.actorID, timerEvent.GetEventType())
+	}
+	if reason := staleTimerFiring(state.History, timerEvent.GetTimerFired()); reason != "" {
+		// Judge a drop on the stored history: a cache that trails a peer's
+		// save may not hold the TimerCreated yet.
+		if !fresh {
+			if err := o.confirmCachedState(ctx, state); err != nil {
+				if errors.Is(err, api.ErrInstanceNotFound) {
+					return true, todo.RunCompletedTrue, nil
+				}
+				return true, todo.RunCompletedFalse, err
+			}
+		}
+		log.Infof("Workflow actor '%s': dropping the firing of timer %d from reminder '%s': %s", o.actorID, timerEvent.GetTimerFired().GetTimerId(), reminder.Name, reason)
+		return true, todo.RunCompletedFalse, nil
 	}
 	// timer fired event is precreated at the moment of creating the timer
 	// set the timestamp to now so it is accurately recorded in the history

@@ -61,6 +61,36 @@ func hasUnfiredTimers(rs *protos.WorkflowRuntimeState) bool {
 	return created > fired
 }
 
+// staleTimerFiring reports why a timer reminder's firing tf belongs to no
+// timer history is waiting on, or "" when it resolves one. A turn arms its
+// timers before it saves, so when the save fails, the turn's timer reminders
+// stay armed for timers history never records. The turn that runs again
+// creates each timer afresh under the same ID, with a later fire time, and
+// the earlier reminder's firing would complete the new timer early. Such a
+// firing names no TimerCreated in history, or names one due at another time.
+// A firing of a timer history records as fired is a redelivery. Each timer
+// reminder carries its TimerCreated's FireAt, so a firing or timer with no
+// FireAt is matched by ID alone.
+func staleTimerFiring(history []*backend.HistoryEvent, tf *protos.TimerFiredEvent) string {
+	id := tf.GetTimerId()
+	var created *protos.TimerCreatedEvent
+	for _, e := range history {
+		if fired := e.GetTimerFired(); fired != nil && fired.GetTimerId() == id {
+			return fmt.Sprintf("timer %d has already fired", id)
+		}
+		if tc := e.GetTimerCreated(); tc != nil && e.GetEventId() == id {
+			created = tc
+		}
+	}
+	switch {
+	case created == nil:
+		return fmt.Sprintf("the workflow has not created timer %d", id)
+	case created.GetFireAt() != nil && tf.GetFireAt() != nil && !created.GetFireAt().AsTime().Equal(tf.GetFireAt().AsTime()):
+		return fmt.Sprintf("it is due at %s, but timer %d is due at %s", tf.GetFireAt().AsTime().Format(time.RFC3339Nano), id, created.GetFireAt().AsTime().Format(time.RFC3339Nano))
+	}
+	return ""
+}
+
 // timerReminderName returns the deterministic reminder name for a timer with
 // the given ID. Timer reminders use deterministic names (no random suffix) so
 // they can be reliably deleted when no longer needed.
