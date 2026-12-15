@@ -14,5 +14,8 @@ limitations under the License.
 package accesspolicy
 
 import (
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/builtin"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/forged"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/replace"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/accesspolicy/requires"
 )

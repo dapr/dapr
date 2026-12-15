@@ -103,4 +103,61 @@ func TestTracingOnNewPublishedMessage(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("null cloud event with TraceParent in metadata is delivered", func(t *testing.T) {
+		comp := &mockSubscribePubSub{}
+		require.NoError(t, comp.Init(t.Context(), contribpubsub.Metadata{}))
+
+		resp := contribpubsub.AppResponse{
+			Status: contribpubsub.Success,
+		}
+
+		respB, _ := json.Marshal(resp)
+
+		fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+			WithRawDataBytes(respB).
+			WithContentType("application/json")
+		defer fakeResp.Close()
+
+		mockAppChannel := new(channelt.MockAppChannel)
+		mockAppChannel.Init()
+		mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), mock.Anything).Return(fakeResp, nil)
+
+		ps, err := New(Options{
+			Resiliency: resiliency.New(log),
+			Postman: http.New(http.Options{
+				Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+			}),
+			PubSub:     &runtimePubsub.PubsubItem{Component: comp},
+			AppID:      TestRuntimeConfigID,
+			PubSubName: "testpubsub",
+			Topic:      "topic0",
+			Route: runtimePubsub.Subscription{
+				Rules: []*runtimePubsub.Rule{
+					{Path: "orders"},
+				},
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			ps.Stop()
+		})
+
+		traceparent := "00-0af7651916cd43dd8448eb211c80319c-b9c7c989f97918e1-01"
+		tracestate := "abc=xyz"
+		// A `null` body (e.g. a Kafka tombstone) decodes into a nil map and
+		// must not panic when the tracing fields are taken from the metadata.
+		err = comp.Publish(t.Context(), &contribpubsub.PublishRequest{
+			PubsubName: "testpubsub",
+			Topic:      "topic0",
+			Data:       []byte(`null`),
+			Metadata:   map[string]string{contribpubsub.TraceParentField: traceparent, contribpubsub.TraceStateField: tracestate},
+		})
+		require.NoError(t, err)
+
+		reqMetadata := mockAppChannel.GetInvokedRequestMetadata()
+		mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
+		assert.Contains(t, reqMetadata["orders"][contribpubsub.TraceParentField], traceparent)
+		assert.Contains(t, reqMetadata["orders"][contribpubsub.TraceStateField], tracestate)
+	})
 }

@@ -16,6 +16,7 @@ package universal
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/dapr/components-contrib/state"
@@ -99,13 +100,25 @@ func (a *Universal) QueryStateAlpha1(ctx context.Context, in *runtimev1pb.QueryS
 		return &runtimev1pb.QueryStateResponse{}, nil
 	}
 
+	// The component is not told which app is asking, and a store shared by
+	// several apps returns the rows of all of them. Keep only the rows under
+	// the key prefix of this app, as the key/value API does. The token is
+	// passed on so that paging continues past a page of other apps' rows.
+	prefix, err := stateLoader.GetModifiedStateKey("", in.GetStoreName(), a.appID)
+	if err != nil {
+		return nil, err
+	}
+
 	ret := &runtimev1pb.QueryStateResponse{
-		Results:  make([]*runtimev1pb.QueryStateItem, len(resp.Results)),
+		Results:  make([]*runtimev1pb.QueryStateItem, 0, len(resp.Results)),
 		Token:    resp.Token,
 		Metadata: resp.Metadata,
 	}
 
 	for i := range resp.Results {
+		if !strings.HasPrefix(resp.Results[i].Key, prefix) {
+			continue
+		}
 		row := &runtimev1pb.QueryStateItem{
 			Key:   stateLoader.GetOriginalStateKey(resp.Results[i].Key),
 			Data:  resp.Results[i].Data,
@@ -114,7 +127,7 @@ func (a *Universal) QueryStateAlpha1(ctx context.Context, in *runtimev1pb.QueryS
 		if resp.Results[i].ETag != nil {
 			row.Etag = *resp.Results[i].ETag
 		}
-		ret.Results[i] = row
+		ret.Results = append(ret.Results, row)
 	}
 
 	return ret, nil

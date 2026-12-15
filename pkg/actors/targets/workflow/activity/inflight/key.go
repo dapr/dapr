@@ -15,6 +15,7 @@ package inflight
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -24,6 +25,20 @@ import (
 // actor ID it extends, such as "wf::5" and "wf::5::2".
 func KeyPrefix(actorID string) string {
 	return strconv.Itoa(len(actorID)) + "|" + actorID + "::"
+}
+
+// ActorID returns the actor ID of a key made by Key: the inverse of
+// KeyPrefix. It reports false if key does not start with a KeyPrefix.
+func ActorID(key string) (string, bool) {
+	length, rest, ok := strings.Cut(key, "|")
+	if !ok {
+		return "", false
+	}
+	n, err := strconv.Atoi(length)
+	if err != nil || n < 0 || n > len(rest) || !strings.HasPrefix(rest[n:], "::") {
+		return "", false
+	}
+	return rest[:n], true
 }
 
 // Key returns the inflight Map key for an activity invocation. It pairs the

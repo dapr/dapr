@@ -30,6 +30,21 @@ import (
 func (c *connections) markPending(types []string) {
 	for _, t := range types {
 		c.pendingTypes[t] = struct{}{}
+		if _, locked := c.lockedTypes[t]; !locked {
+			c.readyTypes[t] = struct{}{}
+		}
+	}
+}
+
+// releaseType unlocks an actor type held by the round seq. If the type
+// changed while locked, it becomes ready for the next round.
+func (c *connections) releaseType(t string, seq uint64) {
+	if c.lockedTypes[t] != seq {
+		return
+	}
+	delete(c.lockedTypes, t)
+	if _, pending := c.pendingTypes[t]; pending {
+		c.readyTypes[t] = struct{}{}
 	}
 }
 
@@ -44,19 +59,17 @@ func (c *connections) maybeDisseminate() {
 
 	if len(c.streams) == 0 {
 		clear(c.pendingTypes)
+		clear(c.readyTypes)
 		return
 	}
 
-	types := make([]string, 0, len(c.pendingTypes))
-	for t := range c.pendingTypes {
-		if _, locked := c.lockedTypes[t]; locked {
-			continue
-		}
+	if len(c.readyTypes) == 0 {
+		return
+	}
+
+	types := make([]string, 0, len(c.readyTypes))
+	for t := range c.readyTypes {
 		types = append(types, t)
-	}
-
-	if len(types) == 0 {
-		return
 	}
 	sort.Strings(types)
 
@@ -75,6 +88,7 @@ func (c *connections) maybeDisseminate() {
 		c.versions[t]++
 		c.lockedTypes[t] = seq
 		delete(c.pendingTypes, t)
+		delete(c.readyTypes, t)
 		monitoring.RecordPlacementTableUpdate(c.namespace, t)
 	}
 
@@ -188,9 +202,7 @@ func (c *connections) completeRound(r *round) {
 	c.timeoutQ.Dequeue(r.seq)
 	delete(c.rounds, r.seq)
 	for _, t := range r.types {
-		if c.lockedTypes[t] == r.seq {
-			delete(c.lockedTypes, t)
-		}
+		c.releaseType(t, r.seq)
 	}
 
 	if c.coalesceWindow > 0 && len(c.pendingTypes) > 0 {
@@ -233,9 +245,7 @@ func (c *connections) handleTimeout(t *loops.RoundTimeout) {
 	// them for the surviving streams.
 	delete(c.rounds, t.Seq)
 	for _, typ := range r.types {
-		if c.lockedTypes[typ] == t.Seq {
-			delete(c.lockedTypes, typ)
-		}
+		c.releaseType(typ, t.Seq)
 	}
 
 	// Survivors still hold the aborted round's LOCK and timer: send its
