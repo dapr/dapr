@@ -19,11 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	retry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"google.golang.org/grpc"
@@ -77,7 +78,7 @@ func newRequestFn(opts Options, trustAnchors trustanchors.Interface, cptd spiffe
 
 	fn := func(ctx context.Context, csrDER []byte) (*spiffe.SVIDResponse, error) {
 		conn, err := dialSentry(ctx, sentryAddress, grpc.WithTransportCredentials(
-			credentials.NewTLS(tlsconfig.TLSClientConfig(trustAnchors, tlsconfig.AuthorizeID(sentryID))),
+			credentials.NewTLS(hybridOnly(tlsconfig.TLSClientConfig(trustAnchors, tlsconfig.AuthorizeID(sentryID)))),
 		))
 		if err != nil {
 			diagnostics.DefaultMonitoring.MTLSWorkLoadCertRotationFailed("sentry_conn")
@@ -107,7 +108,11 @@ func newRequestFn(opts Options, trustAnchors trustanchors.Interface, cptd spiffe
 			Token:          token,
 			Namespace:      ns,
 			TokenValidator: tokenValidator,
-			JwtAudiences:   opts.JwtAudiences,
+			// go-spiffe rejects JWT SVIDs with an empty audience value, which a
+			// trailing comma in --sentry-request-jwt-audiences would produce.
+			JwtAudiences: slices.DeleteFunc(slices.Clone(opts.JwtAudiences), func(aud string) bool {
+				return aud == ""
+			}),
 		}
 
 		if trustDomain != nil {
@@ -146,7 +151,7 @@ func newRequestFn(opts Options, trustAnchors trustanchors.Interface, cptd spiffe
 				return nil, fmt.Errorf("error parsing JWT: %w", err)
 			}
 
-			if len(tkn.Audience()) == 0 {
+			if tknAud, _ := tkn.Audience(); len(tknAud) == 0 {
 				diagnostics.DefaultMonitoring.MTLSWorkLoadCertRotationFailed("jwt_aud")
 				return nil, errors.New("JWT audience is empty")
 			}
@@ -165,7 +170,7 @@ func newRequestFn(opts Options, trustAnchors trustanchors.Interface, cptd spiffe
 				return nil, fmt.Errorf("error parsing JWT: %w", err)
 			}
 
-			if len(tkn.Audience()) != 1 || aud != tkn.Audience()[0] {
+			if tknAud, _ := tkn.Audience(); len(tknAud) != 1 || aud != tknAud[0] {
 				diagnostics.DefaultMonitoring.MTLSWorkLoadCertRotationFailed("jwt_aud")
 				return nil, errors.New("JWT audience mismatch")
 			}

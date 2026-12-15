@@ -25,8 +25,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -209,7 +209,7 @@ func TestJWTRoundTripper_CachesUntilHalfLife(t *testing.T) {
 			Expiration(time.Now().Add(5 * time.Minute)).
 			Build()
 		require.NoError(t, err)
-		signed, err := jwt.Sign(tkn, jwt.WithKey(jwa.ES256, key))
+		signed, err := jwt.Sign(tkn, jwt.WithKey(jwa.ES256(), key))
 		require.NoError(t, err)
 		return string(signed), nil
 	})

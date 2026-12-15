@@ -30,7 +30,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwa"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -506,7 +506,7 @@ func TestNew(t *testing.T) {
 			JWKS:               jwks,
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -525,7 +525,7 @@ func TestNew(t *testing.T) {
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
 			PathPrefix:         new("/auth"),
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -541,7 +541,7 @@ func TestNew(t *testing.T) {
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
 			AllowedHosts:       allowedHosts,
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -556,7 +556,7 @@ func TestNew(t *testing.T) {
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
 			JWTIssuer:          new("https://auth.example.com"),
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -659,7 +659,7 @@ func NewOptions(t *testing.T) Options {
 		Port:               8443,
 		ListenAddress:      "0.0.0.0",
 		Healthz:            healthz.New(),
-		SignatureAlgorithm: jwa.ES256,
+		SignatureAlgorithm: jwa.ES256(),
 	}
 }
 

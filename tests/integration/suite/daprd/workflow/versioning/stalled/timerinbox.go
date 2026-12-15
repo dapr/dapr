@@ -131,7 +131,7 @@ func (d *timerinbox) Run(t *testing.T, ctx context.Context) {
 	// A stalled workflow must still answer status queries.
 	md, err := client.FetchWorkflowMetadata(ctx, id)
 	if assert.NoError(t, err, "fetching the metadata of a stalled workflow must succeed") {
-		assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_STALLED.String(), md.RuntimeStatus.String())
+		assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_STALLED.String(), md.GetRuntimeStatus().String())
 	}
 
 	// A normal purge of a stalled workflow must be rejected because it is

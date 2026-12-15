@@ -382,7 +382,7 @@ func TestErrorFromHTTPResponseCode(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, codes.NotFound, s.Code())
 		assert.Equal(t, "Not Found", s.Message())
-		errInfo := (s.Details()[0]).(*epb.ErrorInfo)
+		errInfo := s.Details()[0].(*epb.ErrorInfo)
 		assert.Equal(t, "404", errInfo.GetMetadata()[errorInfoHTTPCodeMetadata])
 		assert.Equal(t, "Not Found", errInfo.GetMetadata()[errorInfoHTTPErrorMetadata])
 	})
@@ -396,7 +396,7 @@ func TestErrorFromHTTPResponseCode(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, codes.Unknown, s.Code())
 		assert.Equal(t, "Internal Server Error", s.Message())
-		errInfo := (s.Details()[0]).(*epb.ErrorInfo)
+		errInfo := s.Details()[0].(*epb.ErrorInfo)
 		assert.Equal(t, "500", errInfo.GetMetadata()[errorInfoHTTPCodeMetadata])
 		assert.Equal(t, "HTTPExtensions is not given", errInfo.GetMetadata()[errorInfoHTTPErrorMetadata])
 	})
@@ -409,7 +409,7 @@ func TestErrorFromHTTPResponseCode(t *testing.T) {
 
 		// assert
 		s, _ := status.FromError(err)
-		errInfo := (s.Details()[0]).(*epb.ErrorInfo)
+		errInfo := s.Details()[0].(*epb.ErrorInfo)
 		assert.Len(t, errInfo.GetMetadata()[errorInfoHTTPErrorMetadata], 63)
 	})
 }

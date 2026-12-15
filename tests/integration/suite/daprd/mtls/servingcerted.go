@@ -51,5 +51,5 @@ func (s *servingcerted) Run(t *testing.T, ctx context.Context) {
 	s.sentry.WaitUntilRunning(t, ctx)
 	s.daprd.WaitUntilRunning(t, ctx)
 
-	cert.AssertEd25519ServingCert(t, ctx, "localhost:"+strconv.Itoa(s.daprd.InternalGRPCPort()))
+	cert.AssertECDSAP384ServingCert(t, ctx, "localhost:"+strconv.Itoa(s.daprd.InternalGRPCPort()))
 }

@@ -1,6 +1,6 @@
 module controllergen
 
-go 1.26.11
+go 1.27.4
 
 require sigs.k8s.io/controller-tools v0.17.0
 

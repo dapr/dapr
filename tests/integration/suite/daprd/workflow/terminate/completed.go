@@ -64,7 +64,6 @@ func (c *completed) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	require.NoError(t, cl.TerminateWorkflow(ctx, id))
 
-	//nolint:staticcheck
 	_, err = c.workflow.Dapr().GRPCClient(t, ctx).TerminateWorkflowAlpha1(ctx, &rtv1.TerminateWorkflowRequest{
 		InstanceId:        string(id),
 		WorkflowComponent: "dapr",

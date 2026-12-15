@@ -101,7 +101,7 @@ func (h *http) Run(t *testing.T, ctx context.Context) {
 	}, time.Second*10, time.Millisecond*10)
 
 	require.NotNil(t, h.rid.Load())
-	id := *(h.rid.Load())
+	id := *h.rid.Load()
 
 	for range 22 {
 		go func() {

@@ -163,7 +163,7 @@ func RemoveHistoryEvent(t *testing.T, ctx context.Context, db *sqlite.SQLite, da
 	key, metaRaw := db.ReadStateValue(t, ctx, instanceID, "metadata")
 	var metadata backend.BackendWorkflowStateMetadata
 	require.NoError(t, proto.Unmarshal(metaRaw, &metadata))
-	require.Positive(t, metadata.HistoryLength)
+	require.Positive(t, metadata.GetHistoryLength())
 	metadata.HistoryLength--
 	updatedMeta, err := proto.Marshal(&metadata)
 	require.NoError(t, err)

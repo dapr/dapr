@@ -34,9 +34,9 @@ var httpClient *http.Client
 func init() {
 	httpClient = &http.Client{
 		Transport: &http.Transport{
-			Dial: (&net.Dialer{
+			DialContext: (&net.Dialer{
 				Timeout: DefaultProbeTimeout,
-			}).Dial,
+			}).DialContext,
 		},
 	}
 }

@@ -147,7 +147,7 @@ func (f *Stalled) waitForStatus(t *testing.T, ctx context.Context, id api.Instan
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		md, err := f.CurrentClient.FetchWorkflowMetadata(ctx, id)
 		require.NoError(c, err)
-		assert.Equal(c, status.String(), md.RuntimeStatus.String())
+		assert.Equal(c, status.String(), md.GetRuntimeStatus().String())
 	}, 20*time.Second, 10*time.Millisecond)
 }
 
@@ -156,7 +156,7 @@ func (f *Stalled) WaitForStalled(t *testing.T, ctx context.Context, id api.Insta
 	f.waitForStatus(t, ctx, id, protos.OrchestrationStatus_ORCHESTRATION_STATUS_STALLED)
 	hist, err := f.CurrentClient.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
-	executionStalled := hist.Events[len(hist.Events)-1].GetExecutionStalled()
+	executionStalled := hist.GetEvents()[len(hist.GetEvents())-1].GetExecutionStalled()
 	require.NotNil(t, executionStalled)
 	return executionStalled
 }
@@ -166,7 +166,7 @@ func (f *Stalled) WaitForCompleted(t *testing.T, ctx context.Context, id api.Ins
 	f.waitForStatus(t, ctx, id, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED)
 	hist, err := f.CurrentClient.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
-	require.NotNil(t, hist.Events[len(hist.Events)-1].GetExecutionCompleted())
+	require.NotNil(t, hist.GetEvents()[len(hist.GetEvents())-1].GetExecutionCompleted())
 }
 
 func (f *Stalled) WaitForNumberOfOrchestrationStartedEvents(t *testing.T, ctx context.Context, id api.InstanceID, expected int) {
@@ -175,7 +175,7 @@ func (f *Stalled) WaitForNumberOfOrchestrationStartedEvents(t *testing.T, ctx co
 		hist, err := f.CurrentClient.GetInstanceHistory(ctx, id)
 		require.NoError(c, err)
 		count := 0
-		for _, event := range hist.Events {
+		for _, event := range hist.GetEvents() {
 			if event.GetWorkflowStarted() != nil {
 				count++
 			}
@@ -189,7 +189,7 @@ func (f *Stalled) CountStalledEvents(t *testing.T, ctx context.Context, id api.I
 	hist, err := f.CurrentClient.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
 	count := 0
-	for _, event := range hist.Events {
+	for _, event := range hist.GetEvents() {
 		if event.GetExecutionStalled() != nil {
 			count++
 		}

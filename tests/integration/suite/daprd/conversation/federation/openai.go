@@ -149,8 +149,13 @@ func (o *openaiWIF) Run(t *testing.T, ctx context.Context) {
 	assert.Equal(t, "idp_test", exchanges[0].IdentityProviderID)
 	assert.Equal(t, "svc_acct_test", exchanges[0].ServiceAccountID)
 	tkn := exchanges[0].Token
-	assert.Equal(t, "spiffe://public/ns/default/wif-app", tkn.Subject())
-	assert.Equal(t, issuer, tkn.Issuer())
-	assert.Equal(t, []string{openai.Audience}, tkn.Audience())
-	assert.Equal(t, 5*time.Minute, tkn.Expiration().Sub(tkn.IssuedAt()))
+	sub, _ := tkn.Subject()
+	iss, _ := tkn.Issuer()
+	aud, _ := tkn.Audience()
+	exp, _ := tkn.Expiration()
+	iat, _ := tkn.IssuedAt()
+	assert.Equal(t, "spiffe://public/ns/default/wif-app", sub)
+	assert.Equal(t, issuer, iss)
+	assert.Equal(t, []string{openai.Audience}, aud)
+	assert.Equal(t, 5*time.Minute, exp.Sub(iat))
 }

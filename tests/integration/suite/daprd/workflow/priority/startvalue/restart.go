@@ -101,7 +101,7 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 
 	_, err := client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("same"),
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 4))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW))
 	require.NoError(t, err)
 
 	meta, err := client.WaitForWorkflowCompletion(ctx, "same")
@@ -111,7 +111,7 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 	shut()
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("same"),
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND, 5))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND))
 	require.NoError(t, err)
 
 	sched0 := r.workflow.SchedulerClientN(t, ctx, 0)
@@ -127,8 +127,8 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 			got[id] = fmt.Sprintf("%s %d", strings.TrimPrefix(meta.GetPriority().GetLevel().String(), "PRIORITY_LEVEL_"), meta.GetPriority().GetFairnessWeight())
 		}
 		assert.Equal(col, map[string]string{
-			// The new start value background 5 replaces the old low 4.
-			"same": "BACKGROUND 5",
+			// The new start level background replaces the old low.
+			"same": "BACKGROUND 2",
 		}, got)
 	}, time.Second*10, time.Millisecond*10)
 	open()

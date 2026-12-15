@@ -27,9 +27,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -56,7 +56,7 @@ func init() {
 	if err != nil {
 		log.Fatalf("failed to generate private key: %v", err)
 	}
-	jwtSigningKeyPriv, err = jwk.FromRaw(privK)
+	jwtSigningKeyPriv, err = jwk.Import(privK)
 	if err != nil {
 		log.Fatalf("failed to import private key as JWK: %v", err)
 	}
@@ -102,7 +102,7 @@ func signJWT(builder *jwt.Builder) ([]byte, error) {
 		return nil, err
 	}
 
-	return jwt.Sign(token, jwt.WithKey(jwa.EdDSA, jwtSigningKeyPriv))
+	return jwt.Sign(token, jwt.WithKey(jwa.EdDSA(), jwtSigningKeyPriv))
 }
 
 func validateCertificateResponse(t *testing.T, res *sentrypbv1.SignCertificateResponse, sentryBundle bundle.Bundle, expectSPIFFEID string) {

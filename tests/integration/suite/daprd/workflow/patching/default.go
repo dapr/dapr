@@ -63,7 +63,7 @@ func (d *defaultToPatched) Run(t *testing.T, ctx context.Context) {
 	hist, err := client.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
 	var orchestratorStarted *protos.WorkflowStartedEvent
-	for _, event := range hist.Events {
+	for _, event := range hist.GetEvents() {
 		if event.GetWorkflowStarted() != nil {
 			orchestratorStarted = event.GetWorkflowStarted()
 			break

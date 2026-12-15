@@ -90,7 +90,7 @@ func (d *defaultmax) Run(t *testing.T, ctx context.Context) {
 	}, time.Second*10, time.Millisecond*10)
 
 	require.NotNil(t, d.rid.Load())
-	id := *(d.rid.Load())
+	id := *d.rid.Load()
 
 	for range 31 {
 		go func() {

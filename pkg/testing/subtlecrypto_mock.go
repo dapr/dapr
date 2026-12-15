@@ -21,7 +21,7 @@ import (
 	// Blank import for the embed package.
 	_ "embed"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	contribCrypto "github.com/dapr/components-contrib/crypto"
 )
@@ -91,7 +91,7 @@ func (c FakeSubtleCrypto) WrapKey(ctx context.Context, plaintextKey jwk.Key, alg
 	case "error":
 		err = errors.New("simulated error")
 	case "aes-passthrough":
-		err = plaintextKey.Raw(&wrappedKey)
+		err = jwk.Export(plaintextKey, &wrappedKey)
 	}
 	return
 }
@@ -100,11 +100,11 @@ func (c FakeSubtleCrypto) UnwrapKey(ctx context.Context, wrappedKey []byte, algo
 	// Doesn't actually do any encryption
 	switch keyName {
 	case "good", "good-notag", "good-tag":
-		return jwk.FromRaw(oneHundredTwentyEightBits)
+		return jwk.Import(oneHundredTwentyEightBits)
 	case "error":
 		err = errors.New("simulated error")
 	case "aes-passthrough":
-		return jwk.FromRaw(wrappedKey)
+		return jwk.Import(wrappedKey)
 	}
 	return
 }

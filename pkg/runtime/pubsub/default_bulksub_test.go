@@ -765,6 +765,7 @@ type fakeFeaturePubSub struct {
 
 func (f *fakeFeaturePubSub) Init(context.Context, contribPubsub.Metadata) error { return nil }
 func (f *fakeFeaturePubSub) Features() []contribPubsub.Feature                  { return f.features }
+
 func (f *fakeFeaturePubSub) Publish(context.Context, *contribPubsub.PublishRequest) error {
 	return nil
 }

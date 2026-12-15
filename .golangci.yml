@@ -28,6 +28,7 @@ linters:
     - errorlint
     - exhaustive
     - exhaustruct
+    - exhaustruct_v5
     - fatcontext
     - forcetypeassert
     - funlen
@@ -50,6 +51,9 @@ linters:
     - noctx
     - nonamedreturns
     - paralleltest
+    # prealloc v1.1 also flags slice literals passed to append, where
+    # preallocating would make appended copies share a backing array.
+    - prealloc
     - predeclared
     - rowserrcheck
     - sqlclosecheck
@@ -109,21 +113,21 @@ linters:
             - pkg: gopkg.in/yaml.v2
               desc: must use gopkg.in/yaml.v3
             - pkg: github.com/golang-jwt/jwt
-              desc: must use github.com/lestrrat-go/jwx/v2
+              desc: must use github.com/lestrrat-go/jwx/v3
             - pkg: github.com/golang-jwt/jwt/v2
-              desc: must use github.com/lestrrat-go/jwx/v2
+              desc: must use github.com/lestrrat-go/jwx/v3
             - pkg: github.com/golang-jwt/jwt/v3
-              desc: must use github.com/lestrrat-go/jwx/v2
+              desc: must use github.com/lestrrat-go/jwx/v3
             - pkg: github.com/golang-jwt/jwt/v4
-              desc: must use github.com/lestrrat-go/jwx/v2
+              desc: must use github.com/lestrrat-go/jwx/v3
             - pkg: github.com/gogo/status
               desc: must use google.golang.org/grpc/status
             - pkg: github.com/gogo/protobuf
               desc: must use google.golang.org/protobuf
             - pkg: github.com/lestrrat-go/jwx/jwa
-              desc: must use github.com/lestrrat-go/jwx/v2
+              desc: must use github.com/lestrrat-go/jwx/v3
             - pkg: github.com/lestrrat-go/jwx/jwt
-              desc: must use github.com/lestrrat-go/jwx/v2
+              desc: must use github.com/lestrrat-go/jwx/v3
             - pkg: github.com/labstack/gommon/log
               desc: must use github.com/dapr/kit/logger
             - pkg: github.com/gobuffalo/logger
@@ -136,6 +140,9 @@ linters:
       max-blank-identifiers: 2
     gosec:
       excludes:
+        - G118 # Context cancel or background context in goroutines (false positives)
+        - G122 # Race-prone paths in filepath.Walk callbacks (test code only)
+        - G123 # VerifyPeerCertificate with session resumption (test code only)
         - G703 # Path traversal via taint analysis (false positives)
         - G704 # SSRF via taint analysis (false positives)
         - G705 # XSS via taint analysis (false positives)
@@ -156,6 +163,19 @@ linters:
     goconst:
       min-len: 3
       min-occurrences: 5
+      # goconst v1.11 also counts strings in composite literals. Exclude
+      # them to keep the checks golangci-lint v2.10.1 ran.
+      exclude-types:
+        - Call
+        - CompositeLit
+    modernize:
+      # Analyzers that golangci-lint v2.10.1 did not run.
+      disable:
+        - embedlit
+        - errorsastype
+        - slicesbackward
+        - slicesclip
+        - stringscut
     gocritic:
       disabled-checks:
         - regexpMust
@@ -202,10 +222,6 @@ linters:
         - someword
     nakedret:
       max-func-lines: 30
-    prealloc:
-      simple: true
-      range-loops: true
-      for-loops: false
     revive:
       confidence: 0.8
     whitespace:
@@ -224,6 +240,12 @@ linters:
       - common-false-positives
       - legacy
       - std-error-handling
+    rules:
+      # Deprecated dapr API fields are still set for older sidecars, and
+      # h2c clients need these http2.Transport options.
+      - linters:
+          - staticcheck
+        text: 'SA1019: \((github\.com/dapr/dapr/pkg/proto/|golang\.org/x/net/http2\.Transport\)\.(AllowHTTP|DialTLS))'
     paths:
       - ^pkg.*client.*clientset.*versioned.*
       - ^pkg.*client.*informers.*externalversions.*

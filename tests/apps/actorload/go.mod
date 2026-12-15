@@ -1,6 +1,6 @@
 module github.com/dapr/dapr/tests/apps/actorload
 
-go 1.26.11
+go 1.27.4
 
 require (
 	fortio.org/fortio v1.6.8

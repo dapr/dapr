@@ -101,7 +101,7 @@ func (c *startedlevel) Run(t *testing.T, ctx context.Context) {
 
 	client := c.workflow.BackendClientN(t, ctx, 0)
 	c.workflow.BackendClientN(t, ctx, 1)
-	id, err := client.ScheduleNewWorkflow(ctx, "parent", api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_HIGH, 0))
+	id, err := client.ScheduleNewWorkflow(ctx, "parent", api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_HIGH))
 	require.NoError(t, err)
 
 	sched := c.workflow.SchedulerClientN(t, ctx, 1)

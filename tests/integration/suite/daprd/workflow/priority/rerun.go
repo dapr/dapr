@@ -116,17 +116,17 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 	client := r.workflow.BackendClient(t, ctx)
 
 	_, err := client.ScheduleNewWorkflow(ctx, "parent",
-		api.WithInstanceID("entry"),
-		api.WithInput("entry-child"))
+		api.WithInstanceID("config"),
+		api.WithInput("config-child"))
 	require.NoError(t, err)
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("start"),
 		api.WithInput("start-child"),
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 4)) // used bc no config entry for plain wf
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW)) // used bc no config entry for plain wf
 	require.NoError(t, err)
 
-	for _, id := range []api.InstanceID{"entry", "start"} {
+	for _, id := range []api.InstanceID{"config", "start"} {
 		meta, waitErr := client.WaitForWorkflowCompletion(ctx, id)
 		require.NoError(t, waitErr)
 		require.True(t, api.WorkflowMetadataIsComplete(meta), string(id))
@@ -136,9 +136,9 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 	// the activity's result and starts the child again, which a rerun names
 	// <new instance ID>:0001.
 	shut()
-	_, err = client.RerunWorkflowFromEvent(ctx, "entry", 0, api.WithRerunNewInstanceID("rerun-entry-act"))
+	_, err = client.RerunWorkflowFromEvent(ctx, "config", 0, api.WithRerunNewInstanceID("rerun-config-act"))
 	require.NoError(t, err)
-	_, err = client.RerunWorkflowFromEvent(ctx, "entry", 1, api.WithRerunNewInstanceID("rerun-entry-child"))
+	_, err = client.RerunWorkflowFromEvent(ctx, "config", 1, api.WithRerunNewInstanceID("rerun-config-child"))
 	require.NoError(t, err)
 	_, err = client.RerunWorkflowFromEvent(ctx, "start", 0, api.WithRerunNewInstanceID("rerun-start-act"))
 	require.NoError(t, err)
@@ -158,19 +158,19 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 			got[id] = fmt.Sprintf("%s %d", strings.TrimPrefix(meta.GetPriority().GetLevel().String(), "PRIORITY_LEVEL_"), meta.GetPriority().GetFairnessWeight())
 		}
 		assert.Equal(col, map[string]string{
-			// The rerun of the entry instance keeps parent's config entry critical 6.
-			"rerun-entry-act": "CRITICAL 6",
-			// The rerun's child inherits parent's critical 6.
-			"rerun-entry-child:0001": "CRITICAL 6",
-			// The rerun of start keeps the start value low 4.
-			"rerun-start-act": "LOW 4",
-			// The rerun's child inherits the start value low 4.
-			"rerun-start-child:0001": "LOW 4",
+			// The rerun of the config instance keeps parent's config entry critical 6.
+			"rerun-config-act": "CRITICAL 6",
+			// The rerun's child inherits parent's critical, with the default's weight 2.
+			"rerun-config-child:0001": "CRITICAL 2",
+			// The rerun of start keeps the start level low.
+			"rerun-start-act": "LOW 2",
+			// The rerun's child inherits the start level low.
+			"rerun-start-child:0001": "LOW 2",
 		}, got)
 	}, time.Second*10, time.Millisecond*10)
 
 	open()
-	for _, id := range []api.InstanceID{"rerun-entry-act", "rerun-entry-child", "rerun-start-act", "rerun-start-child"} {
+	for _, id := range []api.InstanceID{"rerun-config-act", "rerun-config-child", "rerun-start-act", "rerun-start-child"} {
 		meta, err := client.WaitForWorkflowCompletion(ctx, id)
 		require.NoError(t, err)
 		assert.True(t, api.WorkflowMetadataIsComplete(meta), string(id))

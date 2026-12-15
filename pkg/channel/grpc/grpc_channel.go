@@ -175,7 +175,7 @@ func (g *Channel) sendJob(ctx context.Context, name string, data *anypb.Any) (*i
 			// Fallback to alpha if stable is unimplemented
 			header = nil
 			trailer = nil
-			_, err = runtimev1pb.NewAppCallbackAlphaClient(conn).OnJobEventAlpha1(ctx, req, callOpts...) //nolint:staticcheck
+			_, err = runtimev1pb.NewAppCallbackAlphaClient(conn).OnJobEventAlpha1(ctx, req, callOpts...)
 		}
 	}
 

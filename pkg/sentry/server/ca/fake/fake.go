@@ -17,8 +17,8 @@ import (
 	"context"
 	"crypto/x509"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	"github.com/dapr/dapr/pkg/sentry/server/ca"
 	"github.com/dapr/dapr/pkg/sentry/server/ca/jwt"
@@ -47,7 +47,7 @@ func New() *Fake {
 			return nil
 		},
 		jwtSignatureAlgorithm: func() jwa.KeyAlgorithm {
-			return jwa.PS256
+			return jwa.PS256()
 		},
 	}
 }

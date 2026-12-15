@@ -15,17 +15,25 @@ package standalone
 
 import (
 	"context"
+	"crypto/tls"
+	nethttp "net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
+	"github.com/dapr/dapr/tests/integration/framework/cert"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/exec"
+	prochttp "github.com/dapr/dapr/tests/integration/framework/process/http"
 	"github.com/dapr/dapr/tests/integration/framework/process/logline"
 	"github.com/dapr/dapr/tests/integration/framework/process/placement"
 	"github.com/dapr/dapr/tests/integration/framework/process/scheduler"
@@ -39,7 +47,9 @@ func init() {
 
 // rolesAnywhereComponent authenticates with AWS IAM Roles Anywhere, which
 // signs requests with the workload's X.509 SVID key and only accepts ECDSA
-// keys. The key check fails before any request is sent to AWS.
+// keys. For other keys the key check fails before any request is built. For
+// ECDSA keys the signed request goes to rolesAnywhereHost, which the test
+// routes to a local proxy so nothing reaches AWS.
 const rolesAnywhereComponent = `
 apiVersion: dapr.io/v1alpha1
 kind: Component
@@ -62,6 +72,8 @@ spec:
     value: arn:aws:iam::123456789012:role/dapr
 `
 
+const rolesAnywhereHost = "rolesanywhere.us-east-1.amazonaws.com:443"
+
 // x509KeyTypeKey mirrors SpiffeProbeX509KeyTypeKey in
 // cmd/daprd/components/state_spiffeprobe.go, which is behind a build tag.
 const x509KeyTypeKey = "x509-key-type"
@@ -74,7 +86,15 @@ type rolesanywhere struct {
 
 	defaultDaprd *daprd.Daprd
 	defaultLog   *logline.LogLine
+	ed25519Daprd *daprd.Daprd
+	ed25519Log   *logline.LogLine
 	ecdsaDaprd   *daprd.Daprd
+
+	// proxy records CONNECTs to rolesAnywhereHost and answers the tunnel with
+	// an untrusted certificate. Certificate errors are not retried, so the
+	// component init fails at once instead of retrying for minutes.
+	proxy        *prochttp.HTTP
+	proxyConnect atomic.Bool
 }
 
 func (r *rolesanywhere) Setup(t *testing.T) []framework.Option {
@@ -94,15 +114,63 @@ func (r *rolesanywhere) Setup(t *testing.T) []framework.Option {
 		placement.WithSentryAddress(r.sentry.Address()),
 	)
 
-	r.defaultLog = logline.New(t, logline.WithStdoutLineContains(
+	r.ed25519Log = logline.New(t, logline.WithStdoutLineContains(
 		"workload private key is ed25519.PrivateKey, but IAM Roles Anywhere requires ECDSA",
 	))
+
+	r.ed25519Daprd = daprd.New(t,
+		daprd.WithAppID("roles-anywhere-ed25519"),
+		daprd.WithMode("standalone"),
+		daprd.WithExecOptions(
+			exec.WithEnvVars(t, "DAPR_TRUST_ANCHORS", string(bundle.X509.TrustAnchors)),
+			exec.WithStdout(r.ed25519Log.Stdout()),
+		),
+		daprd.WithSentryAddress(r.sentry.Address()),
+		daprd.WithPlacementAddresses(r.placement.Address()),
+		daprd.WithSchedulerAddresses(r.scheduler.Address()),
+		daprd.WithEnableMTLS(true),
+		daprd.WithWorkloadKeyAlgorithm("ed25519"),
+		daprd.WithResourceFiles(rolesAnywhereComponent, spiffeProbeComponent),
+	)
+
+	untrusted := cert.SelfSignedSVID(t, spiffeid.RequireFromString("spiffe://example.com/untrusted"))
+	r.proxy = prochttp.New(t, prochttp.WithHandler(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, req *nethttp.Request) {
+		if req.Method != nethttp.MethodConnect {
+			w.WriteHeader(nethttp.StatusForbidden)
+			return
+		}
+		if req.Host == rolesAnywhereHost {
+			r.proxyConnect.Store(true)
+		}
+		conn, _, err := nethttp.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+			return
+		}
+		_ = tls.Server(conn, &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			Certificates: []tls.Certificate{{
+				Certificate: [][]byte{untrusted.Certificates[0].Raw},
+				PrivateKey:  untrusted.PrivateKey,
+			}},
+		}).Handshake()
+	})))
+
+	// The component init fails because the proxy's certificate is not
+	// trusted. The failure, logged on this line, must not be the key check.
+	r.defaultLog = logline.New(t, logline.WithStdoutLineContains("Failed to init component s3"))
 
 	r.defaultDaprd = daprd.New(t,
 		daprd.WithAppID("roles-anywhere-default"),
 		daprd.WithMode("standalone"),
 		daprd.WithExecOptions(
-			exec.WithEnvVars(t, "DAPR_TRUST_ANCHORS", string(bundle.X509.TrustAnchors)),
+			exec.WithEnvVars(t,
+				"DAPR_TRUST_ANCHORS", string(bundle.X509.TrustAnchors),
+				"HTTPS_PROXY", "http://127.0.0.1:"+strconv.Itoa(r.proxy.Port()),
+			),
 			exec.WithStdout(r.defaultLog.Stdout()),
 		),
 		daprd.WithSentryAddress(r.sentry.Address()),
@@ -125,7 +193,7 @@ func (r *rolesanywhere) Setup(t *testing.T) []framework.Option {
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(r.defaultLog, r.sentry, r.placement, r.scheduler, r.defaultDaprd, r.ecdsaDaprd),
+		framework.WithProcesses(r.ed25519Log, r.defaultLog, r.proxy, r.sentry, r.placement, r.scheduler, r.ed25519Daprd, r.defaultDaprd, r.ecdsaDaprd),
 	}
 }
 
@@ -133,6 +201,7 @@ func (r *rolesanywhere) Run(t *testing.T, ctx context.Context) {
 	r.sentry.WaitUntilRunning(t, ctx)
 	r.placement.WaitUntilRunning(t, ctx)
 	r.scheduler.WaitUntilRunning(t, ctx)
+	r.ed25519Daprd.WaitUntilRunning(t, ctx)
 	r.defaultDaprd.WaitUntilRunning(t, ctx)
 	r.ecdsaDaprd.WaitUntilRunning(t, ctx)
 
@@ -146,12 +215,22 @@ func (r *rolesanywhere) Run(t *testing.T, ctx context.Context) {
 		return string(resp.GetData())
 	}
 
-	t.Run("the default Ed25519 workload key is rejected by IAM Roles Anywhere", func(t *testing.T) {
-		assert.Equal(t, "ed25519.PrivateKey", keyType(t, r.defaultDaprd))
-		r.defaultLog.EventuallyFoundAll(t)
+	t.Run("an Ed25519 workload key is rejected by IAM Roles Anywhere", func(t *testing.T) {
+		assert.Equal(t, "ed25519.PrivateKey", keyType(t, r.ed25519Daprd))
+		r.ed25519Log.EventuallyFoundAll(t)
 	})
 
-	t.Run("--workload-key-algorithm=ecdsa gives the workload an ECDSA key", func(t *testing.T) {
-		assert.Equal(t, "*ecdsa.PrivateKey", keyType(t, r.ecdsaDaprd))
+	t.Run("the default ECDSA P-384 workload key passes the IAM Roles Anywhere key check", func(t *testing.T) {
+		assert.Equal(t, "*ecdsa.PrivateKey P-384", keyType(t, r.defaultDaprd))
+		r.defaultLog.EventuallyFoundAll(t)
+		assert.False(t, r.defaultLog.Contains("requires ECDSA"), "the P-384 key was rejected")
+		assert.True(t, r.defaultLog.Contains("failed to retrieve credentials"), "the component did not get as far as sending the request")
+		// The request is only sent after it has been signed with the key.
+		assert.Eventually(t, r.proxyConnect.Load, time.Second*10, time.Millisecond*10,
+			"no signed request was sent to %s", rolesAnywhereHost)
+	})
+
+	t.Run("--workload-key-algorithm=ecdsa gives the workload an ECDSA P-256 key", func(t *testing.T) {
+		assert.Equal(t, "*ecdsa.PrivateKey P-256", keyType(t, r.ecdsaDaprd))
 	})
 }

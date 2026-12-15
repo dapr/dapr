@@ -98,7 +98,7 @@ This command will:
 - format, test and lint all the code 
 - check if you forgot to `git commit` something
 
-Note: To run linter locally, please use golangci-lint version v2.10.1, otherwise you might encounter errors. You can download version v2.10.1 [here](https://github.com/golangci/golangci-lint/releases/tag/v2.10.1).
+Note: To run linter locally, please use golangci-lint version v2.14.0, otherwise you might encounter errors. You can download version v2.14.0 [here](https://github.com/golangci/golangci-lint/releases/tag/v2.14.0).
 
 ## Debug Dapr
 

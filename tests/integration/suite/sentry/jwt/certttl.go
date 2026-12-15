@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	jwxjwt "github.com/lestrrat-go/jwx/v2/jwt"
+	jwxjwt "github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -100,8 +100,10 @@ func (c *certttl) Run(t *testing.T, ctx context.Context) {
 		for _, raw := range jwts {
 			tkn, err := jwxjwt.Parse([]byte(raw), jwxjwt.WithKeySet(keySet))
 			require.NoError(t, err)
-			assert.False(t, tkn.Expiration().After(notAfter), "JWT expires at %s, after the certificate at %s", tkn.Expiration(), notAfter)
-			assert.LessOrEqual(t, tkn.Expiration().Sub(tkn.IssuedAt()), time.Hour)
+			exp, _ := tkn.Expiration()
+			iat, _ := tkn.IssuedAt()
+			assert.False(t, exp.After(notAfter), "JWT expires at %s, after the certificate at %s", exp, notAfter)
+			assert.LessOrEqual(t, exp.Sub(iat), time.Hour)
 		}
 	})
 
@@ -119,7 +121,9 @@ func (c *certttl) Run(t *testing.T, ctx context.Context) {
 
 		tkn, err := jwxjwt.Parse([]byte(resp.GetJwt()), jwxjwt.WithKeySet(keySet))
 		require.NoError(t, err)
-		assert.False(t, tkn.Expiration().After(notAfter), "JWT expires at %s, after the certificate at %s", tkn.Expiration(), notAfter)
-		assert.LessOrEqual(t, tkn.Expiration().Sub(tkn.IssuedAt()), time.Hour)
+		exp, _ := tkn.Expiration()
+		iat, _ := tkn.IssuedAt()
+		assert.False(t, exp.After(notAfter), "JWT expires at %s, after the certificate at %s", exp, notAfter)
+		assert.LessOrEqual(t, exp.Sub(iat), time.Hour)
 	})
 }

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"go.etcd.io/etcd/client/pkg/v3/tlsutil"
 	"go.etcd.io/etcd/client/pkg/v3/transport"
 	"go.etcd.io/etcd/server/v3/embed"
 
@@ -93,6 +94,7 @@ func config(ctx context.Context, opts Options) (*embed.Config, error) {
 		config.ClientTLSInfo = info
 		config.PeerTLSInfo = info
 		config.PeerAutoTLS = true
+		config.TlsMinVersion = string(tlsutil.TLSVersion13)
 	}
 
 	urls, err := peerURLs(opts.InitialCluster)

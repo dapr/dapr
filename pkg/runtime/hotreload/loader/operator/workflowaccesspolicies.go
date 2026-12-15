@@ -32,8 +32,6 @@ type workflowAccessPolicies struct {
 
 // The go linter does not yet understand that these functions are being used by
 // the generic operator.
-//
-//nolint:unused
 func (w *workflowAccessPolicies) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	resp, err := opclient.ListWorkflowAccessPolicy(ctx, &operatorpb.ListWorkflowAccessPolicyRequest{
 		Namespace: ns,
@@ -51,7 +49,6 @@ func (w *workflowAccessPolicies) list(ctx context.Context, opclient operatorpb.O
 	return resp.GetPolicies(), nil
 }
 
-//nolint:unused
 func (w *workflowAccessPolicies) close() error {
 	if w.Operator_WorkflowAccessPolicyUpdateClient != nil {
 		return w.CloseSend()
@@ -60,7 +57,6 @@ func (w *workflowAccessPolicies) close() error {
 	return nil
 }
 
-//nolint:unused
 func (w *workflowAccessPolicies) recv(ctx context.Context) (*loader.Event[wfaclapi.WorkflowAccessPolicy], error) {
 	event, err := w.Recv()
 
@@ -88,7 +84,6 @@ func (w *workflowAccessPolicies) recv(ctx context.Context) (*loader.Event[wfacla
 	}, nil
 }
 
-//nolint:unused
 func (w *workflowAccessPolicies) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	stream, err := opclient.WorkflowAccessPolicyUpdate(ctx, &operatorpb.WorkflowAccessPolicyUpdateRequest{
 		Namespace: ns,

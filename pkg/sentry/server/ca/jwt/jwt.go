@@ -22,10 +22,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jws"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jws"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 
 	"github.com/dapr/kit/logger"
@@ -33,12 +33,11 @@ import (
 
 var log = logger.NewLogger("dapr.sentry.ca.jwt")
 
-const (
-	// DefaultKeyThumbprintAlgorithm
-	DefaultKeyThumbprintAlgorithm = crypto.SHA256
-	// DefaultJWTSignatureAlgorithm is set to RS256 by default as it is the most compatible algorithm.
-	DefaultJWTSignatureAlgorithm = jwa.RS256
-)
+// DefaultKeyThumbprintAlgorithm
+const DefaultKeyThumbprintAlgorithm = crypto.SHA256
+
+// DefaultJWTSignatureAlgorithm is set to RS256 by default as it is the most compatible algorithm.
+var DefaultJWTSignatureAlgorithm = jwa.RS256()
 
 // Request is the request for generating a JWT
 type Request struct {
@@ -168,13 +167,14 @@ func (i *issuer) Generate(ctx context.Context, req *Request) (string, error) {
 		return "", fmt.Errorf("error creating JWT token: %w", err)
 	}
 
-	signOpt := jwt.WithKey(i.signKey.Algorithm(), i.signKey)
+	signAlg, _ := i.signKey.Algorithm()
+	signOpt := jwt.WithKey(signAlg, i.signKey)
 	if req.Type != nil && *req.Type != "" {
 		hdrs := jws.NewHeaders()
 		if err = hdrs.Set(jws.TypeKey, *req.Type); err != nil {
 			return "", fmt.Errorf("error setting JWT typ header: %w", err)
 		}
-		signOpt = jwt.WithKey(i.signKey.Algorithm(), i.signKey, jws.WithProtectedHeaders(hdrs))
+		signOpt = jwt.WithKey(signAlg, i.signKey, jws.WithProtectedHeaders(hdrs))
 	}
 
 	signedToken, err := jwt.Sign(token, signOpt)
@@ -194,7 +194,8 @@ func (i *issuer) JWTSignatureAlgorithm() jwa.KeyAlgorithm {
 	if i.signKey == nil {
 		return nil
 	}
-	return i.signKey.Algorithm()
+	alg, _ := i.signKey.Algorithm()
+	return alg
 }
 
 // generateJwtID creates a random JWT ID (jti) using a cryptographically secure random number generator.

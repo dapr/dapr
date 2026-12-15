@@ -101,5 +101,5 @@ func (r *restartresumefold) Run(t *testing.T, ctx context.Context) {
 
 	md, err := postClient.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
-	assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED.String(), md.RuntimeStatus.String())
+	assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED.String(), md.GetRuntimeStatus().String())
 }

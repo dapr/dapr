@@ -27,8 +27,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 
 	"github.com/dapr/dapr/tests/integration/framework/process/http"
 )
@@ -92,11 +92,12 @@ func (a *Anthropic) token(w nethttp.ResponseWriter, r *nethttp.Request) {
 
 	a.lock.Lock()
 	defer a.lock.Unlock()
-	if a.usedJTIs[tkn.JwtID()] {
+	jti, _ := tkn.JwtID()
+	if a.usedJTIs[jti] {
 		nethttp.Error(w, "jti_reused", nethttp.StatusUnauthorized)
 		return
 	}
-	a.usedJTIs[tkn.JwtID()] = true
+	a.usedJTIs[jti] = true
 	a.exchanged = append(a.exchanged, tkn)
 
 	accessToken := "sk-ant-oat01-" + strconv.Itoa(len(a.exchanged))

@@ -107,7 +107,7 @@ func (a *api) Run(t *testing.T, ctx context.Context) {
 			exp: func(t *testing.T, job *runtimev1pb.JobEventRequest) {
 				t.Helper()
 				assert.Equal(t, "type.googleapis.com/google.protobuf.BytesValue", job.GetData().GetTypeUrl())
-				assert.Equal(t, []byte("hello world"), bytes.TrimSpace((job.GetData().GetValue())))
+				assert.Equal(t, []byte("hello world"), bytes.TrimSpace(job.GetData().GetValue()))
 				var b wrapperspb.BytesValue
 				require.NoError(t, job.GetData().UnmarshalTo(&b))
 				assert.Equal(t, []byte("hello world"), b.GetValue())

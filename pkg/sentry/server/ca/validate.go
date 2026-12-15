@@ -18,16 +18,18 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"errors"
 	"fmt"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	"github.com/dapr/dapr/pkg/sentry/server/ca/bundle"
 	"github.com/dapr/kit/crypto/pem"
+	"github.com/dapr/kit/crypto/spiffe"
 )
 
 // verifyX509Bundle verifies issuer certificate key pair, and trust anchor set.
@@ -67,6 +69,12 @@ func verifyX509Bundle(trustAnchors, issChainPEM, issKeyPEM []byte) (*bundle.X509
 		lastCert := issChain[len(issChain)-1]
 		if err = lastCert.CheckSignatureFrom(lastCert); err == nil {
 			issChain = issChain[:len(issChain)-1]
+		}
+	}
+
+	for _, cert := range issChain {
+		if err = spiffe.ValidatePublicKey(cert.PublicKey); err != nil {
+			return nil, fmt.Errorf("issuer chain public key is not allowed: %w", err)
 		}
 	}
 
@@ -116,11 +124,25 @@ func verifyX509Bundle(trustAnchors, issChainPEM, issKeyPEM []byte) (*bundle.X509
 		intPool.AddCert(cert)
 	}
 
-	if _, err := issChain[0].Verify(x509.VerifyOptions{
+	chains, err := issChain[0].Verify(x509.VerifyOptions{
 		Roots:         trustAnchorPool,
 		Intermediates: intPool,
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("issuer chain does not belong to trust anchors: %w", err)
+	}
+
+	// Only the trust anchors the issuer chain verifies to must be allowed.
+	// Other anchors may be kept in the bundle for other workloads.
+	for _, chain := range chains {
+		if err = spiffe.ValidatePublicKey(chain[len(chain)-1].PublicKey); err != nil {
+			return nil, fmt.Errorf("trust anchor public key is not allowed: %w", err)
+		}
+	}
+	for _, cert := range trustAnchorsX509 {
+		if err = spiffe.ValidatePublicKey(cert.PublicKey); err != nil {
+			log.Warnf("Trust anchor %q is not used by the issuer chain and its public key would not be allowed for it: %v", cert.Subject, err)
+		}
 	}
 
 	return &bundle.X509{
@@ -137,6 +159,10 @@ func loadJWTSigningKey(keyPEM []byte) (crypto.Signer, error) {
 	privateKey, err := pem.DecodePEMPrivateKey(keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode JWT signing key: %w", err)
+	}
+
+	if _, ok := privateKey.(*mldsa.PrivateKey); ok {
+		return nil, errors.New("ML-DSA keys are not supported for JWT signing: use an RSA or ECDSA key")
 	}
 
 	return privateKey, nil
@@ -163,7 +189,7 @@ func verifyJWKS(jwksBytes []byte, signingKey crypto.Signer, userProvidedKeyID *s
 	}
 
 	// Convert signing key to JWK
-	privateJWK, err := jwk.FromRaw(signingKey)
+	privateJWK, err := jwk.Import(signingKey)
 	if err != nil {
 		return fmt.Errorf("failed to convert signing key to JWK: %w", err)
 	}
@@ -176,10 +202,8 @@ func verifyJWKS(jwksBytes []byte, signingKey crypto.Signer, userProvidedKeyID *s
 
 	// Get the key ID if it exists on the signing key
 	var signingKeyID *string
-	if kid, ok := publicJWK.Get(jwk.KeyIDKey); ok {
-		if s, ok := kid.(string); ok {
-			signingKeyID = &s
-		}
+	if s, ok := publicJWK.KeyID(); ok {
+		signingKeyID = &s
 	}
 
 	// If user provided a key ID explicitly, use that for validation
@@ -200,17 +224,15 @@ func verifyJWKS(jwksBytes []byte, signingKey crypto.Signer, userProvidedKeyID *s
 
 		// If user provided a key ID, we must find a key with that exact ID and verify content matches
 		if userProvidedKeyID != nil {
-			if kid, ok := key.Get(jwk.KeyIDKey); ok {
-				if s, ok := kid.(string); ok && s == *userProvidedKeyID {
-					userProvidedKeyIDFound = true
-					// Now verify that this key's content matches the signing key
-					if keyMatches(key, publicJWK) {
-						found = true
-						break
-					}
-					// If we found the key ID but content doesn't match, we still need to continue
-					// to check if there are other keys with the same ID that might match
+			if s, ok := key.KeyID(); ok && s == *userProvidedKeyID {
+				userProvidedKeyIDFound = true
+				// Now verify that this key's content matches the signing key
+				if keyMatches(key, publicJWK) {
+					found = true
+					break
 				}
+				// If we found the key ID but content doesn't match, we still need to continue
+				// to check if there are other keys with the same ID that might match
 			}
 			// Skip this key if it doesn't have the user-provided key ID
 			continue
@@ -218,11 +240,9 @@ func verifyJWKS(jwksBytes []byte, signingKey crypto.Signer, userProvidedKeyID *s
 
 		// If no user-provided key ID, check by key ID first (if both have key IDs)
 		if expectedKeyID != nil {
-			if kid, ok := key.Get(jwk.KeyIDKey); ok {
-				if s, ok := kid.(string); ok && s == *expectedKeyID {
-					found = true
-					break
-				}
+			if s, ok := key.KeyID(); ok && s == *expectedKeyID {
+				found = true
+				break
 			}
 		}
 
@@ -269,21 +289,19 @@ func keyMatches(key1, key2 jwk.Key) bool {
 	}
 
 	// Check if the key has a valid "use" field (if present)
-	if use, ok := keyPublic.Get(jwk.KeyUsageKey); ok {
-		if s, ok := use.(string); ok && s != "sig" {
-			// Skip keys not meant for signature verification
-			return false
-		}
+	if s, ok := keyPublic.KeyUsage(); ok && s != "sig" {
+		// Skip keys not meant for signature verification
+		return false
 	}
 
 	// Get raw representations of both keys to compare
 	var pubRaw any
-	if err = keyPublic.Raw(&pubRaw); err != nil {
+	if err = jwk.Export(keyPublic, &pubRaw); err != nil {
 		return false
 	}
 
 	var signerPubRaw any
-	if err = key2.Raw(&signerPubRaw); err != nil {
+	if err = jwk.Export(key2, &signerPubRaw); err != nil {
 		return false
 	}
 
@@ -316,13 +334,13 @@ func validateKeyAlgorithmCompatibility(key crypto.Signer, alg jwa.SignatureAlgor
 	}
 
 	switch alg {
-	case jwa.RS256, jwa.RS384, jwa.RS512, jwa.PS256, jwa.PS384, jwa.PS512:
+	case jwa.RS256(), jwa.RS384(), jwa.RS512(), jwa.PS256(), jwa.PS384(), jwa.PS512():
 		// RSA algorithms require an RSA key
 		_, ok := key.(*rsa.PrivateKey)
 		if !ok {
 			return fmt.Errorf("RSA algorithm %s requires an RSA key, but got %T", alg, key)
 		}
-	case jwa.ES256, jwa.ES384, jwa.ES512:
+	case jwa.ES256(), jwa.ES384(), jwa.ES512():
 		// ECDSA algorithms require an ECDSA key
 		ecKey, ok := key.(*ecdsa.PrivateKey)
 		if !ok {
@@ -331,15 +349,15 @@ func validateKeyAlgorithmCompatibility(key crypto.Signer, alg jwa.SignatureAlgor
 
 		// Also validate curve size matches algorithm
 		switch alg {
-		case jwa.ES256:
+		case jwa.ES256():
 			if ecKey.Curve != elliptic.P256() {
 				return fmt.Errorf("ES256 requires a P-256 curve, got %s", ecKey.Curve.Params().Name)
 			}
-		case jwa.ES384:
+		case jwa.ES384():
 			if ecKey.Curve != elliptic.P384() {
 				return fmt.Errorf("ES384 requires a P-384 curve, got %s", ecKey.Curve.Params().Name)
 			}
-		case jwa.ES512:
+		case jwa.ES512():
 			if ecKey.Curve != elliptic.P521() {
 				return fmt.Errorf("ES512 requires a P-521 curve, got %s", ecKey.Curve.Params().Name)
 			}

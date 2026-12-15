@@ -34,8 +34,8 @@ func init() {
 	suite.Register(new(continueasnew))
 }
 
-// continueasnew checks a child on another app keeps its parent's level and
-// weight after it continues as new.
+// continueasnew checks a child on another app keeps its parent's level after
+// it continues as new.
 type continueasnew struct {
 	workflow *workflow.Workflow
 }
@@ -118,9 +118,9 @@ func (c *continueasnew) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := c.workflow.ListActivityReminders(ctx, sched, 1)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// child continued as new twice on app 1, and parent's critical 6 is still inherited.
+			// child continued as new twice on app 1, and parent's critical is still inherited, with app 1's default weight 2.
 			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_CRITICAL, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(6), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 

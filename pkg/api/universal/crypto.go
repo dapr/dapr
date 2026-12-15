@@ -18,7 +18,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	contribCrypto "github.com/dapr/components-contrib/crypto"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -33,7 +33,7 @@ type subtleWrapKeyRes struct {
 
 func (a *Universal) CryptoGetWrapKeyFn(ctx context.Context, componentName string, component contribCrypto.SubtleCrypto) encv1.WrapKeyFn {
 	return func(plaintextKeyBytes []byte, algorithm, keyName string, nonce []byte) (wrappedKey []byte, tag []byte, err error) {
-		plaintextKey, err := jwk.FromRaw(plaintextKeyBytes)
+		plaintextKey, err := jwk.Import(plaintextKeyBytes)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to import key: %w", err)
 		}
@@ -74,7 +74,7 @@ func (a *Universal) CryptoGetUnwrapKeyFn(ctx context.Context, componentName stri
 			return nil, err
 		}
 
-		err = plaintextKey.Raw(&plaintextKeyBytes)
+		err = jwk.Export(plaintextKey, &plaintextKeyBytes)
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract key: %w", err)
 		}

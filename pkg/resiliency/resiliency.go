@@ -203,7 +203,7 @@ type (
 )
 
 // Ensure `*Resiliency` satisfies the `Provider` interface.
-var _ = (Provider)((*Resiliency)(nil))
+var _ = Provider((*Resiliency)(nil))
 
 // LoadLocalResiliency loads resiliency configurations from local folders.
 func LoadLocalResiliency(log logger.Logger, runtimeID string, paths ...string) []*resiliencyV1alpha.Resiliency {

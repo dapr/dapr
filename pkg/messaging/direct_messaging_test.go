@@ -648,7 +648,7 @@ func (x *serviceInvocationCallLocalStreamServer) Recv() (*internalv1pb.InternalI
 func TestInvokeRemoteUnaryForHTTPEndpoint(t *testing.T) {
 	t.Run("channel found", func(t *testing.T) {
 		d := directMessaging{
-			channels: (new(channels.Channels)).WithEndpointChannels(map[string]channel.HTTPEndpointAppChannel{"abc": &mockChannel{}}),
+			channels: new(channels.Channels).WithEndpointChannels(map[string]channel.HTTPEndpointAppChannel{"abc": &mockChannel{}}),
 		}
 
 		_, err := d.invokeRemoteUnaryForHTTPEndpoint(t.Context(), nil, "abc")

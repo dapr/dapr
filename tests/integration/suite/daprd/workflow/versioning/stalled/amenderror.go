@@ -97,7 +97,7 @@ func (d *amenderror) Run(t *testing.T, ctx context.Context) {
 	client = d.workflow.BackendClient(t, clientCtx)
 	md, completeErr := client.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, completeErr)
-	require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, md.RuntimeStatus)
+	require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, md.GetRuntimeStatus())
 	assert.True(t, runv1.Load(), "v1 must have executed after re-registration")
 	assert.False(t, runv2.Load(), "v2 must never have executed for this v1 instance")
 }

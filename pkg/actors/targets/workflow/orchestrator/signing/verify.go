@@ -322,7 +322,7 @@ func (s *Signing) isStaleChildCompletion(opts verifyChildOptions, created *proto
 	if !bytes.Equal(historysigning.CertDigest(opts.certDER), payload.GetSignerCertDigest()) {
 		return false
 	}
-	if s.Signer.VerifySignature(historysigning.PayloadSignatureInput(opts.att.GetPayload()), opts.att.GetSignature(), opts.certDER) != nil {
+	if historysigning.VerifyAttestationSignature(s.Signer, opts.att, opts.certDER) != nil {
 		return false
 	}
 	if !chainVerified && s.Signer.VerifyCertChainOfTrust(opts.certDER, opts.eventTS) != nil {
@@ -359,7 +359,7 @@ func (s *Signing) isStaleActivityCompletion(opts verifyActivityOptions, schedule
 	if !bytes.Equal(historysigning.CertDigest(opts.certDER), payload.GetSignerCertDigest()) {
 		return false
 	}
-	if s.Signer.VerifySignature(historysigning.PayloadSignatureInput(opts.att.GetPayload()), opts.att.GetSignature(), opts.certDER) != nil {
+	if historysigning.VerifyAttestationSignature(s.Signer, opts.att, opts.certDER) != nil {
 		return false
 	}
 	if !chainVerified && s.Signer.VerifyCertChainOfTrust(opts.certDER, opts.eventTS) != nil {

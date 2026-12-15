@@ -32,8 +32,6 @@ type resiliencies struct {
 
 // The go linter does not yet understand that these functions are being used by
 // the generic operator.
-//
-//nolint:unused
 func (r *resiliencies) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	resp, err := opclient.ListResiliency(ctx, &operatorpb.ListResiliencyRequest{
 		Namespace: ns,
@@ -45,7 +43,6 @@ func (r *resiliencies) list(ctx context.Context, opclient operatorpb.OperatorCli
 	return resp.GetResiliencies(), nil
 }
 
-//nolint:unused
 func (r *resiliencies) close() error {
 	if r.Operator_ResiliencyUpdateClient != nil {
 		return r.CloseSend()
@@ -53,7 +50,6 @@ func (r *resiliencies) close() error {
 	return nil
 }
 
-//nolint:unused
 func (r *resiliencies) recv(ctx context.Context) (*loader.Event[resiliencyapi.Resiliency], error) {
 	event, err := r.Recv()
 
@@ -81,7 +77,6 @@ func (r *resiliencies) recv(ctx context.Context) (*loader.Event[resiliencyapi.Re
 	}, nil
 }
 
-//nolint:unused
 func (r *resiliencies) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	stream, err := opclient.ResiliencyUpdate(ctx, &operatorpb.ResiliencyUpdateRequest{
 		Namespace: ns,

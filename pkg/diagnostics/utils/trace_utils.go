@@ -112,7 +112,7 @@ func SpanFromContext(ctx context.Context) trace.Span {
 // AddSpanToRequest sets span into a request context.
 func AddSpanToRequest(r *http.Request, span trace.Span) {
 	ctx := context.WithValue(r.Context(), spanContextKey, span)
-	*r = *(r.WithContext(ctx))
+	*r = *r.WithContext(ctx)
 }
 
 // BinaryFromSpanContext returns the binary format representation of a SpanContext.

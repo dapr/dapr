@@ -55,17 +55,17 @@ func TestHTTPMiddleware(t *testing.T) {
 	assert.Len(t, rows, 1)
 	assert.Equal(t, "app_id", rows[0].Tags[0].Key.Name())
 	assert.Equal(t, "fakeID", rows[0].Tags[0].Value)
-	assert.InEpsilon(t, float64(len(requestBody)), (rows[0].Data).(*view.DistributionData).Min, 0)
+	assert.InEpsilon(t, float64(len(requestBody)), rows[0].Data.(*view.DistributionData).Min, 0)
 
 	rows, err = meter.RetrieveData("http/server/response_bytes")
 	require.NoError(t, err)
 	assert.Len(t, rows, 1)
-	assert.InEpsilon(t, float64(len(responseBody)), (rows[0].Data).(*view.DistributionData).Min, 0)
+	assert.InEpsilon(t, float64(len(responseBody)), rows[0].Data.(*view.DistributionData).Min, 0)
 
 	rows, err = meter.RetrieveData("http/server/latency")
 	require.NoError(t, err)
 	assert.Len(t, rows, 1)
-	assert.GreaterOrEqual(t, (rows[0].Data).(*view.DistributionData).Min, 100.0)
+	assert.GreaterOrEqual(t, rows[0].Data.(*view.DistributionData).Min, 100.0)
 }
 
 func TestHTTPMiddlewareWhenMetricsDisabled(t *testing.T) {

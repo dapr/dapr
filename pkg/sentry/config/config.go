@@ -30,6 +30,7 @@ import (
 	sentryv1pb "github.com/dapr/dapr/pkg/proto/sentry/v1"
 	"github.com/dapr/dapr/pkg/security"
 	"github.com/dapr/dapr/utils"
+	"github.com/dapr/kit/crypto/spiffe"
 )
 
 const (
@@ -80,6 +81,11 @@ type Config struct {
 	Validators       map[sentryv1pb.SignCertificateRequest_TokenValidator]map[string]string
 	DefaultValidator sentryv1pb.SignCertificateRequest_TokenValidator
 	Features         []daprGlobalConfig.FeatureSpec
+
+	// CAKeyAlgorithm is the algorithm of the root and issuer keys generated
+	// when no CA bundle exists yet. Nil when not explicitly configured, which
+	// means spiffe.DefaultKeyAlgorithm.
+	CAKeyAlgorithm *spiffe.KeyAlgorithm
 }
 
 type ConfigJWT struct {

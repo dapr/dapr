@@ -23,10 +23,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jws"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jws"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,7 +58,7 @@ func TestIssuer_Generate(t *testing.T) {
 		{
 			name:             "valid token with default settings",
 			signingKey:       ecSigningKey,
-			signingAlgorithm: jwa.ES256,
+			signingAlgorithm: jwa.ES256(),
 			keyID:            "test-key-id",
 			clockSkew:        time.Minute,
 			request: &Request{
@@ -71,31 +71,34 @@ func TestIssuer_Generate(t *testing.T) {
 			expectedError: false,
 			validateClaims: func(t *testing.T, token jwt.Token) {
 				// Validate subject (SPIFFE ID format)
-				sub, found := token.Get("sub")
+				var sub any
+				found := token.Get("sub", &sub) == nil
 				require.True(t, found, "subject claim should exist")
 				assert.Equal(t, "spiffe://example.com/ns/default/test-app", sub)
 
 				// Validate token was issued recently
-				iat, found := token.Get("iat")
+				var iat any
+				found = token.Get("iat", &iat) == nil
 				require.True(t, found, "iat claim should exist")
 				iatTime := iat.(time.Time)
 				assert.WithinDuration(t, iatTime, time.Now(), 2*time.Second)
 
 				// Validate expiration is properly set
-				exp, found := token.Get("exp")
+				var exp any
+				found = token.Get("exp", &exp) == nil
 				require.True(t, found, "exp claim should exist")
 				expTime := exp.(time.Time)
 				assert.WithinDuration(t, expTime, time.Now().Add(time.Hour), 2*time.Second)
 
 				// No issuer should be set
-				_, found = token.Get("iss")
+				found = token.Has("iss")
 				assert.False(t, found, "issuer claim should not exist")
 			},
 		},
 		{
 			name:             "audience claim is set correctly",
 			signingKey:       ecSigningKey,
-			signingAlgorithm: jwa.ES256,
+			signingAlgorithm: jwa.ES256(),
 			keyID:            "test-key-id",
 			clockSkew:        time.Minute,
 			request: &Request{
@@ -108,7 +111,8 @@ func TestIssuer_Generate(t *testing.T) {
 			expectedError: false,
 			validateClaims: func(t *testing.T, token jwt.Token) {
 				// Validate audience claim is set correctly to the trust domain
-				auds, found := token.Get("aud")
+				var auds any
+				found := token.Get("aud", &auds) == nil
 				require.True(t, found, "audience claim should exist")
 				aud, ok := auds.([]string)
 				require.True(t, ok, "audience claim should be a string array")
@@ -118,7 +122,7 @@ func TestIssuer_Generate(t *testing.T) {
 		{
 			name:             "valid token with custom issuer",
 			signingKey:       ecSigningKey,
-			signingAlgorithm: jwa.ES256,
+			signingAlgorithm: jwa.ES256(),
 			keyID:            "test-key-id",
 			clockSkew:        time.Minute,
 			issuer:           new("https://auth.example.com"),
@@ -132,7 +136,8 @@ func TestIssuer_Generate(t *testing.T) {
 			expectedError: false,
 			validateClaims: func(t *testing.T, token jwt.Token) {
 				// Validate issuer is set correctly
-				iss, found := token.Get("iss")
+				var iss any
+				found := token.Get("iss", &iss) == nil
 				require.True(t, found, "issuer claim should exist")
 				assert.Equal(t, "https://auth.example.com", iss)
 			},
@@ -140,7 +145,7 @@ func TestIssuer_Generate(t *testing.T) {
 		{
 			name:             "valid token with zero TTL",
 			signingKey:       ecSigningKey,
-			signingAlgorithm: jwa.ES256,
+			signingAlgorithm: jwa.ES256(),
 			keyID:            "test-key-id",
 			clockSkew:        time.Minute,
 			request: &Request{
@@ -153,7 +158,8 @@ func TestIssuer_Generate(t *testing.T) {
 			expectedError: false,
 			validateClaims: func(t *testing.T, token jwt.Token) {
 				// Token should have an expiration
-				exp, found := token.Get("exp")
+				var exp any
+				found := token.Get("exp", &exp) == nil
 				assert.True(t, found, "expiration claim should exist")
 				expTime := exp.(time.Time)
 				assert.WithinDuration(t, expTime, time.Now().Add(24*time.Hour), 2*time.Second)
@@ -162,7 +168,7 @@ func TestIssuer_Generate(t *testing.T) {
 		{
 			name:             "valid token with RSA signing key",
 			signingKey:       rsaSigningKey,
-			signingAlgorithm: jwa.RS256,
+			signingAlgorithm: jwa.RS256(),
 			keyID:            "test-key-id",
 			clockSkew:        time.Minute,
 			request: &Request{
@@ -175,18 +181,21 @@ func TestIssuer_Generate(t *testing.T) {
 			expectedError: false,
 			validateClaims: func(t *testing.T, token jwt.Token) {
 				// Validate subject (SPIFFE ID format)
-				sub, found := token.Get("sub")
+				var sub any
+				found := token.Get("sub", &sub) == nil
 				require.True(t, found, "subject claim should exist")
 				assert.Equal(t, "spiffe://example.com/ns/default/test-app", sub)
 
 				// Validate token was issued recently
-				iat, found := token.Get("iat")
+				var iat any
+				found = token.Get("iat", &iat) == nil
 				require.True(t, found, "iat claim should exist")
 				iatTime := iat.(time.Time)
 				assert.WithinDuration(t, iatTime, time.Now(), 2*time.Second)
 
 				// Validate expiration is properly set
-				exp, found := token.Get("exp")
+				var exp any
+				found = token.Get("exp", &exp) == nil
 				require.True(t, found, "exp claim should exist")
 				expTime := exp.(time.Time)
 				assert.WithinDuration(t, expTime, time.Now().Add(time.Hour), 2*time.Second)
@@ -203,7 +212,7 @@ func TestIssuer_Generate(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			signKey, err := jwk.FromRaw(tc.signingKey)
+			signKey, err := jwk.Import(tc.signingKey)
 			require.NoError(t, err)
 
 			signKey.Set(jwk.KeyIDKey, tc.keyID)
@@ -240,12 +249,13 @@ func TestIssuer_Generate(t *testing.T) {
 
 			if tc.issuer != nil {
 				// Validate issuer claim if set
-				iss, found := parsedToken.Get("iss")
+				var iss any
+				found := parsedToken.Get("iss", &iss) == nil
 				require.True(t, found, "issuer claim should exist")
 				assert.Equal(t, *tc.issuer, iss)
 			} else {
 				// No issuer should be set
-				_, found := parsedToken.Get("iss")
+				found := parsedToken.Has("iss")
 				assert.False(t, found, "issuer claim should not exist")
 			}
 
@@ -264,10 +274,10 @@ func TestIssuer_GenerateTypeHeader(t *testing.T) {
 	signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
-	signKey, err := jwk.FromRaw(signingKey)
+	signKey, err := jwk.Import(signingKey)
 	require.NoError(t, err)
 	require.NoError(t, signKey.Set(jwk.KeyIDKey, "test-key-id"))
-	require.NoError(t, signKey.Set(jwk.AlgorithmKey, jwa.ES256))
+	require.NoError(t, signKey.Set(jwk.AlgorithmKey, jwa.ES256()))
 
 	jwks := jwk.NewSet()
 	require.NoError(t, jwks.AddKey(signKey))
@@ -291,7 +301,8 @@ func TestIssuer_GenerateTypeHeader(t *testing.T) {
 		msg, err := jws.Parse([]byte(token))
 		require.NoError(t, err)
 		require.Len(t, msg.Signatures(), 1)
-		return msg.Signatures()[0].ProtectedHeaders().Type()
+		typ, _ := msg.Signatures()[0].ProtectedHeaders().Type()
+		return typ
 	}
 
 	t.Run("custom type is written to the typ header", func(t *testing.T) {
@@ -347,7 +358,7 @@ func TestJWTIssuerWithBundleGeneration(t *testing.T) {
 	// Verify the JWT signing key is the one we provided
 	require.Equal(t, jwtRootKey, bundle.JWT.SigningKey)
 
-	signKey, err := jwk.FromRaw(bundle.JWT.SigningKey)
+	signKey, err := jwk.Import(bundle.JWT.SigningKey)
 	require.NoError(t, err)
 
 	signKey.Set(jwk.AlgorithmKey, DefaultJWTSignatureAlgorithm)
@@ -385,7 +396,8 @@ func TestJWTIssuerWithBundleGeneration(t *testing.T) {
 	require.NotNil(t, parsedToken)
 
 	// Verify expected claims are present
-	sub, found := parsedToken.Get("sub")
+	var sub any
+	found := parsedToken.Get("sub", &sub) == nil
 	require.True(t, found, "subject claim should exist")
 	assert.Equal(t, "spiffe://example.com/ns/default/test-app", sub)
 }
@@ -430,11 +442,11 @@ func TestCustomIssuerInToken(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			signKey, err := jwk.FromRaw(signingKey)
+			signKey, err := jwk.Import(signingKey)
 			require.NoError(t, err)
 
 			// Use ES256 algorithm which is appropriate for ECDSA P-256 keys
-			signKey.Set(jwk.AlgorithmKey, jwa.ES256)
+			signKey.Set(jwk.AlgorithmKey, jwa.ES256())
 
 			jwks := jwk.NewSet()
 			jwks.AddKey(signKey)
@@ -466,17 +478,18 @@ func TestCustomIssuerInToken(t *testing.T) {
 
 			// Parse token with verification
 			parsedToken, err := jwt.Parse([]byte(token),
-				jwt.WithKey(jwa.ES256, pubKey),
+				jwt.WithKey(jwa.ES256(), pubKey),
 				jwt.WithValidate(true))
 			require.NoError(t, err)
 
 			// Check if issuer claim exists and has expected value
 			if tc.hasIssuer {
-				iss, found := parsedToken.Get("iss")
+				var iss any
+				found := parsedToken.Get("iss", &iss) == nil
 				require.True(t, found, "issuer claim should exist")
 				assert.Equal(t, tc.expectedIssuer, iss)
 			} else {
-				_, found := parsedToken.Get("iss")
+				found := parsedToken.Has("iss")
 				assert.False(t, found, "issuer claim should not exist")
 			}
 		})
