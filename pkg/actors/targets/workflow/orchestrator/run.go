@@ -1385,11 +1385,7 @@ func (o *orchestrator) failUnstartableWorkflow(ctx context.Context, state *wfeng
 // and recreate starts a new chain, since its first generation carries a fresh
 // ID.
 func (o *orchestrator) pinGenerationExecutionID(state *wfenginestate.State, rs *backend.WorkflowRuntimeState) {
-	seed := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
-	if seed == "" {
-		seed = o.actorID
-	}
-	id := uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%s/%d", seed, state.Generation)).String()
+	id := o.generationExecutionID(state, state.Generation)
 	for _, e := range rs.GetNewEvents() {
 		if es := e.GetExecutionStarted(); es.GetWorkflowInstance() != nil {
 			es.WorkflowInstance.ExecutionId = wrapperspb.String(id)
@@ -1400,4 +1396,14 @@ func (o *orchestrator) pinGenerationExecutionID(state *wfenginestate.State, rs *
 			pi.WorkflowInstance.ExecutionId = wrapperspb.String(id)
 		}
 	}
+}
+
+// generationExecutionID is the execution ID pinGenerationExecutionID gives
+// generation when it continues from the execution state holds.
+func (o *orchestrator) generationExecutionID(state *wfenginestate.State, generation uint64) string {
+	seed := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
+	if seed == "" {
+		seed = o.actorID
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%s/%d", seed, generation)).String()
 }

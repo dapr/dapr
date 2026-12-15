@@ -149,6 +149,16 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 	}
 	if sender.parentExecutionID != "" {
 		if cur := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue(); cur != "" && cur != sender.parentExecutionID {
+			// A ContinueAsNew turn dispatches the next generation's
+			// activities before it saves, and is run again when another of
+			// its dispatches fails. A result the next generation's run sent
+			// is then ahead of its own generation, not a straggler: dropped,
+			// the activity runs again each time the turn is run again.
+			// Refused as not yet durable, the sender re-delivers it until
+			// the turn saves.
+			if sender.parentExecutionID == o.generationExecutionID(state, state.Generation+1) {
+				return admission{err: wferrors.NewRecoverable(fmt.Errorf("dispatched by the next generation, which is not saved yet: %w", common.ErrSchedulingNotDurable))}
+			}
 			return admission{reason: "it was created or dispatched under another execution"}
 		}
 	}

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -119,6 +120,34 @@ func Test_classifyEvent_activityFromAnotherExecution(t *testing.T) {
 
 		a = h.orch.classifyEvent(result, h.orch.state, completionSender{}, canFold)
 		assert.Equal(t, admitInbox, a.outcome, "a sender that predates the stamp: canFold=%v", canFold)
+	}
+}
+
+func Test_classifyEvent_activityFromTheNextGeneration(t *testing.T) {
+	t.Parallel()
+	const instanceID = "test-admit-next-generation"
+	h := newWakeHarness(t, instanceID, true)
+	h.fact.fastPath = true
+	h.primeRunningWithExecID(t, instanceID, 7, "exec-B")
+	h.orch.getExecutionStartedEvent(h.orch.state).WorkflowInstance.ExecutionId = wrapperspb.String("gen-1")
+
+	// A ContinueAsNew turn dispatches the next generation's activities
+	// before it saves, and runs again when another dispatch fails: a result
+	// the next generation's run sent is refused as not yet durable, so its
+	// sender re-delivers it once the turn saved, rather than dropped and run
+	// again.
+	next := h.orch.generationExecutionID(h.orch.state, h.orch.state.Generation+1)
+	require.NotEqual(t, "gen-1", next)
+	result := taskCompletedWithExecID(1, "exec-C")
+	for _, canFold := range []bool{false, true} {
+		a := h.orch.classifyEvent(result, h.orch.state, completionSender{parentExecutionID: next}, canFold)
+		require.Error(t, a.err, "canFold=%v", canFold)
+		assert.True(t, common.IsSchedulingNotDurable(a.err), "canFold=%v: %v", canFold, a.err)
+
+		// Any other execution's result is a straggler and is dropped.
+		a = h.orch.classifyEvent(result, h.orch.state, completionSender{parentExecutionID: h.orch.generationExecutionID(h.orch.state, h.orch.state.Generation+2)}, canFold)
+		require.NoError(t, a.err, "canFold=%v", canFold)
+		assert.Equal(t, admitDrop, a.outcome, "canFold=%v", canFold)
 	}
 }
 
