@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
@@ -67,15 +68,26 @@ func (o *orchestrator) createWorkflowReminderForever(ctx context.Context, remind
 // workflow purge. The name is deterministic so the call is idempotent: the
 // scheduler's overwrite-by-name semantics ensure that retrying a Create
 // after a transient scheduler failure converges on a single retention
-// reminder rather than accumulating duplicates.
-func (o *orchestrator) createRetentionReminder(ctx context.Context, name string, start time.Time) (string, error) {
+// reminder rather than accumulating duplicates. The reminder carries the
+// run's execution ID so its purge cannot land on a later run of the same
+// instance ID.
+func (o *orchestrator) createRetentionReminder(ctx context.Context, name, executionID string, start time.Time) (string, error) {
 	dueTime := start.UTC().Format(time.RFC3339Nano)
+
+	var data *anypb.Any
+	if executionID != "" {
+		var err error
+		if data, err = anypb.New(wrapperspb.String(executionID)); err != nil {
+			return name, err
+		}
+	}
 
 	return name, common.CreateReminderWithRetry(ctx, o.reminders, &actorapi.CreateReminderRequest{
 		ActorType: o.retentionActorType,
 		ActorID:   o.actorID,
 		DueTime:   dueTime,
 		Name:      name,
+		Data:      data,
 		// One shot, retry forever, jittered interval.
 		FailurePolicy: common.RetryForeverPolicy(),
 	})

@@ -150,9 +150,6 @@ func (c *Cluster) watchJobs(ctx context.Context) error {
 	runners := make([]concurrency.Runner, len(c.clients))
 	connectors := make([]*connector, len(c.clients))
 
-	// Pull dispatch needs every scheduler to support it, and a per-sidecar
-	// activity cap to report free slots against (config validation requires
-	// one whenever pull is configured).
 	pull, pullActorType := c.pull, ""
 	if c.supportsPullSlots && c.wfengine != nil && c.workflowSpec.HasPullActivityDispatch() && c.workflowSpec.GetMaxConcurrentActivityInvocations() != nil {
 		pullActorType = c.wfengine.ActivityActorType()

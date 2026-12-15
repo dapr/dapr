@@ -33,8 +33,6 @@ type connector struct {
 	actors   router.Interface
 	wfengine wfengine.Interface
 
-	// addr is the scheduler address of client. pull, pullActorType and
-	// supportsPullSlots are handed to each streamer; see streamer.pull.
 	addr              string
 	pull              *Pull
 	pullActorType     string

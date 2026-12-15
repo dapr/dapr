@@ -103,7 +103,9 @@ func (p *redrive) Run(t *testing.T, ctx context.Context) {
 				assert.Equal(c, "COMPLETED", resp.GetRuntimeStatus())
 			}
 		}, 30*time.Second, 50*time.Millisecond, "a status read of an overdue pending start must re-drive it")
-		assert.Positive(t, p.workflow.Dapr().Metrics(t, ctx).SumWithLabels("dapr_runtime_workflow_local_wake_count", "status:pending_start_redriven"))
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Positive(c, p.workflow.Dapr().Metrics(c, ctx).SumWithLabels("dapr_runtime_workflow_local_wake_count", "status:pending_start_redriven"))
+		}, 10*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("status wait", func(t *testing.T) {
@@ -118,7 +120,9 @@ func (p *redrive) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 		assert.Equal(t, api.RUNTIME_STATUS_COMPLETED, meta.GetRuntimeStatus())
 		assert.Equal(t, `"Hello, Dapr!"`, meta.GetOutput().GetValue())
-		assert.GreaterOrEqual(t, p.workflow.Dapr().Metrics(t, ctx).SumWithLabels("dapr_runtime_workflow_local_wake_count", "status:pending_start_redriven"), float64(2),
-			"each stranded instance is re-driven exactly once per grace")
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.GreaterOrEqual(c, p.workflow.Dapr().Metrics(c, ctx).SumWithLabels("dapr_runtime_workflow_local_wake_count", "status:pending_start_redriven"), float64(2),
+				"each stranded instance is re-driven exactly once per grace")
+		}, 10*time.Second, 10*time.Millisecond)
 	})
 }

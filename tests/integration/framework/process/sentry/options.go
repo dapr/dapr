@@ -46,6 +46,7 @@ type jwtOptions struct {
 	ttl               *time.Duration
 	jwtIssuerFromOIDC bool
 	keyID             *string // optional explicit kid
+	signingAlgorithm  *string
 }
 
 type oidcOptions struct {
@@ -214,5 +215,12 @@ func WithOIDCTLSKeyFile(keyFile string) Option {
 func WithJWTKeyID(kid string) Option {
 	return func(o *options) {
 		o.jwt.keyID = &kid
+	}
+}
+
+// WithJWTSigningAlgorithm sets the --jwt-signing-algorithm flag.
+func WithJWTSigningAlgorithm(alg string) Option {
+	return func(o *options) {
+		o.jwt.signingAlgorithm = &alg
 	}
 }
