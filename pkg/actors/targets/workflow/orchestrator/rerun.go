@@ -69,15 +69,17 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte, 
 		return false, status.Errorf(codes.FailedPrecondition, "'%s': cannot rerun a workflow that failed history tamper detection", o.actorID)
 	}
 
-	if len(ometa.ParentInstanceId) > 0 {
-		return false, status.Errorf(codes.InvalidArgument, "'%s': cannot rerun from child-workflows", o.actorID)
-	}
-
 	// A rerun replaces the input of the event it starts from. For a workflow
 	// daprd implements, that would let another app have it run with an input
 	// the checks inside the workflow never saw.
 	if callerAppID := workflowacl.CallerAppID(meta); callerAppID != "" && callerAppID != o.appID && strings.HasPrefix(ometa.GetName(), common.ReservedNamePrefix) {
 		return false, status.Errorf(codes.PermissionDenied, "'%s': app '%s' cannot rerun the built-in workflow '%s'", o.actorID, callerAppID, ometa.GetName())
+	}
+
+	// The rerun state sent to the new actor does not include propagated
+	// history. Do not detach a child whose inherited lineage would be lost.
+	if ometa.GetParentInstanceId() != "" && state.IncomingHistory != nil {
+		return false, status.Errorf(codes.FailedPrecondition, "'%s': cannot rerun a child workflow with propagated history", o.actorID)
 	}
 
 	defer o.deactivate(o)
