@@ -332,7 +332,7 @@ func TestCallRouterShutdownReturnsUnavailable(t *testing.T) {
 
 		err := awaitErr(t, errCh)
 		require.ErrorIs(t, err, context.Canceled)
-		assert.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
+		require.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
 
 		cancelRuntime()
 		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
@@ -387,7 +387,7 @@ func TestCallRouterShutdownReturnsUnavailable(t *testing.T) {
 
 		err := awaitErr(t, errCh)
 		require.ErrorIs(t, err, boom)
-		assert.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
+		require.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
 	})
 }
 

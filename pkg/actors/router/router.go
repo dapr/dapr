@@ -48,9 +48,9 @@ import (
 var log = logger.NewLogger("dapr.runtime.actors.router")
 
 // errRouterClosed is the cancellation cause used when the actor runtime shuts
-// down with calls still in flight. It lets those calls report that the sidecar
-// went away (gRPC Unavailable), rather than a plain context cancellation that
-// clients treat as final.
+// down with calls still in flight. CallStream maps it to ErrActorRuntimeClosed
+// (gRPC Unavailable), so a workflow wait reports that the sidecar went away
+// rather than a plain context cancellation that clients treat as final.
 var errRouterClosed = errors.New("actor runtime is shutting down")
 
 type Interface interface {
