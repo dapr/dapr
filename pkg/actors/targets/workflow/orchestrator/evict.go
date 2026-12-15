@@ -24,10 +24,9 @@ import (
 // evict deactivates this actor for a force purge served by another daprd,
 // which cannot reach the actor's cache any other way. Deactivation takes the
 // turn lock, so it lands after any in-flight turn commits, and it releases a
-// stalled actor the same way the purging daprd's own halt does. With a
-// workflow access policy configured, only this app's daprds may evict: the
-// policy refuses internal methods to every other caller. Without one, the
-// method is as open as every other internal method.
+// stalled actor the same way the purging daprd's own halt does. Only this
+// app's daprds may evict: internal methods are refused to every other
+// authenticated caller, with or without a workflow access policy.
 func (o *orchestrator) evict(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
 	if err := o.checkAccessPolicy(ctx, todo.EvictWorkflowMethod, nil, nil, nil, req.GetMetadata()); err != nil {
 		return nil, err

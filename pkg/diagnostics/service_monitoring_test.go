@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opencensus.io/stats/view"
 
 	"github.com/dapr/dapr/pkg/config"
@@ -86,6 +87,20 @@ func TestServiceInvocation(t *testing.T) {
 
 		allTagsPresent(t, v2, viewData2[0].Tags)
 	})
+
+	t.Run("status codes chosen by the invoked app share one tag value", func(t *testing.T) {
+		s, meter := servicesMetrics()
+		t.Cleanup(func() { meter.Stop() })
+
+		for status := range int32(20) {
+			s.ServiceInvocationResponseReceived("testAppId", 1000+status, time.Now())
+		}
+		s.ServiceInvocationResponseReceived("testAppId", -1, time.Now())
+
+		viewData, _ := meter.RetrieveData("runtime/service_invocation/res_recv_latency_ms")
+		require.Len(t, viewData, 1)
+		RequireTagExist(t, viewData, NewTag(statusKey.Name(), "invalid"))
+	})
 }
 
 func TestSerivceMonitoringInit(t *testing.T) {
@@ -104,3 +119,20 @@ var (
 	StatusKey        = statusKey
 	PolicyKey        = policyKey
 )
+
+func TestInvocationStatusLabel(t *testing.T) {
+	for status, exp := range map[int32]string{
+		-1:      "invalid",
+		0:       "0",
+		16:      "16",
+		17:      "invalid",
+		99:      "invalid",
+		100:     "100",
+		599:     "599",
+		600:     "invalid",
+		999:     "invalid",
+		7770001: "invalid",
+	} {
+		assert.Equal(t, exp, invocationStatusLabel(status), "status %d", status)
+	}
+}

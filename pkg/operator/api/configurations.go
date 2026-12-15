@@ -37,6 +37,7 @@ import (
 	"github.com/dapr/dapr/pkg/operator/api/authz"
 	loopsclient "github.com/dapr/dapr/pkg/operator/api/loops/client"
 	"github.com/dapr/dapr/pkg/operator/api/loops/sender"
+	operatorcache "github.com/dapr/dapr/pkg/operator/cache"
 	operatormeta "github.com/dapr/dapr/pkg/operator/meta"
 	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
 )
@@ -216,13 +217,17 @@ func (a *apiServer) appAssignedConfiguration(ctx context.Context, namespace, app
 // has not caught up with. A cached pod is trusted, so a denied request cannot
 // force an API read. A sidecar only runs once its pod exists, so the API read
 // is authoritative. The injector labels every pod with its app ID, which keeps
-// that read to the app's pods.
+// that read to the app's pods. Terminated pods run no sidecar and are left out
+// of both reads, so they do not keep a configuration assigned to the app.
 func (a *apiServer) appConfigurations(ctx context.Context, namespace, appID string) ([]string, error) {
 	configs, found, err := listAppConfigurations(ctx, a.podReader, namespace, appID)
 	if (err == nil && found) || a.podAPIReader == nil {
 		return configs, err
 	}
-	configs, _, err = listAppConfigurations(ctx, a.podAPIReader, namespace, appID, client.MatchingLabels{injectorconsts.SidecarAppIDLabel: appID})
+	configs, _, err = listAppConfigurations(ctx, a.podAPIReader, namespace, appID,
+		client.MatchingLabels{injectorconsts.SidecarAppIDLabel: appID},
+		client.MatchingFieldsSelector{Selector: operatorcache.NotTerminatedPods},
+	)
 	return configs, err
 }
 

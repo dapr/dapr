@@ -32,6 +32,7 @@ type component struct {
 	bulkGetErr    error
 	bulkDeleteErr error
 	queryErr      error
+	queryResp     *compv1pb.QueryResponse
 	bulkSetErr    error
 	deleteErr     error
 	setErr        error
@@ -44,6 +45,7 @@ func newComponent(t *testing.T, opts options) *component {
 		bulkGetErr:    opts.bulkGetErr,
 		bulkDeleteErr: opts.bulkDeleteErr,
 		queryErr:      opts.queryErr,
+		queryResp:     opts.queryResp,
 		bulkSetErr:    opts.bulkSetErr,
 		deleteErr:     opts.deleteErr,
 		setErr:        opts.setErr,
@@ -120,6 +122,9 @@ func (c *component) BulkGet(ctx context.Context, req *compv1pb.BulkGetRequest) (
 func (c *component) Query(ctx context.Context, req *compv1pb.QueryRequest) (*compv1pb.QueryResponse, error) {
 	if c.queryErr != nil {
 		return nil, c.queryErr
+	}
+	if c.queryResp != nil {
+		return c.queryResp, nil
 	}
 
 	// TODO: @joshvanl implement query API transformation, rather than just

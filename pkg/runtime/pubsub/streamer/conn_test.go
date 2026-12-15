@@ -14,6 +14,7 @@ limitations under the License.
 package streamer
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -25,13 +26,19 @@ import (
 
 func TestNotifyPublishResponse(t *testing.T) {
 	newConn := func() *conn {
-		return &conn{connectionID: 1, publishResponses: make(PublishResponses)}
+		return &conn{
+			connectionID:     1,
+			closeCh:          make(chan struct{}),
+			publishResponses: make(PublishResponses),
+			inFlight:         make(map[string]chan struct{}),
+		}
 	}
 	resp := &rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1{Id: "a"}
 
 	t.Run("a duplicate response does not block", func(t *testing.T) {
 		c := newConn()
-		ch, cleanup := c.registerPublishResponse("a")
+		ch, cleanup, err := c.registerPublishResponse(t.Context(), "a")
+		require.NoError(t, err)
 		defer cleanup()
 
 		done := make(chan struct{})
@@ -50,7 +57,8 @@ func TestNotifyPublishResponse(t *testing.T) {
 
 	t.Run("cleanup leaves the channel open for a receive loop that still holds it", func(t *testing.T) {
 		c := newConn()
-		ch, cleanup := c.registerPublishResponse("a")
+		ch, cleanup, err := c.registerPublishResponse(t.Context(), "a")
+		require.NoError(t, err)
 		cleanup()
 		assert.NotPanics(t, func() {
 			select {
@@ -58,5 +66,79 @@ func TestNotifyPublishResponse(t *testing.T) {
 			default:
 			}
 		})
+	})
+}
+
+func TestRegisterPublishResponse(t *testing.T) {
+	newConn := func() *conn {
+		return &conn{
+			connectionID:     1,
+			closeCh:          make(chan struct{}),
+			publishResponses: make(PublishResponses),
+			inFlight:         make(map[string]chan struct{}),
+		}
+	}
+	resp := &rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1{Id: "a"}
+
+	t.Run("a second publish with the same id waits for the first to finish", func(t *testing.T) {
+		c := newConn()
+		ch1, cleanup1, err := c.registerPublishResponse(t.Context(), "a")
+		require.NoError(t, err)
+
+		type registered struct {
+			ch      chan *rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1
+			cleanup func()
+		}
+		second := make(chan registered, 1)
+		go func() {
+			ch2, cleanup2, rerr := c.registerPublishResponse(t.Context(), "a")
+			assert.NoError(t, rerr)
+			second <- registered{ch2, cleanup2}
+		}()
+
+		select {
+		case <-second:
+			require.Fail(t, "a second publish for the same id registered while the first was pending")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		// The response reaches the first publish, not the second.
+		c.notifyPublishResponse(resp)
+		assert.Equal(t, "a", (<-ch1).GetId())
+		cleanup1()
+
+		var r registered
+		select {
+		case r = <-second:
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "the second publish did not register after the first finished")
+		}
+		defer r.cleanup()
+
+		c.notifyPublishResponse(resp)
+		assert.Equal(t, "a", (<-r.ch).GetId())
+	})
+
+	t.Run("waiting for an earlier publish stops with the context", func(t *testing.T) {
+		c := newConn()
+		_, cleanup, err := c.registerPublishResponse(t.Context(), "a")
+		require.NoError(t, err)
+		defer cleanup()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, _, err = c.registerPublishResponse(ctx, "a")
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("waiting for an earlier publish stops when the stream closes", func(t *testing.T) {
+		c := newConn()
+		_, cleanup, err := c.registerPublishResponse(t.Context(), "a")
+		require.NoError(t, err)
+		defer cleanup()
+
+		close(c.closeCh)
+		_, _, err = c.registerPublishResponse(t.Context(), "a")
+		require.EqualError(t, err, "stream closed")
 	})
 }
