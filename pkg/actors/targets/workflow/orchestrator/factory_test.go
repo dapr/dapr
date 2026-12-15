@@ -311,7 +311,7 @@ func Test_Deactivate_streamDeactivationReasons(t *testing.T) {
 
 func Test_ReapIdle_closesActiveStreamWithUnavailable(t *testing.T) {
 	t.Setenv("DAPR_WORKFLOW_REAPER_SCAN_INTERVAL", "10ms")
-	t.Setenv("DAPR_WORKFLOW_REAPER_IDLE_TTL", "10ms")
+	t.Setenv("DAPR_WORKFLOW_REAPER_IDLE_TTL", "500ms")
 
 	h := newWakeHarness(t, "reap-stream-wf", true)
 	h.primeRunning(t, "reap-stream-wf", 0)

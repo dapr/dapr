@@ -24,7 +24,7 @@ type closed struct {
 	method string
 }
 
-type closedUnavailable struct {
+type closedUnavailableError struct {
 	closed
 }
 
@@ -35,18 +35,18 @@ func NewClosed(method string) error {
 // NewClosedUnavailable returns a closed error that gRPC surfaces as
 // Unavailable, for an actor closed by a lifecycle event that callers can retry.
 func NewClosedUnavailable(method string) error {
-	return &closedUnavailable{closed{method: method}}
+	return &closedUnavailableError{closed{method: method}}
 }
 
 func (c *closed) Error() string {
 	return "actor is closed, cannot handle " + c.method
 }
 
-func (c *closedUnavailable) Unwrap() error {
+func (c *closedUnavailableError) Unwrap() error {
 	return &c.closed
 }
 
-func (c *closedUnavailable) GRPCStatus() *status.Status {
+func (c *closedUnavailableError) GRPCStatus() *status.Status {
 	return status.New(codes.Unavailable, c.Error())
 }
 
