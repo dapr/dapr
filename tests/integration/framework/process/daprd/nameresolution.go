@@ -59,13 +59,7 @@ func sqliteNameResolutionDB(t *testing.T) string {
 	// SQLITE_BUSY at once, without a busy wait, and the daprd fails to start.
 	// The journal mode is stored in the file, so set it here, before any daprd
 	// opens the file.
-	// The resolver opens the path as a "file:" URI, so the path must not
-	// contain '#' or '%'. A t.TempDir path can contain them, for example the
-	// "#01" suffix of a duplicate subtest name.
-	dir, err := os.MkdirTemp("", "dapr-integration-nr-") //nolint:usetesting // A t.TempDir path can contain '#' or '%'.
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	path := filepath.Join(dir, "nr.db")
+	path := filepath.Join(t.TempDir(), "nr.db")
 	db, err := sql.Open("sqlite", "file:"+path)
 	require.NoError(t, err)
 	_, err = db.Exec("PRAGMA journal_mode=WAL")
