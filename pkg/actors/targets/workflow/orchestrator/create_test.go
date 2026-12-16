@@ -603,6 +603,33 @@ func Test_createWorkflowInstance_completedChildWithPendingNotification(t *testin
 		assert.True(t, h.orch.state.ParentNotifyPending)
 	})
 
+	// The child completed while one of its activity results was still
+	// outstanding. The parent re-dispatching the creation of this child (its
+	// turn was retried before it was saved) reuses nothing, so the guard
+	// against reusing the instance ID must not refuse it. Refused, the
+	// parent's turn fails on every retry while the result never arrives.
+	t.Run("the creating parent's replay is a no-op while an activity result is awaited", func(t *testing.T) {
+		h := prime(t)
+		h.orch.activityResultAwaited.Store(true)
+		incoming := startEventFor(instanceID, time.Now(), parentWithExec("exec-a"))
+		require.NoError(t, h.orch.createWorkflowInstance(t.Context(), createRequest(incoming)))
+		assert.True(t, h.orch.activityResultAwaited.Load(), "the replay settled no result")
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Empty(t, h.ops, "no reset, no new start")
+	})
+
+	t.Run("a later execution of the parent cannot recreate the id while an activity result is awaited", func(t *testing.T) {
+		h := prime(t)
+		h.orch.activityResultAwaited.Store(true)
+		incoming := startEventFor(instanceID, time.Now(), parentWithExec("exec-b"))
+		require.Error(t, h.orch.createWorkflowInstance(t.Context(), createRequest(incoming)))
+		assert.True(t, h.orch.state.ParentNotifyPending)
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Empty(t, h.ops)
+	})
+
 	t.Run("a later execution of the parent recreates the id, acknowledging the completion", func(t *testing.T) {
 		h := prime(t)
 		incoming := startEventFor(instanceID, time.Now(), parentWithExec("exec-b"))
