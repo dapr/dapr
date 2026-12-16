@@ -72,6 +72,16 @@ type ClusterTasksBackend struct {
 	// forcedWatchFallbacks counts DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK
 	// injections.
 	forcedWatchFallbacks atomic.Int64
+	// cutWatchResults counts DAPR_WORKFLOW_TEST_CUT_WATCH_RESULTS
+	// injections.
+	cutWatchResults atomic.Int64
+}
+
+// cutWatchResultForTest reports whether this watch stream must drop the
+// completion it received, under DAPR_WORKFLOW_TEST_CUT_WATCH_RESULTS.
+func (be *ClusterTasksBackend) cutWatchResultForTest() bool {
+	budget := testCutWatchResults()
+	return budget != 0 && be.cutWatchResults.Add(1) <= budget
 }
 
 // errWrongTaskType reports a watch delivery for the colliding other task type
@@ -619,30 +629,90 @@ func (be *ClusterTasksBackend) watchCompletion(ctx context.Context, taskType, ke
 
 	// Advertising the task type lets the executor actor hand a displaced
 	// completion only to a watcher of its own type; the stream-side check
-	// below stays as the guard for untyped deliveries.
+	// below stays as the guard for untyped deliveries. Advertising
+	// acknowledgements makes the executor actor keep what it sends until
+	// this watcher acknowledges it, so a stream that breaks after the send
+	// does not lose the completion.
 	sreq := internalsv1pb.
 		NewInternalInvokeRequest(executor.MethodWatchComplete).
 		WithActor(be.executorActorType, key).
 		WithContentType(invokev1.ProtobufContentType).
-		WithMetadata(map[string][]string{executor.MetadataTaskType: {taskType}})
+		WithMetadata(map[string][]string{
+			executor.MetadataTaskType:  {taskType},
+			executor.MetadataWatchAcks: {"true"},
+		})
 
-	return router.CallStream(ctx, sreq, func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
+	// The delivery ID of the completion received, which an executor actor
+	// that keeps completions until acknowledged stamps; one from an older
+	// build stamps none and expects no acknowledgement.
+	var delivery string
+	err = router.CallStream(ctx, sreq, func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
 		if res == nil {
 			return false, errors.New("received nil response from task completion")
+		}
+
+		// The type check goes first: a cancellation carries the task type
+		// it is for too, and one of the colliding other type (a workflow
+		// instance ID equal to an activity actor ID) does not cancel this
+		// task. One from an older build carries no type and is taken as
+		// before.
+		if v, ok := res.GetHeaders()[executor.MetadataTaskType]; ok && len(v.GetValues()) > 0 && v.GetValues()[0] != taskType {
+			return false, fmt.Errorf("%w: received completion for task type %q while watching %q", errWrongTaskType, v.GetValues()[0], taskType)
 		}
 
 		if res.GetStatus().GetCode() == int32(codes.Aborted) {
 			return false, api.ErrTaskCancelled
 		}
 
-		if v, ok := res.GetHeaders()[executor.MetadataTaskType]; ok && len(v.GetValues()) > 0 && v.GetValues()[0] != taskType {
-			return false, fmt.Errorf("%w: received completion for task type %q while watching %q", errWrongTaskType, v.GetValues()[0], taskType)
+		if taskType == executor.TaskTypeActivity && be.cutWatchResultForTest() {
+			log.Warnf("TEST INJECTION: cutting the watch stream for activity task '%s' after the executor actor sent its completion", key)
+			return false, errTestCutWatchResult
 		}
 
-		if err := proto.Unmarshal(res.GetMessage().GetData().GetValue(), resp); err != nil {
-			return false, err
+		if uerr := proto.Unmarshal(res.GetMessage().GetData().GetValue(), resp); uerr != nil {
+			return false, uerr
 		}
 
+		if v, ok := res.GetHeaders()[executor.MetadataDelivery]; ok && len(v.GetValues()) > 0 {
+			delivery = v.GetValues()[0]
+		}
 		return true, nil
 	})
+	if err == nil && delivery != "" {
+		// The watch may end with the wait, so the acknowledgement does not
+		// take its cancellation.
+		go be.ackDelivery(context.WithoutCancel(ctx), taskType, key, delivery)
+	}
+	return err
+}
+
+// ackTimeout bounds the acknowledgement of a completion received on a watch
+// stream, retries included. Nothing waits for an acknowledgement, so it
+// never holds up a shutdown.
+const ackTimeout = 10 * time.Second
+
+// ackDelivery acknowledges a completion received on a watch stream, so its
+// executor actor stops holding it. It runs after the receiver has the
+// completion and does not delay it. If it fails, the executor actor keeps the
+// completion: it is served again to the next watch stream of its key, where
+// a duplicate is discarded, and handed off with the actor when it retires.
+func (be *ClusterTasksBackend) ackDelivery(ctx context.Context, taskType, key, delivery string) {
+	ctx, cancel := context.WithTimeout(ctx, ackTimeout)
+	defer cancel()
+
+	router, err := be.actors.Router(ctx)
+	if err != nil {
+		return
+	}
+	req := internalsv1pb.
+		NewInternalInvokeRequest(executor.MethodAck).
+		WithActor(be.executorActorType, key).
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{
+			executor.MetadataTaskType: {taskType},
+			executor.MetadataDelivery: {delivery},
+		})
+	if _, err := router.Call(ctx, req); err != nil {
+		log.Debugf("Failed to acknowledge the %s completion for '%s' received on a watch stream: %s; its executor actor keeps it", taskType, key, err)
+	}
 }

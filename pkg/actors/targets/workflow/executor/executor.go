@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
@@ -37,6 +38,7 @@ const (
 	MethodCancel        = "Cancel"
 	MethodClaim         = "Claim"
 	MethodWatchComplete = "WatchComplete"
+	MethodAck           = "Ack"
 )
 
 type executor struct {
@@ -46,7 +48,10 @@ type executor struct {
 
 	closeCh    chan struct{}
 	completeCh chan *internalsv1pb.InternalInvokeResponse
-	cancelCh   chan struct{}
+	// cancelCh is closed and replaced, under mu, each time a cancellation
+	// is recorded, waking the watch streams and blocked completers to check
+	// whether it is for their task type.
+	cancelCh chan struct{}
 
 	watchLock chan struct{}
 
@@ -58,6 +63,14 @@ type executor struct {
 	// the first matching claim or watch stream. While it is non-nil the
 	// actor must not deactivate, or the payload would be stranded.
 	displaced *internalsv1pb.InternalInvokeResponse
+
+	// held holds completions that a watch stream took and that are not
+	// settled yet: sent to a watcher that acknowledges deliveries and not
+	// acknowledged yet, or put back after a send that failed. The next watch
+	// stream or claim of their type is served them first. Guarded by mu.
+	// While it is non-empty the actor must not deactivate idle, or each
+	// deactivation would spend a handoff on them.
+	held []*internalsv1pb.InternalInvokeResponse
 
 	// mu serializes each side's check-then-act pair of the rendezvous:
 	// complete's pending-map miss followed by its channel park, cancel's map
@@ -72,14 +85,28 @@ type executor struct {
 	// waits on it and then repeats its check and park under mu.
 	slotFreed chan struct{}
 
-	closed       atomic.Bool
-	cancelClosed atomic.Bool
-	// cancelType is the task type of a recorded cancellation that nothing
-	// served yet, so a retiring actor can hand it off with its type, and
-	// cancelHandoffs is its handoff count. Guarded by mu.
-	cancelType     string
-	cancelHandoffs int
-	wg             sync.WaitGroup
+	closed atomic.Bool
+	// cancels holds the cancellations recorded on this actor, by task type.
+	// The actor ID space is shared by the two task types (a workflow
+	// instance ID can equal an activity actor ID), so a cancellation is
+	// served only to a claim or watch stream of its own type. Guarded by
+	// mu.
+	cancels map[string]*cancelRecord
+	wg      sync.WaitGroup
+}
+
+// cancelRecord is a cancellation recorded on an actor.
+type cancelRecord struct {
+	// served is set once a claim or watch stream was answered with it. It
+	// keeps answering later claims and watch streams of its type on this
+	// actor, but a retiring actor does not hand it off: it must not reach a
+	// later attempt's waiter.
+	served bool
+	// handoffs is its handoff count, and movable whether a retiring actor
+	// may hand it off at all: not when it arrived by a forward that carries
+	// no count.
+	handoffs int
+	movable  bool
 }
 
 func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (res *internalsv1pb.InternalInvokeResponse, err error) {
@@ -115,6 +142,8 @@ func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.Internal
 		run, err = e.cancel(req)
 	case MethodClaim:
 		res = e.claim(req)
+	case MethodAck:
+		e.ack(req)
 	default:
 		err = errors.New("unknown method: " + req.GetMessage().GetMethod())
 	}
@@ -147,6 +176,13 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	if n, ok := handoffsIn(req.GetMetadata()); ok {
 		d.Headers[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
 	}
+	// A handed-off completion keeps the delivery ID it was sent under, so an
+	// acknowledgement that reaches this actor still matches it.
+	id := deliveryOf(req.GetMetadata())
+	if id == "" {
+		id = uuid.NewString()
+	}
+	d.Headers[MetadataDelivery] = &internalsv1pb.ListStringValue{Values: []string{id}}
 	data := req.GetMessage().GetData().GetValue()
 
 	// The waiter for this task normally lives on this host (it shares this
@@ -202,11 +238,22 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// map miss in the same critical section: a waiter that registered in
 	// the meantime gets the payload directly, and nothing can park after a
 	// retirement drained the actor under mu.
+	// A cancellation of this task type, recorded before the wait or while it
+	// waits, ends it: cancelCh is replaced on every recorded cancellation,
+	// so the recorded ones are read under mu each time round.
 	for {
+		e.mu.Lock()
+		if e.cancels[taskType] != nil {
+			e.mu.Unlock()
+			return nil, errCanceledBeforeSent
+		}
+		cancelled := e.cancelCh
+		e.mu.Unlock()
+
 		select {
 		case <-freed:
-		case <-e.cancelCh:
-			return nil, errors.New("canceled before completion result was sent")
+		case <-cancelled:
+			continue
 		case <-e.closeCh:
 			return nil, targeterrors.NewClosed("executor")
 		case <-ctx.Done():
@@ -214,6 +261,10 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		}
 
 		e.mu.Lock()
+		if e.cancels[taskType] != nil {
+			e.mu.Unlock()
+			return nil, errCanceledBeforeSent
+		}
 		if run, deactivate, ok := e.deliverLocked(taskType, d, data); ok {
 			e.mu.Unlock()
 			if deactivate {
@@ -301,6 +352,15 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	// A completion a watch stream took but did not settle is older than
+	// anything displaced or still in the channel.
+	if d := e.takeHeldLocked(func(d *internalsv1pb.InternalInvokeResponse) bool {
+		pt := parkedTaskType(d)
+		return pt == "" || pt == claimType
+	}); d != nil {
+		return e.claimed(d)
+	}
+
 	// A completion of this type displaced by an earlier claim of the
 	// colliding other task type is checked first: it is older than anything
 	// still in the channel.
@@ -332,18 +392,14 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 		return e.claimed(d)
 	}
 
-	select {
-	case <-e.cancelCh:
+	if c := e.cancels[claimType]; c != nil {
 		// Served: a retiring actor must not hand it to a later attempt's
-		// waiter. cancelCh stays closed for later claims on this actor.
-		e.cancelType = ""
-		if e.displaced == nil {
+		// waiter. It still answers later claims of its type on this actor.
+		c.served = true
+		if e.idleLocked() {
 			e.tryDeactivate()
 		}
-		return &internalsv1pb.InternalInvokeResponse{
-			Status: &internalsv1pb.Status{Code: int32(codes.Aborted)},
-		}
-	default:
+		return abortedResponse(claimType)
 	}
 
 	// Nothing parked for this type: the waiter rendezvouses through the
@@ -357,7 +413,7 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 	// caller's retry onto a fresh actor. A park can only slip in before the
 	// close after the waiter deregistered, where the durable reminder retry
 	// already owns redelivery.
-	if e.displaced == nil {
+	if e.idleLocked() {
 		e.tryDeactivate()
 	}
 	return &internalsv1pb.InternalInvokeResponse{
@@ -373,10 +429,101 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 func (e *executor) claimed(d *internalsv1pb.InternalInvokeResponse) *internalsv1pb.InternalInvokeResponse {
 	if len(e.watchLock) > 0 {
 		e.parkLocked(d)
-	} else if e.displaced == nil {
+	} else if e.idleLocked() {
 		e.tryDeactivate()
 	}
 	return d
+}
+
+// idleLocked reports whether the actor holds nothing that its idle
+// deactivation would have to hand off: no displaced completion and no held
+// one. Must be called with mu held.
+func (e *executor) idleLocked() bool {
+	return e.displaced == nil && len(e.held) == 0
+}
+
+// takeHeldLocked removes and returns the oldest held completion that match
+// accepts, or nil. Must be called with mu held.
+func (e *executor) takeHeldLocked(match func(*internalsv1pb.InternalInvokeResponse) bool) *internalsv1pb.InternalInvokeResponse {
+	for i, d := range e.held {
+		if match(d) {
+			e.held = append(e.held[:i:i], e.held[i+1:]...)
+			return d
+		}
+	}
+	return nil
+}
+
+// holdLocked keeps d among the held completions, unless one with its
+// delivery ID is held already. Must be called with mu held.
+func (e *executor) holdLocked(d *internalsv1pb.InternalInvokeResponse) {
+	if id := deliveryOf(d.GetHeaders()); id != "" {
+		for _, h := range e.held {
+			if deliveryOf(h.GetHeaders()) == id {
+				return
+			}
+		}
+	}
+	e.held = append(e.held, d)
+}
+
+// send streams one completion to a watcher. A completion sent to a watcher
+// that acknowledges deliveries is held until the acknowledgement arrives, and
+// is held before the send so an acknowledgement racing it finds it. One whose
+// send failed is held for the next watch stream or claim. Either way a stream
+// that breaks does not lose it: a watcher whose stream broke watches again
+// and is served it first, and a retiring actor hands it off.
+func (e *executor) send(stream func(*internalsv1pb.InternalInvokeResponse) (bool, error), d *internalsv1pb.InternalInvokeResponse, acks bool) error {
+	keep := acks && deliveryOf(d.GetHeaders()) != ""
+	if keep {
+		e.mu.Lock()
+		e.holdLocked(d)
+		e.mu.Unlock()
+	}
+	_, err := stream(d)
+	if err != nil && !keep {
+		e.mu.Lock()
+		e.holdLocked(d)
+		e.mu.Unlock()
+	}
+	return err
+}
+
+// sendCancel answers a watch stream with a cancellation of taskType. Served,
+// a retiring actor no longer hands it off, so it cannot reach a later
+// attempt's waiter; if the send failed it was not served, and stays for the
+// next watch stream or claim.
+func (e *executor) sendCancel(stream func(*internalsv1pb.InternalInvokeResponse) (bool, error), taskType string, c *cancelRecord) error {
+	e.mu.Lock()
+	wasServed := c.served
+	c.served = true
+	e.mu.Unlock()
+	_, err := stream(abortedResponse(taskType))
+	if err != nil && !wasServed {
+		e.mu.Lock()
+		c.served = false
+		e.mu.Unlock()
+	}
+	return err
+}
+
+// ack settles a held completion: its watcher received it. An ack that
+// matches nothing (a duplicate, or one that reached an actor the completion
+// never was on) does nothing.
+func (e *executor) ack(req *internalsv1pb.InternalInvokeRequest) {
+	id := deliveryOf(req.GetMetadata())
+	if id == "" {
+		return
+	}
+	e.mu.Lock()
+	e.takeHeldLocked(func(d *internalsv1pb.InternalInvokeResponse) bool {
+		return deliveryOf(d.GetHeaders()) == id
+	})
+	idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
+	e.mu.Unlock()
+	if idle {
+		e.tryDeactivate()
+	}
 }
 
 // parkedTaskType reads the task type a parked completion was stamped with by
@@ -397,7 +544,7 @@ func (e *executor) cancel(req *internalsv1pb.InternalInvokeRequest) (func(), err
 		run, cancelled = e.pending.CancelDeferred(PendingKey(taskTypeOf(req, e.actorID), e.actorID))
 	}
 	if cancelled {
-		deactivate := e.displaced == nil
+		deactivate := e.idleLocked()
 		e.mu.Unlock()
 		if deactivate {
 			e.tryDeactivate()
@@ -415,21 +562,52 @@ func (e *executor) cancel(req *internalsv1pb.InternalInvokeRequest) (func(), err
 	}
 
 	// Cancels are at-least-once (stream disconnect cleanup and executor
-	// shutdown can both cancel the same task); only the first closes. The
-	// miss and the close are one mu critical section, mirroring complete's
-	// miss-then-park, so a claim can never run between them.
-	if e.cancelClosed.CompareAndSwap(false, true) {
-		// Record it so a retiring actor can hand it off, unless it arrived
-		// by a forward that carries no handoff count (it never moves again).
+	// shutdown can both cancel the same task); only the first of a task
+	// type is recorded. The miss and the record are one mu critical
+	// section, mirroring complete's miss-then-park, so a claim can never run
+	// between them. A retiring actor may hand it off, unless it arrived by a
+	// forward that carries no handoff count (it never moves again).
+	taskType := taskTypeOf(req, e.actorID)
+	if e.cancels[taskType] == nil {
+		c := &cancelRecord{movable: !isForwarded(req)}
 		if n, ok := handoffsIn(req.GetMetadata()); ok {
-			e.cancelType, e.cancelHandoffs = taskTypeOf(req, e.actorID), n
-		} else if !isForwarded(req) {
-			e.cancelType, e.cancelHandoffs = taskTypeOf(req, e.actorID), 0
+			c.handoffs, c.movable = n, true
 		}
+		if e.cancels == nil {
+			e.cancels = make(map[string]*cancelRecord)
+		}
+		e.cancels[taskType] = c
 		close(e.cancelCh)
+		e.cancelCh = make(chan struct{})
 	}
 	e.mu.Unlock()
 	return nil, nil
+}
+
+var errCanceledBeforeSent = errors.New("canceled before completion result was sent")
+
+// abortedResponse answers a claim or watch stream with a cancellation of
+// taskType. The task type header lets the watcher check that it is for it.
+func abortedResponse(taskType string) *internalsv1pb.InternalInvokeResponse {
+	return &internalsv1pb.InternalInvokeResponse{
+		Status: &internalsv1pb.Status{Code: int32(codes.Aborted)},
+		Headers: map[string]*internalsv1pb.ListStringValue{
+			MetadataTaskType: {Values: []string{taskType}},
+		},
+	}
+}
+
+// cancelForLocked returns the unserved or served cancellation that answers a
+// watch stream of watchType, or "" and nil. A watcher advertising no type (a
+// pre-upgrade daprd) is answered by any. Must be called with mu held.
+func (e *executor) cancelForLocked(watchType string) (string, *cancelRecord) {
+	if watchType != "" {
+		return watchType, e.cancels[watchType]
+	}
+	for t, c := range e.cancels {
+		return t, c
+	}
+	return "", nil
 }
 
 // tryDeactivate requests deactivation without ever blocking the caller: the
@@ -484,7 +662,7 @@ func (e *executor) halt(ctx context.Context) {
 // with it.
 func (e *executor) retire(ctx context.Context) {
 	parked, canc := e.deactivate()
-	if len(parked) > 0 || canc.taskType != "" {
+	if len(parked) > 0 || len(canc) > 0 {
 		e.handOff(ctx, parked, canc)
 	}
 }
@@ -492,9 +670,9 @@ func (e *executor) retire(ctx context.Context) {
 // deactivate closes the actor and returns what was still parked on it: the
 // completions in the channel and the displaced slot, and the recorded
 // cancellation that nothing served.
-func (e *executor) deactivate() ([]*internalsv1pb.InternalInvokeResponse, parkedCancel) {
+func (e *executor) deactivate() ([]*internalsv1pb.InternalInvokeResponse, []parkedCancel) {
 	if !e.closed.CompareAndSwap(false, true) {
-		return nil, parkedCancel{}
+		return nil, nil
 	}
 
 	// Close under mu, where every park happens, so nothing can park after
@@ -503,17 +681,38 @@ func (e *executor) deactivate() ([]*internalsv1pb.InternalInvokeResponse, parked
 	e.mu.Lock()
 	close(e.closeCh)
 	e.table.Delete(e.actorID)
-	var parked []*internalsv1pb.InternalInvokeResponse
+	parked := e.drainAllLocked(nil)
+	e.mu.Unlock()
+	e.wg.Wait()
+
+	// A watch stream that was sending when the actor closed holds the wait
+	// group, and puts its completion back if the send fails: take what it
+	// put back once it has returned. Nothing else parks on a closed actor.
+	// The recorded cancellation is read here too: a watch stream whose
+	// cancellation send failed restores it.
+	e.mu.Lock()
+	parked = e.drainAllLocked(parked)
+	var canc []parkedCancel
+	for t, c := range e.cancels {
+		if !c.served && c.movable {
+			canc = append(canc, parkedCancel{taskType: t, handoffs: c.handoffs})
+		}
+	}
+	e.mu.Unlock()
+
+	return parked, canc
+}
+
+// drainAllLocked appends to parked, and removes, every completion the actor
+// holds: held, displaced and in the channel. Must be called with mu held.
+func (e *executor) drainAllLocked(parked []*internalsv1pb.InternalInvokeResponse) []*internalsv1pb.InternalInvokeResponse {
+	parked = append(parked, e.held...)
+	e.held = nil
 	if e.displaced != nil {
 		parked = append(parked, e.displaced)
 		e.displaced = nil
 	}
-	parked = e.drainParked(parked)
-	canc := parkedCancel{taskType: e.cancelType, handoffs: e.cancelHandoffs}
-	e.mu.Unlock()
-	e.wg.Wait()
-
-	return parked, canc
+	return e.drainParked(parked)
 }
 
 func (e *executor) drainParked(parked []*internalsv1pb.InternalInvokeResponse) []*internalsv1pb.InternalInvokeResponse {
@@ -547,15 +746,16 @@ func (e *executor) InvokeStream(ctx context.Context,
 func (e *executor) watchComplete(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 	defer func() {
 		// A displaced completion still needs the actor alive for its own
-		// waiter; skip deactivation until it is consumed. Anything else
-		// parked here moves to a fresh actor when this one retires.
-		// Non-blocking: a blocking send can deadlock when the queue is full
-		// and its consumer is waiting on this actor's wait group, which this
-		// stream holds.
+		// waiter, and a held one for its watcher's next stream or its
+		// acknowledgement; skip deactivation until they are consumed.
+		// Anything else parked here moves to a fresh actor when this one
+		// retires. Non-blocking: a blocking send can deadlock when the queue
+		// is full and its consumer is waiting on this actor's wait group,
+		// which this stream holds.
 		e.mu.Lock()
-		displaced := e.displaced != nil
+		idle := e.idleLocked()
 		e.mu.Unlock()
-		if !displaced {
+		if idle {
 			e.tryDeactivate()
 		}
 	}()
@@ -581,59 +781,77 @@ func (e *executor) watchComplete(ctx context.Context, req *internalsv1pb.Interna
 		pt := parkedTaskType(d)
 		return watchType == "" || pt == "" || pt == watchType
 	}
+	_, acks := req.GetMetadata()[MetadataWatchAcks]
+
+	// take handles a completion received from the channel: it serves it if
+	// it is this watcher's, and reports whether the stream is done.
+	// Otherwise the colliding other task type's completion (a workflow
+	// instance ID equal to an activity actor ID) belongs to a different
+	// waiter: it keeps it in the displaced slot, as claim does, and the
+	// watcher waits for its own. A claim of the other type can have
+	// displaced one for this watcher while it waited: that one is served.
+	take := func(d *internalsv1pb.InternalInvokeResponse) (bool, error) {
+		e.mu.Lock()
+		e.slotFreedLocked()
+		if forWatcher(d) {
+			e.mu.Unlock()
+			return true, e.send(stream, d, acks)
+		}
+		mine := e.displaced
+		e.displaced = d
+		e.mu.Unlock()
+		if mine != nil && forWatcher(mine) {
+			return true, e.send(stream, mine, acks)
+		}
+		return false, nil
+	}
 
 	for {
-		// A completion displaced by a wrong-type claim never reaches the
+		// A completion an earlier stream took but did not settle goes first:
+		// it is older than anything displaced or in the channel. A
+		// completion displaced by a wrong-type claim never reaches the
 		// channel select below: hand it to the first watcher whose type
 		// matches.
 		e.mu.Lock()
+		if d := e.takeHeldLocked(forWatcher); d != nil {
+			e.mu.Unlock()
+			return e.send(stream, d, acks)
+		}
 		if d := e.displaced; d != nil && forWatcher(d) {
 			e.displaced = nil
 			e.mu.Unlock()
-			_, err := stream(d)
-			return err
+			return e.send(stream, d, acks)
 		}
+		cancelType, canc := e.cancelForLocked(watchType)
+		cancelled := e.cancelCh
 		e.mu.Unlock()
+
+		if canc != nil {
+			// A completion already parked is the task's result, which beats
+			// its cancellation: the cancellation would run the task again.
+			select {
+			case d := <-e.completeCh:
+				if done, err := take(d); done {
+					return err
+				}
+				continue
+			default:
+			}
+			return e.sendCancel(stream, cancelType, canc)
+		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-e.closeCh:
 			return targeterrors.NewClosed("executor")
-		case <-e.cancelCh:
-			// Served: a retiring actor must not hand it to a later
-			// attempt's waiter.
-			e.mu.Lock()
-			e.cancelType = ""
-			e.mu.Unlock()
-			_, err := stream(&internalsv1pb.InternalInvokeResponse{
-				Status: &internalsv1pb.Status{
-					Code: int32(codes.Aborted),
-				},
-			})
-			return err
+		case <-cancelled:
+			// A cancellation was recorded: the loop checks whether it is
+			// for this watcher.
 		case d := <-e.completeCh:
-			e.mu.Lock()
-			e.slotFreedLocked()
-			if !forWatcher(d) {
-				// The colliding other task type's completion (a workflow
-				// instance ID equal to an activity actor ID) belongs to a
-				// different waiter: keep it in the displaced slot, as
-				// claim does, and wait for this watcher's own. A claim of
-				// the other type can have displaced one for this watcher
-				// while it waited: serve that one first.
-				mine := e.displaced
-				e.displaced = d
-				e.mu.Unlock()
-				if mine != nil && forWatcher(mine) {
-					_, err := stream(mine)
-					return err
-				}
-				continue
+			if done, err := take(d); done {
+				return err
 			}
-			e.mu.Unlock()
-			_, err := stream(d)
-			return err
 		}
 	}
 }

@@ -44,6 +44,18 @@ const forwardedValue = "true"
 // request that carries it also carries the forwarded marker.
 const MetadataHandoffs = "handoffs"
 
+// MetadataDelivery carries the ID of a parked completion. The executor actor
+// that parks a completion stamps it, every copy and handoff keeps it, and a
+// watcher that acknowledges deliveries sends it back with MethodAck.
+const MetadataDelivery = "delivery"
+
+// MetadataWatchAcks marks a WatchComplete request whose watcher acknowledges
+// every completion it receives. The executor actor then keeps a completion it
+// sent until the acknowledgement arrives, so a stream that breaks after the
+// send does not lose it. A watcher from a build without acknowledgements does
+// not send it and is served as before.
+const MetadataWatchAcks = "watchacks"
+
 // maxHandoffs is the handoff budget of a parked result. During worker churn,
 // several placement rounds can move a key before its watcher attaches. The
 // budget still stops a result that nothing consumes from following every
@@ -225,7 +237,7 @@ type parkedCancel struct {
 // carry the marker without a count and never move. Best effort, in a
 // background goroutine like forwardSibling, with its own forwardTimeout per
 // call.
-func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.InternalInvokeResponse, canc parkedCancel) {
+func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.InternalInvokeResponse, cancels []parkedCancel) {
 	type handoff struct {
 		req  *internalsv1pb.InternalInvokeRequest
 		what string
@@ -244,6 +256,9 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		if taskType := parkedTaskType(d); taskType != "" {
 			md[MetadataTaskType] = []string{taskType}
 		}
+		if id := deliveryOf(d.GetHeaders()); id != "" {
+			md[MetadataDelivery] = []string{id}
+		}
 		calls = append(calls, handoff{
 			what: "completion",
 			req: internalsv1pb.
@@ -254,7 +269,10 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 				WithMetadata(md),
 		})
 	}
-	if canc.taskType != "" && canc.handoffs < maxHandoffs {
+	for _, canc := range cancels {
+		if canc.taskType == "" || canc.handoffs >= maxHandoffs {
+			continue
+		}
 		calls = append(calls, handoff{
 			what: "cancellation",
 			req: internalsv1pb.
@@ -367,6 +385,15 @@ func handoffsIn(m map[string]*internalsv1pb.ListStringValue) (int, bool) {
 func forwardedIn(m map[string]*internalsv1pb.ListStringValue) bool {
 	v, ok := m[MetadataForwarded]
 	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == forwardedValue
+}
+
+// deliveryOf returns the delivery ID in a request's metadata or a parked
+// result's headers, or "" when there is none.
+func deliveryOf(m map[string]*internalsv1pb.ListStringValue) string {
+	if v, ok := m[MetadataDelivery]; ok && len(v.GetValues()) > 0 {
+		return v.GetValues()[0]
+	}
+	return ""
 }
 
 func isForwarded(req *internalsv1pb.InternalInvokeRequest) bool {

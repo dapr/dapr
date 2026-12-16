@@ -1,0 +1,115 @@
+/*
+Copyright 2026 The Dapr Authors
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+package actors
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
+	"github.com/dapr/dapr/pkg/actors/router"
+	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
+	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
+	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	"github.com/dapr/durabletask-go/api/protos"
+)
+
+// Test_watchCompletionAcknowledges covers both sides of a rolling upgrade
+// from the watcher's side. The watcher always announces acknowledgements. It
+// acknowledges a completion only when the executor actor stamped a delivery
+// ID, which an executor actor from a build without acknowledgements does not
+// do, and which would reject the unknown method.
+func Test_watchCompletionAcknowledges(t *testing.T) {
+	t.Parallel()
+
+	for name, delivery := range map[string]string{
+		"executor that holds until acknowledged": "d-1",
+		"executor from an older build":           "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			data, err := proto.Marshal(&protos.ActivityResponse{Result: wrapperspb.String("done")})
+			require.NoError(t, err)
+
+			var lock sync.Mutex
+			var announced bool
+			var acks []string
+			routerFake := routerfake.New().
+				WithCallStreamFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+					lock.Lock()
+					_, announced = req.GetMetadata()[executor.MetadataWatchAcks]
+					lock.Unlock()
+					res := &internalsv1pb.InternalInvokeResponse{
+						Status:  &internalsv1pb.Status{},
+						Headers: map[string]*internalsv1pb.ListStringValue{},
+						Message: &commonv1pb.InvokeResponse{Data: &anypb.Any{Value: data}},
+					}
+					if delivery != "" {
+						res.Headers[executor.MetadataDelivery] = &internalsv1pb.ListStringValue{Values: []string{delivery}}
+					}
+					_, serr := stream(res)
+					return serr
+				}).
+				WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+					if req.GetMessage().GetMethod() == executor.MethodAck {
+						lock.Lock()
+						acks = append(acks, req.GetMetadata()[executor.MetadataDelivery].GetValues()[0])
+						lock.Unlock()
+					}
+					return &internalsv1pb.InternalInvokeResponse{}, nil
+				})
+			be, err := NewClusterTasksBackend(ClusterTasksBackendOptions{
+				Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+					return routerFake, nil
+				}),
+				ExecutorActorType: moveTestExecutorType,
+				Pending:           pending.New(),
+			})
+			require.NoError(t, err)
+
+			var resp protos.ActivityResponse
+			require.NoError(t, be.watchCompletion(t.Context(), executor.TaskTypeActivity, "wf::0::0", &resp))
+			assert.Equal(t, "done", resp.GetResult().GetValue())
+
+			lock.Lock()
+			assert.True(t, announced, "the watch request must announce acknowledgements")
+			lock.Unlock()
+			if delivery == "" {
+				assert.Never(t, func() bool {
+					lock.Lock()
+					defer lock.Unlock()
+					return len(acks) > 0
+				}, 300*time.Millisecond, 10*time.Millisecond, "a completion without a delivery ID must not be acknowledged")
+				return
+			}
+			assert.Eventually(t, func() bool {
+				lock.Lock()
+				defer lock.Unlock()
+				return len(acks) == 1 && acks[0] == delivery
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}

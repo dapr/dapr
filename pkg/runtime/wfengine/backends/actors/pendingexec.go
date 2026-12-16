@@ -14,6 +14,7 @@ limitations under the License.
 package actors
 
 import (
+	"errors"
 	"os"
 	"strconv"
 	"sync"
@@ -117,6 +118,15 @@ var testDropActivityCompletions = envBudget("DAPR_WORKFLOW_TEST_DROP_ACTIVITY_CO
 // actor resolve to different hosts, as during a rebalance. Not a supported
 // production knob.
 var testForceWatchFallback = envBudget("DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK")
+
+// testCutWatchResults is a test-only fault injection: the first N activity
+// completions that a watch stream receives are dropped, and the stream ends
+// with an error, as when a placement round or the network cuts the stream
+// after the executor actor sent the completion and before the watcher read
+// it. Not a supported production knob.
+var testCutWatchResults = envBudget("DAPR_WORKFLOW_TEST_CUT_WATCH_RESULTS")
+
+var errTestCutWatchResult = errors.New("TEST INJECTION: watch stream cut after the executor actor sent its completion")
 
 // testActivityWatchDelay is a test-only fault injection: on the watch-stream
 // fallback, an activity completion wait holds each stream back for the given

@@ -17,6 +17,7 @@ package actors
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,6 +56,9 @@ type moveCluster struct {
 	lookup func(host int, id string) bool
 	// watches counts the watch streams opened on any executor actor.
 	watches atomic.Int32
+	// breaks is how many of the next watch streams break after the
+	// executor actor's send, before the watcher reads what it was sent.
+	breaks atomic.Int32
 }
 
 type moveHost struct {
@@ -83,6 +87,19 @@ func newMoveCluster(t *testing.T, n int) *moveCluster {
 			WithCallWithoutRetriesFn(call).
 			WithCallStreamFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 				c.watches.Add(1)
+				if c.breaks.Add(-1) >= 0 {
+					var sent bool
+					err := c.factoryOf(req.GetActor().GetActorId()).GetOrCreate(req.GetActor().GetActorId()).InvokeStream(ctx, req,
+						func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
+							sent = true
+							return true, nil
+						})
+					if sent {
+						return errors.New("watch stream broke after the send")
+					}
+					return err
+				}
+				c.breaks.Store(0)
 				id := req.GetActor().GetActorId()
 				owner := c.ownerOf(id)
 				for {
@@ -511,4 +528,23 @@ func Test_workflowOfActivityKey(t *testing.T) {
 
 	assert.Equal(t, "wf", workflowOfActivityKey(common.ActivityActorID("wf", 3)))
 	assert.Equal(t, "a::b", workflowOfActivityKey(common.ActivityActorID("a::b", 12)))
+}
+
+// Test_activityWaitSurvivesBrokenWatchDelivery: the executor actor at the
+// key's new owner sends the completion to the waiting daprd's watch stream,
+// and the stream breaks before the waiter reads it. The waiter must still
+// get the completion.
+func Test_activityWaitSurvivesBrokenWatchDelivery(t *testing.T) {
+	t.Parallel()
+
+	const id = "wf"
+	key := common.ActivityActorID(id, 0)
+	c := newMoveCluster(t, 2)
+	w := c.waitActivity(t, 0, id)
+
+	c.breaks.Store(1)
+	c.move(key, 1)
+	c.disseminate(t)
+	c.complete(t, t.Context(), 1, id, "done")
+	w.requireResult(t, "done")
 }

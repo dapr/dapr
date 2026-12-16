@@ -110,7 +110,6 @@ func (f *factory) initExecutor(a any, actorID string) *executor {
 	act.actorID = actorID
 
 	act.closed.Store(false)
-	act.cancelClosed.Store(false)
 	act.completeCh = make(chan *internalsv1pb.InternalInvokeResponse, 1)
 	act.slotFreed = make(chan struct{})
 	act.cancelCh = make(chan struct{})

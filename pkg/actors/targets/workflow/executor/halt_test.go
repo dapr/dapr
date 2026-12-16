@@ -523,7 +523,7 @@ func Test_cancelAfterRetirementIsRetried(t *testing.T) {
 	e := f.GetOrCreate(key).(*executor)
 	parked, canc := e.deactivate()
 	require.Empty(t, parked)
-	require.Empty(t, canc.taskType)
+	require.Empty(t, canc)
 
 	_, err := e.InvokeMethod(t.Context(), cancelReq(TaskTypeWorkflow))
 	require.True(t, targeterrors.IsClosed(err), "err: %v", err)
