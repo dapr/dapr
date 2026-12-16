@@ -423,6 +423,24 @@ func Test_activityWaitRegisteredDuringMove(t *testing.T) {
 		c.mu.Unlock()
 		return entered, release
 	}
+	waitEntered := func(t *testing.T, entered chan struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			require.Fail(t, "the waiter made no registration lookup")
+		}
+	}
+	waitRegistered := func(t *testing.T, waited chan *activityWait) *activityWait {
+		t.Helper()
+		select {
+		case w := <-waited:
+			return w
+		case <-time.After(10 * time.Second):
+			require.Fail(t, "the registration did not return once its lookup answered")
+			return nil
+		}
+	}
 
 	t.Run("lookup finds the key moved: only the watch fallback watches", func(t *testing.T) {
 		t.Parallel()
@@ -431,7 +449,7 @@ func Test_activityWaitRegisteredDuringMove(t *testing.T) {
 
 		waited := make(chan *activityWait, 1)
 		go func() { waited <- c.waitActivity(t, 0, id) }()
-		<-entered
+		waitEntered(t, entered)
 
 		c.move(key, 1)
 		c.disseminate(t)
@@ -439,7 +457,7 @@ func Test_activityWaitRegisteredDuringMove(t *testing.T) {
 			"nothing may watch before the registration lookup answers")
 
 		close(release)
-		w := <-waited
+		w := waitRegistered(t, waited)
 		require.Eventually(t, func() bool { return c.watches.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
 		assert.Never(t, func() bool { return c.watches.Load() > 1 }, 300*time.Millisecond, 10*time.Millisecond,
 			"a follower must not watch next to the watch fallback")
@@ -455,12 +473,12 @@ func Test_activityWaitRegisteredDuringMove(t *testing.T) {
 
 		waited := make(chan *activityWait, 1)
 		go func() { waited <- c.waitActivity(t, 0, id) }()
-		<-entered
+		waitEntered(t, entered)
 
 		c.move(key, 1)
 		c.disseminate(t)
 		close(release)
-		w := <-waited
+		w := waitRegistered(t, waited)
 
 		require.Eventually(t, func() bool { return c.watches.Load() > 0 }, 5*time.Second, 10*time.Millisecond,
 			"the move reported before the lookup answered must start the follower")

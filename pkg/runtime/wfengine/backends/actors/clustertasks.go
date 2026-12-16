@@ -366,12 +366,11 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 // run again because of a move. A result delivered both ways is settled once
 // by durabletask's arbiter.
 //
-// The follower acts only once onCompletion has found the key local. A move
-// reported while onCompletion still waits for that lookup (which a placement
-// dissemination holds back) is kept and acted on then. If the lookup finds
-// the key elsewhere, the watch-stream fallback waits instead and the follower
-// never runs: two watches on one executor actor could both take a result,
-// and the one stopped by the handover would drop it.
+// The follower acts only once onCompletion has found the key local and
+// drained any parked payload. A move reported before then (a placement
+// dissemination can hold the lookup back) is kept and acted on at that point.
+// If the lookup finds the key elsewhere, the watch-stream fallback waits
+// instead and the follower never runs, so one wait never has two watches.
 type follower struct {
 	be       *ClusterTasksBackend
 	taskType string
