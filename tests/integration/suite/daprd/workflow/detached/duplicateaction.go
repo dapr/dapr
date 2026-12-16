@@ -81,7 +81,7 @@ func (d *duplicateaction) Run(t *testing.T, ctx context.Context) {
 					// Event 0 is already a recorded spawn. Send it again
 					// under another instance ID, then complete.
 					resp.Actions[0].Id = 1
-					resp.Actions = append([]*protos.WorkflowAction{spawn("spawned-again")}, resp.Actions...)
+					resp.Actions = append([]*protos.WorkflowAction{spawn("spawned-again")}, resp.GetActions()...)
 				}
 			}
 			//nolint:errcheck
