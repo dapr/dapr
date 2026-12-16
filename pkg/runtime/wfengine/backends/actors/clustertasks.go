@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -269,7 +270,21 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		cb(m, proto.Unmarshal(res.Data, m))
 	}
 
-	deregister := be.pending.RegisterCallback(executor.PendingKey(taskType, key), deliver)
+	// An activity waiter follows its executor key when placement moves it
+	// (see follower). A workflow-turn waiter does not need to: its turn holds
+	// a placement claim, so the move cancels the turn, which runs again on
+	// the key's new owner.
+	var deregister func()
+	if taskType == executor.TaskTypeActivity {
+		f := be.newFollower(taskType, key, newMsg, cb)
+		unregister := be.pending.RegisterMovable(executor.PendingKey(taskType, key), deliver, f.moved)
+		deregister = func() {
+			unregister()
+			f.stop()
+		}
+	} else {
+		deregister = be.pending.RegisterCallback(executor.PendingKey(taskType, key), deliver)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), onCompletionClaimTimeout)
 	defer cancel()
@@ -327,6 +342,119 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		}
 	}()
 	return wcancel
+}
+
+// follower keeps a local activity waiter reachable after placement moves its
+// executor key off this daprd. The waiter registered in the pending map while
+// the key was local. Completions sent to this daprd still reach it there, but
+// completions sent to any other daprd are forwarded to the executor actor at
+// the key's new owner, where nothing waits for them. The run-activity
+// reminder holds no placement claim, so the move does not cancel the activity
+// either. Without the follower the activity waits until something unrelated
+// ends the work item.
+//
+// When the executor factory reports the move, the follower watches the
+// executor actor at the key's owner, as the watch-stream fallback does,
+// until the key is local again or the wait ends. A stream that ends with an
+// error, as when the key moves again, is opened again on the newest owner.
+// The pending registration stays armed throughout, so the activity is never
+// run again because of a move. A result delivered both ways is settled once
+// by durabletask's arbiter.
+type follower struct {
+	be       *ClusterTasksBackend
+	taskType string
+	key      string
+	newMsg   func() proto.Message
+	cb       func(proto.Message, error)
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	signal chan struct{}
+	start  sync.Once
+}
+
+// followRetryMax caps the pause between watch attempts that fail, such as
+// while no daprd hosts the executor actor type.
+const followRetryMax = 2 * time.Second
+
+func (be *ClusterTasksBackend) newFollower(taskType, key string, newMsg func() proto.Message, cb func(proto.Message, error)) *follower {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &follower{
+		be:       be,
+		taskType: taskType,
+		key:      key,
+		newMsg:   newMsg,
+		cb:       cb,
+		ctx:      ctx,
+		cancel:   cancel,
+		signal:   make(chan struct{}, 1),
+	}
+}
+
+// moved is called on the placement dissemination path each time the key is
+// found hosted elsewhere, so it only signals. The goroutine starts on the
+// first move.
+func (f *follower) moved() {
+	if f.ctx.Err() != nil {
+		return
+	}
+	f.start.Do(func() { go f.run() })
+	select {
+	case f.signal <- struct{}{}:
+	default:
+	}
+}
+
+// stop ends the follower when the wait is deregistered.
+func (f *follower) stop() {
+	f.cancel()
+}
+
+func (f *follower) run() {
+	for {
+		select {
+		case <-f.ctx.Done():
+			return
+		case <-f.signal:
+		}
+		f.watchUntilLocal()
+	}
+}
+
+// watchUntilLocal watches the executor actor at the key's current owner until
+// the key resolves to this daprd again or the wait ends.
+func (f *follower) watchUntilLocal() {
+	retry := watchRewatchDelay
+	for {
+		if f.be.executorLocal(f.ctx, f.key) || f.ctx.Err() != nil {
+			return
+		}
+		log.Debugf("Executor key of %s task '%s' is on another daprd; watching it there for the result", f.taskType, f.key)
+
+		m := f.newMsg()
+		err := f.be.watchCompletion(f.ctx, f.taskType, f.key, m)
+		if f.ctx.Err() != nil {
+			return
+		}
+		switch {
+		case err == nil, errors.Is(err, api.ErrTaskCancelled):
+			// A result of a superseded attempt is discarded by its completion
+			// token and the registration stays armed, so keep watching.
+			f.cb(m, err)
+			retry = watchRewatchDelay
+		case errors.Is(err, errWrongTaskType):
+			retry = watchRewatchDelay
+		default:
+			log.Debugf("Watch stream for %s task '%s' ended: %s; watching the key's owner again", f.taskType, f.key, err)
+			retry = min(retry*2, followRetryMax)
+		}
+
+		select {
+		case <-f.ctx.Done():
+			return
+		case <-time.After(retry):
+		}
+	}
 }
 
 // claimParked drains a completion or cancellation for key that was parked on

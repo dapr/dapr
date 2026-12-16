@@ -207,3 +207,61 @@ func Test_concurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func Test_movedCallsHookOfMovedKeysOnly(t *testing.T) {
+	t.Parallel()
+
+	p := New()
+	var movedA, movedB, delivered int
+	deregA := p.RegisterMovable("activity|a", func(Result) { delivered++ }, func() { movedA++ })
+	t.Cleanup(deregA)
+	deregB := p.RegisterMovable("activity|b", func(Result) {}, func() { movedB++ })
+	t.Cleanup(deregB)
+	deregC := p.RegisterCallback("activity|c", func(Result) {})
+	t.Cleanup(deregC)
+
+	var asked []string
+	p.Moved(func(key string) bool {
+		asked = append(asked, key)
+		return key != "activity|a"
+	})
+	assert.Equal(t, 1, movedA)
+	assert.Zero(t, movedB, "a key still hosted here must not be reported as moved")
+	assert.ElementsMatch(t, []string{"activity|a", "activity|b"}, asked,
+		"a registration without a moved hook must not be looked up")
+
+	require.True(t, p.Deliver("activity|a", []byte("result")),
+		"a moved registration must stay armed for completions that reach this host")
+	assert.Equal(t, 1, delivered)
+
+	p.Moved(func(string) bool { return false })
+	assert.Equal(t, 2, movedA, "every placement change that finds the key elsewhere reports it")
+	assert.Equal(t, 1, movedB)
+}
+
+func Test_movedSkipsDeregistered(t *testing.T) {
+	t.Parallel()
+
+	p := New()
+	var moved int
+	dereg := p.RegisterMovable("activity|a", func(Result) {}, func() { moved++ })
+	dereg()
+
+	p.Moved(func(string) bool { return false })
+	assert.Zero(t, moved)
+}
+
+func Test_movedHookMayReenter(t *testing.T) {
+	t.Parallel()
+
+	// The hook and the lookup run outside the registry lock: a hook that
+	// deregisters or delivers must not deadlock.
+	p := New()
+	var dereg func()
+	dereg = p.RegisterMovable("activity|a", func(Result) {}, func() { dereg() })
+	p.Moved(func(key string) bool {
+		p.Deliver(key, nil)
+		return false
+	})
+	assert.Zero(t, p.Len())
+}

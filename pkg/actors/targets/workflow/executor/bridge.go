@@ -73,6 +73,13 @@ func PendingKey(taskType, key string) string {
 	return taskType + "|" + key
 }
 
+// pendingActorID returns the executor actor ID of a key made by PendingKey.
+// Task types contain no "|", so the first one ends the type.
+func pendingActorID(pendingKey string) (string, bool) {
+	_, actorID, ok := strings.Cut(pendingKey, "|")
+	return actorID, ok
+}
+
 // taskTypeOf resolves the task type of a Complete/Cancel call: from request
 // metadata when present, otherwise inferred from the rendezvous key shape.
 // Only pre-upgrade daprds omit the metadata, and their activity keys are

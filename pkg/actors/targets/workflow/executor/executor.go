@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -80,6 +81,11 @@ type executor struct {
 	cancelType     string
 	cancelHandoffs int
 	wg             sync.WaitGroup
+
+	// expiries holds the drop timer of each completion parked here with no
+	// waiter, until a watch, claim, retirement or the timer takes it.
+	// Guarded by mu.
+	expiries map[*internalsv1pb.InternalInvokeResponse]*time.Timer
 }
 
 func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (res *internalsv1pb.InternalInvokeResponse, err error) {
@@ -176,7 +182,7 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		return nil, targeterrors.NewClosed("executor")
 	}
 
-	parked := e.parkLocked(d)
+	parked := e.parkUnwatchedLocked(d)
 	freed := e.slotFreed
 	forward := taskType == TaskTypeActivity && !isForwarded(req) && len(e.watchLock) == 0
 	e.mu.Unlock()
@@ -225,7 +231,7 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 			e.mu.Unlock()
 			return nil, targeterrors.NewClosed("executor")
 		}
-		if e.parkLocked(d) {
+		if e.parkUnwatchedLocked(d) {
 			e.mu.Unlock()
 			return nil, nil
 		}
@@ -264,6 +270,79 @@ func (e *executor) parkLocked(d *internalsv1pb.InternalInvokeResponse) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// parkUnwatchedLocked parks a completion that found no waiter, like
+// parkLocked, and drops it after the factory's parkedTTL (if set) unless
+// something takes it first. Must be called with mu held.
+func (e *executor) parkUnwatchedLocked(d *internalsv1pb.InternalInvokeResponse) bool {
+	if !e.parkLocked(d) {
+		return false
+	}
+	if e.parkedTTL > 0 {
+		if e.expiries == nil {
+			e.expiries = make(map[*internalsv1pb.InternalInvokeResponse]*time.Timer, 1)
+		}
+		e.expiries[d] = time.AfterFunc(e.parkedTTL, func() { e.expireParked(d) })
+	}
+	return true
+}
+
+// takenLocked stops the drop timer of a parked completion that leaves this
+// actor. Must be called with mu held.
+func (e *executor) takenLocked(d *internalsv1pb.InternalInvokeResponse) {
+	if t, ok := e.expiries[d]; ok {
+		t.Stop()
+		delete(e.expiries, d)
+	}
+}
+
+// displaceLocked puts d in the displaced slot. A completion it replaces
+// leaves this actor. Must be called with mu held.
+func (e *executor) displaceLocked(d *internalsv1pb.InternalInvokeResponse) {
+	if old := e.displaced; old != nil && old != d {
+		e.takenLocked(old)
+	}
+	e.displaced = d
+}
+
+// expireParked drops d if it is still parked on this actor, in the channel or
+// in the displaced slot, and lets the actor deactivate if nothing else holds
+// it. A watch, claim or retirement that took d first stopped its timer.
+func (e *executor) expireParked(d *internalsv1pb.InternalInvokeResponse) {
+	e.mu.Lock()
+	if _, ok := e.expiries[d]; !ok || e.closedLocked() {
+		e.mu.Unlock()
+		return
+	}
+	delete(e.expiries, d)
+	var dropped bool
+	if e.displaced == d {
+		e.displaced = nil
+		dropped = true
+	} else {
+		select {
+		case parked := <-e.completeCh:
+			if parked == d {
+				e.slotFreedLocked()
+				dropped = true
+			} else {
+				// Parks happen only under mu, so the slot this receive
+				// freed is still free.
+				e.completeCh <- parked
+			}
+		default:
+		}
+	}
+	idle := dropped && e.displaced == nil && len(e.completeCh) == 0 && len(e.watchLock) == 0
+	e.mu.Unlock()
+
+	if dropped {
+		log.Warnf("Executor actor '%s': dropping a completion that nothing watched or claimed for %s", e.actorID, e.parkedTTL)
+	}
+	if idle {
+		e.tryDeactivate()
 	}
 }
 
@@ -306,6 +385,7 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 	// still in the channel.
 	if d := e.displaced; d != nil && parkedTaskType(d) == claimType {
 		e.displaced = nil
+		e.takenLocked(d)
 		return e.claimed(d)
 	}
 
@@ -326,9 +406,10 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 			break
 		}
 		if pt := parkedTaskType(d); pt != "" && pt != claimType {
-			e.displaced = d
+			e.displaceLocked(d)
 			continue
 		}
+		e.takenLocked(d)
 		return e.claimed(d)
 	}
 
@@ -509,6 +590,10 @@ func (e *executor) deactivate() ([]*internalsv1pb.InternalInvokeResponse, parked
 		e.displaced = nil
 	}
 	parked = e.drainParked(parked)
+	for d, t := range e.expiries {
+		t.Stop()
+		delete(e.expiries, d)
+	}
 	canc := parkedCancel{taskType: e.cancelType, handoffs: e.cancelHandoffs}
 	e.mu.Unlock()
 	e.wg.Wait()
@@ -589,6 +674,7 @@ func (e *executor) watchComplete(ctx context.Context, req *internalsv1pb.Interna
 		e.mu.Lock()
 		if d := e.displaced; d != nil && forWatcher(d) {
 			e.displaced = nil
+			e.takenLocked(d)
 			e.mu.Unlock()
 			_, err := stream(d)
 			return err
@@ -623,7 +709,7 @@ func (e *executor) watchComplete(ctx context.Context, req *internalsv1pb.Interna
 				// the other type can have displaced one for this watcher
 				// while it waited: serve that one first.
 				mine := e.displaced
-				e.displaced = d
+				e.displaceLocked(d)
 				e.mu.Unlock()
 				if mine != nil && forWatcher(mine) {
 					_, err := stream(mine)
@@ -631,6 +717,7 @@ func (e *executor) watchComplete(ctx context.Context, req *internalsv1pb.Interna
 				}
 				continue
 			}
+			e.takenLocked(d)
 			e.mu.Unlock()
 			_, err := stream(d)
 			return err
