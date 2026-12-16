@@ -15,7 +15,6 @@ package scheduler
 
 import (
 	"context"
-	"reflect"
 	"testing"
 	"time"
 
@@ -72,26 +71,24 @@ func (s *Stream) Recv() *schedulerv1pb.WatchJobsResponse {
 	}
 }
 
-// RecvAll calls fn with every trigger delivered on any of streams, and the
-// stream it came on, until none arrives for quiet. A closed stream is
-// skipped.
-func RecvAll(quiet time.Duration, fn func(*Stream, *schedulerv1pb.WatchJobsResponse), streams ...*Stream) {
-	cases := make([]reflect.SelectCase, len(streams)+1)
-	for i, s := range streams {
-		cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(s.ch)}
-	}
-	for {
-		cases[len(streams)] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(time.After(quiet))}
-		i, v, ok := reflect.Select(cases)
-		if i == len(streams) {
-			return
+// Drain calls fn with every trigger already delivered on any of streams, and
+// the stream it came on, without waiting for more. A closed stream is
+// skipped. Call it in the condition of an EventuallyWithT that waits on the
+// scheduler's state.
+func Drain(fn func(*Stream, *schedulerv1pb.WatchJobsResponse), streams ...*Stream) {
+	for _, s := range streams {
+	stream:
+		for {
+			select {
+			case resp, ok := <-s.ch:
+				if !ok {
+					break stream
+				}
+				fn(s, resp)
+			default:
+				break stream
+			}
 		}
-		if !ok {
-			// A zero channel makes Select ignore the case.
-			cases[i].Chan = reflect.Value{}
-			continue
-		}
-		fn(streams[i], v.Interface().(*schedulerv1pb.WatchJobsResponse))
 	}
 }
 

@@ -334,6 +334,27 @@ func (s *Scheduler) WaitUntilStreamsConnected(t *testing.T, ctx context.Context,
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
+// WaitUntilHosts waits until the scheduler's host list has n schedulers. It
+// sends a new list only once its cron engine has restarted for them and its
+// connection pool has been told.
+func (s *Scheduler) WaitUntilHosts(t *testing.T, ctx context.Context, n int) {
+	t.Helper()
+
+	client := s.Client(t, ctx)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		sctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stream, err := client.WatchHosts(sctx, new(schedulerv1pb.WatchHostsRequest))
+		if !assert.NoError(c, err) {
+			return
+		}
+		resp, err := stream.Recv()
+		if assert.NoError(c, err) {
+			assert.Len(c, resp.GetHosts(), n)
+		}
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
 // WaitUntilPullInflight waits until the scheduler has want activities
 // delivered by pull dispatch and not yet resolved. A delivery on the regular
 // path is never counted.

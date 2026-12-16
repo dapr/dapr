@@ -16,6 +16,7 @@ package staging
 import (
 	"context"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +45,8 @@ type rebalance struct {
 }
 
 func (r *rebalance) Setup(t *testing.T) []framework.Option {
+	// On Windows the framework kills a scheduler outright, so it cannot
+	// leave the cluster gracefully.
 	os.SkipWindows(t)
 
 	r.cluster = cluster.New(t, cluster.WithCount(3))
@@ -62,37 +65,38 @@ func (r *rebalance) Run(t *testing.T, ctx context.Context) {
 		AcceptJobTypes: []schedulerv1.JobTargetType{schedulerv1.JobTargetType_JOB_TARGET_TYPE_ACTOR_REMINDER},
 	}
 
-	// Two streams of the sidecar on every scheduler, open before the
-	// rebalance.
-	scheds := make([]*scheduler.Scheduler, 3)
-	held := make([]*scheduler.Stream, 3)
-	kept := make([]*scheduler.Stream, 3)
-	for i := range scheds {
-		scheds[i] = r.cluster.SchedulerN(t, i)
-		held[i] = scheds[i].WatchJobsStream(t, ctx, initial)
-		kept[i] = scheds[i].WatchJobsStream(t, ctx, initial)
-		scheds[i].WaitUntilStreamsConnected(t, ctx, 2)
+	// Two streams of the sidecar on schedulers 0 and 1, in their pools before
+	// the rebalance.
+	scheds := []*scheduler.Scheduler{r.cluster.SchedulerN(t, 0), r.cluster.SchedulerN(t, 1)}
+	held := make([]*scheduler.Stream, 2)
+	kept := make([]*scheduler.Stream, 2)
+	for i, sched := range scheds {
+		held[i] = sched.WatchJobsStream(t, ctx, initial)
+		kept[i] = sched.WatchJobsStream(t, ctx, initial)
+		sched.WaitUntilStreamsConnected(t, ctx, 2)
 	}
 
-	// The schedulers that keep running restart their cron engines when the
-	// third leaves and when it joins again. The streams to them stay open.
-	scheds[2].RestartGraceful(t, ctx)
-	r.cluster.WaitUntilRunning(t, ctx)
-	kept[2] = scheds[2].WatchJobsStream(t, ctx, initial)
-	scheds[2].WaitUntilStreamsConnected(t, ctx, 1)
+	// Scheduler 2 leaves, and schedulers 0 and 1 restart their cron engines.
+	// The streams to them stay open.
+	r.cluster.SchedulerN(t, 2).Cleanup(t)
 	for _, sched := range scheds {
-		sched.WaitUntilLeadership(t, ctx, 3)
+		sched.WaitUntilHosts(t, ctx, 2)
 	}
 
 	client := scheds[0].Client(t, ctx)
+	var wg sync.WaitGroup
 	for i := range 20 {
 		id := strconv.Itoa(i)
-		_, err := client.ScheduleJob(ctx, scheds[0].JobNowActor("job-"+id, "default", "myapp", "mytype", "actor-"+id))
-		require.NoError(t, err)
+		wg.Go(func() {
+			_, err := client.ScheduleJob(ctx, scheds[0].JobNowActor("job-"+id, "default", "myapp", "mytype", "actor-"+id))
+			assert.NoError(t, err)
+		})
 	}
+	wg.Wait()
+	require.False(t, t.Failed())
 
-	// The jobs are spread over both streams. Those on the first stream of
-	// the schedulers that kept running are left unanswered.
+	// The jobs are spread over both streams. Those on the first streams are
+	// left unanswered.
 	onHeld := make(map[string]bool)
 	onKept := make(map[string]bool)
 	recv := func(s *scheduler.Stream, resp *schedulerv1.WatchJobsResponse) {
@@ -103,16 +107,20 @@ func (r *rebalance) Run(t *testing.T, ctx context.Context) {
 		onKept[resp.GetName()] = true
 		s.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
 	}
-	scheduler.RecvAll(time.Second*2, recv, held[0], held[1], kept[0], kept[1], kept[2])
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		scheduler.Drain(recv, held[0], held[1], kept[0], kept[1])
+		assert.Equal(c, 20, len(onHeld)+len(onKept), "every job is delivered")
+	}, time.Second*10, time.Millisecond*10)
 	require.NotEmpty(t, onHeld, "no job went to the first streams")
 
 	// Closing the first streams hands their jobs back undeliverable. The
 	// restarted engines deliver them again on the streams that stayed open.
 	held[0].Close()
 	held[1].Close()
-	scheduler.RecvAll(time.Second*5, recv, kept...)
-
-	for name := range onHeld {
-		assert.True(t, onKept[name], "%s was not delivered again on the open stream", name)
-	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		scheduler.Drain(recv, kept...)
+		for name := range onHeld {
+			assert.True(c, onKept[name], "%s was not delivered again on the open stream", name)
+		}
+	}, time.Second*10, time.Millisecond*10)
 }

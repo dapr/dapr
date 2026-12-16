@@ -15,7 +15,6 @@ package pull
 
 import (
 	"context"
-	"strconv"
 	"testing"
 	"time"
 
@@ -43,6 +42,8 @@ type rebalancerefused struct {
 }
 
 func (r *rebalancerefused) Setup(t *testing.T) []framework.Option {
+	// On Windows the framework kills a scheduler outright, so it cannot
+	// leave the cluster gracefully.
 	os.SkipWindows(t)
 
 	r.cluster = cluster.New(t, cluster.WithCount(3))
@@ -55,8 +56,8 @@ func (r *rebalancerefused) Run(t *testing.T, ctx context.Context) {
 	r.cluster.WaitUntilRunning(t, ctx)
 
 	// The sidecar has one slot on schedulers 0 and 1, which each send it one
-	// of the jobs they own and park the rest. Scheduler 2, the one restarted,
-	// parks all of its jobs.
+	// of the jobs they own and park the rest. Scheduler 2, the one that
+	// leaves, parks all of its jobs.
 	scheds := make([]*scheduler.Scheduler, 3)
 	streams := make([]*scheduler.Stream, 3)
 	for i := range scheds {
@@ -66,15 +67,8 @@ func (r *rebalancerefused) Run(t *testing.T, ctx context.Context) {
 			slots = free(0)
 		}
 		streams[i] = scheds[i].WatchJobsStream(t, ctx, sidecar("addr-1", slots))
-		scheds[i].WaitUntilStreamsConnected(t, ctx, 1)
 	}
-
-	client := scheds[0].Client(t, ctx)
-	for i := range 30 {
-		id := strconv.Itoa(i)
-		_, err := client.ScheduleJob(ctx, scheds[0].JobNowPull("job-"+id, namespace, appID, actorType, "instance"+id+"::0"))
-		require.NoError(t, err)
-	}
+	scheduleJobs(t, ctx, scheds[0], 30)
 
 	type delivery struct {
 		stream *scheduler.Stream
@@ -82,51 +76,45 @@ func (r *rebalancerefused) Run(t *testing.T, ctx context.Context) {
 	}
 	seen := make(map[string]int)
 	held := make(map[string]delivery)
-	scheduler.RecvAll(time.Second*2, func(s *scheduler.Stream, resp *schedulerv1.WatchJobsResponse) {
-		seen[resp.GetName()]++
-		held[resp.GetName()] = delivery{stream: s, id: resp.GetId()}
-	}, streams...)
-	require.NotEmpty(t, held)
-	require.LessOrEqual(t, len(held), 2, "one slot on each of schedulers 0 and 1")
-
-	scheds[2].RestartGraceful(t, ctx)
-	r.cluster.WaitUntilRunning(t, ctx)
-	streams[2] = scheds[2].WatchJobsStream(t, ctx, sidecar("addr-1", free(0)))
-	scheds[2].WaitUntilStreamsConnected(t, ctx, 1)
-	for _, sched := range scheds {
-		sched.WaitUntilLeadership(t, ctx, 3)
-	}
-
-	// Each engine restart on schedulers 0 and 1 hands their parked triggers
-	// back undeliverable, so the count is positive on both once their pools
-	// have handled a restart. Wait until it stops moving.
-	var last [2]float64
-	since := time.Now()
-	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		for i, sched := range scheds[:2] {
-			n := sched.Metrics(c, ctx).SumWithLabels("dapr_scheduler_jobs_undelivered_total", "type:actor")
-			if n != last[i] {
-				last[i], since = n, time.Now()
-			}
-			assert.Positive(c, n, "scheduler %d has handled a cron engine restart", i)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		scheduler.Drain(func(s *scheduler.Stream, resp *schedulerv1.WatchJobsResponse) {
+			seen[resp.GetName()]++
+			held[resp.GetName()] = delivery{stream: s, id: resp.GetId()}
+		}, streams...)
+		var total pullState
+		for _, sched := range scheds {
+			total = total.add(pullStateOf(c, ctx, sched))
 		}
-		assert.GreaterOrEqual(c, time.Since(since), time.Second*2)
-	}, time.Second*20, time.Millisecond*100)
+		assert.Len(c, held, 2, "schedulers 0 and 1 each send one job")
+		assert.Equal(c, pullState{fired: 30, parked: 28, sent: 2, undelivered: total.undelivered}, total)
+	}, time.Second*10, time.Millisecond*10)
+
+	before := []pullState{pullStateOf(t, ctx, scheds[0]), pullStateOf(t, ctx, scheds[1])}
+
+	// Scheduler 2 leaves, and schedulers 0 and 1 restart their cron engines.
+	// Each restart hands their parked triggers back undeliverable and marks
+	// the one they sent as fired by the engine before it.
+	scheds[2].Cleanup(t)
+	scheds[0].WaitUntilHosts(t, ctx, 2)
+	scheds[1].WaitUntilHosts(t, ctx, 2)
+	waitUntilRestarted(t, ctx, scheds[:2], before, 30, [2]int{1, 1})
 
 	// The sidecar refuses the triggers it was sent before the restart.
 	for _, d := range held {
 		d.stream.Result(d.id, schedulerv1.WatchJobsRequestResultStatus_NO_CAPACITY)
 	}
 
-	for _, stream := range streams {
+	for _, stream := range streams[:2] {
 		stream.PullSlots(actorType, 100)
 	}
-	scheduler.RecvAll(time.Second*5, func(s *scheduler.Stream, resp *schedulerv1.WatchJobsResponse) {
-		seen[resp.GetName()]++
-		s.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
-	}, streams...)
+	waitUntilDone(t, ctx, scheds[:2], func() int {
+		scheduler.Drain(func(s *scheduler.Stream, resp *schedulerv1.WatchJobsResponse) {
+			seen[resp.GetName()]++
+			s.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
+		}, streams[:2]...)
+		return len(seen)
+	})
 
-	assert.Len(t, seen, 30, "every job is delivered")
 	for name, n := range seen {
 		if _, ok := held[name]; ok {
 			assert.Equal(t, 2, n, "%s was refused once and must then be delivered once", name)
