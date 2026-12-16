@@ -18,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -30,36 +31,82 @@ func TestBuildTimers(t *testing.T) {
 	t.Run("a timer that fired before the target is kept, not rerun",
 		func(t *testing.T) {
 			t.Parallel()
-			started, created, raised, fired, target := startedEvent(), timerCreatedEvent(0), raisedEvent(), timerFiredEvent(0), taskScheduledEvent(1)
+			created, raised, fired, target := timerCreatedEvent(0), raisedEvent(), timerFiredEvent(0), taskScheduledEvent(1)
 
-			forked := build(t, 1, started, created, raised, fired, target)
+			forked := build(t, 1, startedEvent(), created, raised, fired, target)
 
 			// Its creation moves to just before the firing, as an activity's
 			// scheduling moves to its result.
-			assert.Equal(t, []*backend.HistoryEvent{started, raised, created, fired}, forked.History)
+			assert.Equal(t, []*backend.HistoryEvent{raised, created, fired}, forked.History[1:])
 			assert.Equal(t, []*backend.HistoryEvent{target}, forked.Inbox)
 		})
 
 	t.Run("a timer still running at the target is rerun",
 		func(t *testing.T) {
 			t.Parallel()
-			started, created, target := startedEvent(), timerCreatedEvent(0), taskScheduledEvent(1)
+			created, target := timerCreatedEvent(0), taskScheduledEvent(1)
 
-			forked := build(t, 1, started, created, target)
+			forked := build(t, 1, startedEvent(), created, target)
 
-			assert.Equal(t, []*backend.HistoryEvent{started}, forked.History)
+			assert.Len(t, forked.History, 1)
 			assert.Equal(t, []*backend.HistoryEvent{created, target}, forked.Inbox)
 		})
 
 	t.Run("a firing with no timer before it stays where it is",
 		func(t *testing.T) {
 			t.Parallel()
-			started, fired, created, target := startedEvent(), timerFiredEvent(0), timerCreatedEvent(0), taskScheduledEvent(1)
+			fired, created, target := timerFiredEvent(0), timerCreatedEvent(0), taskScheduledEvent(1)
 
-			forked := build(t, 1, started, fired, created, target)
+			forked := build(t, 1, startedEvent(), fired, created, target)
 
-			assert.Equal(t, []*backend.HistoryEvent{started, fired}, forked.History)
+			assert.Equal(t, []*backend.HistoryEvent{fired}, forked.History[1:])
 			assert.Equal(t, []*backend.HistoryEvent{created, target}, forked.Inbox)
+		})
+}
+
+// Each rerun starts an execution of its own. The SDK derives TaskExecutionIds
+// from the instance and execution IDs, so two reruns into the same instance ID
+// that copied the source's execution ID would dispatch the same IDs, and the
+// second could be handed the first's activity results.
+func TestBuildNewExecutionID(t *testing.T) {
+	t.Parallel()
+
+	executionID := func(s *state.State) string {
+		t.Helper()
+		require.NotEmpty(t, s.History)
+		es := s.History[0].GetExecutionStarted()
+		require.NotNil(t, es)
+		return es.GetWorkflowInstance().GetExecutionId().GetValue()
+	}
+
+	t.Run("two reruns of an execution get execution IDs of their own",
+		func(t *testing.T) {
+			t.Parallel()
+			started := startedEvent()
+			started.GetExecutionStarted().WorkflowInstance = &protos.WorkflowInstance{
+				InstanceId:  "abc",
+				ExecutionId: wrapperspb.String("exec-1"),
+			}
+			history := []*backend.HistoryEvent{started, taskScheduledEvent(0)}
+
+			first, second := executionID(build(t, 0, history...)), executionID(build(t, 0, history...))
+
+			assert.NotEmpty(t, first)
+			assert.NotEqual(t, "exec-1", first, "a rerun kept its source's execution ID")
+			assert.NotEqual(t, first, second, "two reruns share an execution ID")
+			assert.Equal(t, "exec-1", started.GetExecutionStarted().GetWorkflowInstance().GetExecutionId().GetValue(), "the fork changed its source's history")
+			assert.Equal(t, "abc", started.GetExecutionStarted().GetWorkflowInstance().GetInstanceId())
+		})
+
+	t.Run("a rerun of an execution without an execution ID gets one",
+		func(t *testing.T) {
+			t.Parallel()
+			history := []*backend.HistoryEvent{startedEvent(), taskScheduledEvent(0)}
+
+			first, second := executionID(build(t, 0, history...)), executionID(build(t, 0, history...))
+
+			assert.NotEmpty(t, first)
+			assert.NotEqual(t, first, second, "two reruns share an execution ID")
 		})
 }
 
