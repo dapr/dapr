@@ -35,7 +35,8 @@ func init() {
 	suite.Register(new(child))
 }
 
-// child checks a child called with a level runs at it, with its own weight.
+// child checks a child called with a level runs at it, with the default's
+// weight, not its parent's.
 type child struct {
 	workflow *workflow.Workflow
 }

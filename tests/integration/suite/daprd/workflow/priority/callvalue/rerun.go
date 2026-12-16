@@ -59,6 +59,11 @@ spec:
       default:
         priorityLevel: high
         fairnessWeight: 2
+      workflows:
+        - name: callsact
+          priorityLevel: critical
+        - name: callschild
+          priorityLevel: critical
 `)),
 	)
 
@@ -135,9 +140,11 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 			got[id] = fmt.Sprintf("%s %d", strings.TrimPrefix(meta.GetPriority().GetLevel().String(), "PRIORITY_LEVEL_"), meta.GetPriority().GetFairnessWeight())
 		}
 		assert.Equal(col, map[string]string{
-			// The rerun's activity keeps the call's low, with the default's weight 2.
+			// The rerun's activity keeps the call's low over callsact's
+			// critical, with the default's weight 2.
 			"rerun-act": "LOW 2",
-			// The rerun's child starts at the call's low.
+			// The rerun's child starts at the call's low over callschild's
+			// critical.
 			"rerun-child:0000": "LOW 2",
 		}, got)
 	}, time.Second*10, time.Millisecond*10)

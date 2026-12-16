@@ -747,10 +747,11 @@ func (w *WorkflowSpec) WorkflowPriority(workflowName, startLevel string) (string
 	return w.resolvePriority("", "", workflowName, startLevel, 0, true)
 }
 
-// WorkflowSentPriority is the workflow's entry, else its start level, without
-// the default.
-func (w *WorkflowSpec) WorkflowSentPriority(workflowName, startLevel string) (string, uint32) {
-	return w.resolvePriority("", "", workflowName, startLevel, 0, false)
+// WorkflowSentPriority is the workflow's entry level, else its start level,
+// without the default. A child does not inherit its parent's weight.
+func (w *WorkflowSpec) WorkflowSentPriority(workflowName, startLevel string) string {
+	level, _ := w.resolvePriority("", "", workflowName, startLevel, 0, false)
+	return level
 }
 
 // ActivityReceivedPriority is the activity's entry, else what the caller sent,

@@ -39,8 +39,7 @@ import (
 // app applies its own default.
 func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *protos.Priority {
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
-	level, _ := o.priority.WorkflowSentPriority(es.GetName(), startLevel)
-	return priorityOf(level)
+	return priorityOf(o.priority.WorkflowSentPriority(es.GetName(), startLevel))
 }
 
 // turnPriority is the workflow's resolved priority, which orders its turns
@@ -60,15 +59,14 @@ func priorityOf(level string) *protos.Priority {
 	return &protos.Priority{PriorityLevel: config.PriorityLevelEnum(level).Enum()}
 }
 
-// createdPriorities maps each child's created event id to the call's
-// priority, nil when the call set none.
+// createdPriorities maps the created event id of each child started this
+// turn to the call's priority, nil when the call set none. The applier adds
+// that event to this turn's new events.
 func createdPriorities(rs *backend.WorkflowRuntimeState) map[int32]*protos.Priority {
 	created := make(map[int32]*protos.Priority)
-	for _, events := range [][]*backend.HistoryEvent{rs.GetOldEvents(), rs.GetNewEvents()} {
-		for _, e := range events {
-			if c := e.GetChildWorkflowInstanceCreated(); c != nil {
-				created[e.GetEventId()] = c.GetPriority()
-			}
+	for _, e := range rs.GetNewEvents() {
+		if c := e.GetChildWorkflowInstanceCreated(); c != nil {
+			created[e.GetEventId()] = c.GetPriority()
 		}
 	}
 	return created
@@ -125,9 +123,13 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 			continue
 		}
 
+		actorType := o.actorType
+		if router := e.GetRouter(); router != nil && router.TargetAppID != nil {
+			actorType = o.actorTypeBuilder.Workflow(router.GetTargetAppID())
+		}
 		id := e.GetChildWorkflowInstanceCreated().GetInstanceId()
 		req := internalsv1pb.NewInternalInvokeRequest(todo.CreateWorkflowInstanceMethod).
-			WithActor(o.actorType, id).
+			WithActor(actorType, id).
 			WithData(reqP).
 			WithContentType(invokev1.ProtobufContentType)
 

@@ -423,15 +423,18 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	if oerr != nil {
 		return todo.RunCompletedTrue, oerr
 	}
-	var created map[int32]*protos.Priority
+	var (
+		created map[int32]*protos.Priority
+		parent  *protos.Priority
+	)
 	for _, msg := range createWorkflows {
 		// A detached workflow has no parent and inherits nothing.
 		if es := msg.GetHistoryEvent().GetExecutionStarted(); es.GetParentInstance() != nil {
 			if created == nil {
 				created = createdPriorities(rs)
+				parent = o.childStartPriority(rs.GetStartEvent())
 			}
-			call := created[es.GetParentInstance().GetTaskScheduledId()]
-			es.Priority = api.ResolvePriority(call, o.childStartPriority(rs.GetStartEvent()))
+			es.Priority = api.ResolvePriority(created[es.GetParentInstance().GetTaskScheduledId()], parent)
 		}
 	}
 

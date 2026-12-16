@@ -1708,7 +1708,7 @@ func TestWorkflowSentPriority(t *testing.T) {
 
 	check := func(workflow, startLevel string, wantLevel string, msg string) {
 		t.Helper()
-		level, _ := spec.WorkflowSentPriority(workflow, startLevel)
+		level := spec.WorkflowSentPriority(workflow, startLevel)
 		require.Equal(t, wantLevel, level, msg)
 	}
 	check("other-wf", "", "", "nothing of its own: the default is not sent")
@@ -1716,7 +1716,7 @@ func TestWorkflowSentPriority(t *testing.T) {
 	check("other-wf", PriorityLevelLow, PriorityLevelLow, "started with a level: it is sent")
 	check("critical-wf", PriorityLevelLow, PriorityLevelCritical, "own level beats the start level")
 
-	level, _ := (*WorkflowSpec)(nil).WorkflowSentPriority("wf", PriorityLevelLow)
+	level := (*WorkflowSpec)(nil).WorkflowSentPriority("wf", PriorityLevelLow)
 	require.Equal(t, PriorityLevelLow, level, "no config: what the workflow was started with")
 }
 
