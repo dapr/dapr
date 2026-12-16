@@ -168,6 +168,9 @@ func parsePatterns(patterns string, validRange codeRange) ([]codeRange, error) {
 		}
 		parsedPatterns = append(parsedPatterns, parsedPattern)
 	}
+	if len(parsedPatterns) == 0 {
+		return nil, fmt.Errorf("invalid pattern %s, no status codes given", patterns)
+	}
 	return parsedPatterns, nil
 }
 
