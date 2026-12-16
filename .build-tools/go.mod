@@ -1,6 +1,6 @@
 module build-tools
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/google/go-containerregistry v0.21.6
