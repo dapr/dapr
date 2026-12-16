@@ -67,10 +67,15 @@ func (s *shutdownWait) Run(t *testing.T, ctx context.Context) {
 
 	id, err := c.ScheduleNewWorkflow(ctx, "longrunning", api.WithStartTime(time.Now()))
 	require.NoError(t, err)
+	_, err = c.WaitForWorkflowStart(ctx, id)
+	require.NoError(t, err)
 
 	sidecar := protos.NewTaskHubSidecarServiceClient(s.workflow.Dapr().GRPCConn(t, ctx))
 
-	// In-flight wait blocked on the gRPC endpoint while daprd shuts down
+	// In-flight wait blocked on the gRPC endpoint while daprd shuts down.
+	// Note: daprd runs out-of-process without a server-side admission hook for
+	// WaitForInstanceCompletion; WaitForWorkflowStart above ensures the actor is
+	// already active so CallStream enters immediately.
 	waitErrCh := make(chan error, 1)
 	go func() {
 		_, werr := sidecar.WaitForInstanceCompletion(ctx, &protos.GetInstanceRequest{InstanceId: string(id)})
