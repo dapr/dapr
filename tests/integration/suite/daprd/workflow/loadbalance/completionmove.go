@@ -90,13 +90,20 @@ func (c *completionmove) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 		ids = append(ids, id)
 	}
+	activityType := c.workflow.ActivityActorType(0)
 	require.EventuallyWithT(t, func(col *assert.CollectT) {
 		assert.Equal(col, len(ids), int(started.Load()))
+		n, _ := c.workflow.DaprN(0).ActiveActorCount(col, ctx, activityType)
+		assert.Equal(col, len(ids), n)
 	}, time.Second*20, time.Millisecond*10)
 
 	// A worker on daprd 1 moves some keys to daprd 1. Then the activities
 	// finish, and their completions go to daprd 1.
 	c.workflow.BackendClientN(t, ctx, 1)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		n, _ := c.workflow.DaprN(0).ActiveActorCount(col, ctx, activityType)
+		assert.Less(col, n, len(ids), "no running activity's key moved off daprd 0")
+	}, time.Second*10, time.Millisecond*10)
 	release()
 
 	require.EventuallyWithT(t, func(col *assert.CollectT) {

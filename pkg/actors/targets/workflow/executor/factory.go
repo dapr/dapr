@@ -16,7 +16,6 @@ package executor
 import (
 	"context"
 	"sync"
-	"time"
 
 	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/actors/api"
@@ -50,17 +49,8 @@ type Options struct {
 	Durables *todo.Durables
 }
 
-// parkedTTL bounds how long a completion stays parked on an executor actor
-// that nothing watches or claims. A live waiter attaches within seconds: at
-// registration, or right after a placement change moved its key here. A
-// parked completion older than this has no waiter left to take it, such as
-// when the daprd that dispatched its task stopped; the retry of that task is
-// dispatched with a new completion token and does not use it.
-const parkedTTL = 10 * time.Minute
-
 type factory struct {
 	actorType string
-	parkedTTL time.Duration
 
 	actors       actors.Interface
 	placement    placement.Interface
@@ -95,7 +85,6 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 
 	return &factory{
 		actorType:    opts.ActorType,
-		parkedTTL:    parkedTTL,
 		actors:       opts.Actors,
 		placement:    placement,
 		deactivateCh: deactivateCh,

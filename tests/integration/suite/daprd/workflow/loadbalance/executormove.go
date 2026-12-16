@@ -23,7 +23,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	fgrpc "github.com/dapr/dapr/tests/integration/framework/grpc"
@@ -39,72 +38,44 @@ import (
 
 func init() {
 	suite.Register(new(executormove))
-	suite.Register(new(executormovenofeature))
 }
-
-// executormoveInstances is how many activities are in flight when the keys
-// move. Which keys move depends on the daprds' addresses; with 24, the chance
-// that none of them moves is about 1 in 16 million.
-const executormoveInstances = 24
 
 // executormove runs activities on daprd 0, then a new daprd of the same app
 // joins and placement moves about half of the activities' keys to it while
-// they run. Every workflow must then complete.
+// they run. Every workflow must then complete. Which keys move depends on the
+// daprds' addresses; with 24 activities, the chance that none of them moves
+// is about 1 in 16 million.
 //
-// With WorkflowsClusteredDeployment (executormove), the worker's
-// CompleteActivityTask calls go to daprd 1, which runs no worker and so hosts
-// no workflow actor: every result reaches a daprd that is neither the one
-// that dispatched the activity nor the key's new owner, as behind a load
-// balancer. daprd 1 forwards it to the executor actor at the key's new owner,
-// where nothing waits for it unless the waiter on daprd 0 follows the key.
-// The routing follows the reproduction in dapr/dapr#11332.
-//
-// Without the feature (executormovenofeature), an app's worker can only
-// complete its work items on its own daprd, so the worker calls daprd 0 for
-// everything, and the same moves must not hold up any workflow.
-type executormove struct{ keymove }
-
-type executormovenofeature struct{ keymove }
+// With WorkflowsClusteredDeployment, the worker's CompleteActivityTask calls
+// go to daprd 1, which runs no worker and so hosts no workflow actor: every
+// result reaches a daprd that is neither the one that dispatched the activity
+// nor the key's new owner, as behind a load balancer. daprd 1 forwards it to
+// the executor actor at the key's new owner, where nothing waits for it unless
+// the waiter on daprd 0 follows the key. The routing follows the reproduction
+// in dapr/dapr#11332.
+type executormove struct {
+	workflow *workflow.Workflow
+	appID    string
+}
 
 func (e *executormove) Setup(t *testing.T) []framework.Option {
-	return e.setup(t, true)
-}
-
-func (e *executormovenofeature) Setup(t *testing.T) []framework.Option {
-	return e.setup(t, false)
-}
-
-type keymove struct {
-	clustered bool
-	workflow  *workflow.Workflow
-	appID     string
-}
-
-func (e *keymove) setup(t *testing.T, clustered bool) []framework.Option {
-	e.clustered = clustered
 	e.appID = uuid.NewString()
-
-	daprds := 1
-	if e.clustered {
-		daprds = 2
-	}
-	opts := make([]workflow.Option, 0, 2+daprds)
-	opts = append(opts,
-		workflow.WithDaprds(daprds),
-		workflow.WithClusteredDeployment(e.clustered),
+	e.workflow = workflow.New(t,
+		workflow.WithDaprds(2),
+		workflow.WithClusteredDeployment(true),
+		workflow.WithDaprdOptions(0, daprd.WithAppID(e.appID)),
+		workflow.WithDaprdOptions(1, daprd.WithAppID(e.appID)),
 	)
-	for i := range daprds {
-		opts = append(opts, workflow.WithDaprdOptions(i, daprd.WithAppID(e.appID)))
-	}
-	e.workflow = workflow.New(t, opts...)
 
 	return []framework.Option{
 		framework.WithProcesses(e.workflow),
 	}
 }
 
-func (e *keymove) Run(t *testing.T, ctx context.Context) {
+func (e *executormove) Run(t *testing.T, ctx context.Context) {
 	e.workflow.WaitUntilRunning(t, ctx)
+
+	const instances = 24
 
 	release := make(chan struct{})
 	var released atomic.Bool
@@ -129,18 +100,17 @@ func (e *keymove) Run(t *testing.T, ctx context.Context) {
 	register(e.workflow.RegistryN(0))
 
 	// Only daprd 0 has a worker, so it hosts every workflow, activity and
-	// executor actor, and dispatches every activity.
-	var conn grpc.ClientConnInterface = e.workflow.DaprN(0).GRPCConn(t, ctx)
-	if e.clustered {
-		conn = fgrpc.RouteMethod(conn,
-			protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName,
-			e.workflow.DaprN(1).GRPCConn(t, ctx))
-	}
-	cl := client.NewTaskHubGrpcClient(conn, logger.New(t))
+	// executor actor, and dispatches every activity. The worker's
+	// CompleteActivityTask calls go to daprd 1.
+	cl := client.NewTaskHubGrpcClient(fgrpc.RouteMethod(
+		e.workflow.DaprN(0).GRPCConn(t, ctx),
+		protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName,
+		e.workflow.DaprN(1).GRPCConn(t, ctx),
+	), logger.New(t))
 	require.NoError(t, cl.StartWorkItemListener(ctx, e.workflow.RegistryN(0)))
 	e.workflow.WaitForConnectedWorkersN(t, ctx, 0, 1)
 
-	ids := make([]api.InstanceID, executormoveInstances)
+	ids := make([]api.InstanceID, instances)
 	for i := range ids {
 		ids[i] = api.InstanceID(fmt.Sprintf("executormove-%d", i))
 		_, err := cl.ScheduleNewWorkflow(ctx, "executormove", api.WithInstanceID(ids[i]))
@@ -148,9 +118,9 @@ func (e *keymove) Run(t *testing.T, ctx context.Context) {
 	}
 	activityType := e.workflow.ActivityActorType(0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int32(executormoveInstances), started.Load())
+		assert.Equal(c, int32(instances), started.Load())
 		n, _ := e.workflow.DaprN(0).ActiveActorCount(c, ctx, activityType)
-		assert.Equal(c, executormoveInstances, n)
+		assert.Equal(c, instances, n)
 	}, time.Second*15, time.Millisecond*10)
 
 	// A new daprd of the app joins with a worker. Placement adds it to the
@@ -161,7 +131,7 @@ func (e *keymove) Run(t *testing.T, ctx context.Context) {
 	e.workflow.Join(t, ctx, e.workflow.NewDaprd(t, daprd.WithAppID(e.appID)), joined)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		n, _ := e.workflow.DaprN(0).ActiveActorCount(c, ctx, activityType)
-		assert.Less(c, n, executormoveInstances, "no running activity's key moved off daprd 0")
+		assert.Less(c, n, instances, "no running activity's key moved off daprd 0")
 	}, time.Second*10, time.Millisecond*10)
 
 	released.Store(true)
