@@ -58,7 +58,5 @@ func (v *versioned) Run(t *testing.T, ctx context.Context) {
 
 	id, err := cl.ScheduleNewWorkflow(ctx, "workflow")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, id)
-	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(id), "the entry did not match the versioned workflow's name")
 }

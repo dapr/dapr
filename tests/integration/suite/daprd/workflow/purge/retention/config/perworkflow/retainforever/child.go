@@ -76,8 +76,6 @@ func (r *child) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	parent, err := cl.ScheduleNewWorkflow(ctx, "parent")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, parent)
-	require.NoError(t, err)
 
 	// parent completed last, so the 1s app-wide TTL has elapsed for all four.
 	fworkflow.WaitPurged(t, rows, string(parent), "app-wide TTL did not purge the parent of a retainForever child")

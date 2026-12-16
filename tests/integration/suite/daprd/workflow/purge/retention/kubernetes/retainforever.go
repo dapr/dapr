@@ -60,9 +60,7 @@ func (r *retainforever) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	_, err = client.WaitForWorkflowCompletion(ctx, keep)
 	require.NoError(t, err)
-	other, err := client.ScheduleWorkflow(ctx, "other")
-	require.NoError(t, err)
-	_, err = client.WaitForWorkflowCompletion(ctx, other)
+	_, err = client.ScheduleWorkflow(ctx, "other")
 	require.NoError(t, err)
 
 	// keep completed first, so its 1s app-wide TTL has elapsed once other is

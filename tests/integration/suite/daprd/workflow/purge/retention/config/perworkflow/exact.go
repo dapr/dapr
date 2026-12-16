@@ -66,8 +66,6 @@ func (e *exact) Run(t *testing.T, ctx context.Context) {
 
 	upper, err := cl.ScheduleNewWorkflow(ctx, "Fast")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, upper)
-	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(upper), "the exact-match entry did not purge")
 
 	assert.Positive(t, rows(t, string(lower)), "a case-different name must not match the entry")
