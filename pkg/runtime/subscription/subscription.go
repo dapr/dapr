@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -391,13 +392,20 @@ func New(opts Options) (*Subscription, error) {
 		}
 		// Preserve the last app-provided details across resiliency attempts.
 		// The final error can be a circuit-breaker open or timeout with no
-		// details even though an earlier attempt returned a message.
-		var lastErrorDetails string
+		// details even though an earlier attempt returned a message. Guarded
+		// with a mutex because resiliency's timeout wrapper can return before
+		// a timed-out attempt goroutine finishes.
+		var (
+			lastErrorDetailsMu sync.Mutex
+			lastErrorDetails   string
+		)
 		policyRunner := resiliency.NewRunner[any](ctx, policyDef)
 		_, err = policyRunner(func(ctx context.Context) (any, error) {
 			pErr := s.postman.Deliver(ctx, sm)
 			if d := rtpubsub.ErrorDetails(pErr); d != "" {
+				lastErrorDetailsMu.Lock()
 				lastErrorDetails = d
+				lastErrorDetailsMu.Unlock()
 			}
 
 			var rErr *rterrors.RetriableError
@@ -440,7 +448,9 @@ func New(opts Options) (*Subscription, error) {
 			if route.DeadLetterTopic != "" {
 				details := rtpubsub.ErrorDetails(err)
 				if details == "" {
+					lastErrorDetailsMu.Lock()
 					details = lastErrorDetails
+					lastErrorDetailsMu.Unlock()
 				}
 				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, details)
 				if dlqErr == nil {

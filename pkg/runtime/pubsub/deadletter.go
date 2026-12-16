@@ -7,7 +7,7 @@ You may obtain a copy of the License at
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    10|See the License for the specific language governing permissions and
+See the License for the specific language governing permissions and
 limitations under the License.
 */
 
@@ -65,7 +65,7 @@ const (
 )
 
 var (
-	deadLetterLog   = logger.NewLogger("dapr.runtime.pubsub.deadletter")
+	deadLetterLog    = logger.NewLogger("dapr.runtime.pubsub.deadletter")
 	errNotCloudEvent = errors.New("payload is not a CloudEvent")
 )
 
@@ -230,10 +230,7 @@ func metadataKeyFor(rawPayload bool) string {
 }
 
 func setEscapedMetadataDetails(meta *map[string]string, details string, cfg DeadLetterErrorDetailsConfig, key string) error {
-	maxLen := cfg.MaxLen
-	if maxLen > MaxDeadLetterErrorDetailsMetadataMaxLen {
-		maxLen = MaxDeadLetterErrorDetailsMetadataMaxLen
-	}
+	maxLen := min(cfg.MaxLen, MaxDeadLetterErrorDetailsMetadataMaxLen)
 	sanitized := escapeAndTruncateDetails(details, maxLen)
 	*meta = cloneMetadata(*meta)
 	(*meta)[key] = sanitized

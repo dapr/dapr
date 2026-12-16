@@ -396,12 +396,9 @@ func (g *grpc) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
-	binaryCE := false
-	if !cfg.RawPayload {
-		ct := pubsub.ResolveMessageContentType(msg.ContentType, msg.Metadata)
-		binaryCE = pubsub.IsBinaryCloudEventContentType(ct)
-	}
-	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg, binaryCE)
+	// Bulk delivery always treats non-raw entries as structured CloudEvents,
+	// matching EnrichDeadLetterBulkEntry.
+	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg, false)
 
 	// Skip the DLQ publish if the parent was explicitly canceled (e.g.
 	// shutdown); detaching the deadline below would otherwise let this block

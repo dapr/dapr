@@ -7,7 +7,7 @@ You may obtain a copy of the License at
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    10|See the License for the specific language governing permissions and
+See the License for the specific language governing permissions and
 limitations under the License.
 */
 
@@ -116,12 +116,8 @@ func TestEscapeAndTruncateDetails(t *testing.T) {
 		in := strings.Repeat("a", 5) + "é" + strings.Repeat("x", 100)
 		got := escapeAndTruncateDetails(in, 12)
 		assert.LessOrEqual(t, len(got), 12)
-		_, err := strconv.Unquote(`"` + strings.TrimSuffix(got, truncatedSuffix) + `"`)
-		// Either fully unquotable, or truncated with marker after a clean cut.
-		if strings.HasSuffix(got, truncatedSuffix) {
-			base := strings.TrimSuffix(got, truncatedSuffix)
-			_, err = strconv.Unquote(`"` + base + `"`)
-		}
+		base, _ := strings.CutSuffix(got, truncatedSuffix)
+		_, err := strconv.Unquote(`"` + base + `"`)
 		require.NoError(t, err)
 	})
 
@@ -187,7 +183,7 @@ func TestEnrichDeadLetterRequest(t *testing.T) {
 			Enabled: true,
 			MaxLen:  DefaultDeadLetterErrorDetailsMaxLen,
 		}, false)
-		assert.Equal(t, []byte(`{"hello":"world"}`), req.Data)
+		assert.JSONEq(t, `{"hello":"world"}`, string(req.Data))
 		assert.Equal(t, "boom", req.Metadata[RawErrorMetadataKey])
 		assert.NotContains(t, string(req.Data), CloudEventErrorDetailsField)
 	})
