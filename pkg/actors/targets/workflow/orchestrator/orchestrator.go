@@ -70,6 +70,12 @@ type orchestrator struct {
 	// janitorAsserted tracks whether the per-instance janitor backstop
 	// reminder was ensured this actor residency (WorkflowsFastPath).
 	janitorAsserted atomic.Bool
+
+	// outboxKicked asks the running outbox delivery to read the outbox
+	// again, for events a turn added after it took its copy, and
+	// outboxBusy is set while a delivery runs (see outbox.go).
+	outboxKicked atomic.Bool
+	outboxBusy   atomic.Bool
 	// Drive-loop state (see wake.go localDrive/driveLoop): driveNotify is a
 	// buffered-1 coalescing notification channel, driveRunning guards the
 	// single loop, driveName carries the reminder name of the latest wake.
@@ -173,6 +179,22 @@ func (o *orchestrator) InvokeMethod(ctx context.Context, req *internalsv1pb.Inte
 
 // InvokeReminder implements actors.InternalActor
 func (o *orchestrator) InvokeReminder(ctx context.Context, reminder *actorapi.Reminder) error {
+	// Delivery takes the turn lock only to read and record the outbox, so it
+	// runs outside the lock below. One delivery runs at a time: while the
+	// background one runs, this fails so the scheduler fires it again.
+	if reminder.Name == reminderNameEventNotify {
+		if !o.outboxBusy.CompareAndSwap(false, true) {
+			return fmt.Errorf("outbox delivery already running for workflow '%s'", o.actorID)
+		}
+		err := o.drainOutbox(ctx)
+		o.outboxBusy.Store(false)
+		// A kick that came during this delivery left it to this call.
+		if o.outboxKicked.Load() {
+			o.kickOutbox()
+		}
+		return err
+	}
+
 	if err := o.enter("reminder"); err != nil {
 		return fmt.Errorf("failed to invoke reminder for workflow '%s': %w", o.actorID, err)
 	}

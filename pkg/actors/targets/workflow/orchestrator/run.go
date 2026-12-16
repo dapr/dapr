@@ -265,6 +265,10 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			// would leave the retry with an empty inbox and nothing to run.
 			// If no CAN progress was made (non-CAN failure), restore the
 			// pre-engine snapshot so the cached state stays consistent.
+			if wi.State.GetContinuedAsNew() && state.HasOutbox() {
+				o.invalidateCachedState()
+				return todo.RunCompletedFalse, o.holdContinueAsNew(ctx, state)
+			}
 			if wi.State.GetContinuedAsNew() {
 				canNewEvents := wi.State.GetNewEvents()
 				var startEvent *backend.HistoryEvent
@@ -370,6 +374,9 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	if err = o.handleStalled(ctx, state, rs, durable); err != nil {
 		return todo.RunCompletedFalse, err
 	}
+	if rs.GetContinuedAsNew() && state.HasOutbox() {
+		return todo.RunCompletedFalse, o.holdContinueAsNew(ctx, state)
+	}
 	compactPatches(rs)
 	early := o.stripUnmatchedResolutions(state, rs)
 
@@ -471,6 +478,13 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to assert the janitor before the terminal save: %w", err))
 		}
 	}
+	// Armed before the save, so a crash before the delivery after it still
+	// delivers. Its due time leaves that delivery time to finish first.
+	if hasEventSent(rs.GetNewEvents()) {
+		if err = o.assertEventNotifyReminder(time.Now().Add(outboxDeliveryTimeout)); err != nil {
+			return todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to arm the event-notify reminder before saving sent events: %w", err))
+		}
+	}
 	state.ApplyRuntimeStateChanges(rs)
 	state.ClearInbox()
 	for _, e := range early {
@@ -491,6 +505,10 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	// The turn's single Multi is durable: folded completions are now in
 	// history and their senders are acked (see the deferred fold handling).
 	foldedCommitted = true
+
+	if state.HasOutbox() {
+		o.kickOutbox()
+	}
 
 	o.reapEscalatedCompletions(state)
 
@@ -519,7 +537,11 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		if err = o.settleTerminal(ctx, state, rs, true); err != nil {
 			return todo.RunCompletedFalse, err
 		}
-		if hasUnfiredTimers(rs) {
+		// The bulk delete would also delete the event-notify reminder, the
+		// only trigger left for owed sends. While sends are owed the timers
+		// stay: they fire against the completed workflow, and purge deletes
+		// them.
+		if hasUnfiredTimers(rs) && !state.HasOutbox() {
 			if err = o.deleteAllReminders(ctx); err != nil {
 				return todo.RunCompletedFalse, err
 			}
@@ -554,6 +576,10 @@ func (o *orchestrator) classifyOutboundMessages(rs *backend.WorkflowRuntimeState
 			// terminal save records that it is owed and settleTerminal
 			// rebuilds it from the committed history, so the first send and
 			// every re-send are the same message.
+
+		case msg.GetHistoryEvent().GetEventSent() != nil:
+			// A SendEvent. Not dispatched here: the turn's save records it in
+			// the outbox and it is delivered after the commit (outbox.go).
 
 		case msg.GetHistoryEvent().GetExecutionTerminated() != nil && runtimestate.IsCompleted(rs):
 			// Recursive-terminate cascade messages. Not dispatched here as this
@@ -797,6 +823,11 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	origNewEvents := rs.GetNewEvents()
 	filtered := origNewEvents[:0:0]
 	for _, e := range origNewEvents {
+		// A sent event is withheld with the failed dispatches: the retried
+		// turn sends it again and records it in the outbox then.
+		if e.GetEventSent() != nil {
+			continue
+		}
 		if isDispatchableEvent(e) {
 			if _, failed := allFailed[e.GetEventId()]; failed {
 				continue
