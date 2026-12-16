@@ -1325,7 +1325,9 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 		)
 	}
 
-	if ob := bulkRes[outboxKey]; len(ob.Data) > 0 {
+	// A force purge loads incomplete history, which the outbox may point
+	// past; it only deletes the row, which outboxPersisted records.
+	if ob := bulkRes[outboxKey]; len(ob.Data) > 0 && !opts.AllowMissingEntries {
 		if err := wState.loadOutbox(ob.Data); errors.Is(err, errOutboxBeyondHistory) {
 			return nil, &transientKeyMismatchError{
 				err:  fmt.Errorf("workflow '%s': %w", actorID, err),

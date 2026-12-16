@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
@@ -68,7 +69,7 @@ func (o *orchestrator) kickOutbox() {
 func (o *orchestrator) runOutbox(ctx context.Context) {
 	for {
 		for o.outboxKicked.Swap(false) {
-			if err := o.drainOutbox(ctx); err != nil {
+			if err := o.drainOutbox(ctx, false); err != nil {
 				log.Debugf("Workflow actor '%s': outbox delivery incomplete, the event-notify reminder retries: %v", o.actorID, err)
 				if rerr := o.assertEventNotifyReminder(time.Now()); rerr != nil {
 					log.Warnf("Workflow actor '%s': failed to arm the event-notify reminder: %v", o.actorID, rerr)
@@ -97,14 +98,16 @@ func (o *orchestrator) owesSends() bool {
 
 // drainOutbox delivers every sent event in the outbox and removes those the
 // target acknowledged or permanently rejected. It fails when any event is
-// still owed.
-func (o *orchestrator) drainOutbox(ctx context.Context) error {
+// still owed. fromReminder says the event-notify reminder runs it. Otherwise
+// it runs after a turn's save, and deletes that reminder once the outbox is
+// empty, so the reminder fires only when a delivery did not finish.
+func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error {
 	if err := o.enter("outbox"); err != nil {
 		return err
 	}
 	defer o.wg.Done()
 
-	sent, err := o.snapshotOutbox(ctx)
+	sent, err := o.snapshotOutbox(ctx, fromReminder)
 	if err != nil || len(sent) == 0 {
 		return err
 	}
@@ -144,20 +147,42 @@ func (o *orchestrator) drainOutbox(ctx context.Context) error {
 			return err
 		}
 	}
+	// A turn that adds sends arms the reminder under this lock, so an empty
+	// outbox here owes nothing the reminder must drive.
+	if !fromReminder && !state.HasOutbox() {
+		o.deleteReminderTolerant(ctx, &actorapi.DeleteReminderRequest{
+			Name:      reminderNameEventNotify,
+			ActorType: o.actorTypeBuilder.Workflow(o.appID),
+			ActorID:   o.actorID,
+		}, "event-notify reminder (it will fire and find the outbox empty)")
+	}
 	return owed
 }
 
-// snapshotOutbox copies the outbox under the turn lock.
-func (o *orchestrator) snapshotOutbox(ctx context.Context) ([]*backend.HistoryEvent, error) {
+// snapshotOutbox copies the outbox under the turn lock. With fence, an empty
+// outbox is saved back before the reminder is acked: the save moves the
+// metadata row's ETag, so a turn save still in flight from a previous host
+// fails instead of landing sends after the ack, and its turn is retried.
+func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backend.HistoryEvent, error) {
 	unlock, err := o.contextLockMeasured(ctx, "outbox")
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 	o.dropFallbackCache(ctx)
+	// A cached empty outbox may be stale: another host may have saved sends
+	// since. Reload, so the reminder is not acked off the stale cache.
+	if o.state != nil && !o.state.HasOutbox() {
+		o.invalidateCachedState()
+	}
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil || state == nil {
 		return nil, err
+	}
+	if fence && !state.HasOutbox() {
+		if err = o.signAndSaveState(ctx, state); err != nil {
+			return nil, fmt.Errorf("failed to save the empty outbox before acking the event-notify reminder: %w", err)
+		}
 	}
 	return append([]*backend.HistoryEvent(nil), state.Outbox()...), nil
 }

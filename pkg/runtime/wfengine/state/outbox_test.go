@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
@@ -95,7 +96,7 @@ func TestOutbox(t *testing.T) {
 		t.Parallel()
 		rows := map[string][]byte{}
 		s := NewState(testOpts())
-		s.ApplyRuntimeStateChanges(turn(false, testEvent(0), sentEvent(1, "b")))
+		s.ApplyRuntimeStateChanges(turn(false, startedEvent(0, "exec-1"), sentEvent(1, "b")))
 		save(t, rows, s)
 		require.Contains(t, rows, outboxKey)
 
@@ -188,20 +189,41 @@ func TestOutbox(t *testing.T) {
 		assert.True(t, got.Outbox()[0].GetTimestamp().AsTime().After(a.GetTimestamp().AsTime()))
 	})
 
-	t.Run("a row stores history positions", func(t *testing.T) {
+	t.Run("a row stores its execution and history positions", func(t *testing.T) {
 		t.Parallel()
 		rows := map[string][]byte{}
 		s := NewState(testOpts())
-		s.ApplyRuntimeStateChanges(turn(false, testEvent(0), sentEvent(1, "b"), testEvent(2), sentEvent(3, "c")))
+		s.ApplyRuntimeStateChanges(turn(false, startedEvent(0, "exec-1"), sentEvent(1, "b"), testEvent(2), sentEvent(3, "c")))
 		save(t, rows, s)
-		assert.JSONEq(t, `[1,3]`, string(rows[outboxKey]))
+		assert.JSONEq(t, `{"executionId":"exec-1","positions":[1,3]}`, string(rows[outboxKey]))
+	})
+
+	// A daprd without the outbox does not delete the row when it continues
+	// the workflow as new, so the next execution finds a row whose positions
+	// point into a history it did not write.
+	t.Run("a row of another execution is ignored and a purge deletes it", func(t *testing.T) {
+		t.Parallel()
+		rows := map[string][]byte{}
+		s := NewState(testOpts())
+		s.ApplyRuntimeStateChanges(turn(false, startedEvent(0, "exec-2"), testEvent(1)))
+		save(t, rows, s)
+		rows[outboxKey] = []byte(`{"executionId":"exec-1","positions":[1,5]}`)
+
+		got := load(t, rows)
+		assert.False(t, got.HasOutbox())
+		req, err := got.GetPurgeRequest("wf-1")
+		require.NoError(t, err)
+		assert.Contains(t, req.Operations, api.TransactionalOperation{
+			Operation: api.Delete,
+			Request:   api.TransactionalDelete{Key: outboxKey},
+		})
 	})
 
 	for name, row := range map[string]string{
-		"a position that is not a sent event": `[0]`,
-		"a negative position":                 `[-1]`,
-		"a repeated position":                 `[1,1]`,
-		"a row that is not a position list":   `{}`,
+		"a position that is not a sent event": `{"positions":[0]}`,
+		"a negative position":                 `{"positions":[-1]}`,
+		"a repeated position":                 `{"positions":[1,1]}`,
+		"a row that is not an object":         `[1]`,
 	} {
 		t.Run("load rejects "+name, func(t *testing.T) {
 			t.Parallel()
@@ -227,7 +249,7 @@ func TestOutbox(t *testing.T) {
 		s := NewState(testOpts())
 		s.ApplyRuntimeStateChanges(turn(false, testEvent(0), sentEvent(1, "b")))
 		save(t, rows, s)
-		rows[outboxKey] = []byte(`[5]`)
+		rows[outboxKey] = []byte(`{"positions":[5]}`)
 
 		var bulkGets int
 		store := memStore(rows)
@@ -247,4 +269,39 @@ func TestOutbox(t *testing.T) {
 		assert.NotErrorAs(t, err, &verr)
 		assert.Greater(t, bulkGets, 1)
 	})
+
+	// A force purge loads with missing history rows allowed, so the outbox
+	// may point past what it loaded. The purge only deletes the row.
+	t.Run("a force purge load does not parse the outbox", func(t *testing.T) {
+		t.Parallel()
+		rows := map[string][]byte{}
+		s := NewState(testOpts())
+		s.ApplyRuntimeStateChanges(turn(false, testEvent(0), sentEvent(1, "b")))
+		save(t, rows, s)
+		rows[outboxKey] = []byte(`{"positions":[5]}`)
+
+		opts := testOpts()
+		opts.AllowMissingEntries = true
+		s, err := LoadWorkflowState(t.Context(), memStore(rows), "wf-1", opts)
+		require.NoError(t, err)
+		assert.False(t, s.HasOutbox())
+		req, err := s.GetPurgeRequest("wf-1")
+		require.NoError(t, err)
+		assert.Contains(t, req.Operations, api.TransactionalOperation{
+			Operation: api.Delete,
+			Request:   api.TransactionalDelete{Key: outboxKey},
+		})
+	})
+}
+
+func startedEvent(id int32, executionID string) *backend.HistoryEvent {
+	return &backend.HistoryEvent{
+		EventId:   id,
+		Timestamp: timestamppb.Now(),
+		EventType: &protos.HistoryEvent_ExecutionStarted{
+			ExecutionStarted: &protos.ExecutionStartedEvent{
+				WorkflowInstance: &protos.WorkflowInstance{InstanceId: "wf-1", ExecutionId: wrapperspb.String(executionID)},
+			},
+		},
+	}
 }

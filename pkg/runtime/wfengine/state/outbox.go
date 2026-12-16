@@ -33,6 +33,18 @@ import (
 // any position is left.
 const outboxKey = "send-event-outbox"
 
+// outboxRow is the stored outbox. ExecutionID ties it to one execution: a
+// daprd without the outbox does not delete the row when it continues the
+// workflow as new, recreates or purges it, and the next execution ignores it.
+type outboxRow struct {
+	ExecutionID string `json:"executionId"`
+	Positions   []int  `json:"positions"`
+}
+
+func (s *State) executionID() string {
+	return executionStartedOf(s.History, nil).GetWorkflowInstance().GetExecutionId().GetValue()
+}
+
 // errOutboxBeyondHistory marks an outbox row that points past the loaded
 // history: a read that raced a save, which wrote both rows, so the load is
 // retried.
@@ -104,7 +116,7 @@ func (s *State) outboxSaveOperation() (*api.TransactionalOperation, error) {
 			Request:   api.TransactionalDelete{Key: outboxKey},
 		}, nil
 	}
-	data, err := json.Marshal(s.outbox)
+	data, err := json.Marshal(outboxRow{ExecutionID: s.executionID(), Positions: s.outbox})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal outbox: %w", err)
 	}
@@ -114,13 +126,18 @@ func (s *State) outboxSaveOperation() (*api.TransactionalOperation, error) {
 	}, nil
 }
 
-// loadOutbox parses the outbox row. Every position must point, in increasing
-// order, at an EventSent event of the loaded history.
+// loadOutbox parses the outbox row. A row of another execution is ignored;
+// the next send overwrites it and a purge deletes it. Every position must
+// point, in increasing order, at an EventSent event of the loaded history.
 func (s *State) loadOutbox(data []byte) error {
-	var positions []int
-	if err := json.Unmarshal(data, &positions); err != nil {
+	var row outboxRow
+	if err := json.Unmarshal(data, &row); err != nil {
 		return fmt.Errorf("failed to unmarshal outbox: %w", err)
 	}
+	if row.ExecutionID != s.executionID() {
+		return nil
+	}
+	positions := row.Positions
 	for i, p := range positions {
 		if p >= len(s.History) {
 			return fmt.Errorf("%w: position %d, history length %d", errOutboxBeyondHistory, p, len(s.History))

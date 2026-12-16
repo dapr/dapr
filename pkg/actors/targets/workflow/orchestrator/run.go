@@ -371,11 +371,13 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		}
 	}()
 
-	if err = o.handleStalled(ctx, state, rs, durable); err != nil {
-		return todo.RunCompletedFalse, err
-	}
+	// Before handleStalled: a stall saves the new generation's history,
+	// which the outbox does not point into.
 	if rs.GetContinuedAsNew() && state.HasOutbox() {
 		return todo.RunCompletedFalse, o.holdContinueAsNew(ctx, state)
+	}
+	if err = o.handleStalled(ctx, state, rs, durable); err != nil {
+		return todo.RunCompletedFalse, err
 	}
 	compactPatches(rs)
 	early := o.stripUnmatchedResolutions(state, rs)
@@ -823,11 +825,6 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	origNewEvents := rs.GetNewEvents()
 	filtered := origNewEvents[:0:0]
 	for _, e := range origNewEvents {
-		// A sent event is withheld with the failed dispatches: the retried
-		// turn sends it again and records it in the outbox then.
-		if e.GetEventSent() != nil {
-			continue
-		}
 		if isDispatchableEvent(e) {
 			if _, failed := allFailed[e.GetEventId()]; failed {
 				continue
@@ -835,11 +832,23 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 		}
 		filtered = append(filtered, e)
 	}
+	// A sent event is saved with the dispatched ones: the retry replays it
+	// and does not send it again, so this save records it in the outbox.
+	if hasEventSent(filtered) {
+		if err := o.assertEventNotifyReminder(time.Now().Add(outboxDeliveryTimeout)); err != nil {
+			// The engine already applied this turn to the cached runtime state.
+			o.invalidateCachedState()
+			return wferrors.NewRecoverable(fmt.Errorf("failed to arm the event-notify reminder before saving sent events: %w", err))
+		}
+	}
 	rs.NewEvents = filtered
 	state.ApplyRuntimeStateChanges(rs)
 	rs.NewEvents = origNewEvents
 	if saveErr := o.signAndSaveTurn(ctx, state, turn); saveErr != nil {
 		return saveErr
+	}
+	if state.HasOutbox() {
+		o.kickOutbox()
 	}
 	o.reapEscalatedCompletions(state)
 	return wferrors.NewRecoverable(dispatchErr)
@@ -1027,7 +1036,7 @@ func retentionTTL(p *config.WorkflowStateRetentionPolicy, status protos.Orchestr
 }
 
 // staleTurnDuplicate reports whether rs.NewEvents re-creates an operation
-// (task, timer, or child workflow) whose creation event already exists in the
+// (task, timer, child workflow or sent event) whose creation event already exists in the
 // committed history with the same event ID.
 func staleTurnDuplicate(state *wfenginestate.State, rs *backend.WorkflowRuntimeState) (string, int32, bool) {
 	kindOf := func(e *backend.HistoryEvent) string {
@@ -1038,6 +1047,8 @@ func staleTurnDuplicate(state *wfenginestate.State, rs *backend.WorkflowRuntimeS
 			return "timer"
 		case e.GetChildWorkflowInstanceCreated() != nil:
 			return "child"
+		case e.GetEventSent() != nil:
+			return "send"
 		default:
 			return ""
 		}
