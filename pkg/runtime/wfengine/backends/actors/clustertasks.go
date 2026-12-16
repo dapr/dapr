@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -274,9 +275,10 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 	// (see follower). A workflow-turn waiter does not need to: its turn holds
 	// a placement claim, so the move cancels the turn, which runs again on
 	// the key's new owner.
+	var f *follower
 	var deregister func()
 	if taskType == executor.TaskTypeActivity {
-		f := be.newFollower(taskType, key, newMsg, cb)
+		f = be.newFollower(taskType, key, newMsg, cb)
 		unregister := be.pending.RegisterMovable(executor.PendingKey(taskType, key), deliver, f.moved)
 		deregister = func() {
 			unregister()
@@ -300,6 +302,9 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		m := newMsg()
 		if done, err := be.claimParked(ctx, taskType, key, m); done || err != nil {
 			cb(m, err)
+		}
+		if f != nil {
+			f.arm()
 		}
 		return deregister
 	}
@@ -360,6 +365,13 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 // The pending registration stays armed throughout, so the activity is never
 // run again because of a move. A result delivered both ways is settled once
 // by durabletask's arbiter.
+//
+// The follower acts only once onCompletion has found the key local. A move
+// reported while onCompletion still waits for that lookup (which a placement
+// dissemination holds back) is kept and acted on then. If the lookup finds
+// the key elsewhere, the watch-stream fallback waits instead and the follower
+// never runs: two watches on one executor actor could both take a result,
+// and the one stopped by the handover would drop it.
 type follower struct {
 	be       *ClusterTasksBackend
 	taskType string
@@ -371,11 +383,42 @@ type follower struct {
 	cancel context.CancelFunc
 	signal chan struct{}
 	start  sync.Once
+
+	lock       sync.Mutex
+	armed      bool
+	movedEarly bool
 }
 
 // followRetryMax caps the pause between watch attempts that fail, such as
 // while no daprd hosts the executor actor type.
 const followRetryMax = 2 * time.Second
+
+// A follower warns once followWarnAfter watch attempts in a row have failed,
+// and then at most once every followWarnEvery until one succeeds.
+const (
+	followWarnAfter = 5
+	followWarnEvery = time.Minute
+)
+
+// watchFailures counts a follower's failed watch attempts in a row.
+type watchFailures struct {
+	n      int
+	warned time.Time
+}
+
+// failed records a failed attempt at now and reports whether to warn.
+func (w *watchFailures) failed(now time.Time) bool {
+	w.n++
+	if w.n < followWarnAfter || (!w.warned.IsZero() && now.Sub(w.warned) < followWarnEvery) {
+		return false
+	}
+	w.warned = now
+	return true
+}
+
+func (w *watchFailures) reset() {
+	*w = watchFailures{}
+}
 
 func (be *ClusterTasksBackend) newFollower(taskType, key string, newMsg func() proto.Message, cb func(proto.Message, error)) *follower {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -398,10 +441,29 @@ func (f *follower) moved() {
 	if f.ctx.Err() != nil {
 		return
 	}
+	f.lock.Lock()
+	if !f.armed {
+		f.movedEarly = true
+		f.lock.Unlock()
+		return
+	}
+	f.lock.Unlock()
 	f.start.Do(func() { go f.run() })
 	select {
 	case f.signal <- struct{}{}:
 	default:
+	}
+}
+
+// arm lets the follower act on moves, once onCompletion found the key local.
+// A move reported before then is acted on now.
+func (f *follower) arm() {
+	f.lock.Lock()
+	f.armed = true
+	early := f.movedEarly
+	f.lock.Unlock()
+	if early {
+		f.moved()
 	}
 }
 
@@ -425,6 +487,7 @@ func (f *follower) run() {
 // the key resolves to this daprd again or the wait ends.
 func (f *follower) watchUntilLocal() {
 	retry := watchRewatchDelay
+	var failures watchFailures
 	for {
 		if f.be.executorLocal(f.ctx, f.key) || f.ctx.Err() != nil {
 			return
@@ -442,10 +505,16 @@ func (f *follower) watchUntilLocal() {
 			// token and the registration stays armed, so keep watching.
 			f.cb(m, err)
 			retry = watchRewatchDelay
+			failures.reset()
 		case errors.Is(err, errWrongTaskType):
 			retry = watchRewatchDelay
+			failures.reset()
 		default:
 			log.Debugf("Watch stream for %s task '%s' ended: %s; watching the key's owner again", f.taskType, f.key, err)
+			if failures.failed(time.Now()) {
+				log.Warnf("Workflow instance '%s' waits for the result of an activity whose executor key '%s' moved to another daprd, and %d attempts in a row to watch it there failed; retrying. Last error: %s",
+					workflowOfActivityKey(f.key), f.key, failures.n, err)
+			}
 			retry = min(retry*2, followRetryMax)
 		}
 
@@ -455,6 +524,19 @@ func (f *follower) watchUntilLocal() {
 		case <-time.After(retry):
 		}
 	}
+}
+
+// workflowOfActivityKey returns the workflow instance ID of an activity
+// executor key (common.ActivityActorID).
+func workflowOfActivityKey(key string) string {
+	for range 2 {
+		i := strings.LastIndex(key, common.ActivityIDSeparator)
+		if i < 0 {
+			break
+		}
+		key = key[:i]
+	}
+	return key
 }
 
 // claimParked drains a completion or cancellation for key that was parked on

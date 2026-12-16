@@ -18,6 +18,7 @@ package actors
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +49,12 @@ type moveCluster struct {
 	mu     sync.Mutex
 	owners map[string]int
 	hosts  []*moveHost
+
+	// lookup, when set, answers a host's placement lookups instead of the
+	// table.
+	lookup func(host int, id string) bool
+	// watches counts the watch streams opened on any executor actor.
+	watches atomic.Int32
 }
 
 type moveHost struct {
@@ -75,6 +82,7 @@ func newMoveCluster(t *testing.T, n int) *moveCluster {
 			WithCallFn(call).
 			WithCallWithoutRetriesFn(call).
 			WithCallStreamFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+				c.watches.Add(1)
 				id := req.GetActor().GetActorId()
 				owner := c.ownerOf(id)
 				for {
@@ -96,6 +104,12 @@ func newMoveCluster(t *testing.T, n int) *moveCluster {
 				return routerFake, nil
 			}).
 			WithPlacementLookupActor(func(_ context.Context, req *actorsapi.LookupActorRequest) (*actorsapi.LookupActorResponse, error) {
+				c.mu.Lock()
+				lookup := c.lookup
+				c.mu.Unlock()
+				if lookup != nil {
+					return &actorsapi.LookupActorResponse{Local: lookup(i, req.ActorID)}, nil
+				}
 				return &actorsapi.LookupActorResponse{Local: c.ownerOf(req.ActorID) == i}, nil
 			})
 
@@ -373,4 +387,110 @@ func Test_activityWaitAcrossKeyMoves(t *testing.T) {
 		assert.False(t, c.hosts[1].factory.Exists("w1"),
 			"a workflow turn is cancelled by the placement drain, so its waiter must not watch the new owner")
 	})
+}
+
+// Test_activityWaitRegisteredDuringMove covers a waiter whose registration
+// lookup is held back by a placement dissemination that moves its key. The
+// move is reported to the waiter's registration before the lookup answers.
+func Test_activityWaitRegisteredDuringMove(t *testing.T) {
+	t.Parallel()
+
+	const id = "wf"
+	key := common.ActivityActorID(id, 0)
+
+	// gate holds back host 0's first lookup of key, the waiter's
+	// registration lookup, until release is closed. It then answers from
+	// the table as it was when the lookup was made, or as it is now.
+	gate := func(c *moveCluster, fromOldTable bool) (entered, release chan struct{}) {
+		entered, release = make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		c.mu.Lock()
+		c.lookup = func(host int, gotID string) bool {
+			if host == 0 && gotID == key {
+				first := false
+				once.Do(func() { first = true })
+				if first {
+					local := c.ownerOf(gotID) == host
+					close(entered)
+					<-release
+					if fromOldTable {
+						return local
+					}
+				}
+			}
+			return c.ownerOf(gotID) == host
+		}
+		c.mu.Unlock()
+		return entered, release
+	}
+
+	t.Run("lookup finds the key moved: only the watch fallback watches", func(t *testing.T) {
+		t.Parallel()
+		c := newMoveCluster(t, 2)
+		entered, release := gate(c, false)
+
+		waited := make(chan *activityWait, 1)
+		go func() { waited <- c.waitActivity(t, 0, id) }()
+		<-entered
+
+		c.move(key, 1)
+		c.disseminate(t)
+		assert.Never(t, func() bool { return c.watches.Load() > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+			"nothing may watch before the registration lookup answers")
+
+		close(release)
+		w := <-waited
+		require.Eventually(t, func() bool { return c.watches.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+		assert.Never(t, func() bool { return c.watches.Load() > 1 }, 300*time.Millisecond, 10*time.Millisecond,
+			"a follower must not watch next to the watch fallback")
+
+		c.complete(t, t.Context(), 1, id, "done")
+		w.requireResult(t, "done")
+	})
+
+	t.Run("lookup answers from the table before the move: the follower watches", func(t *testing.T) {
+		t.Parallel()
+		c := newMoveCluster(t, 2)
+		entered, release := gate(c, true)
+
+		waited := make(chan *activityWait, 1)
+		go func() { waited <- c.waitActivity(t, 0, id) }()
+		<-entered
+
+		c.move(key, 1)
+		c.disseminate(t)
+		close(release)
+		w := <-waited
+
+		require.Eventually(t, func() bool { return c.watches.Load() > 0 }, 5*time.Second, 10*time.Millisecond,
+			"the move reported before the lookup answered must start the follower")
+		c.complete(t, t.Context(), 1, id, "done")
+		w.requireResult(t, "done")
+	})
+}
+
+func Test_watchFailures(t *testing.T) {
+	t.Parallel()
+
+	var w watchFailures
+	now := time.Now()
+	for i := 1; i < followWarnAfter; i++ {
+		assert.False(t, w.failed(now), "attempt %d", i)
+	}
+	assert.True(t, w.failed(now), "warns after followWarnAfter failures in a row")
+	assert.False(t, w.failed(now.Add(followWarnEvery-time.Second)), "at most once every followWarnEvery")
+	assert.True(t, w.failed(now.Add(followWarnEvery)))
+
+	w.reset()
+	for i := 1; i < followWarnAfter; i++ {
+		assert.False(t, w.failed(now.Add(2*followWarnEvery)), "a success starts the count again")
+	}
+	assert.True(t, w.failed(now.Add(2*followWarnEvery)))
+}
+
+func Test_workflowOfActivityKey(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "wf", workflowOfActivityKey(common.ActivityActorID("wf", 3)))
+	assert.Equal(t, "a::b", workflowOfActivityKey(common.ActivityActorID("a::b", 12)))
 }
