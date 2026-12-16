@@ -17,6 +17,7 @@ package actors
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,6 +102,116 @@ func newClusterTasksTestBackendPlaced(t *testing.T, local bool) (*ClusterTasksBa
 	})
 	require.NoError(t, err)
 	return be, execFactory
+}
+
+// newClusterTasksTestPair wires two ClusterTasksBackends, one per daprd,
+// over executor factories whose keys move from host 0 to host 1 when moved is
+// set. It mirrors a placement rebalance during an in-flight activity: the
+// waiter is registered on host 0 while the key is local, then the key moves
+// and host 0 halts its non-hosted executor actors.
+func newClusterTasksTestPair(t *testing.T) (be0, be1 *ClusterTasksBackend, haltHost0 func()) {
+	t.Helper()
+
+	const executorType = "dapr.internal.default.test.executor"
+	var moved atomic.Bool
+	p0, p1 := pending.New(), pending.New()
+
+	var f0, f1 targets.Factory
+	actorFor := func() targets.Factory {
+		if moved.Load() {
+			return f1
+		}
+		return f0
+	}
+	routerFake := routerfake.New().
+		WithCallFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			for {
+				res, err := actorFor().GetOrCreate(req.GetActor().GetActorId()).InvokeMethod(ctx, req)
+				if !targetserrors.IsClosed(err) || ctx.Err() != nil {
+					return res, err
+				}
+			}
+		}).
+		WithCallStreamFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+			for {
+				err := actorFor().GetOrCreate(req.GetActor().GetActorId()).InvokeStream(ctx, req, stream)
+				if !targetserrors.IsClosed(err) || ctx.Err() != nil {
+					return err
+				}
+			}
+		})
+
+	newHost := func(p *pending.Pending) (*ClusterTasksBackend, targets.Factory) {
+		actorsFake := actorsfake.New().
+			WithRouter(func(context.Context) (router.Interface, error) {
+				return routerFake, nil
+			}).
+			WithPlacementLookupActor(func(context.Context, *actorsapi.LookupActorRequest) (*actorsapi.LookupActorResponse, error) {
+				return &actorsapi.LookupActorResponse{Local: !moved.Load()}, nil
+			})
+		f, err := executor.New(t.Context(), executor.Options{
+			Actors:    actorsFake,
+			ActorType: executorType,
+			Pending:   p,
+		})
+		require.NoError(t, err)
+		be, err := NewClusterTasksBackend(ClusterTasksBackendOptions{
+			Actors:            actorsFake,
+			ExecutorActorType: executorType,
+			Pending:           p,
+		})
+		require.NoError(t, err)
+		return be, f
+	}
+
+	be0, f0 = newHost(p0)
+	be1, f1 = newHost(p1)
+
+	return be0, be1, func() {
+		moved.Store(true)
+		require.NoError(t, f0.HaltNonHosted(t.Context(), func(*actorsapi.LookupActorRequest) bool { return false }))
+	}
+}
+
+// Test_onCompletionFollowsMovedExecutorKey covers an activity waiter that
+// registered while its executor actor was local, then placement moved the key
+// to another daprd before the activity completed. The completion forwarded to
+// the key's new owner must still reach the waiter.
+func Test_onCompletionFollowsMovedExecutorKey(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	be0, be1, move := newClusterTasksTestPair(t)
+
+	respCh := make(chan *protos.ActivityResponse, 2)
+	errCh := make(chan error, 2)
+	dereg := be0.OnActivityCompletion(&protos.ActivityRequest{
+		WorkflowInstance: &protos.WorkflowInstance{InstanceId: "moved1"},
+		TaskId:           0,
+	}, func(r *protos.ActivityResponse, err error) {
+		respCh <- r
+		errCh <- err
+	})
+	t.Cleanup(dereg)
+
+	// Placement moves the executor key off the daprd hosting the waiter. The
+	// completion itself is sent to the other daprd, as a load balancer can.
+	move()
+	require.NoError(t, be1.CompleteActivityTask(ctx, &protos.ActivityResponse{
+		InstanceId: "moved1",
+		TaskId:     0,
+		Result:     wrapperspb.String("done"),
+	}))
+
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+		require.Equal(t, "done", (<-respCh).GetResult().GetValue())
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "timed out waiting for activity completion after the executor key moved")
+	}
 }
 
 // Test_onCompletion covers the event-driven registration path behind

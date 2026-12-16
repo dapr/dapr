@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -269,7 +270,74 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		cb(m, proto.Unmarshal(res.Data, m))
 	}
 
-	deregister := be.pending.RegisterCallback(executor.PendingKey(taskType, key), deliver)
+	var (
+		mu          sync.Mutex
+		stopped     bool
+		watchCancel context.CancelFunc
+	)
+
+	startWatch := func() {
+		mu.Lock()
+		if stopped || watchCancel != nil {
+			mu.Unlock()
+			return
+		}
+		wctx, wcancel := context.WithCancel(context.Background())
+		watchCancel = wcancel
+		mu.Unlock()
+
+		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), taskType, diag.CompletionRouteWaitWatch)
+
+		go func() {
+			defer wcancel()
+			for {
+				m := newMsg()
+				err := be.watchCompletion(wctx, taskType, key, m)
+				if wctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, errWrongTaskType) {
+					log.Debugf("Watch stream for %s task '%s' served a completion of the other task type; watching again", taskType, key)
+				} else {
+					cb(m, err)
+					if err != nil {
+						return
+					}
+				}
+				// A watch stream serves one completion. If it was a superseded
+				// attempt's, durabletask discards it by completion token and
+				// keeps the registration armed, so watch again: the genuine
+				// completion parks on the executor actor with nothing else to
+				// consume it. Settlement deregisters, which cancels wctx.
+				select {
+				case <-wctx.Done():
+					return
+				case <-time.After(watchRewatchDelay):
+				}
+			}
+		}()
+	}
+
+	deregister := be.pending.RegisterLocalCallback(executor.PendingKey(taskType, key), func(res pending.Result) {
+		if res.Moved {
+			startWatch()
+			return
+		}
+		deliver(res)
+	})
+
+	stop := func() {
+		mu.Lock()
+		stopped = true
+		wc := watchCancel
+		watchCancel = nil
+		mu.Unlock()
+
+		deregister()
+		if wc != nil {
+			wc()
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), onCompletionClaimTimeout)
 	defer cancel()
@@ -286,7 +354,10 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		if done, err := be.claimParked(ctx, taskType, key, m); done || err != nil {
 			cb(m, err)
 		}
-		return deregister
+		// The waiter stays on the pending map while the key is local. If
+		// placement moves the executor key, the local executor factory
+		// notifies it through pending and startWatch takes over.
+		return stop
 	}
 
 	// Non-local executor: the pending registration cannot be fed, so replace
@@ -294,39 +365,8 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 	// already invoked cb; the watch just delivers again and the arbiter
 	// picks the winner.
 	deregister()
-
-	diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteWaitWatch)
-
-	wctx, wcancel := context.WithCancel(context.Background())
-	go func() {
-		defer wcancel()
-		for {
-			m := newMsg()
-			err := be.watchCompletion(wctx, taskType, key, m)
-			if wctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, errWrongTaskType) {
-				log.Debugf("Watch stream for %s task '%s' served a completion of the other task type; watching again", taskType, key)
-			} else {
-				cb(m, err)
-				if err != nil {
-					return
-				}
-			}
-			// A watch stream serves one completion. If it was a superseded
-			// attempt's, durabletask discards it by completion token and
-			// keeps the registration armed, so watch again: the genuine
-			// completion parks on the executor actor with nothing else to
-			// consume it. Settlement deregisters, which cancels wctx.
-			select {
-			case <-wctx.Done():
-				return
-			case <-time.After(watchRewatchDelay):
-			}
-		}
-	}()
-	return wcancel
+	startWatch()
+	return stop
 }
 
 // claimParked drains a completion or cancellation for key that was parked on

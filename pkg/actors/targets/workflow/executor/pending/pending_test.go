@@ -179,6 +179,26 @@ func Test_callbackReentrantRegister(t *testing.T) {
 	assert.Equal(t, []byte("y"), inner.Data)
 }
 
+func Test_notifyMoved(t *testing.T) {
+	t.Parallel()
+
+	p := New()
+	var local, plain *Result
+	localDereg := p.RegisterLocalCallback("activity|a/1", func(res Result) { local = &res })
+	plainDereg := p.RegisterCallback("activity|a/2", func(res Result) { plain = &res })
+	t.Cleanup(localDereg)
+	t.Cleanup(plainDereg)
+
+	p.NotifyMoved(func(key string) bool { return key == "activity|a/1" || key == "activity|a/2" })
+
+	require.NotNil(t, local)
+	assert.True(t, local.Moved)
+	assert.Nil(t, plain, "plain waiters are not notified of a key move")
+	assert.Equal(t, 1, p.Len(), "only the local registration is removed")
+	assert.False(t, p.Deliver("activity|a/1", []byte("x")), "a moved local waiter must not stay armed")
+	assert.True(t, p.Deliver("activity|a/2", []byte("x")))
+}
+
 func Test_concurrent(t *testing.T) {
 	t.Parallel()
 

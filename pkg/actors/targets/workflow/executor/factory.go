@@ -15,6 +15,7 @@ package executor
 
 import (
 	"context"
+	"strings"
 	"sync"
 
 	"github.com/dapr/dapr/pkg/actors"
@@ -141,7 +142,6 @@ func (f *factory) DeactivateAll(ctx context.Context) error {
 
 func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorRequest) bool) error {
 	f.lock.Lock()
-	defer f.lock.Unlock()
 
 	f.table.Range(func(key, val any) bool {
 		if !fn(&api.LookupActorRequest{
@@ -155,7 +155,36 @@ func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorReq
 		}
 		return true
 	})
+	f.lock.Unlock()
+
+	// A waiter registered while the key was local lives in this host's
+	// pending map rather than on an actor, so it would otherwise keep
+	// waiting locally while completions are forwarded to the key's new
+	// owner. Tell it the executor moved so it switches to listening on the
+	// new owner.
+	if f.pending != nil {
+		f.pending.NotifyMoved(func(pendingKey string) bool {
+			actorID, ok := pendingActorID(pendingKey)
+			if !ok {
+				return false
+			}
+			return !fn(&api.LookupActorRequest{ActorType: f.actorType, ActorID: actorID})
+		})
+	}
+
 	return nil
+}
+
+// pendingActorID extracts the executor actor ID from a namespaced pending
+// map key (see PendingKey).
+func pendingActorID(pendingKey string) (string, bool) {
+	if id, ok := strings.CutPrefix(pendingKey, TaskTypeActivity+"|"); ok {
+		return id, true
+	}
+	if id, ok := strings.CutPrefix(pendingKey, TaskTypeWorkflow+"|"); ok {
+		return id, true
+	}
+	return "", false
 }
 
 func (f *factory) Exists(actorID string) bool {

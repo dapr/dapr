@@ -27,16 +27,20 @@ import (
 
 // Result is a delivered task completion. Data is the raw marshaled
 // ActivityResponse or WorkflowResponse; Cancelled reports that the task was
-// cancelled instead of completed.
+// cancelled instead of completed; Moved reports that the executor actor for
+// the key is no longer hosted on this daprd, so the waiter must listen on its
+// new owner instead.
 type Result struct {
 	Data      []byte
 	Cancelled bool
+	Moved     bool
 }
 
 // waiter is a single registration: a callback invoked with the result on the
 // delivering goroutine.
 type waiter struct {
-	cb func(Result)
+	cb      func(Result)
+	movable bool
 }
 
 type Pending struct {
@@ -61,7 +65,18 @@ func New() *Pending {
 // more than once; the consumer's arbiter settles exactly one delivery. A
 // superseded waiter's cancellation runs on the registering goroutine.
 func (p *Pending) RegisterCallback(key string, cb func(Result)) func() {
-	w := &waiter{cb: cb}
+	return p.registerCallback(key, cb, false)
+}
+
+// RegisterLocalCallback registers a waiter for a key whose executor actor is
+// on this daprd. If placement later moves the key off this host, NotifyMoved
+// removes the registration and invokes the callback with Result{Moved: true}.
+func (p *Pending) RegisterLocalCallback(key string, cb func(Result)) func() {
+	return p.registerCallback(key, cb, true)
+}
+
+func (p *Pending) registerCallback(key string, cb func(Result), movable bool) func() {
+	w := &waiter{cb: cb, movable: movable}
 	p.register(key, w)
 	return p.deregisterFunc(key, w)
 }
@@ -84,6 +99,26 @@ func (p *Pending) deregisterFunc(key string, w *waiter) func() {
 			delete(p.m, key)
 		}
 		p.mu.Unlock()
+	}
+}
+
+// NotifyMoved removes every local registration whose key matches, and
+// invokes its callback with Result{Moved: true} outside the registry lock.
+// Removing the registration atomically ensures a waiter whose executor actor
+// moved cannot stay armed in the old host's pending map.
+func (p *Pending) NotifyMoved(match func(key string) bool) {
+	p.mu.Lock()
+	var cbs []func(Result)
+	for key, w := range p.m {
+		if w.movable && match(key) {
+			delete(p.m, key)
+			cbs = append(cbs, w.cb)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, cb := range cbs {
+		cb(Result{Moved: true})
 	}
 }
 
