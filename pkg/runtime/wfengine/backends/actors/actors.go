@@ -1355,6 +1355,9 @@ func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.Ac
 // CompleteWorkflowTask implements backend.Backend. It answers only once the
 // workflow turn computed from the response is saved; see completeDurably.
 func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
+	if sendsAndContinuesAsNew(response.GetActions()) {
+		log.Warnf("Workflow '%s' sent an event and continued as new in the same step: the event is dropped with the ContinueAsNew and never delivered. Send it in an earlier step.", response.GetInstanceId())
+	}
 	return abe.completeDurably(ctx, executor.TaskTypeWorkflow, response.GetInstanceId(), response.GetCompletionToken(), func() error {
 		err := abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
 		if err == nil {
@@ -1362,6 +1365,22 @@ func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.Wo
 		}
 		return err
 	})
+}
+
+// sendsAndContinuesAsNew reports whether actions holds both a SendEvent and a
+// ContinueAsNew. durabletask-go discards the new generation's pending
+// messages when it applies the ContinueAsNew, so that SendEvent is lost.
+func sendsAndContinuesAsNew(actions []*protos.WorkflowAction) bool {
+	var sends, continues bool
+	for _, a := range actions {
+		if a.GetSendEvent() != nil {
+			sends = true
+		}
+		if a.GetCompleteWorkflow().GetWorkflowStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW {
+			continues = true
+		}
+	}
+	return sends && continues
 }
 
 // fulfilDurable hands the turn's Durable to the completion call whose result

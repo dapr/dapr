@@ -628,6 +628,13 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
 		return api.ErrNotCompleted
 	}
+	s, ok := meta[todo.MetadataPurgeRetentionCall]
+	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
+	// Sent events still owed would be lost with the outbox row. A retention
+	// purge goes ahead: its TTL is the operator's deadline for them.
+	if !retentionCall && state.HasOutbox() {
+		return api.ErrNotCompleted
+	}
 	// A reminder that fired for a previous run of this instance ID is not
 	// this run's to act on, however it got past that run's reminder delete.
 	if o.retentionPurgeIsStale(meta, state) {
@@ -636,9 +643,6 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if err = o.ordering.Purged(ctx, state); err != nil {
 		return err
 	}
-
-	s, ok := meta[todo.MetadataPurgeRetentionCall]
-	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 
 	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
 }

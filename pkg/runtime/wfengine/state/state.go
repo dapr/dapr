@@ -170,6 +170,12 @@ type State struct {
 	creationInputPersisted     bool
 	creationInputChanged       bool
 
+	// outbox holds the history positions of the EventSent events not yet
+	// acknowledged by their target (see outbox.go).
+	outbox          []int
+	outboxDirty     bool
+	outboxPersisted bool
+
 	// change tracking
 	inboxAddedCount                         int
 	inboxRemovedCount                       int
@@ -252,6 +258,10 @@ func (s *State) Reset() {
 		s.CreationInput = nil
 		s.creationInputChanged = true
 	}
+	if len(s.outbox) > 0 || s.outboxPersisted {
+		s.outbox = nil
+		s.outboxDirty = true
+	}
 	s.Ordering = nil
 	s.Generation++
 }
@@ -276,6 +286,10 @@ func (s *State) ResetChangeTracking() {
 	if s.creationInputChanged {
 		s.creationInputPersisted = s.CreationInput != nil
 		s.creationInputChanged = false
+	}
+	if s.outboxDirty {
+		s.outboxPersisted = len(s.outbox) > 0
+		s.outboxDirty = false
 	}
 
 	s.inboxAddedCount = 0
@@ -420,8 +434,14 @@ func (s *State) ApplyRuntimeStateChanges(rs *backend.WorkflowRuntimeState) {
 	}
 
 	newHistoryEvents := rs.GetNewEvents()
+	first := len(s.History)
 	s.History = append(s.History, newHistoryEvents...)
 	s.historyAddedCount += len(newHistoryEvents)
+	for i, e := range newHistoryEvents {
+		if e.GetEventSent() != nil {
+			s.addToOutbox(first + i)
+		}
+	}
 
 	// nil and empty CustomStatus persist as the same bytes, so compare by
 	// value: only an actual change dirties the flag.
@@ -705,6 +725,13 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 				Request:   api.TransactionalDelete{Key: creationInputKey},
 			})
 		}
+	}
+	outboxOp, err := s.outboxSaveOperation()
+	if err != nil {
+		return nil, err
+	}
+	if outboxOp != nil {
+		req.Operations = append(req.Operations, *outboxOp)
 	}
 
 	metaProto, err := proto.Marshal(&backend.BackendWorkflowStateMetadata{
@@ -1011,7 +1038,7 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	wState.ExternalSigningCertificates = make([]*backend.ExternalSigningCertificate, 0, extSigningCertLen)
 	wState.Signatures = make([]*backend.HistorySignature, 0, signatureLen)
 
-	totalKeys := inboxLen + historyLen + signingCertLen + extSigningCertLen + signatureLen + 4
+	totalKeys := inboxLen + historyLen + signingCertLen + extSigningCertLen + signatureLen + 5
 	bulkReq := &api.GetBulkStateRequest{
 		ActorType: opts.WorkflowActorType,
 		ActorID:   actorID,
@@ -1027,6 +1054,8 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	bulkReq.Keys[n] = ParentNotifyKey
 	n++
 	bulkReq.Keys[n] = creationInputKey
+	n++
+	bulkReq.Keys[n] = outboxKey
 	n++
 
 	for i := range metadata.GetInboxLength() {
@@ -1058,6 +1087,12 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	bulkRes, err := state.GetBulk(ctx, bulkReq, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load workflow state: %w", err)
+	}
+
+	// Recorded before any early return, so a purge of a tombstoned workflow,
+	// which never parses its outbox, still deletes the row.
+	if ob := bulkRes[outboxKey]; ob.ETag != nil || len(ob.Data) > 0 {
+		wState.outboxPersisted = true
 	}
 
 	defer func() {
@@ -1288,6 +1323,19 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 		return wState, wferrors.NewConfigurationError(
 			fmt.Errorf("workflow '%s' has %d unsigned history events but signing is enabled — signing cannot be enabled for workflows that were created without signing; ensure all unsigned workflows complete or are purged before enabling signing", actorID, len(wState.History)),
 		)
+	}
+
+	if ob := bulkRes[outboxKey]; len(ob.Data) > 0 {
+		if err := wState.loadOutbox(ob.Data); errors.Is(err, errOutboxBeyondHistory) {
+			return nil, &transientKeyMismatchError{
+				err:  fmt.Errorf("workflow '%s': %w", actorID, err),
+				etag: res.ETag,
+			}
+		} else if err != nil {
+			return wState, wferrors.NewVerificationError(
+				fmt.Errorf("workflow '%s': %w", actorID, err),
+			)
+		}
 	}
 
 	return wState, nil
@@ -1544,6 +1592,12 @@ func (s *State) GetPurgeRequest(actorID string) (*api.TransactionalRequest, erro
 		req.Operations = append(req.Operations, api.TransactionalOperation{
 			Operation: api.Delete,
 			Request:   api.TransactionalDelete{Key: ParentNotifyKey},
+		})
+	}
+	if s.outboxPersisted {
+		req.Operations = append(req.Operations, api.TransactionalOperation{
+			Operation: api.Delete,
+			Request:   api.TransactionalDelete{Key: outboxKey},
 		})
 	}
 	if s.creationInputPersisted {

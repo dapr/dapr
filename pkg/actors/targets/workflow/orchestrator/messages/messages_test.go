@@ -24,9 +24,12 @@ import (
 	"google.golang.org/grpc/status"
 
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/kit/ptr"
 )
 
 // Test_CallAddEventStateMessage_ChildCompletionNotFoundIsTerminal pins that a
@@ -92,4 +95,90 @@ func Test_CallAddEventStateMessage_ChildCompletionNotFoundIsTerminal(t *testing.
 		assert.Len(t, res.FailedEventIDs, 1)
 		assert.Equal(t, 1, *calls)
 	})
+}
+
+// Test_CallAddEventStateMessage_SentEvent pins how a SendEvent delivery is
+// routed and which errors drop it: it goes to the target's app, a target
+// that does not exist drops the event instead of keeping it owed forever,
+// and a target that denies the sender or is stalled keeps it owed.
+func Test_CallAddEventStateMessage_SentEvent(t *testing.T) {
+	t.Parallel()
+
+	newMsg := func() *backend.WorkflowRuntimeStateMessage {
+		return &backend.WorkflowRuntimeStateMessage{
+			TargetInstanceId: "target-instance",
+			HistoryEvent: &backend.HistoryEvent{
+				EventId:   -1,
+				EventType: &protos.HistoryEvent_EventRaised{EventRaised: &protos.EventRaisedEvent{Name: "ping"}},
+				Router:    &protos.TaskRouter{SourceAppID: "app-a", TargetAppID: ptr.Of("app-b")},
+			},
+		}
+	}
+
+	newMessages := func(callErr error) (*Messages, *string) {
+		actorType := new(string)
+		return &Messages{
+			AppID:            "app-a",
+			Namespace:        "default",
+			ActorID:          "sender-instance",
+			ActorType:        "dapr.internal.default.app-a.workflow",
+			ActorTypeBuilder: common.NewActorTypeBuilder("default"),
+			Router: routerfake.New().WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+				*actorType = req.GetActor().GetActorType()
+				return nil, callErr
+			}),
+		}, actorType
+	}
+
+	t.Run("routes to the target app", func(t *testing.T) {
+		t.Parallel()
+		m, actorType := newMessages(nil)
+		res := m.CallAddEventStateMessage(t.Context(), []*backend.WorkflowRuntimeStateMessage{newMsg()}, nil)
+		require.NoError(t, res.Err)
+		assert.Equal(t, "dapr.internal.default.app-b.workflow", *actorType)
+	})
+
+	t.Run("another namespace drops the event without a call", func(t *testing.T) {
+		t.Parallel()
+		m, actorType := newMessages(errors.New("must not be called"))
+		msg := newMsg()
+		msg.HistoryEvent.Router.TargetAppNamespace = ptr.Of("other")
+		res := m.CallAddEventStateMessage(t.Context(), []*backend.WorkflowRuntimeStateMessage{msg}, nil)
+		require.NoError(t, res.Err)
+		assert.Empty(t, *actorType)
+	})
+
+	t.Run("this namespace is delivered", func(t *testing.T) {
+		t.Parallel()
+		m, actorType := newMessages(nil)
+		msg := newMsg()
+		msg.HistoryEvent.Router.TargetAppNamespace = ptr.Of("default")
+		res := m.CallAddEventStateMessage(t.Context(), []*backend.WorkflowRuntimeStateMessage{msg}, nil)
+		require.NoError(t, res.Err)
+		assert.Equal(t, "dapr.internal.default.app-b.workflow", *actorType)
+	})
+
+	for name, callErr := range map[string]error{
+		"instance not found": errors.New("failed to invoke method 'AddWorkflowEvent' on actor 'target-instance': no such instance exists"),
+	} {
+		t.Run(name+" drops the event", func(t *testing.T) {
+			t.Parallel()
+			m, _ := newMessages(callErr)
+			res := m.CallAddEventStateMessage(t.Context(), []*backend.WorkflowRuntimeStateMessage{newMsg()}, nil)
+			require.NoError(t, res.Err)
+		})
+	}
+
+	for name, callErr := range map[string]error{
+		"permission denied": status.Error(codes.PermissionDenied, "workflow access policy denied"),
+		"stalled":           errors.New("failed to invoke method 'AddWorkflowEvent' on actor 'target-instance': " + api.ErrStalled.Error()),
+		"other errors":      errors.New("connection refused"),
+	} {
+		t.Run(name+" keeps the event owed", func(t *testing.T) {
+			t.Parallel()
+			m, _ := newMessages(callErr)
+			res := m.CallAddEventStateMessage(t.Context(), []*backend.WorkflowRuntimeStateMessage{newMsg()}, nil)
+			require.Error(t, res.Err)
+		})
+	}
 }

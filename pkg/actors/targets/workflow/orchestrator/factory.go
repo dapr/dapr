@@ -298,6 +298,7 @@ func (f *factory) initOrchestrator(o any, actorID string) *orchestrator {
 
 	or.messages = &messages.Messages{
 		AppID:                 f.appID,
+		Namespace:             f.namespace,
 		ActorID:               actorID,
 		ActorType:             f.actorType,
 		Router:                f.router,
@@ -455,7 +456,7 @@ func (f *factory) reapIdle(ctx context.Context) {
 			}
 			// driveRunning actors are mid-drive by definition; their lastActive is
 			// refreshed on the next lock acquisition.
-			if o.lastActive.Load() < cutoff && !o.driveRunning.Load() && o.inTurn.Load() == 0 {
+			if o.lastActive.Load() < cutoff && !o.driveRunning.Load() && o.inTurn.Load() == 0 && !o.outboxBusy.Load() {
 				log.Debugf("Workflow actor '%s': reaping idle actor", o.actorID)
 				f.deactivate(o, deactivationReasonActorLifecycle)
 			}
