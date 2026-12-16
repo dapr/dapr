@@ -191,8 +191,9 @@ func (f *Fork) handleBefore(his *backend.HistoryEvent) {
 // workflow schedules from its instance and execution IDs, and daprd recognises
 // a repeated activity dispatch by its TaskExecutionId. Two reruns into the
 // same instance ID (the first purged in between) would derive the same IDs
-// from a copied execution ID, so the second could be handed the first's
-// activity results.
+// from a copied execution ID. The second rerun's activity would then follow
+// the first rerun's finished call instead of running, and the second rerun
+// would never complete.
 func newExecution(his *backend.HistoryEvent) *backend.HistoryEvent {
 	his = proto.Clone(his).(*backend.HistoryEvent)
 	es := his.GetExecutionStarted()

@@ -37,7 +37,8 @@ func init() {
 // the activities their workflow code schedules. The SDK derives an activity's
 // TaskExecutionId from the instance and execution IDs, and daprd recognises a
 // repeated dispatch by it, so if both reruns kept their source's execution ID
-// the second rerun's activity would be handed the first one's result. The
+// the second rerun's activity would follow the first one's finished call
+// instead of running, and the second rerun would never complete. The
 // reruns start from a timer, so the activity is scheduled by the rerun's
 // workflow code rather than copied from the source's history.
 type purgedtarget struct {
@@ -79,20 +80,20 @@ func (p *purgedtarget) Run(t *testing.T, ctx context.Context) {
 	_, err = client.WaitForWorkflowCompletion(ctx, id)
 	require.NoError(t, err)
 
-	rerun := func() {
+	rerun := func(msg string) {
 		t.Helper()
 		newID, err := client.RerunWorkflowFromEvent(ctx, id, 0, api.WithRerunNewInstanceID("target"))
 		require.NoError(t, err)
 		_, err = client.WaitForWorkflowCompletion(ctx, newID)
-		require.NoError(t, err)
+		require.NoError(t, err, msg)
 	}
 
-	rerun()
+	rerun("the first rerun did not complete")
 	require.NoError(t, client.PurgeWorkflowState(ctx, "target"))
-	rerun()
+	rerun("the second rerun did not complete: its activity followed the first rerun's finished call instead of running")
 
 	lock.Lock()
 	defer lock.Unlock()
-	require.Len(t, notified, 3, "a rerun's activity was handed another rerun's result: %v", notified)
+	require.Len(t, notified, 3, "each rerun's activity runs once, after the source's: %v", notified)
 	assert.NotEqual(t, notified[1], notified[2], "two reruns into the same instance ID dispatched the same TaskExecutionId")
 }
