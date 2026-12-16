@@ -144,5 +144,5 @@ func (d *dlqErrorDetailsRaw) Run(t *testing.T, ctx context.Context) {
 	d.broker.PublishCloudEvents(t, ctx, "raw", "raw-1")
 	req := d.broker.NextPublish(t, ctx)
 	assert.Equal(t, "deadletter-raw", req.Topic)
-	assert.Equal(t, "raw validation failed", req.Metadata["__error"])
+	assert.Equal(t, "raw validation failed", req.Metadata["errordetails"])
 }

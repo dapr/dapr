@@ -7,7 +7,7 @@ You may obtain a copy of the License at
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
+    10|See the License for the specific language governing permissions and
 limitations under the License.
 */
 
@@ -19,11 +19,13 @@ import (
 	"errors"
 	"maps"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
+	"github.com/dapr/dapr/pkg/config"
 	"github.com/dapr/kit/logger"
 )
 
@@ -38,21 +40,34 @@ const (
 	DefaultDeadLetterErrorDetailsMaxLen = 1024
 	// MaxDeadLetterErrorDetailsMaxLen caps subscription-configured max lengths.
 	MaxDeadLetterErrorDetailsMaxLen = 64 * 1024
+	// MaxDeadLetterErrorDetailsMetadataMaxLen caps details written as publish
+	// metadata / broker / HTTP headers. Many proxies default to an 8 KiB
+	// single-header limit.
+	MaxDeadLetterErrorDetailsMetadataMaxLen = 8 * 1024
 
 	// CloudEventErrorDetailsField is the CloudEvent extension attribute used
-	// when republishing a dead-letter message that is a CloudEvent.
+	// when republishing a dead-letter message that is a structured CloudEvent.
 	CloudEventErrorDetailsField = "errordetails"
 	// BinaryCloudEventErrorDetailsMetadataKey is the publish metadata key used
 	// for binary-mode CloudEvents (attributes arrive as ce_* headers).
 	BinaryCloudEventErrorDetailsMetadataKey = "ce_errordetails"
 	// RawErrorMetadataKey is the publish metadata/header key used for raw
-	// payload dead-letter messages (e.g. Kafka headers).
-	RawErrorMetadataKey = "__error"
+	// payloads and non-CloudEvent JSON. The name avoids underscores so
+	// proxies that drop underscore headers (nginx, gunicorn defaults) still
+	// deliver it to the app.
+	RawErrorMetadataKey = "errordetails"
+
+	// ContentTypeMetadataKey is the message metadata key Kafka and similar
+	// brokers use when ContentType is unset on the NewMessage.
+	ContentTypeMetadataKey = "content-type"
 
 	truncatedSuffix = "...[truncated]"
 )
 
-var deadLetterLog = logger.NewLogger("dapr.runtime.pubsub.deadletter")
+var (
+	deadLetterLog   = logger.NewLogger("dapr.runtime.pubsub.deadletter")
+	errNotCloudEvent = errors.New("payload is not a CloudEvent")
+)
 
 // DeadLetterErrorDetailsConfig controls whether and how app error details are
 // attached when publishing to a dead-letter topic.
@@ -64,32 +79,42 @@ type DeadLetterErrorDetailsConfig struct {
 
 // DeadLetterErrorDetailsConfigFromMetadata returns the DLQ error-details
 // configuration. Both the preview feature flag and subscription metadata
-// deadLetterErrorDetails=true must be set for Enabled to be true.
-func DeadLetterErrorDetailsConfigFromMetadata(meta map[string]string, featureEnabled bool) DeadLetterErrorDetailsConfig {
+// deadLetterErrorDetails=true must be set for Enabled to be true. Warnings
+// include pubsubName and topic so operators can find the subscription.
+func DeadLetterErrorDetailsConfigFromMetadata(meta map[string]string, featureEnabled bool, pubsubName, topic string) DeadLetterErrorDetailsConfig {
 	cfg := DeadLetterErrorDetailsConfig{
 		MaxLen: DefaultDeadLetterErrorDetailsMaxLen,
 	}
 	cfg.RawPayload, _ = metadata.IsRawPayload(meta)
 
-	if !featureEnabled {
+	val := meta[DeadLetterErrorDetailsMetadataKey]
+	if val == "" {
 		return cfg
 	}
 
-	if val, ok := meta[DeadLetterErrorDetailsMetadataKey]; ok && val != "" {
-		enabled, err := strconv.ParseBool(val)
-		if err != nil {
-			deadLetterLog.Warnf("invalid %s metadata value %q: %v", DeadLetterErrorDetailsMetadataKey, val, err)
-		} else {
-			cfg.Enabled = enabled
-		}
+	enabled, err := strconv.ParseBool(val)
+	switch {
+	case err != nil:
+		deadLetterLog.Warnf("pubsub %q topic %q: invalid %s value %q: %v",
+			pubsubName, topic, DeadLetterErrorDetailsMetadataKey, val, err)
+		return cfg
+	case !enabled:
+		return cfg
+	case !featureEnabled:
+		deadLetterLog.Warnf("pubsub %q topic %q: %s=true needs the %s preview feature; error details will not be attached to dead-letter messages",
+			pubsubName, topic, DeadLetterErrorDetailsMetadataKey, config.PubsubDeadLetterErrorDetails)
+		return cfg
 	}
+	cfg.Enabled = true
 
-	if val, ok := meta[DeadLetterErrorDetailsMaxLenMetadataKey]; ok && val != "" {
-		maxLen, err := strconv.Atoi(val)
+	if maxVal, ok := meta[DeadLetterErrorDetailsMaxLenMetadataKey]; ok && maxVal != "" {
+		maxLen, err := strconv.Atoi(maxVal)
 		if err != nil || maxLen <= 0 {
-			deadLetterLog.Warnf("invalid %s metadata value %q: using default %d", DeadLetterErrorDetailsMaxLenMetadataKey, val, DefaultDeadLetterErrorDetailsMaxLen)
+			deadLetterLog.Warnf("pubsub %q topic %q: invalid %s value %q: using default %d",
+				pubsubName, topic, DeadLetterErrorDetailsMaxLenMetadataKey, maxVal, DefaultDeadLetterErrorDetailsMaxLen)
 		} else if maxLen > MaxDeadLetterErrorDetailsMaxLen {
-			deadLetterLog.Warnf("%s metadata value %d exceeds maximum %d; capping", DeadLetterErrorDetailsMaxLenMetadataKey, maxLen, MaxDeadLetterErrorDetailsMaxLen)
+			deadLetterLog.Warnf("pubsub %q topic %q: %s value %d exceeds maximum %d; capping",
+				pubsubName, topic, DeadLetterErrorDetailsMaxLenMetadataKey, maxLen, MaxDeadLetterErrorDetailsMaxLen)
 			cfg.MaxLen = MaxDeadLetterErrorDetailsMaxLen
 		} else {
 			cfg.MaxLen = maxLen
@@ -97,24 +122,6 @@ func DeadLetterErrorDetailsConfigFromMetadata(meta map[string]string, featureEna
 	}
 
 	return cfg
-}
-
-// WarnIfDeadLetterErrorDetailsRequestedWithoutFeature logs when subscription
-// metadata asks for error details but the preview feature is not enabled.
-func WarnIfDeadLetterErrorDetailsRequestedWithoutFeature(meta map[string]string, featureEnabled bool, pubsubName, topic string) {
-	if featureEnabled {
-		return
-	}
-	val, ok := meta[DeadLetterErrorDetailsMetadataKey]
-	if !ok || val == "" {
-		return
-	}
-	enabled, err := strconv.ParseBool(val)
-	if err != nil || !enabled {
-		return
-	}
-	deadLetterLog.Warnf("subscription metadata %s=true is set for pubsub %q topic %q, but preview feature PubsubDeadLetterErrorDetails is not enabled; error details will not be attached to dead-letter messages",
-		DeadLetterErrorDetailsMetadataKey, pubsubName, topic)
 }
 
 // TruncateErrorDetails truncates details to maxLen bytes and appends a marker
@@ -145,60 +152,140 @@ func TruncateErrorDetails(details string, maxLen int) string {
 }
 
 // EnrichDeadLetterRequest attaches error details to a dead-letter publish
-// request when configured. For CloudEvents, sets the errordetails extension on
-// the event body. For binary-mode CloudEvents, sets ce_errordetails metadata.
-// For raw payloads, sets the __error metadata key.
-func EnrichDeadLetterRequest(req *contribpubsub.PublishRequest, details string, cfg DeadLetterErrorDetailsConfig) {
+// request when configured.
+//
+// binaryCloudEvent should match how the subscription classified the inbound
+// message (including content-type from metadata when ContentType is unset).
+// Bulk callers should pass false and rely on the structured-CloudEvent check.
+func EnrichDeadLetterRequest(req *contribpubsub.PublishRequest, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool) {
 	if req == nil {
 		return
 	}
-	if err := enrichDeadLetter(&req.Metadata, &req.Data, req.ContentType, details, cfg); err != nil {
+	if err := enrichDeadLetter(&req.Metadata, &req.Data, details, cfg, binaryCloudEvent); err != nil {
 		deadLetterLog.Warnf("failed to attach errordetails to dead-letter CloudEvent: %v", err)
 	}
 }
 
 // EnrichDeadLetterBulkEntry attaches error details to a single bulk-publish
-// entry destined for a dead-letter topic.
+// entry destined for a dead-letter topic. Bulk delivery always treats entries
+// as structured CloudEvents, so binary content-type is not used here.
 func EnrichDeadLetterBulkEntry(entry *contribpubsub.BulkMessageEntry, details string, cfg DeadLetterErrorDetailsConfig) {
 	if entry == nil {
 		return
 	}
-	var contentType *string
-	if entry.ContentType != "" {
-		ct := entry.ContentType
-		contentType = &ct
-	}
-	if err := enrichDeadLetter(&entry.Metadata, &entry.Event, contentType, details, cfg); err != nil {
+	if err := enrichDeadLetter(&entry.Metadata, &entry.Event, details, cfg, false); err != nil {
 		deadLetterLog.Warnf("failed to attach errordetails to dead-letter CloudEvent entry %s: %v", entry.EntryId, err)
 	}
 }
 
-func enrichDeadLetter(meta *map[string]string, data *[]byte, contentType *string, details string, cfg DeadLetterErrorDetailsConfig) error {
+// IsBinaryCloudEventContentType reports whether contentType (from ContentType
+// or metadata["content-type"]) is a binary CloudEvent content type.
+func IsBinaryCloudEventContentType(contentType string) bool {
+	if contentType == "" {
+		return false
+	}
+	return contenttype.IsBinaryContentType(contentType)
+}
+
+// ResolveMessageContentType returns ContentType, falling back to
+// metadata["content-type"] when unset (Kafka and similar brokers).
+func ResolveMessageContentType(contentType *string, meta map[string]string) string {
+	if contentType != nil && *contentType != "" {
+		return *contentType
+	}
+	if meta != nil {
+		return meta[ContentTypeMetadataKey]
+	}
+	return ""
+}
+
+func enrichDeadLetter(meta *map[string]string, data *[]byte, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool) error {
 	if !cfg.Enabled || details == "" {
 		return nil
 	}
 
-	if cfg.RawPayload || isBinaryCloudEvent(contentType) {
-		// The value can become a broker header, then an HTTP header or gRPC
-		// metadata value, so keep it to printable ASCII.
-		q := strconv.QuoteToASCII(details)
-		sanitized := TruncateErrorDetails(q[1:len(q)-1], cfg.MaxLen)
-		*meta = cloneMetadata(*meta)
-		key := RawErrorMetadataKey
-		if !cfg.RawPayload {
-			key = BinaryCloudEventErrorDetailsMetadataKey
-		}
-		(*meta)[key] = sanitized
-		return nil
+	if cfg.RawPayload || binaryCloudEvent {
+		return setEscapedMetadataDetails(meta, details, cfg, metadataKeyFor(cfg.RawPayload))
 	}
 
-	details = TruncateErrorDetails(details, cfg.MaxLen)
-	enriched, err := enrichCloudEventData(*data, details)
+	normalized := strings.ToValidUTF8(details, string(utf8.RuneError))
+	normalized = TruncateErrorDetails(normalized, cfg.MaxLen)
+	enriched, err := enrichCloudEventData(*data, normalized)
+	if errors.Is(err, errNotCloudEvent) {
+		// JSON that is not a CloudEvent must not gain an errordetails field.
+		return setEscapedMetadataDetails(meta, details, cfg, RawErrorMetadataKey)
+	}
 	if err != nil {
 		return err
 	}
 	*data = enriched
 	return nil
+}
+
+func metadataKeyFor(rawPayload bool) string {
+	if rawPayload {
+		return RawErrorMetadataKey
+	}
+	return BinaryCloudEventErrorDetailsMetadataKey
+}
+
+func setEscapedMetadataDetails(meta *map[string]string, details string, cfg DeadLetterErrorDetailsConfig, key string) error {
+	maxLen := cfg.MaxLen
+	if maxLen > MaxDeadLetterErrorDetailsMetadataMaxLen {
+		maxLen = MaxDeadLetterErrorDetailsMetadataMaxLen
+	}
+	sanitized := escapeAndTruncateDetails(details, maxLen)
+	*meta = cloneMetadata(*meta)
+	(*meta)[key] = sanitized
+	return nil
+}
+
+// escapeAndTruncateDetails truncates first (bounding work), escapes to printable
+// ASCII for header-safe metadata, then cuts again at an escape boundary if
+// needed so the value remains strconv.Unquote-decodable.
+func escapeAndTruncateDetails(details string, maxLen int) string {
+	truncated := TruncateErrorDetails(details, maxLen)
+	q := strconv.QuoteToASCII(truncated)
+	q = q[1 : len(q)-1]
+	if len(q) <= maxLen {
+		return q
+	}
+	if maxLen <= len(truncatedSuffix) {
+		return cutEscaped(q, maxLen)
+	}
+	return cutEscaped(q, maxLen-len(truncatedSuffix)) + truncatedSuffix
+}
+
+// cutEscaped returns the longest prefix of a strconv.QuoteToASCII body that
+// is at most n bytes and does not split an escape sequence.
+func cutEscaped(q string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	i := 0
+	for i < len(q) {
+		w := 1
+		if q[i] == '\\' && i+1 < len(q) {
+			switch q[i+1] {
+			case 'x':
+				w = 4
+			case 'u':
+				w = 6
+			case 'U':
+				w = 10
+			default:
+				w = 2
+			}
+			if i+w > len(q) {
+				break
+			}
+		}
+		if i+w > n {
+			break
+		}
+		i += w
+	}
+	return q[:i]
 }
 
 func enrichCloudEventData(data []byte, details string) ([]byte, error) {
@@ -212,6 +299,9 @@ func enrichCloudEventData(data []byte, details string) ([]byte, error) {
 	}
 	if envelope == nil {
 		return nil, errors.New("cloud event payload is not a JSON object")
+	}
+	if _, ok := envelope[contribpubsub.SpecVersionField]; !ok {
+		return nil, errNotCloudEvent
 	}
 
 	d, err := marshalNoEscape(details)
@@ -230,13 +320,6 @@ func marshalNoEscape(v any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
-
-func isBinaryCloudEvent(contentType *string) bool {
-	if contentType == nil || *contentType == "" {
-		return false
-	}
-	return contenttype.IsBinaryContentType(*contentType)
 }
 
 func cloneMetadata(meta map[string]string) map[string]string {

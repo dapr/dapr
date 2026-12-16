@@ -126,12 +126,9 @@ func New(opts Options) (*Subscription, error) {
 		adapterStreamer: opts.AdapterStreamer,
 		postman:         opts.Postman,
 		deadLetterErrorDetails: rtpubsub.DeadLetterErrorDetailsConfigFromMetadata(
-			opts.Route.Metadata, opts.DeadLetterErrorDetailsEnabled,
+			opts.Route.Metadata, opts.DeadLetterErrorDetailsEnabled, opts.PubSubName, opts.Topic,
 		),
 	}
-	rtpubsub.WarnIfDeadLetterErrorDetailsRequestedWithoutFeature(
-		opts.Route.Metadata, opts.DeadLetterErrorDetailsEnabled, opts.PubSubName, opts.Topic,
-	)
 
 	name := s.pubsubName
 	route := s.route
@@ -392,9 +389,16 @@ func New(opts Options) (*Subscription, error) {
 			PubSub:            name,
 			SubscriberID:      s.connectionID,
 		}
+		// Preserve the last app-provided details across resiliency attempts.
+		// The final error can be a circuit-breaker open or timeout with no
+		// details even though an earlier attempt returned a message.
+		var lastErrorDetails string
 		policyRunner := resiliency.NewRunner[any](ctx, policyDef)
 		_, err = policyRunner(func(ctx context.Context) (any, error) {
 			pErr := s.postman.Deliver(ctx, sm)
+			if d := rtpubsub.ErrorDetails(pErr); d != "" {
+				lastErrorDetails = d
+			}
 
 			var rErr *rterrors.RetriableError
 			if errors.As(pErr, &rErr) {
@@ -434,7 +438,11 @@ func New(opts Options) (*Subscription, error) {
 			// Sending msg to dead letter queue.
 			// If no DLQ is configured, return error for backwards compatibility (component-level retry).
 			if route.DeadLetterTopic != "" {
-				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, rtpubsub.ErrorDetails(err))
+				details := rtpubsub.ErrorDetails(err)
+				if details == "" {
+					details = lastErrorDetails
+				}
+				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, details)
 				if dlqErr == nil {
 					// dlq has been configured and message is successfully sent to dlq.
 					diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
@@ -606,7 +614,12 @@ func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *c
 		ContentType: msg.ContentType,
 	}
 
-	rtpubsub.EnrichDeadLetterRequest(req, errorDetails, s.deadLetterErrorDetails)
+	binaryCE := false
+	if !s.deadLetterErrorDetails.RawPayload {
+		ct := rtpubsub.ResolveMessageContentType(msg.ContentType, msg.Metadata)
+		binaryCE = rtpubsub.IsBinaryCloudEventContentType(ct)
+	}
+	rtpubsub.EnrichDeadLetterRequest(req, errorDetails, s.deadLetterErrorDetails, binaryCE)
 
 	// If the parent context was explicitly canceled (e.g. shutdown), skip
 	// the DLQ publish: detaching the deadline below would otherwise let this

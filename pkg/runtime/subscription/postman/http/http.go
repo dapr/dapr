@@ -420,8 +420,14 @@ func (h *http) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 	}
 
 	// Every error from now on is a retriable error.
-	body, _ := resp.RawDataFull()
-	bodyDetails := string(body)
+	// Only buffer the error body when DLQ error details are enabled; otherwise
+	// leave the body unread (matching master) so a stalled app body cannot
+	// block here — resp is closed by the deferred Close above.
+	var bodyDetails string
+	if req.DeadLetterErrorDetails.Enabled {
+		body, _ := resp.RawDataFull()
+		bodyDetails = string(body)
+	}
 	retriableErrorStr := fmt.Sprintf("Retriable error returned from app while processing bulk pub/sub event, topic: %v. status code returned: %v", psm.Topic, statusCode)
 	retriableError := errors.New(retriableErrorStr)
 	log.Warn(retriableErrorStr)
@@ -478,7 +484,12 @@ func (h *http) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
-	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg)
+	binaryCE := false
+	if !cfg.RawPayload {
+		ct := pubsub.ResolveMessageContentType(msg.ContentType, msg.Metadata)
+		binaryCE = pubsub.IsBinaryCloudEventContentType(ct)
+	}
+	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg, binaryCE)
 
 	// Skip the DLQ publish if the parent was explicitly canceled (e.g.
 	// shutdown); detaching the deadline below would otherwise let this block

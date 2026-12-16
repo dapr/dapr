@@ -300,13 +300,15 @@ func (g *grpc) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 			details = errStatus.Message()
 		}
 		entryErr := pubsub.NewMessageError(err, details)
+		// Keep the master prefix on every entry so components and logs still
+		// see "error returned from app..." when details are empty (feature off).
 		err = fmt.Errorf("error returned from app while processing bulk pub/sub event: %w", entryErr)
 		log.Debug(err)
 
 		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, int64(len(psm.PubSubMessages)))
 		bscData.BulkSubDiag.SetElapsed(elapsed)
 
-		todo.PopulateBulkSubscribeResponsesWithError(psm, bulkResponses, entryErr)
+		todo.PopulateBulkSubscribeResponsesWithError(psm, bulkResponses, err)
 
 		// return error status code for resiliency to decide on retry
 		if hasErrStatus {
@@ -394,7 +396,12 @@ func (g *grpc) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
-	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg)
+	binaryCE := false
+	if !cfg.RawPayload {
+		ct := pubsub.ResolveMessageContentType(msg.ContentType, msg.Metadata)
+		binaryCE = pubsub.IsBinaryCloudEventContentType(ct)
+	}
+	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg, binaryCE)
 
 	// Skip the DLQ publish if the parent was explicitly canceled (e.g.
 	// shutdown); detaching the deadline below would otherwise let this block

@@ -117,10 +117,13 @@ const (
 	// PubsubDeadLetterErrorDetails enables attaching app-returned error
 	// details when republishing a message to a dead-letter topic. When
 	// enabled, subscriptions must also set metadata
-	// deadLetterErrorDetails=true. CloudEvents receive an errordetails
-	// extension; raw payloads receive an __error metadata/header value.
-	// Details are truncated to deadLetterErrorDetailsMaxLen bytes
-	// (default 1024). Preview feature; disabled by default.
+	// deadLetterErrorDetails=true. Structured CloudEvents receive an
+	// errordetails extension; binary CloudEvents use ce_errordetails
+	// metadata; raw / non-CloudEvent payloads use an errordetails
+	// metadata/header value (printable ASCII via strconv.QuoteToASCII;
+	// decode with strconv.Unquote). Subscription max length is capped
+	// at 64 KiB (default 1024); metadata/header paths are further capped
+	// at 8 KiB. Preview feature; disabled by default.
 	PubsubDeadLetterErrorDetails Feature = "PubsubDeadLetterErrorDetails"
 )
 

@@ -127,7 +127,7 @@ func TestSendToDeadLetter(t *testing.T) {
 		assert.Equal(t, "app failed", envelope[pubsub.CloudEventErrorDetailsField])
 	})
 
-	t.Run("attaches raw __error metadata when configured", func(t *testing.T) {
+	t.Run("attaches raw errordetails metadata when configured", func(t *testing.T) {
 		var got *contribpubsub.PublishRequest
 		h := New(Options{
 			Adapter: publisherfake.New().WithPublishFn(

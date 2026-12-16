@@ -7,7 +7,7 @@ You may obtain a copy of the License at
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
+    10|See the License for the specific language governing permissions and
 limitations under the License.
 */
 
@@ -15,8 +15,10 @@ package pubsub
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,13 +31,13 @@ func TestDeadLetterErrorDetailsConfigFromMetadata(t *testing.T) {
 	t.Run("disabled when feature is off", func(t *testing.T) {
 		cfg := DeadLetterErrorDetailsConfigFromMetadata(map[string]string{
 			DeadLetterErrorDetailsMetadataKey: "true",
-		}, false)
+		}, false, "ps", "topic")
 		assert.False(t, cfg.Enabled)
 		assert.Equal(t, DefaultDeadLetterErrorDetailsMaxLen, cfg.MaxLen)
 	})
 
 	t.Run("requires subscription metadata opt-in", func(t *testing.T) {
-		cfg := DeadLetterErrorDetailsConfigFromMetadata(nil, true)
+		cfg := DeadLetterErrorDetailsConfigFromMetadata(nil, true, "ps", "topic")
 		assert.False(t, cfg.Enabled)
 	})
 
@@ -43,7 +45,7 @@ func TestDeadLetterErrorDetailsConfigFromMetadata(t *testing.T) {
 		cfg := DeadLetterErrorDetailsConfigFromMetadata(map[string]string{
 			DeadLetterErrorDetailsMetadataKey:       "true",
 			DeadLetterErrorDetailsMaxLenMetadataKey: "64",
-		}, true)
+		}, true, "ps", "topic")
 		assert.True(t, cfg.Enabled)
 		assert.Equal(t, 64, cfg.MaxLen)
 	})
@@ -52,7 +54,7 @@ func TestDeadLetterErrorDetailsConfigFromMetadata(t *testing.T) {
 		cfg := DeadLetterErrorDetailsConfigFromMetadata(map[string]string{
 			DeadLetterErrorDetailsMetadataKey:       "true",
 			DeadLetterErrorDetailsMaxLenMetadataKey: "nope",
-		}, true)
+		}, true, "ps", "topic")
 		assert.True(t, cfg.Enabled)
 		assert.Equal(t, DefaultDeadLetterErrorDetailsMaxLen, cfg.MaxLen)
 	})
@@ -61,7 +63,7 @@ func TestDeadLetterErrorDetailsConfigFromMetadata(t *testing.T) {
 		cfg := DeadLetterErrorDetailsConfigFromMetadata(map[string]string{
 			DeadLetterErrorDetailsMetadataKey:       "true",
 			DeadLetterErrorDetailsMaxLenMetadataKey: "999999",
-		}, true)
+		}, true, "ps", "topic")
 		assert.Equal(t, MaxDeadLetterErrorDetailsMaxLen, cfg.MaxLen)
 	})
 
@@ -69,7 +71,7 @@ func TestDeadLetterErrorDetailsConfigFromMetadata(t *testing.T) {
 		cfg := DeadLetterErrorDetailsConfigFromMetadata(map[string]string{
 			DeadLetterErrorDetailsMetadataKey: "true",
 			"rawPayload":                      "true",
-		}, true)
+		}, true, "ps", "topic")
 		assert.True(t, cfg.Enabled)
 		assert.True(t, cfg.RawPayload)
 	})
@@ -84,30 +86,52 @@ func TestTruncateErrorDetails(t *testing.T) {
 	assert.Len(t, got, 20)
 	assert.True(t, strings.HasSuffix(got, truncatedSuffix))
 
-	t.Run("cuts at rune boundary", func(t *testing.T) {
-		// 10 'a's then a multi-byte character, then more.
+	t.Run("cuts at rune boundary without marker", func(t *testing.T) {
+		// 10 'a's then a multi-byte character; maxLen 11 splits é without the fix.
 		in := strings.Repeat("a", 10) + "é" + strings.Repeat("x", 20)
-		got := TruncateErrorDetails(in, 12)
-		assert.True(t, utf8Valid(got) || strings.HasSuffix(got, truncatedSuffix))
-		assert.NotContains(t, got, "\xff")
+		got := TruncateErrorDetails(in, 11)
+		assert.True(t, utf8.ValidString(got))
+		assert.Equal(t, strings.Repeat("a", 10), got)
+	})
+
+	t.Run("cuts at rune boundary with marker", func(t *testing.T) {
+		in := strings.Repeat("a", 10) + "é" + strings.Repeat("x", 20)
+		// maxLen 30 leaves room for the marker; cut must not split é.
+		got := TruncateErrorDetails(in, 30)
+		assert.True(t, utf8.ValidString(got))
+		assert.True(t, strings.HasSuffix(got, truncatedSuffix))
 		assert.False(t, strings.ContainsRune(got, '\ufffd'))
 	})
 
 	t.Run("maxLen at or below marker length", func(t *testing.T) {
 		got := TruncateErrorDetails(strings.Repeat("a", 50), len(truncatedSuffix))
 		assert.Len(t, got, len(truncatedSuffix))
-		assert.False(t, strings.HasSuffix(got, truncatedSuffix) && len(got) == len(truncatedSuffix) && got != truncatedSuffix)
 		assert.Equal(t, strings.Repeat("a", len(truncatedSuffix)), got)
 	})
 }
 
-func utf8Valid(s string) bool {
-	for _, r := range s {
-		if r == '\ufffd' {
-			return false
+func TestEscapeAndTruncateDetails(t *testing.T) {
+	t.Run("escape sequences are not split", func(t *testing.T) {
+		// After QuoteToASCII, é becomes \u00e9. Cutting must not leave "\u0".
+		in := strings.Repeat("a", 5) + "é" + strings.Repeat("x", 100)
+		got := escapeAndTruncateDetails(in, 12)
+		assert.LessOrEqual(t, len(got), 12)
+		_, err := strconv.Unquote(`"` + strings.TrimSuffix(got, truncatedSuffix) + `"`)
+		// Either fully unquotable, or truncated with marker after a clean cut.
+		if strings.HasSuffix(got, truncatedSuffix) {
+			base := strings.TrimSuffix(got, truncatedSuffix)
+			_, err = strconv.Unquote(`"` + base + `"`)
 		}
-	}
-	return true
+		require.NoError(t, err)
+	})
+
+	t.Run("newline is escaped after truncate", func(t *testing.T) {
+		got := escapeAndTruncateDetails("line1\nline2", 1024)
+		assert.Equal(t, `line1\nline2`, got)
+		unquoted, err := strconv.Unquote(`"` + got + `"`)
+		require.NoError(t, err)
+		assert.Equal(t, "line1\nline2", unquoted)
+	})
 }
 
 func TestEnrichDeadLetterRequest(t *testing.T) {
@@ -116,10 +140,10 @@ func TestEnrichDeadLetterRequest(t *testing.T) {
 
 	t.Run("no-op when disabled or empty", func(t *testing.T) {
 		req := &contribpubsub.PublishRequest{Data: append([]byte(nil), ce...)}
-		EnrichDeadLetterRequest(req, "boom", DeadLetterErrorDetailsConfig{})
+		EnrichDeadLetterRequest(req, "boom", DeadLetterErrorDetailsConfig{}, false)
 		assert.Equal(t, ce, req.Data)
 
-		EnrichDeadLetterRequest(req, "", DeadLetterErrorDetailsConfig{Enabled: true})
+		EnrichDeadLetterRequest(req, "", DeadLetterErrorDetailsConfig{Enabled: true}, false)
 		assert.Equal(t, ce, req.Data)
 	})
 
@@ -128,7 +152,7 @@ func TestEnrichDeadLetterRequest(t *testing.T) {
 		EnrichDeadLetterRequest(req, "processing failed", DeadLetterErrorDetailsConfig{
 			Enabled: true,
 			MaxLen:  DefaultDeadLetterErrorDetailsMaxLen,
-		})
+		}, false)
 
 		var envelope map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(req.Data, &envelope))
@@ -148,13 +172,27 @@ func TestEnrichDeadLetterRequest(t *testing.T) {
 		EnrichDeadLetterRequest(req, "boom", DeadLetterErrorDetailsConfig{
 			Enabled: true,
 			MaxLen:  DefaultDeadLetterErrorDetailsMaxLen,
-		})
+		}, false)
 		assert.Equal(t, []byte("null"), req.Data)
 		assert.Equal(t, map[string]string{"k": "v"}, req.Metadata)
 		assert.NotContains(t, req.Metadata, RawErrorMetadataKey)
 	})
 
-	t.Run("raw payload __error metadata is printable ASCII", func(t *testing.T) {
+	t.Run("non-cloud-event JSON uses errordetails metadata", func(t *testing.T) {
+		req := &contribpubsub.PublishRequest{
+			Data:     []byte(`{"hello":"world"}`),
+			Metadata: map[string]string{},
+		}
+		EnrichDeadLetterRequest(req, "boom", DeadLetterErrorDetailsConfig{
+			Enabled: true,
+			MaxLen:  DefaultDeadLetterErrorDetailsMaxLen,
+		}, false)
+		assert.Equal(t, []byte(`{"hello":"world"}`), req.Data)
+		assert.Equal(t, "boom", req.Metadata[RawErrorMetadataKey])
+		assert.NotContains(t, string(req.Data), CloudEventErrorDetailsField)
+	})
+
+	t.Run("raw payload errordetails metadata is printable ASCII", func(t *testing.T) {
 		origMeta := map[string]string{"key": "value"}
 		req := &contribpubsub.PublishRequest{
 			Data:     []byte("raw"),
@@ -164,7 +202,7 @@ func TestEnrichDeadLetterRequest(t *testing.T) {
 			Enabled:    true,
 			MaxLen:     DefaultDeadLetterErrorDetailsMaxLen,
 			RawPayload: true,
-		})
+		}, false)
 		assert.Equal(t, `line1\nline2`, req.Metadata[RawErrorMetadataKey])
 		assert.Equal(t, "value", req.Metadata["key"])
 		assert.Equal(t, []byte("raw"), req.Data)
@@ -182,7 +220,7 @@ func TestEnrichDeadLetterRequest(t *testing.T) {
 		EnrichDeadLetterRequest(req, "app failed", DeadLetterErrorDetailsConfig{
 			Enabled: true,
 			MaxLen:  DefaultDeadLetterErrorDetailsMaxLen,
-		})
+		}, true)
 		assert.Equal(t, []byte("not-json-payload"), req.Data)
 		assert.Equal(t, "app failed", req.Metadata[BinaryCloudEventErrorDetailsMetadataKey])
 		assert.NotContains(t, origMeta, BinaryCloudEventErrorDetailsMetadataKey)
@@ -198,7 +236,7 @@ func TestEnrichDeadLetterRequest(t *testing.T) {
 			Enabled:    true,
 			MaxLen:     32,
 			RawPayload: true,
-		})
+		}, false)
 		assert.LessOrEqual(t, len(req.Metadata[RawErrorMetadataKey]), 32)
 	})
 }
@@ -231,4 +269,12 @@ func TestMessageError(t *testing.T) {
 
 	require.NoError(t, NewMessageError(nil, ""))
 	assert.Empty(t, ErrorDetails(assert.AnError))
+}
+
+func TestResolveMessageContentType(t *testing.T) {
+	assert.Equal(t, "application/json", ResolveMessageContentType(ptr.Of("application/json"), nil))
+	assert.Equal(t, "application/octet-stream", ResolveMessageContentType(nil, map[string]string{
+		ContentTypeMetadataKey: "application/octet-stream",
+	}))
+	assert.Empty(t, ResolveMessageContentType(nil, nil))
 }
