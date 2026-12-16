@@ -16,8 +16,10 @@ package fork
 import (
 	"fmt"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -137,6 +139,9 @@ func (f *Fork) handleBefore(his *backend.HistoryEvent) {
 	// Track activities which have not been completed yet so they are also
 	// rerun.
 	switch his.GetEventType().(type) {
+	case *protos.HistoryEvent_ExecutionStarted:
+		f.newState.AddToHistory(newExecution(his))
+
 	case *protos.HistoryEvent_TaskScheduled:
 		f.unfinishedActivities[his.GetEventId()] = his
 
@@ -179,6 +184,24 @@ func (f *Fork) handleBefore(his *backend.HistoryEvent) {
 	default:
 		f.newState.AddToHistory(his)
 	}
+}
+
+// newExecution returns a copy of the source's ExecutionStarted event with an
+// execution ID of its own. The SDK derives the TaskExecutionIds of the tasks a
+// workflow schedules from its instance and execution IDs, and daprd recognises
+// a repeated activity dispatch by its TaskExecutionId. Two reruns into the
+// same instance ID (the first purged in between) would derive the same IDs
+// from a copied execution ID. The second rerun's activity would then follow
+// the first rerun's finished call instead of running, and the second rerun
+// would never complete.
+func newExecution(his *backend.HistoryEvent) *backend.HistoryEvent {
+	his = proto.Clone(his).(*backend.HistoryEvent)
+	es := his.GetExecutionStarted()
+	if es.GetWorkflowInstance() == nil {
+		es.WorkflowInstance = new(protos.WorkflowInstance)
+	}
+	es.WorkflowInstance.ExecutionId = wrapperspb.String(uuid.NewString())
+	return his
 }
 
 func (f *Fork) handleFound(i int, his *backend.HistoryEvent) (*protos.HistoryEvent, error) {
