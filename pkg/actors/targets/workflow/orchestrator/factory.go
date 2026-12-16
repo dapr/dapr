@@ -117,7 +117,7 @@ type factory struct {
 
 	scheduler todo.WorkflowScheduler
 
-	deactivateCh  chan *orchestrator
+	deactivateCh  chan deactivateReq
 	deactivateCtx context.Context
 
 	// fastPath and the wake* fields drive the detached local wake goroutines
@@ -183,7 +183,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		return nil, err
 	}
 
-	deactivateCh := make(chan *orchestrator, 1024)
+	deactivateCh := make(chan deactivateReq, 1024)
 
 	wakeCtx, wakeCancel := context.WithCancel(context.Background())
 
@@ -238,8 +238,8 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 				select {
 				case <-ctx.Done():
 					return
-				case orchestrator := <-deactivateCh:
-					orchestrator.Deactivate(ctx)
+				case req := <-deactivateCh:
+					req.o.deactivateWithReason(ctx, req.reason)
 				}
 			}
 		})
@@ -422,13 +422,18 @@ func (f *factory) Len() int {
 	return count
 }
 
-func (f *factory) deactivate(orchestrator *orchestrator) {
+type deactivateReq struct {
+	o      *orchestrator
+	reason deactivationReason
+}
+
+func (f *factory) deactivate(orchestrator *orchestrator, reason deactivationReason) {
 	if !orchestrator.closed.CompareAndSwap(false, true) {
 		return
 	}
 
 	select {
-	case f.deactivateCh <- orchestrator:
+	case f.deactivateCh <- deactivateReq{o: orchestrator, reason: reason}:
 	case <-f.deactivateCtx.Done():
 	}
 }
@@ -452,7 +457,7 @@ func (f *factory) reapIdle(ctx context.Context) {
 			// refreshed on the next lock acquisition.
 			if o.lastActive.Load() < cutoff && !o.driveRunning.Load() && o.inTurn.Load() == 0 {
 				log.Debugf("Workflow actor '%s': reaping idle actor", o.actorID)
-				f.deactivate(o)
+				f.deactivate(o, deactivationReasonActorLifecycle)
 			}
 			return true
 		})
