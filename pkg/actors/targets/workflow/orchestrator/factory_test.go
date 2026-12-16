@@ -260,10 +260,8 @@ func Test_Deactivate_streamDeactivationReasons(t *testing.T) {
 			code:       codes.Unavailable,
 		},
 		"workflow-driven": {
-			deactivate: func(o *orchestrator, ctx context.Context) error {
-				return o.deactivateWithReason(ctx, deactivationReasonWorkflowDriven)
-			},
-			code: codes.Unknown,
+			deactivate: (*orchestrator).DeactivateWorkflowDriven,
+			code:       codes.Unknown,
 		},
 	}
 
@@ -311,7 +309,7 @@ func Test_Deactivate_streamDeactivationReasons(t *testing.T) {
 
 func Test_ReapIdle_closesActiveStreamWithUnavailable(t *testing.T) {
 	t.Setenv("DAPR_WORKFLOW_REAPER_SCAN_INTERVAL", "10ms")
-	t.Setenv("DAPR_WORKFLOW_REAPER_IDLE_TTL", "500ms")
+	t.Setenv("DAPR_WORKFLOW_REAPER_IDLE_TTL", "1m")
 
 	h := newWakeHarness(t, "reap-stream-wf", true)
 	h.primeRunning(t, "reap-stream-wf", 0)
@@ -328,6 +326,18 @@ func Test_ReapIdle_closesActiveStreamWithUnavailable(t *testing.T) {
 			return false, nil
 		})
 	}()
+
+	require.Eventually(t, func() bool {
+		unlock, err := h.orch.lock.ContextLock(t.Context())
+		if err != nil {
+			return false
+		}
+		defer unlock()
+		return len(h.orch.streamFns) == 1
+	}, time.Second*5, time.Millisecond*10)
+
+	// Age lastActive past the 1m idle TTL now that the stream is registered.
+	h.orch.lastActive.Store(time.Now().Add(-2 * time.Minute).UnixNano())
 
 	select {
 	case err := <-errCh:

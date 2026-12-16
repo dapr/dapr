@@ -285,6 +285,13 @@ func (o *orchestrator) Deactivate(ctx context.Context) error {
 	return o.deactivateWithReason(ctx, deactivationReasonActorLifecycle)
 }
 
+// DeactivateWorkflowDriven deactivates the actor for a workflow-driven reason
+// (such as force purge), closing active streams without marking them as
+// transient actor-lifecycle interruptions.
+func (o *orchestrator) DeactivateWorkflowDriven(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonWorkflowDriven)
+}
+
 func (o *orchestrator) deactivateWithReason(ctx context.Context, reason deactivationReason) error {
 	unlock, err := o.lock.ContextLock(ctx)
 	if targeterrors.IsStalled(err) {
