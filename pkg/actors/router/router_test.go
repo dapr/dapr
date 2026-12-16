@@ -36,6 +36,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/table"
 	tablefake "github.com/dapr/dapr/pkg/actors/table/fake"
 	"github.com/dapr/dapr/pkg/actors/targets"
+	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	targetsfake "github.com/dapr/dapr/pkg/actors/targets/fake"
 	"github.com/dapr/dapr/pkg/api/grpc/manager"
 	"github.com/dapr/dapr/pkg/messages"
@@ -445,4 +446,60 @@ func TestIsRetryableRemoteError(t *testing.T) {
 			assert.Equal(t, tc.want, router.IsRetryableRemoteError(tc.err))
 		})
 	}
+}
+
+func TestCallStreamClosedUnavailable(t *testing.T) {
+	t.Parallel()
+
+	newStreamRouter := func(t *testing.T, fn func(call int) error) router.Interface {
+		t.Helper()
+		var calls int
+		plc := placementfake.New().WithLookupActor(func(ctx context.Context, _ *api.LookupActorRequest) (*api.LookupActorResponse, context.Context, context.CancelCauseFunc, error) {
+			return &api.LookupActorResponse{Local: true}, ctx, func(error) {}, nil
+		})
+		target := targetsfake.New("abc").(*targetsfake.Fake).WithInvokeStream(func(context.Context, *internalv1pb.InternalInvokeRequest, func(*internalv1pb.InternalInvokeResponse) (bool, error)) error {
+			calls++
+			return fn(calls)
+		})
+		tbl := table.New(table.Options{ReentrancyStore: reentrancystore.New()})
+		t.Cleanup(func() { require.NoError(t, tbl.Close()) })
+		tbl.RegisterActorTypes(table.RegisterActorTypeOptions{
+			Factories: []table.ActorTypeFactory{{
+				Type: "abc",
+				Factory: targetsfake.NewFactory().WithGetOrCreate(func(string) targets.Interface {
+					return target
+				}),
+			}},
+		})
+		return router.New(router.Options{
+			Placement:  plc,
+			Table:      tbl,
+			Resiliency: resiliency.FromConfigurations(logger.NewLogger("test")),
+		})
+	}
+
+	noopStream := func(*internalv1pb.InternalInvokeResponse) (bool, error) { return true, nil }
+
+	t.Run("retries lifecycle closed error once and succeeds", func(t *testing.T) {
+		t.Parallel()
+		req := internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo")
+		r := newStreamRouter(t, func(call int) error {
+			if call == 1 {
+				return targeterrors.NewClosedUnavailable("deactivated")
+			}
+			return nil
+		})
+		require.NoError(t, r.CallStream(t.Context(), req, noopStream))
+	})
+
+	t.Run("surfaces Unavailable when retries are exhausted", func(t *testing.T) {
+		t.Parallel()
+		req := internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo")
+		r := newStreamRouter(t, func(int) error {
+			return targeterrors.NewClosedUnavailable("deactivated")
+		})
+		err := r.CallStream(t.Context(), req, noopStream)
+		require.Error(t, err)
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	})
 }
