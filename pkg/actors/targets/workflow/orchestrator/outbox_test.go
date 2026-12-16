@@ -16,6 +16,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,58 +27,92 @@ import (
 	"github.com/dapr/dapr/pkg/actors/fake"
 	actorreminders "github.com/dapr/dapr/pkg/actors/reminders"
 	remindersfake "github.com/dapr/dapr/pkg/actors/reminders/fake"
+	"github.com/dapr/dapr/pkg/actors/router"
+	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	actorstate "github.com/dapr/dapr/pkg/actors/state"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
 
-// Test_savePartialDispatch_withholdsSentEvents pins that a turn saved after a
-// failed dispatch records neither the EventSent in history nor the event in
-// the outbox: the retried turn sends it again, so delivering it now would
-// deliver it twice under two timestamps.
-func Test_savePartialDispatch_withholdsSentEvents(t *testing.T) {
+// Test_savePartialDispatch_keepsSentEvents pins that a turn saved after a
+// failed dispatch keeps the EventSent in history and records it in the
+// outbox: the retried turn replays it and does not send it again, and a
+// turn that also completed the workflow is not retried at all.
+func Test_savePartialDispatch_keepsSentEvents(t *testing.T) {
 	t.Parallel()
 
-	var saved []string
-	fakeState := statefake.New().
-		WithTransactionalStateOperationFn(func(_ context.Context, _ bool, req *actorapi.TransactionalRequest, _ bool) error {
-			for _, op := range req.Operations {
-				if u, ok := op.Request.(actorapi.TransactionalUpsert); ok {
-					saved = append(saved, u.Key)
+	setup := func(t *testing.T, createErr error) (*orchestrator, *wfenginestate.State, *backend.WorkflowRuntimeState, *[]string, *[]string) {
+		var saved, created []string
+		fakeState := statefake.New().
+			WithTransactionalStateOperationFn(func(_ context.Context, _ bool, req *actorapi.TransactionalRequest, _ bool) error {
+				for _, op := range req.Operations {
+					if u, ok := op.Request.(actorapi.TransactionalUpsert); ok {
+						saved = append(saved, u.Key)
+					}
 				}
+				return nil
+			})
+		// The arm retries until the orchestrator's context ends, so a failing
+		// create ends it.
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		reminders := remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+			created = append(created, req.Name)
+			if createErr != nil {
+				cancel()
 			}
-			return nil
+			return createErr
 		})
-	fact, err := New(t.Context(), Options{
-		AppID:             "testapp",
-		WorkflowActorType: "workflow",
-		ActivityActorType: "activity",
-		ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
-		Actors: fake.New().
-			WithReminders(func(context.Context) (actorreminders.Interface, error) { return remindersfake.New(), nil }).
-			WithState(func(context.Context) (actorstate.Interface, error) { return fakeState, nil }),
+		fact, err := New(ctx, Options{
+			AppID:             "testapp",
+			WorkflowActorType: "workflow",
+			ActivityActorType: "activity",
+			ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
+			Actors: fake.New().
+				WithReminders(func(context.Context) (actorreminders.Interface, error) { return reminders, nil }).
+				WithState(func(context.Context) (actorstate.Interface, error) { return fakeState, nil }),
+		})
+		require.NoError(t, err)
+		o := fact.GetOrCreate("wf-1").(*orchestrator)
+
+		st := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+		rs := &backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
+			{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+			{EventId: 0, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}},
+		}}
+		// No background delivery: the test reads the state without the turn lock.
+		o.outboxBusy.Store(true)
+		return o, st, rs, &saved, &created
+	}
+
+	t.Run("the sent event is saved in the outbox after arming event-notify", func(t *testing.T) {
+		o, st, rs, saved, created := setup(t, nil)
+		err := o.savePartialDispatch(t.Context(), st, rs, nil, messages.DispatchResult{}, messages.DispatchResult{}, errors.New("dispatch failed"))
+		require.Error(t, err)
+
+		assert.Equal(t, []string{reminderNameEventNotify}, *created)
+		assert.True(t, st.HasOutbox())
+		require.Len(t, st.History, 2)
+		assert.NotNil(t, st.History[1].GetEventSent())
+		assert.Contains(t, *saved, "send-event-outbox")
+		assert.True(t, o.outboxKicked.Load(), "the save asks for a delivery")
 	})
-	require.NoError(t, err)
-	o := fact.GetOrCreate("wf-1").(*orchestrator)
 
-	st := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
-	rs := &backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
-		{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
-		{EventId: 0, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}},
-	}}
+	t.Run("a failed arm saves nothing and drops the cached runtime state", func(t *testing.T) {
+		o, st, rs, saved, _ := setup(t, errors.New("scheduler unavailable"))
+		o.rstate = rs
+		err := o.savePartialDispatch(t.Context(), st, rs, nil, messages.DispatchResult{}, messages.DispatchResult{}, errors.New("dispatch failed"))
+		require.ErrorContains(t, err, "event-notify")
 
-	err = o.savePartialDispatch(t.Context(), st, rs, nil, messages.DispatchResult{}, messages.DispatchResult{}, errors.New("dispatch failed"))
-	require.Error(t, err)
-
-	assert.False(t, st.HasOutbox())
-	require.Len(t, st.History, 1)
-	assert.Nil(t, st.History[0].GetEventSent())
-	assert.NotContains(t, saved, "send-event-outbox")
-	assert.Len(t, rs.GetNewEvents(), 2, "the runtime state keeps its events for the retry")
+		assert.Empty(t, *saved)
+		assert.False(t, st.HasOutbox())
+		assert.Nil(t, o.rstate)
+	})
 }
 
 // Test_eventNotifyReminder_oneDeliveryAtATime pins that the event-notify
@@ -101,4 +136,185 @@ func Test_eventNotifyReminder_oneDeliveryAtATime(t *testing.T) {
 	o.outboxBusy.Store(true)
 	require.ErrorContains(t, o.InvokeReminder(t.Context(), &actorapi.Reminder{Name: reminderNameEventNotify}), "outbox delivery already running")
 	assert.True(t, o.outboxBusy.Load(), "the running delivery keeps the guard")
+}
+
+// Test_staleTurnDuplicate_sentEvent pins that a turn re-creating a committed
+// EventSent is rejected: saving it would put the event in the outbox twice.
+func Test_staleTurnDuplicate_sentEvent(t *testing.T) {
+	t.Parallel()
+
+	sent := func() *backend.HistoryEvent {
+		return &backend.HistoryEvent{EventId: 1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}}
+	}
+	st := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+	st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{sent()}})
+
+	kind, id, stale := staleTurnDuplicate(st, &backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{sent()}})
+	assert.True(t, stale)
+	assert.Equal(t, "send", kind)
+	assert.Equal(t, int32(1), id)
+}
+
+// Test_snapshotOutbox_reloadsAnEmptyCache pins that a cached empty outbox is
+// reloaded: another host may have saved sends since, and acking the
+// event-notify reminder off the cache would leave them with no trigger.
+func Test_snapshotOutbox_reloadsAnEmptyCache(t *testing.T) {
+	t.Parallel()
+
+	rows := map[string][]byte{}
+	store := statefake.New().
+		WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
+			return &actorapi.StateResponse{Data: rows[req.Key]}, nil
+		}).
+		WithGetBulkFn(func(_ context.Context, req *actorapi.GetBulkStateRequest, _ bool) (actorapi.BulkStateResponse, error) {
+			res := actorapi.BulkStateResponse{}
+			for _, k := range req.Keys {
+				if v, ok := rows[k]; ok {
+					res[k] = actorapi.BulkStateEntry{Data: v}
+				}
+			}
+			return res, nil
+		})
+	fact, err := New(t.Context(), Options{
+		AppID:             "testapp",
+		WorkflowActorType: "workflow",
+		ActivityActorType: "activity",
+		ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
+		Actors: fake.New().
+			WithReminders(func(context.Context) (actorreminders.Interface, error) { return remindersfake.New(), nil }).
+			WithState(func(context.Context) (actorstate.Interface, error) { return store, nil }),
+	})
+	require.NoError(t, err)
+	o := fact.GetOrCreate("wf-1").(*orchestrator)
+
+	opts := wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"}
+	started := &backend.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}}
+
+	// What another host saved: a turn that sent an event.
+	other := wfenginestate.NewState(opts)
+	other.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
+		started,
+		{EventId: 0, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}},
+	}})
+	req, err := other.GetSaveRequest("wf-1")
+	require.NoError(t, err)
+	for _, op := range req.Operations {
+		if u, ok := op.Request.(actorapi.TransactionalUpsert); ok {
+			rows[u.Key] = u.Value.([]byte)
+		}
+	}
+
+	// What this host cached before that turn.
+	cached := wfenginestate.NewState(opts)
+	cached.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{started}})
+	o.state = cached
+
+	sent, err := o.snapshotOutbox(t.Context(), false)
+	require.NoError(t, err)
+	require.Len(t, sent, 1)
+	assert.Equal(t, "ping", sent[0].GetEventSent().GetName())
+}
+
+// Test_eventNotify_fenceAndDelete pins the two ends of the event-notify
+// reminder. A delivery after a turn's save deletes it once the outbox is
+// empty, so it fires only when a delivery did not finish. When it fires and
+// finds the outbox empty, it saves the state back under the metadata ETag
+// before it is acked, so a turn save still in flight from a previous host
+// fails instead of landing sends nothing would deliver.
+func Test_eventNotify_fenceAndDelete(t *testing.T) {
+	t.Parallel()
+
+	etag := "1"
+	newOrch := func(t *testing.T, withSend bool, saveErr error) (*orchestrator, *[]actorapi.TransactionalOperation, *[]string) {
+		t.Helper()
+		opts := wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"}
+		events := []*backend.HistoryEvent{{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}}}
+		if withSend {
+			events = append(events, &backend.HistoryEvent{EventId: 0, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}})
+		}
+		st := wfenginestate.NewState(opts)
+		st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: events})
+		req, err := st.GetSaveRequest("wf-1")
+		require.NoError(t, err)
+		rows := map[string][]byte{}
+		for _, op := range req.Operations {
+			if u, ok := op.Request.(actorapi.TransactionalUpsert); ok {
+				rows[u.Key] = u.Value.([]byte)
+			}
+		}
+
+		var ops []actorapi.TransactionalOperation
+		var deleted []string
+		store := statefake.New().
+			WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
+				return &actorapi.StateResponse{Data: rows[req.Key], ETag: &etag}, nil
+			}).
+			WithGetBulkFn(func(_ context.Context, req *actorapi.GetBulkStateRequest, _ bool) (actorapi.BulkStateResponse, error) {
+				res := actorapi.BulkStateResponse{}
+				for _, k := range req.Keys {
+					if v, ok := rows[k]; ok {
+						res[k] = actorapi.BulkStateEntry{Data: v, ETag: &etag}
+					}
+				}
+				return res, nil
+			}).
+			WithTransactionalStateOperationFn(func(_ context.Context, _ bool, req *actorapi.TransactionalRequest, _ bool) error {
+				ops = append(ops, req.Operations...)
+				return saveErr
+			})
+		rems := remindersfake.New().WithDelete(func(_ context.Context, req *actorapi.DeleteReminderRequest) error {
+			deleted = append(deleted, req.Name)
+			return nil
+		})
+		rt := routerfake.New().WithCallFn(func(context.Context, *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: http.StatusOK}}, nil
+		})
+		fact, err := New(t.Context(), Options{
+			AppID:             "testapp",
+			WorkflowActorType: "workflow",
+			ActivityActorType: "activity",
+			ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
+			Actors: fake.New().
+				WithReminders(func(context.Context) (actorreminders.Interface, error) { return rems, nil }).
+				WithRouter(func(context.Context) (router.Interface, error) { return rt, nil }).
+				WithState(func(context.Context) (actorstate.Interface, error) { return store, nil }),
+		})
+		require.NoError(t, err)
+		return fact.GetOrCreate("wf-1").(*orchestrator), &ops, &deleted
+	}
+
+	t.Run("a delivery after a save deletes the reminder once the outbox is empty", func(t *testing.T) {
+		t.Parallel()
+		o, _, deleted := newOrch(t, true, nil)
+		require.NoError(t, o.drainOutbox(t.Context(), false))
+		assert.Equal(t, []string{reminderNameEventNotify}, *deleted)
+	})
+
+	t.Run("the reminder does not delete itself", func(t *testing.T) {
+		t.Parallel()
+		o, _, deleted := newOrch(t, true, nil)
+		require.NoError(t, o.drainOutbox(t.Context(), true))
+		assert.Empty(t, *deleted)
+	})
+
+	t.Run("the reminder saves an empty outbox under the metadata ETag", func(t *testing.T) {
+		t.Parallel()
+		o, ops, _ := newOrch(t, false, nil)
+		require.NoError(t, o.InvokeReminder(t.Context(), &actorapi.Reminder{Name: reminderNameEventNotify}))
+		var fenced bool
+		for _, op := range *ops {
+			if u, ok := op.Request.(actorapi.TransactionalUpsert); ok && u.Key == wfenginestate.MetadataKey {
+				require.NotNil(t, u.ETag)
+				assert.Equal(t, etag, *u.ETag)
+				fenced = true
+			}
+		}
+		assert.True(t, fenced)
+	})
+
+	t.Run("the reminder is not acked when that save fails", func(t *testing.T) {
+		t.Parallel()
+		o, _, _ := newOrch(t, false, errors.New("etag mismatch"))
+		require.Error(t, o.InvokeReminder(t.Context(), &actorapi.Reminder{Name: reminderNameEventNotify}))
+	})
 }

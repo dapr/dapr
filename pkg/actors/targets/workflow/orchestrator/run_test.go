@@ -977,6 +977,49 @@ func Test_runWorkflow_canCarryoverSavesBeforeReminderCreate(t *testing.T) {
 			"the pending start reminder must be created after the save, got %q", ops[1])
 	})
 
+	// The outbox points into the history ContinueAsNew replaces, so a turn
+	// that also stalls must be held, not saved as a stall.
+	t.Run("a stalled turn with owed sends is held, not saved", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			lock sync.Mutex
+			ops  []string
+		)
+		o := newCanOrchestrator(t, &ops, &lock, nil)
+		o.state.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{{
+			EventId: 0, Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}},
+		}}})
+		require.True(t, o.state.HasOutbox())
+		// No background delivery: the test only checks the turn.
+		o.outboxBusy.Store(true)
+		run := o.scheduler
+		o.scheduler = func(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+			err := run(ctx, wi)
+			// The helper's turn is abandoned; this one completes.
+			callback := wi.Properties[todo.CallbackChannelProperty].(chan bool)
+			<-callback
+			callback <- true
+			wi.State.PendingMessages = append(wi.State.PendingMessages, &protos.WorkflowRuntimeStateMessage{
+				HistoryEvent: &protos.HistoryEvent{
+					EventId: -1, Timestamp: timestamppb.Now(),
+					EventType: &protos.HistoryEvent_ExecutionStalled{ExecutionStalled: &protos.ExecutionStalledEvent{
+						Reason: protos.StalledReason_PATCH_MISMATCH,
+					}},
+				},
+			})
+			return err
+		}
+
+		_, runErr := o.runWorkflow(t.Context(), &actorapi.Reminder{Name: "new-event-test"})
+		require.ErrorContains(t, runErr, "continue-as-new waits")
+
+		lock.Lock()
+		defer lock.Unlock()
+		assert.NotContains(t, ops, "save")
+	})
+
 	t.Run("reminder create failure is recoverable and keeps the cache", func(t *testing.T) {
 		t.Parallel()
 

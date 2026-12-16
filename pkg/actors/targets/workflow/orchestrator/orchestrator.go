@@ -186,7 +186,7 @@ func (o *orchestrator) InvokeReminder(ctx context.Context, reminder *actorapi.Re
 		if !o.outboxBusy.CompareAndSwap(false, true) {
 			return fmt.Errorf("outbox delivery already running for workflow '%s'", o.actorID)
 		}
-		err := o.drainOutbox(ctx)
+		err := o.drainOutbox(ctx, true)
 		o.outboxBusy.Store(false)
 		// A kick that came during this delivery left it to this call.
 		if o.outboxKicked.Load() {
