@@ -100,7 +100,7 @@ func (b *backlog) Run(t *testing.T, ctx context.Context) {
 		m := b.workflow.Scheduler().Metrics(t, ctx)
 		v := m.SumWithLabels(
 			"dapr_scheduler_pull_backlog",
-			"actor_type:dapr.internal.default."+backlogAppID+".activity",
+			"actor_type:"+b.workflow.ActivityActorType(0),
 		)
 		if c != nil {
 			for k, val := range m.All() {

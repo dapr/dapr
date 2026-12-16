@@ -218,8 +218,8 @@ func (h *harness) closeStream(t *testing.T, idx uint64, inflight ...*loops.Trigg
 	h.pump(t)
 }
 
-// testGroupKey is the workflow instance part of a test activity ID
-// "<instance>::<task>::<generation>", the group key daprd would send.
+// testGroupKey is the part of a test activity ID before its first "::". It
+// is the group key daprd sends for IDs with exactly two separators.
 func testGroupKey(actorID string) string {
 	group, _, _ := strings.Cut(actorID, "::")
 	return group

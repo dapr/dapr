@@ -97,7 +97,7 @@ func (s *scaleup) Run(t *testing.T, ctx context.Context) {
 
 	backlog := func() float64 {
 		return s.workflow.Scheduler().Metrics(t, ctx).SumWithLabels(
-			"dapr_scheduler_pull_backlog", "actor_type:dapr.internal.default."+scaleupAppID+".activity")
+			"dapr_scheduler_pull_backlog", "actor_type:"+s.workflow.ActivityActorType(0))
 	}
 
 	// One slot in the fleet: one runs, two wait in the scheduler.
