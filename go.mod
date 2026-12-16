@@ -12,7 +12,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cloudevents/sdk-go/v2 v2.15.2
 	github.com/coreos/go-oidc/v3 v3.17.0
-	github.com/dapr/components-contrib v1.19.1-0.20261215182115-e05645ac732d
+	github.com/dapr/components-contrib v1.19.1-0.20261216094010-da9ef4d9e9bc
 	github.com/dapr/durabletask-go v0.16.1-0.20261209154902-3d8748f979ac
 	github.com/dapr/kit v0.19.1-0.20261030175054-be979ab98cc4
 	github.com/diagridio/go-etcd-cron v0.13.1-0.20261210190915-f4b8a4db32fc
