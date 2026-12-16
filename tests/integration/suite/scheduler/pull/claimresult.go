@@ -56,7 +56,7 @@ func (s *claimresult) Run(t *testing.T, ctx context.Context) {
 	}
 
 	kept, stale := reminder("kept::0", "kept"), reminder("stale::0", "stale")
-	claimant := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(0), kept, stale))
+	claimant := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", kept, stale))
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	claimant.ResultFor(kept, schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
 	claimant.ResultFor(stale, schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
@@ -69,7 +69,8 @@ func (s *claimresult) Run(t *testing.T, ctx context.Context) {
 		assert.Empty(c, s.scheduler.EtcdJobs(t, ctx), "resolved with the result its sidecar sent")
 	}, time.Second*10, time.Millisecond*10)
 
-	spare := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2", free(2)))
+	spare := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2"))
+	spare.Slots(actorType, 2)
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	spare.NoRecv(time.Until(sent.Add(time.Second * 31)))
 	schedule("stale", "stale::0")

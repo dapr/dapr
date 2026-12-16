@@ -47,8 +47,10 @@ func (e *expire) Setup(t *testing.T) []framework.Option {
 func (e *expire) Run(t *testing.T, ctx context.Context) {
 	e.scheduler.WaitUntilRunning(t, ctx)
 
-	gone := e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(1)))
-	back := e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2", free(1)))
+	gone := e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1"))
+	gone.Slots(actorType, 1)
+	back := e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2"))
+	back.Slots(actorType, 1)
 	e.scheduler.WaitUntilSidecarsConnected(t, ctx, 2)
 
 	client := e.scheduler.Client(t, ctx)
@@ -64,8 +66,9 @@ func (e *expire) Run(t *testing.T, ctx context.Context) {
 	closed := time.Now()
 	e.scheduler.WaitUntilSidecarsConnected(t, ctx, 0)
 
-	back = e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2", free(0)))
-	spare := e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-3", free(2)))
+	back = e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2"))
+	spare := e.scheduler.WatchJobsStream(t, ctx, sidecar("addr-3"))
+	spare.Slots(actorType, 2)
 	e.scheduler.WaitUntilSidecarsConnected(t, ctx, 2)
 
 	spare.NoRecv(time.Until(closed.Add(time.Second * 25)))

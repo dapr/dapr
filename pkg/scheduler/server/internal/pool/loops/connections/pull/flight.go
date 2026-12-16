@@ -45,7 +45,7 @@ type claim struct {
 }
 
 // flight is a pull trigger dispatched to a sidecar and not yet resolved. done
-// is set once by whichever of the result, repark or expiry gets there first;
+// is set once by whichever of the result or expiry gets there first;
 // the hooks run on stream goroutines, everything else on the loop.
 type flight struct {
 	sidecar   string
@@ -107,7 +107,7 @@ func (d *Dispatcher) isCurrent(f *flight) bool {
 	return ok && sc.flights[f.key] == f
 }
 
-// endFlight forgets a resolved or reparked flight.
+// endFlight forgets a resolved flight.
 func (d *Dispatcher) endFlight(f *flight) {
 	f.stopTimer()
 	if !d.isCurrent(f) {

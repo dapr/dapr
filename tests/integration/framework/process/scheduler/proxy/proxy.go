@@ -92,6 +92,9 @@ type Proxy struct {
 	// hostsFn, when set, rewrites every WatchHostsResponse bound for the
 	// sidecar.
 	hostsFn func(*schedulerv1pb.WatchHostsResponse)
+	// hostAddrs, when set, maps upstream scheduler host addresses to the
+	// addresses advertised for them instead of this proxy's.
+	hostAddrs map[string]string
 	// watchHosts holds a channel per live WatchHosts stream, closed by
 	// DropWatchHosts. Guarded by mu.
 	watchHosts map[chan struct{}]struct{}
@@ -148,6 +151,15 @@ func WithWatchJobsRequestFn(fn func(*schedulerv1pb.WatchJobsRequest)) Option {
 // forwarded to the sidecar, so a test can alter the hosts the sidecar sees.
 func WithWatchHostsResponseFn(fn func(*schedulerv1pb.WatchHostsResponse)) Option {
 	return func(p *Proxy) { p.hostsFn = fn }
+}
+
+// WithHostAddresses advertises each scheduler host whose address is a key of
+// hosts at the address it maps to, instead of at this proxy, so a sidecar
+// reaches each scheduler of a cluster through that scheduler's own proxy.
+// hosts is read on every WatchHosts response: it can be filled after New,
+// before the proxy runs.
+func WithHostAddresses(hosts map[string]string) Option {
+	return func(p *Proxy) { p.hostAddrs = hosts }
 }
 
 // waitReady blocks until conn is Ready, returning false if the connection is
@@ -551,7 +563,11 @@ func (p *Proxy) WatchHosts(req *schedulerv1pb.WatchHostsRequest, stream schedule
 			return rerr
 		}
 		for _, h := range msg.GetHosts() {
-			h.Address = p.Address()
+			if addr, ok := p.hostAddrs[h.GetAddress()]; ok {
+				h.Address = addr
+			} else {
+				h.Address = p.Address()
+			}
 		}
 		if p.hostsFn != nil {
 			p.hostsFn(msg)

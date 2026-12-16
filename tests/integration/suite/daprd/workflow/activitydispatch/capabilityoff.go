@@ -68,7 +68,7 @@ spec:
 	c.proxy = proxy.New(t, c.sched, proxy.WithWatchHostsResponseFn(func(resp *schedulerv1pb.WatchHostsResponse) {
 		if c.off.Load() {
 			for _, host := range resp.GetHosts() {
-				host.SupportsPullSlots = false
+				host.SupportsPullGrants = false
 			}
 		}
 	}))

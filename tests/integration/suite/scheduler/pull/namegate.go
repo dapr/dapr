@@ -54,7 +54,7 @@ func (n *namegate) Run(t *testing.T, ctx context.Context) {
 		Namespace:      namespace,
 		AcceptJobTypes: []schedulerv1.JobTargetType{schedulerv1.JobTargetType_JOB_TARGET_TYPE_ACTOR_REMINDER},
 		ActorTypes:     []string{actorType},
-		PullSlots:      []*schedulerv1.PullSlots{{ActorType: actorType, Free: 1}},
+		PullActorTypes: []string{actorType},
 		ConcurrencyLimits: []*schedulerv1.ConcurrencyLimit{{
 			Target:        &schedulerv1.ConcurrencyLimit_Actor{Actor: &schedulerv1.ConcurrencyLimitActor{Type: actorType}},
 			Name:          new("slow"),
@@ -62,6 +62,7 @@ func (n *namegate) Run(t *testing.T, ctx context.Context) {
 		}},
 	})
 	n.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
+	stream.Slots(actorType, 1)
 
 	// One workflow instance runs a Slow activity, which takes the only slot
 	// and Slow's whole limit.
@@ -90,7 +91,7 @@ func (n *namegate) Run(t *testing.T, ctx context.Context) {
 	stream.NoRecv(time.Second)
 
 	// A slot frees while Slow is still at its limit: Fast takes it.
-	stream.PullSlots(actorType, 1)
+	stream.Slots(actorType, 1)
 	assert.Equal(t, "fast-1", stream.Recv().GetName(), "the full Slow limit must not hold back Fast")
 	stream.NoRecv(time.Second * 2)
 }

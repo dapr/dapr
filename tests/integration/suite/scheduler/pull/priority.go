@@ -32,7 +32,8 @@ func init() {
 }
 
 // priority asserts parked pull triggers are delivered by level, highest
-// first, and that no level means normal.
+// first, that no level means normal, and that the demand sent to the sidecar
+// names the highest level still waiting.
 type priority struct {
 	scheduler *scheduler.Scheduler
 }
@@ -48,7 +49,7 @@ func (p *priority) Run(t *testing.T, ctx context.Context) {
 	p.scheduler.WaitUntilRunning(t, ctx)
 	client := p.scheduler.Client(t, ctx)
 
-	stream := p.scheduler.WatchJobsStream(t, ctx, sidecar("127.0.0.1:1000", free(0)))
+	stream := p.scheduler.WatchJobsStream(t, ctx, sidecar("127.0.0.1:1000"))
 	p.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	schedule := func(name string, level schedulerv1.PriorityLevel) {
@@ -70,12 +71,29 @@ func (p *priority) Run(t *testing.T, ctx context.Context) {
 		assert.InDelta(c, 5.0, p.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType), 0)
 	}, time.Second*20, time.Millisecond*10)
 
-	for _, want := range []string{"critical", "high", "unset", "low", "background"} {
-		stream.PullSlots(actorType, 1)
+	for i, want := range []struct {
+		name  string
+		level schedulerv1.PriorityLevel
+	}{
+		{"critical", schedulerv1.PriorityLevel_PRIORITY_LEVEL_CRITICAL},
+		{"high", schedulerv1.PriorityLevel_PRIORITY_LEVEL_HIGH},
+		{"unset", schedulerv1.PriorityLevel_PRIORITY_LEVEL_NORMAL},
+		{"low", schedulerv1.PriorityLevel_PRIORITY_LEVEL_LOW},
+		{"background", schedulerv1.PriorityLevel_PRIORITY_LEVEL_BACKGROUND},
+	} {
+		//nolint:gosec // at most 5
+		waiting := uint32(5 - i)
+		demand := stream.WaitDemand(func(d *schedulerv1.PullDemand) bool { return d.GetWaiting() == waiting })
+		assert.Equal(t, want.level, demand.GetLevel())
+		assert.Equal(t, actorType, demand.GetActorType())
+
+		stream.Grant(actorType, 1)
 		resp := stream.Recv()
-		require.Equal(t, want, resp.GetName())
+		require.Equal(t, want.name, resp.GetName())
 		assert.True(t, resp.GetPull())
+		assert.True(t, resp.GetGranted())
 		stream.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
 	}
+	assert.Equal(t, uint32(0), stream.WaitDemand(func(d *schedulerv1.PullDemand) bool { return d.GetWaiting() == 0 }).GetReturned())
 	stream.NoRecv(time.Second)
 }

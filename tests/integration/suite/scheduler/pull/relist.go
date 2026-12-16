@@ -54,20 +54,22 @@ func (s *relist) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 	}
 
-	first := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(1)))
+	first := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1"))
+	first.Slots(actorType, 1)
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	schedule("pull-1", "instance1::0")
 	require.Equal(t, "pull-1", first.Recv().GetName())
 
-	s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(0), reminder("instance1::0", "pull-1")))
+	s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", reminder("instance1::0", "pull-1")))
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 2)
-	s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(0)))
+	s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1"))
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 3)
 	first.Close()
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 2)
 	closed := time.Now()
 
-	spare := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2", free(1)))
+	spare := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2"))
+	spare.Slots(actorType, 1)
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 3)
 	spare.NoRecv(time.Until(closed.Add(time.Second * 25)))
 	assert.Equal(t, "pull-1", spare.Recv().GetName(), "the sidecar's latest listing no longer has it")

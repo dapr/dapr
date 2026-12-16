@@ -49,7 +49,8 @@ func (r *reattach) Setup(t *testing.T) []framework.Option {
 func (r *reattach) Run(t *testing.T, ctx context.Context) {
 	r.scheduler.WaitUntilRunning(t, ctx)
 
-	first := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(1)))
+	first := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1"))
+	first.Slots(actorType, 1)
 	r.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	_, err := r.scheduler.Client(t, ctx).ScheduleJob(ctx, r.scheduler.JobNowPull("pull-1", namespace, appID, actorType, "instance1::0"))
@@ -60,8 +61,8 @@ func (r *reattach) Run(t *testing.T, ctx context.Context) {
 	r.scheduler.WaitUntilSidecarsConnected(t, ctx, 0)
 
 	ref := reminder("instance1::0", "pull-1")
-	again := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(0), ref))
-	other := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2", nil))
+	again := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", ref))
+	other := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2"))
 	r.scheduler.WaitUntilSidecarsConnected(t, ctx, 2)
 	again.NoRecv(time.Second * 2)
 

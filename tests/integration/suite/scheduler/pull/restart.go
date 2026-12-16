@@ -53,7 +53,8 @@ func (r *restart) Setup(t *testing.T) []framework.Option {
 func (r *restart) Run(t *testing.T, ctx context.Context) {
 	r.scheduler.WaitUntilRunning(t, ctx)
 
-	running := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(1)))
+	running := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1"))
+	running.Slots(actorType, 1)
 	r.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	_, err := r.scheduler.Client(t, ctx).ScheduleJob(ctx, r.scheduler.JobNowPull("pull-1", namespace, appID, actorType, "instance1::0"))
 	require.NoError(t, err)
@@ -62,13 +63,15 @@ func (r *restart) Run(t *testing.T, ctx context.Context) {
 	r.scheduler.RestartGraceful(t, ctx)
 	r.scheduler.WaitUntilRunning(t, ctx)
 
-	running = r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(0), reminder("instance1::0", "pull-1")))
+	running = r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", reminder("instance1::0", "pull-1")))
 	r.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	resp := running.Recv()
 	require.Equal(t, "pull-1", resp.GetName())
 	assert.True(t, resp.GetPull(), "a reminder claimed as running is still a pull delivery")
+	assert.False(t, resp.GetGranted(), "a reminder handed back to the sidecar running it takes no slot")
 
-	idle := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2", free(1)))
+	idle := r.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2"))
+	idle.Slots(actorType, 1)
 	r.scheduler.WaitUntilSidecarsConnected(t, ctx, 2)
 	idle.NoRecv(time.Second * 2)
 

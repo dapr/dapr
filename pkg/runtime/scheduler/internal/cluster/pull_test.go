@@ -517,6 +517,51 @@ func TestPull_RotatesBetweenSchedulersAtOneLevel(t *testing.T) {
 	assert.Equal(t, uint32(2), grantedOn(p, b))
 }
 
+func TestPull_RotatesInTurnWhateverWakesItBetweenGrants(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(1)
+	a := grantStreamer(p, "sched-0", sl)
+	b := grantStreamer(p, "sched-1", sl)
+	waiting := map[*streamer]uint32{a: 10, b: 10}
+	for s, w := range waiting {
+		p.demand(s, demandOf(w, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+	}
+	runGrants(t, p, sl)
+
+	var last string
+	for i := range 6 {
+		var got *streamer
+		select {
+		case msg := <-a.resultCh:
+			require.NotNil(t, msg.GetPullGrant())
+			got = a
+		case msg := <-b.resultCh:
+			require.NotNil(t, msg.GetPullGrant())
+			got = b
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "no grant sent")
+		}
+		assert.NotEqual(t, last, got.addr, "grant %d goes to the other scheduler", i)
+		last = got.addr
+
+		// The grant is delivered, its scheduler says it waits for one less,
+		// and the other repeats its demand: wakes that grant nothing.
+		slot := p.delivered(got, true)
+		require.NotNil(t, slot)
+		require.True(t, slot.take())
+		waiting[got]--
+		for range i + 1 {
+			for s, w := range waiting {
+				p.demand(s, demandOf(w, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+			}
+		}
+		assertNoMessage(t, a)
+		assertNoMessage(t, b)
+		sl.engine().ReleaseActivitySlot()
+	}
+}
+
 func TestPull_GrantsOnlyOnTheFirstStreamToAScheduler(t *testing.T) {
 	t.Parallel()
 	p := NewPull(t.Context())

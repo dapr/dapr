@@ -34,8 +34,8 @@ import (
 const pullActorType = "dapr.internal.default.myapp.activity"
 
 // pullHarness is a connections loop with one pull-eligible sidecar recording
-// what its stream was handed. Events the loop enqueues to itself are queued
-// and applied by pump on the test goroutine.
+// the triggers its stream was handed. Events the loop enqueues to itself are
+// queued and applied by pump on the test goroutine.
 type pullHarness struct {
 	c          *connections
 	events     chan loops.EventConn
@@ -63,14 +63,16 @@ func newPullHarness(t *testing.T) *pullHarness {
 
 	actorAddress := "127.0.0.1:1000"
 	req := &schedulerv1pb.WatchJobsRequestInitial{
-		AppId:        "myapp",
-		Namespace:    "default",
-		ActorTypes:   []string{pullActorType},
-		ActorAddress: &actorAddress,
-		PullSlots:    []*schedulerv1pb.PullSlots{{ActorType: pullActorType, Free: 1}},
+		AppId:          "myapp",
+		Namespace:      "default",
+		ActorTypes:     []string{pullActorType},
+		ActorAddress:   &actorAddress,
+		PullActorTypes: []string{pullActorType},
 	}
 	streamLoop := loopfake.New[loops.EventStream]().WithEnqueue(func(e loops.EventStream) {
-		h.dispatched = append(h.dispatched, e.(*loops.TriggerRequest))
+		if req, ok := e.(*loops.TriggerRequest); ok {
+			h.dispatched = append(h.dispatched, req)
+		}
 	})
 	h.c.streams[0] = h.c.streamPool.Add(store.Options{
 		Loop:         streamLoop,
@@ -81,7 +83,20 @@ func newPullHarness(t *testing.T) *pullHarness {
 	h.c.streamIDx = 1
 	h.c.updateConcurrencyLimits(0, req)
 	h.c.pull.AddStream(0, req)
+	h.pump(t)
 	return h
+}
+
+// dispatch parks req, then has the sidecar grant the slot it waits for.
+func (h *pullHarness) dispatch(t *testing.T, req *loops.TriggerRequest) {
+	t.Helper()
+	h.c.handleTriggerRequest(req)
+	require.Empty(t, h.dispatched, "a pull trigger waits for a grant")
+	require.NoError(t, h.c.Handle(t.Context(), &loops.PullGrant{Namespace: "default", StreamIDx: 0, ActorType: pullActorType, Count: 1}))
+	h.pump(t)
+	require.Len(t, h.dispatched, 1)
+	assert.Same(t, req, h.dispatched[0])
+	assert.True(t, req.Granted)
 }
 
 // pump applies every event the loop has enqueued to itself.
@@ -136,7 +151,7 @@ func TestPullDispatch_FallsBackToRegularRouting(t *testing.T) {
 	req := pullTrigger("wf::1::0", "act")
 	c.handleTriggerRequest(req)
 
-	require.Len(t, dispatched, 1, "a pull trigger with no sidecar reporting slots uses the regular actor routing")
+	require.Len(t, dispatched, 1, "a pull trigger with no sidecar granting slots uses the regular actor routing")
 	assert.Same(t, req, dispatched[0].(*loops.TriggerRequest))
 }
 
@@ -145,8 +160,7 @@ func TestPullDispatch_NamespaceKeptWhileFlightsHeld(t *testing.T) {
 	h := newPullHarness(t)
 
 	running := pullTrigger("wf::1::0", "act")
-	h.c.handleTriggerRequest(running)
-	require.Len(t, h.dispatched, 1)
+	h.dispatch(t, running)
 	h.closeStream(t, running)
 	assert.Equal(t, 0, h.closes, "the loop holding an orphaned pull trigger stays for its sidecar to reattach")
 
@@ -168,8 +182,7 @@ func TestPullDispatch_HeldGatesSurviveTheStream(t *testing.T) {
 	})
 
 	running := pullTrigger("wf::1::0", "act")
-	h.c.handleTriggerRequest(running)
-	require.Len(t, h.dispatched, 1)
+	h.dispatch(t, running)
 	require.Equal(t, uint32(1), h.c.concurrencyGates[limit].current)
 
 	h.closeStream(t, running)

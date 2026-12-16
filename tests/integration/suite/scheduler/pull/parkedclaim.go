@@ -30,9 +30,9 @@ func init() {
 	suite.Register(new(parkedclaim))
 }
 
-// parkedclaim asserts a trigger parked for lack of a free slot goes to a
+// parkedclaim asserts a trigger parked for lack of a granted slot goes to a
 // sidecar that then connects listing its reminder as running, without using
-// a slot, and not to another sidecar when one frees a slot.
+// a slot, and not to another sidecar when that one grants a slot.
 type parkedclaim struct {
 	scheduler *scheduler.Scheduler
 }
@@ -53,18 +53,19 @@ func (s *parkedclaim) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 	}
 
-	other := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2", free(0)))
+	other := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-2"))
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	schedule("pull-1", "instance1::0")
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.InDelta(c, 1.0, s.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType), 0)
 	}, time.Second*10, time.Millisecond*10)
 
-	running := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(0), reminder("instance1::0", "pull-1")))
+	running := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", reminder("instance1::0", "pull-1")))
 	resp := running.Recv()
 	require.Equal(t, "pull-1", resp.GetName())
 	assert.True(t, resp.GetPull())
+	assert.False(t, resp.GetGranted())
 
-	other.PullSlots(actorType, 1)
+	other.Grant(actorType, 1)
 	other.NoRecv(time.Second)
 }

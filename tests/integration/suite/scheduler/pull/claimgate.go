@@ -55,12 +55,13 @@ func (s *claimgate) Run(t *testing.T, ctx context.Context) {
 	}
 
 	claimed := reminder("claimed::1::0", "claimed")
-	initial := sidecar("addr-1", free(3), claimed)
+	initial := sidecar("addr-1", claimed)
 	initial.ConcurrencyLimits = []*schedulerv1.ConcurrencyLimit{{
 		Target:        &schedulerv1.ConcurrencyLimit_Actor{Actor: &schedulerv1.ConcurrencyLimitActor{Type: actorType}},
 		MaxConcurrent: 1,
 	}}
 	stream := s.scheduler.WatchJobsStream(t, ctx, initial)
+	stream.Slots(actorType, 3)
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	schedule("running", "running::1::0")

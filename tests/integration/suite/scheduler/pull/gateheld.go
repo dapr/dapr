@@ -49,7 +49,7 @@ func (g *gateheld) Run(t *testing.T, ctx context.Context) {
 	g.scheduler.WaitUntilRunning(t, ctx)
 
 	limited := func(inflight ...*schedulerv1.ActorReminderRef) *schedulerv1.WatchJobsRequestInitial {
-		initial := sidecar("addr-1", free(2), inflight...)
+		initial := sidecar("addr-1", inflight...)
 		initial.ConcurrencyLimits = []*schedulerv1.ConcurrencyLimit{{
 			Target:        &schedulerv1.ConcurrencyLimit_Actor{Actor: &schedulerv1.ConcurrencyLimitActor{Type: actorType}},
 			MaxConcurrent: 1,
@@ -58,6 +58,7 @@ func (g *gateheld) Run(t *testing.T, ctx context.Context) {
 	}
 
 	stream := g.scheduler.WatchJobsStream(t, ctx, limited())
+	stream.Slots(actorType, 2)
 	g.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	client := g.scheduler.Client(t, ctx)
 	_, err := client.ScheduleJob(ctx, g.scheduler.JobNowPull("first", namespace, appID, actorType, "instance1::0"))
@@ -68,6 +69,7 @@ func (g *gateheld) Run(t *testing.T, ctx context.Context) {
 	g.scheduler.WaitUntilSidecarsConnected(t, ctx, 0)
 	first := reminder("instance1::0", "first")
 	stream = g.scheduler.WatchJobsStream(t, ctx, limited(first))
+	stream.Slots(actorType, 2)
 	g.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	_, err = client.ScheduleJob(ctx, g.scheduler.JobNowPull("second", namespace, appID, actorType, "instance2::0"))

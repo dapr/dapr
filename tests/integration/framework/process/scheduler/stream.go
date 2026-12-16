@@ -15,6 +15,7 @@ package scheduler
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,12 +25,30 @@ import (
 )
 
 // Stream is a WatchJobs stream standing in for a sidecar: the test receives
-// each trigger and answers it explicitly.
+// each trigger and answers it explicitly. Pull demands the scheduler sends
+// are kept apart from triggers. The test grants pull slots with Grant, or
+// gives the stream free slots with Slots, which it then grants the way a
+// sidecar does.
 type Stream struct {
 	t      *testing.T
 	stream schedulerv1pb.Scheduler_WatchJobsClient
 	ch     chan *schedulerv1pb.WatchJobsResponse
 	cancel context.CancelFunc
+
+	sendLock sync.Mutex
+
+	lock     sync.Mutex
+	demands  []*schedulerv1pb.PullDemand
+	demanded chan struct{}
+	slots    map[string]*streamSlots
+}
+
+// streamSlots is a stream's pull slots of one actor type: free to grant, and
+// granted but not yet used by a delivery.
+type streamSlots struct {
+	free    uint32
+	granted uint32
+	demand  *schedulerv1pb.PullDemand
 }
 
 func (s *Scheduler) WatchJobsStream(t *testing.T, ctx context.Context, initial *schedulerv1pb.WatchJobsRequestInitial) *Stream {
@@ -43,19 +62,37 @@ func (s *Scheduler) WatchJobsStream(t *testing.T, ctx context.Context, initial *
 		WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_Initial{Initial: initial},
 	}))
 
-	ch := make(chan *schedulerv1pb.WatchJobsResponse, 10)
+	st := &Stream{
+		t:        t,
+		stream:   stream,
+		ch:       make(chan *schedulerv1pb.WatchJobsResponse, 10),
+		cancel:   cancel,
+		demanded: make(chan struct{}, 1),
+		slots:    make(map[string]*streamSlots),
+	}
 	go func() {
-		defer close(ch)
+		defer close(st.ch)
 		for {
 			resp, err := stream.Recv()
 			if err != nil {
 				return
 			}
-			ch <- resp
+			if d := resp.GetPullDemand(); d != nil {
+				st.handleDemand(d)
+				continue
+			}
+			if resp.GetGranted() {
+				st.lock.Lock()
+				if sl, ok := st.slots[resp.GetMetadata().GetTarget().GetActor().GetType()]; ok && sl.granted > 0 {
+					sl.granted--
+				}
+				st.lock.Unlock()
+			}
+			st.ch <- resp
 		}
 	}()
 
-	return &Stream{t: t, stream: stream, ch: ch, cancel: cancel}
+	return st
 }
 
 // Recv returns the next trigger delivered on the stream.
@@ -99,11 +136,57 @@ func (s *Stream) ResultFor(ref *schedulerv1pb.ActorReminderRef, status scheduler
 	}})
 }
 
-func (s *Stream) PullSlots(actorType string, free uint32) {
+// Grant grants the scheduler count pull slots of actorType on the stream.
+func (s *Stream) Grant(actorType string, count uint32) {
 	s.t.Helper()
-	s.send(&schedulerv1pb.WatchJobsRequest{WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullSlots{
-		PullSlots: &schedulerv1pb.PullSlots{ActorType: actorType, Free: free},
-	}})
+	s.send(grant(actorType, count))
+}
+
+// Slots gives the stream n more free pull slots of actorType. It grants them
+// as a sidecar does: only for triggers the scheduler has waiting beyond what
+// it was granted, taking back the slots the scheduler returns. A slot a
+// delivery used is not freed again.
+func (s *Stream) Slots(actorType string, n uint32) {
+	s.t.Helper()
+	s.lock.Lock()
+	sl := s.slotsOf(actorType)
+	sl.free += n
+	count := sl.grantable()
+	s.lock.Unlock()
+	if count > 0 {
+		s.send(grant(actorType, count))
+	}
+}
+
+// Demand returns the next pull demand the scheduler sent on the stream.
+func (s *Stream) Demand() *schedulerv1pb.PullDemand {
+	s.t.Helper()
+	return s.WaitDemand(func(*schedulerv1pb.PullDemand) bool { return true })
+}
+
+// WaitDemand returns the first pull demand sent on the stream that matches
+// fn, dropping the demands before it.
+func (s *Stream) WaitDemand(fn func(*schedulerv1pb.PullDemand) bool) *schedulerv1pb.PullDemand {
+	s.t.Helper()
+	timeout := time.After(time.Second * 10)
+	for {
+		s.lock.Lock()
+		for len(s.demands) > 0 {
+			d := s.demands[0]
+			s.demands = s.demands[1:]
+			if fn(d) {
+				s.lock.Unlock()
+				return d
+			}
+		}
+		s.lock.Unlock()
+		select {
+		case <-s.demanded:
+		case <-timeout:
+			require.Fail(s.t, "timed out waiting for a pull demand")
+			return nil
+		}
+	}
 }
 
 func (s *Stream) Close() {
@@ -112,5 +195,57 @@ func (s *Stream) Close() {
 
 func (s *Stream) send(req *schedulerv1pb.WatchJobsRequest) {
 	s.t.Helper()
+	s.sendLock.Lock()
+	defer s.sendLock.Unlock()
 	require.NoError(s.t, s.stream.Send(req))
+}
+
+func (s *Stream) handleDemand(d *schedulerv1pb.PullDemand) {
+	s.lock.Lock()
+	s.demands = append(s.demands, d)
+	select {
+	case s.demanded <- struct{}{}:
+	default:
+	}
+	sl := s.slotsOf(d.GetActorType())
+	returned := min(d.GetReturned(), sl.granted)
+	sl.granted -= returned
+	sl.free += returned
+	sl.demand = d
+	count := sl.grantable()
+	s.lock.Unlock()
+	if count > 0 {
+		// The stream is closing when this fails, and the test sees that.
+		s.sendLock.Lock()
+		_ = s.stream.Send(grant(d.GetActorType(), count))
+		s.sendLock.Unlock()
+	}
+}
+
+func (s *Stream) slotsOf(actorType string) *streamSlots {
+	sl, ok := s.slots[actorType]
+	if !ok {
+		sl = new(streamSlots)
+		s.slots[actorType] = sl
+	}
+	return sl
+}
+
+// grantable moves the free slots the last demand waits for onto granted, and
+// returns how many.
+func (sl *streamSlots) grantable() uint32 {
+	waiting := sl.demand.GetWaiting()
+	if waiting <= sl.granted {
+		return 0
+	}
+	count := min(waiting-sl.granted, sl.free)
+	sl.free -= count
+	sl.granted += count
+	return count
+}
+
+func grant(actorType string, count uint32) *schedulerv1pb.WatchJobsRequest {
+	return &schedulerv1pb.WatchJobsRequest{WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullGrant{
+		PullGrant: &schedulerv1pb.PullGrant{ActorType: actorType, Count: count},
+	}}
 }

@@ -40,8 +40,9 @@ type Pull struct {
 	jobs    map[pullJobKey]*pullJob
 	streams map[string][]*streamer
 	changed chan struct{}
-	// next rotates grants between schedulers waiting at the same level.
-	next int
+	// last is the scheduler granted last, so grants go round the schedulers
+	// waiting at the same level in turn.
+	last string
 	// retained holds the schedulers whose results are kept for a stream to
 	// take; nil until the first Retain keeps every scheduler's.
 	retained map[string]bool
@@ -171,7 +172,8 @@ func levelRank(l schedulerv1pb.PriorityLevel) int {
 }
 
 // pickLocked returns the first stream of a scheduler waiting for more than it
-// was granted, at the highest level, rotating within a level. Nil when none.
+// was granted, at the highest level, taking the schedulers of a level in turn
+// after the one granted last. Nil when none.
 func (p *Pull) pickLocked() *streamer {
 	best := make([]*streamer, 0, len(p.streams))
 	var rank int
@@ -192,8 +194,12 @@ func (p *Pull) pickLocked() *streamer {
 		return nil
 	}
 	slices.SortFunc(best, func(a, b *streamer) int { return strings.Compare(a.addr, b.addr) })
-	p.next++
-	return best[p.next%len(best)]
+	for _, s := range best {
+		if s.addr > p.last {
+			return s
+		}
+	}
+	return best[0]
 }
 
 // grant hands free activity slots to waiting schedulers until ctx ends. It
@@ -220,6 +226,7 @@ func (p *Pull) grant(ctx context.Context, wfe wfengine.Interface, actorType stri
 				continue
 			}
 			s.granted++
+			p.last = s.addr
 			p.lock.Unlock()
 			if !s.send(&schedulerv1pb.WatchJobsRequest{
 				WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullGrant{
