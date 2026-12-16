@@ -629,7 +629,6 @@ func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *c
 		ct := rtpubsub.ResolveMessageContentType(msg.ContentType, msg.Metadata)
 		binaryCE = rtpubsub.IsBinaryCloudEventContentType(ct)
 	}
-	rtpubsub.EnrichDeadLetterRequest(req, errorDetails, s.deadLetterErrorDetails, binaryCE)
 
 	// If the parent context was explicitly canceled (e.g. shutdown), skip
 	// the DLQ publish: detaching the deadline below would otherwise let this
@@ -650,7 +649,10 @@ func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *c
 	// detached publish so it cannot block indefinitely.
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterPublishTimeout)
 	defer cancel()
-	err := s.adapter.Publish(pubCtx, req, rtpubsub.TransportModeGRPC)
+	err := rtpubsub.PublishDeadLetter(pubCtx, req, errorDetails, s.deadLetterErrorDetails, binaryCE,
+		func(ctx context.Context, r *contribpubsub.PublishRequest) error {
+			return s.adapter.Publish(ctx, r, rtpubsub.TransportModeGRPC)
+		})
 	if err != nil {
 		log.Errorf("error sending message to dead letter, origin topic: %s dead letter topic %s err: %v", msg.Topic, deadLetterTopic, err)
 		return err

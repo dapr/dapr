@@ -14,7 +14,9 @@ limitations under the License.
 package pubsub
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -273,4 +275,59 @@ func TestResolveMessageContentType(t *testing.T) {
 		ContentTypeMetadataKey: "application/octet-stream",
 	}))
 	assert.Empty(t, ResolveMessageContentType(nil, nil))
+}
+
+func TestPublishDeadLetterFallsBackWithoutDetails(t *testing.T) {
+	t.Run("retries the original request when the enriched publish fails", func(t *testing.T) {
+		var calls []*contribpubsub.PublishRequest
+		publish := func(_ context.Context, r *contribpubsub.PublishRequest) error {
+			calls = append(calls, r)
+			if len(calls) == 1 {
+				return errors.New("message too large")
+			}
+			return nil
+		}
+		req := &contribpubsub.PublishRequest{Data: []byte("raw"), Metadata: map[string]string{"k": "v"}}
+
+		err := PublishDeadLetter(t.Context(), req, "boom", DeadLetterErrorDetailsConfig{
+			Enabled:    true,
+			MaxLen:     DefaultDeadLetterErrorDetailsMaxLen,
+			RawPayload: true,
+		}, false, publish)
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		assert.Equal(t, "boom", calls[0].Metadata[RawErrorMetadataKey])
+		assert.NotContains(t, calls[1].Metadata, RawErrorMetadataKey)
+		assert.Equal(t, "v", calls[1].Metadata["k"])
+	})
+
+	t.Run("returns the error when the original publish also fails", func(t *testing.T) {
+		calls := 0
+		publish := func(_ context.Context, _ *contribpubsub.PublishRequest) error {
+			calls++
+			return errors.New("broker down")
+		}
+		req := &contribpubsub.PublishRequest{Data: []byte("raw")}
+
+		err := PublishDeadLetter(t.Context(), req, "boom", DeadLetterErrorDetailsConfig{
+			Enabled:    true,
+			MaxLen:     DefaultDeadLetterErrorDetailsMaxLen,
+			RawPayload: true,
+		}, false, publish)
+		require.Error(t, err)
+		assert.Equal(t, 2, calls)
+	})
+
+	t.Run("does not retry when enrichment changed nothing", func(t *testing.T) {
+		calls := 0
+		publish := func(_ context.Context, _ *contribpubsub.PublishRequest) error {
+			calls++
+			return errors.New("broker down")
+		}
+		req := &contribpubsub.PublishRequest{Data: []byte("raw")}
+
+		err := PublishDeadLetter(t.Context(), req, "", DeadLetterErrorDetailsConfig{Enabled: true}, false, publish)
+		require.Error(t, err)
+		assert.Equal(t, 1, calls)
+	})
 }

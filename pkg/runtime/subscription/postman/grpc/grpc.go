@@ -396,10 +396,6 @@ func (g *grpc) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
-	// Bulk delivery always treats non-raw entries as structured CloudEvents,
-	// matching EnrichDeadLetterBulkEntry.
-	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg, false)
-
 	// Skip the DLQ publish if the parent was explicitly canceled (e.g.
 	// shutdown); detaching the deadline below would otherwise let this block
 	// for up to deadLetterPublishTimeout during shutdown. See the matching
@@ -411,7 +407,12 @@ func (g *grpc) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterPublishTimeout)
 	defer cancel()
 
-	err := g.adapter.Publish(pubCtx, req, pubsub.TransportModeGRPC)
+	// Bulk delivery always treats non-raw entries as structured CloudEvents,
+	// matching EnrichDeadLetterBulkEntry.
+	err := pubsub.PublishDeadLetter(pubCtx, req, errorDetails, cfg, false,
+		func(ctx context.Context, r *contribpubsub.PublishRequest) error {
+			return g.adapter.Publish(ctx, r, pubsub.TransportModeGRPC)
+		})
 	if err != nil {
 		log.Errorf("error sending message to dead letter, origin topic: %s dead letter topic %s err: %v", msg.Topic, deadLetterTopic, err)
 		return err

@@ -368,11 +368,18 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, -int64(len(data)))
 	}
 
+	// Keep the entries as they were before enrichment, so a publish that fails
+	// because of the details can be retried without them. Enrichment assigns
+	// new slices and maps to the copies, so these shallow copies stay intact.
+	orig := append([]contribpubsub.BulkMessageEntry(nil), data...)
+	enriched := false
 	if s.deadLetterErrorDetails.Enabled && !sendAllEntries {
 		for i := range data {
 			entryID := (*bscData.EntryIdIndexMap)[data[i].EntryId]
 			details := rtpubsub.ErrorDetails((*bscData.BulkResponses)[entryID].Error)
-			rtpubsub.EnrichDeadLetterBulkEntry(&data[i], details, s.deadLetterErrorDetails)
+			if rtpubsub.EnrichDeadLetterBulkEntry(&data[i], details, s.deadLetterErrorDetails) {
+				enriched = true
+			}
 		}
 	}
 
@@ -395,6 +402,11 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 	defer cancel()
 
 	_, err := s.adapter.BulkPublish(pubCtx, req, rtpubsub.TransportModeGRPC)
+	if err != nil && enriched {
+		log.Warnf("failed to publish bulk dead-letter entries with error details, retrying without details: %v", err)
+		req.Entries = orig
+		_, err = s.adapter.BulkPublish(pubCtx, req, rtpubsub.TransportModeGRPC)
+	}
 	if err != nil {
 		log.Errorf("error sending message to dead letter, origin topic: %s dead letter topic %s err: %v", msg.Topic, deadLetterTopic, err)
 	}

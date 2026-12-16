@@ -15,6 +15,7 @@ package pubsub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -152,30 +153,56 @@ func TruncateErrorDetails(details string, maxLen int) string {
 }
 
 // EnrichDeadLetterRequest attaches error details to a dead-letter publish
-// request when configured.
+// request when configured. It reports whether the request was changed.
 //
 // binaryCloudEvent should match how the subscription classified the inbound
 // message (including content-type from metadata when ContentType is unset).
 // Bulk callers should pass false and rely on the structured-CloudEvent check.
-func EnrichDeadLetterRequest(req *contribpubsub.PublishRequest, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool) {
+func EnrichDeadLetterRequest(req *contribpubsub.PublishRequest, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool) bool {
 	if req == nil {
-		return
+		return false
 	}
-	if err := enrichDeadLetter(&req.Metadata, &req.Data, details, cfg, binaryCloudEvent); err != nil {
+	applied, err := enrichDeadLetter(&req.Metadata, &req.Data, details, cfg, binaryCloudEvent)
+	if err != nil {
 		deadLetterLog.Warnf("failed to attach errordetails to dead-letter CloudEvent: %v", err)
 	}
+	return applied
+}
+
+// PublishDeadLetter enriches req with details and publishes it through
+// publish. If enrichment changed the request and the enriched publish fails,
+// the original request is published once more without details. A failure
+// caused by the details (for example a size or encoding limit on the broker)
+// must not drop a message that would otherwise reach the dead-letter topic.
+func PublishDeadLetter(ctx context.Context, req *contribpubsub.PublishRequest, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool,
+	publish func(context.Context, *contribpubsub.PublishRequest) error,
+) error {
+	orig := *req
+	if !EnrichDeadLetterRequest(req, details, cfg, binaryCloudEvent) {
+		return publish(ctx, req)
+	}
+
+	err := publish(ctx, req)
+	if err == nil {
+		return nil
+	}
+	deadLetterLog.Warnf("failed to publish dead-letter message with error details, retrying without details: %v", err)
+	return publish(ctx, &orig)
 }
 
 // EnrichDeadLetterBulkEntry attaches error details to a single bulk-publish
 // entry destined for a dead-letter topic. Bulk delivery always treats entries
-// as structured CloudEvents, so binary content-type is not used here.
-func EnrichDeadLetterBulkEntry(entry *contribpubsub.BulkMessageEntry, details string, cfg DeadLetterErrorDetailsConfig) {
+// as structured CloudEvents, so binary content-type is not used here. It
+// reports whether the entry was changed.
+func EnrichDeadLetterBulkEntry(entry *contribpubsub.BulkMessageEntry, details string, cfg DeadLetterErrorDetailsConfig) bool {
 	if entry == nil {
-		return
+		return false
 	}
-	if err := enrichDeadLetter(&entry.Metadata, &entry.Event, details, cfg, false); err != nil {
+	applied, err := enrichDeadLetter(&entry.Metadata, &entry.Event, details, cfg, false)
+	if err != nil {
 		deadLetterLog.Warnf("failed to attach errordetails to dead-letter CloudEvent entry %s: %v", entry.EntryId, err)
 	}
+	return applied
 }
 
 // IsBinaryCloudEventContentType reports whether contentType (from ContentType
@@ -199,13 +226,13 @@ func ResolveMessageContentType(contentType *string, meta map[string]string) stri
 	return ""
 }
 
-func enrichDeadLetter(meta *map[string]string, data *[]byte, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool) error {
+func enrichDeadLetter(meta *map[string]string, data *[]byte, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool) (bool, error) {
 	if !cfg.Enabled || details == "" {
-		return nil
+		return false, nil
 	}
 
 	if cfg.RawPayload || binaryCloudEvent {
-		return setEscapedMetadataDetails(meta, details, cfg, metadataKeyFor(cfg.RawPayload))
+		return true, setEscapedMetadataDetails(meta, details, cfg, metadataKeyFor(cfg.RawPayload))
 	}
 
 	normalized := strings.ToValidUTF8(details, string(utf8.RuneError))
@@ -213,13 +240,13 @@ func enrichDeadLetter(meta *map[string]string, data *[]byte, details string, cfg
 	enriched, err := enrichCloudEventData(*data, normalized)
 	if errors.Is(err, errNotCloudEvent) {
 		// JSON that is not a CloudEvent must not gain an errordetails field.
-		return setEscapedMetadataDetails(meta, details, cfg, RawErrorMetadataKey)
+		return true, setEscapedMetadataDetails(meta, details, cfg, RawErrorMetadataKey)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	*data = enriched
-	return nil
+	return true, nil
 }
 
 func metadataKeyFor(rawPayload bool) string {

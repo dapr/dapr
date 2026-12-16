@@ -196,8 +196,10 @@ func (h *http) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 			pubsub.NewMessageError(rterrors.NewRetriable(nil), appMessage(response.Message)))
 	}
 
+	// The raw callback body is only logged here. It is not used as dead-letter
+	// error details: it can carry unrelated or sensitive text. Details come only
+	// from the app's explicit message field.
 	body, _ := resp.RawDataFull()
-	bodyDetails := string(body)
 	if statusCode == nethttp.StatusNotFound {
 		// These are errors that are not retriable, for now it is just 404 but more status codes can be added.
 		// When adding/removing an error here, check if that is also applicable to GRPC since there is a mapping between HTTP and GRPC errors:
@@ -205,7 +207,7 @@ func (h *http) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 		log.Errorf("non-retriable error returned from app while processing pub/sub event %v: %s. status code returned: %v", cloudEvent[contribpubsub.IDField], body, statusCode)
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Drop)), "", msg.Topic, elapsed)
 
-		return pubsub.NewMessageDroppedError(bodyDetails)
+		return pubsub.ErrMessageDropped
 	}
 
 	// Every error from now on is a retriable error.
@@ -215,7 +217,7 @@ func (h *http) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 	// return error status code for resiliency to decide on retry
 	// TODO: Update types to uint32
 	//nolint:gosec
-	return resiliency.NewCodeError(int32(statusCode), pubsub.NewMessageError(rterrors.NewRetriable(errors.New(errMsg)), bodyDetails))
+	return resiliency.NewCodeError(int32(statusCode), rterrors.NewRetriable(errors.New(errMsg)))
 }
 
 // DeliverBulk publishes bulk message to a subscriber using HTTP and takes care
@@ -419,15 +421,9 @@ func (h *http) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 		return nil
 	}
 
-	// Every error from now on is a retriable error.
-	// Only buffer the error body when DLQ error details are enabled; otherwise
-	// leave the body unread (matching master) so a stalled app body cannot
-	// block here — resp is closed by the deferred Close above.
-	var bodyDetails string
-	if req.DeadLetterErrorDetails.Enabled {
-		body, _ := resp.RawDataFull()
-		bodyDetails = string(body)
-	}
+	// Every error from now on is a retriable error. The body is not read: a
+	// batch-level failure body is not per-entry detail, and reading it would
+	// let a stalled app response hold this handler.
 	retriableErrorStr := fmt.Sprintf("Retriable error returned from app while processing bulk pub/sub event, topic: %v. status code returned: %v", psm.Topic, statusCode)
 	retriableError := errors.New(retriableErrorStr)
 	log.Warn(retriableErrorStr)
@@ -435,7 +431,7 @@ func (h *http) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 	bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, int64(len(rawMsgEntries)))
 	bscData.BulkSubDiag.SetElapsed(elapsed)
 
-	todo.PopulateBulkSubscribeResponsesWithError(psm, &bsrr.Entries, pubsub.NewMessageError(retriableError, bodyDetails))
+	todo.PopulateBulkSubscribeResponsesWithError(psm, &bsrr.Entries, retriableError)
 
 	return retriableError
 }
@@ -484,10 +480,6 @@ func (h *http) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
-	// Bulk delivery always treats non-raw entries as structured CloudEvents,
-	// matching EnrichDeadLetterBulkEntry.
-	pubsub.EnrichDeadLetterRequest(req, errorDetails, cfg, false)
-
 	// Skip the DLQ publish if the parent was explicitly canceled (e.g.
 	// shutdown); detaching the deadline below would otherwise let this block
 	// for up to deadLetterPublishTimeout during shutdown. See the matching
@@ -499,8 +491,14 @@ func (h *http) sendToDeadLetter(ctx context.Context, name string, msg *contribpu
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterPublishTimeout)
 	defer cancel()
 
-	// Internal dead-letter republish (not an HTTP/gRPC publish API call), so match broker errors on native gRPC status codes.
-	err := h.adapter.Publish(pubCtx, req, pubsub.TransportModeGRPC)
+	// Bulk delivery always treats non-raw entries as structured CloudEvents,
+	// matching EnrichDeadLetterBulkEntry. Internal dead-letter republish (not
+	// an HTTP/gRPC publish API call), so match broker errors on native gRPC
+	// status codes.
+	err := pubsub.PublishDeadLetter(pubCtx, req, errorDetails, cfg, false,
+		func(ctx context.Context, r *contribpubsub.PublishRequest) error {
+			return h.adapter.Publish(ctx, r, pubsub.TransportModeGRPC)
+		})
 	if err != nil {
 		log.Errorf("error sending message to dead letter, origin topic: %s dead letter topic %s err: %v", msg.Topic, deadLetterTopic, err)
 		return err

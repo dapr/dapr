@@ -641,7 +641,8 @@ func TestOnNewPublishedMessage(t *testing.T) {
 		err := h.Deliver(t.Context(), testPubSubMessage)
 
 		require.ErrorIs(t, err, runtimePubsub.ErrMessageDropped, "expected error to be ErrMessageDropped")
-		assert.Equal(t, "Not found", runtimePubsub.ErrorDetails(err))
+		// The raw callback body is not dead-letter detail; only the app's message field is.
+		assert.Empty(t, runtimePubsub.ErrorDetails(err))
 		mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
 	})
 
