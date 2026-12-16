@@ -56,10 +56,8 @@ func (s *shutdownWait) Setup(t *testing.T) []framework.Option {
 func (s *shutdownWait) Run(t *testing.T, ctx context.Context) {
 	s.workflow.WaitUntilRunning(t, ctx)
 
-	waitCh := make(chan struct{})
 	s.workflow.Registry().AddWorkflowN("longrunning", func(ctx *task.WorkflowContext) (any, error) {
-		<-waitCh
-		return "completed-successfully", nil
+		return nil, ctx.WaitForSingleEvent("release", time.Hour).Await(nil)
 	})
 
 	c := client.NewTaskHubGrpcClient(s.workflow.Dapr().GRPCConn(t, ctx), logger.New(t))
@@ -110,8 +108,8 @@ func (s *shutdownWait) Run(t *testing.T, ctx context.Context) {
 	cRestarted := client.NewTaskHubGrpcClient(s.workflow.Dapr().GRPCConn(t, ctx), logger.New(t))
 	require.NoError(t, cRestarted.StartWorkItemListener(ctx, s.workflow.Registry()))
 
-	// Unblock workflow
-	close(waitCh)
+	// Raise the external event to unblock and complete the workflow
+	require.NoError(t, cRestarted.RaiseEvent(ctx, id, "release"))
 
 	// Re-issued wait against the restarted sidecar completes normally
 	meta, err := cRestarted.WaitForWorkflowCompletion(ctx, id)
