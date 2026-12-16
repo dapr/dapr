@@ -15,6 +15,7 @@ package scheduler
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -71,13 +72,26 @@ func (s *Stream) Recv() *schedulerv1pb.WatchJobsResponse {
 	}
 }
 
-// TryRecv returns the next trigger delivered on the stream within d, or false.
-func (s *Stream) TryRecv(d time.Duration) (*schedulerv1pb.WatchJobsResponse, bool) {
-	select {
-	case resp, ok := <-s.ch:
-		return resp, ok
-	case <-time.After(d):
-		return nil, false
+// RecvAll calls fn with every trigger delivered on any of streams, and the
+// stream it came on, until none arrives for quiet. A closed stream is
+// skipped.
+func RecvAll(quiet time.Duration, fn func(*Stream, *schedulerv1pb.WatchJobsResponse), streams ...*Stream) {
+	cases := make([]reflect.SelectCase, len(streams)+1)
+	for i, s := range streams {
+		cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(s.ch)}
+	}
+	for {
+		cases[len(streams)] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(time.After(quiet))}
+		i, v, ok := reflect.Select(cases)
+		if i == len(streams) {
+			return
+		}
+		if !ok {
+			// A zero channel makes Select ignore the case.
+			cases[i].Chan = reflect.Value{}
+			continue
+		}
+		fn(streams[i], v.Interface().(*schedulerv1pb.WatchJobsResponse))
 	}
 }
 

@@ -46,6 +46,11 @@ type suite struct {
 
 func newSuite(t *testing.T) *suite {
 	t.Helper()
+	return newSuiteWithCron(t, apifake.New())
+}
+
+func newSuiteWithCron(t *testing.T, cron api.Interface) *suite {
+	t.Helper()
 
 	srv := serverfake.New(t)
 
@@ -75,7 +80,7 @@ func newSuite(t *testing.T) *suite {
 			Cancel: func(error) {},
 		},
 		NamespaceLoop: nsLoop.Loop(),
-		Cron:          apifake.New(),
+		Cron:          cron,
 	})
 	require.NoError(t, err)
 

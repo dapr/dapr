@@ -138,7 +138,7 @@ func (c *connections) Handle(ctx context.Context, event loops.EventConn) error {
 	case *loops.SchedulerInfoUpdate:
 		c.handleSchedulerInfoUpdate(e)
 	case *loops.CronRestart:
-		c.handleCronRestart()
+		c.handleCronRestart(e)
 	case *loops.PullSlotsUpdate:
 		c.pull.HandleSlots(e)
 	case *loops.PullResult:
@@ -183,8 +183,9 @@ func (c *connections) handleSchedulerInfoUpdate(e *loops.SchedulerInfoUpdate) {
 	c.pull.Drain()
 }
 
-// handleCronRestart hands back the triggers waiting on a gate or a pull slot.
-func (c *connections) handleCronRestart() {
+// handleCronRestart hands back the triggers waiting on a gate or a pull slot,
+// and has every stream register its prefixes with the new engine.
+func (c *connections) handleCronRestart(e *loops.CronRestart) {
 	for key, gate := range c.concurrencyGates {
 		if gate.pendingLen() == 0 {
 			continue
@@ -194,7 +195,10 @@ func (c *connections) handleCronRestart() {
 		}
 		monitoring.RecordConcurrencyPending(key, 0)
 	}
-	c.pull.DropParked()
+	c.pull.CronRestarted()
+	for _, streamLoop := range c.streamLoops {
+		streamLoop.Enqueue(e)
+	}
 }
 
 // handleAdd adds a connection to the pool for a given namespace/appID.

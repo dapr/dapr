@@ -22,7 +22,9 @@ import (
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 )
 
-func handleAdd(ctx context.Context, cron api.Interface, add *schedulerv1pb.WatchJobsRequestInitial) (context.CancelCauseFunc, error) {
+// handleAdd registers the job name prefixes the stream delivers with the cron,
+// returning them with their deregistration.
+func handleAdd(ctx context.Context, cron api.Interface, add *schedulerv1pb.WatchJobsRequestInitial) ([]string, context.CancelCauseFunc, error) {
 	var prefixes []string
 	var actorTypes []string
 
@@ -44,10 +46,10 @@ func handleAdd(ctx context.Context, cron api.Interface, add *schedulerv1pb.Watch
 
 	cancel, err := cron.DeliverablePrefixes(ctx, prefixes...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	log.Infof("Sidecar connected: %s/%s (actorTypes=%v) (prefixes=%v).", reqNamespace, reqAppID, actorTypes, prefixes)
 
-	return cancel, nil
+	return prefixes, cancel, nil
 }

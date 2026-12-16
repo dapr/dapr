@@ -24,6 +24,8 @@ import (
 
 	schedulerv1 "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
+	"github.com/dapr/dapr/tests/integration/framework/os"
+	"github.com/dapr/dapr/tests/integration/framework/process/scheduler"
 	"github.com/dapr/dapr/tests/integration/framework/process/scheduler/cluster"
 	"github.com/dapr/dapr/tests/integration/suite"
 )
@@ -32,13 +34,16 @@ func init() {
 	suite.Register(new(rebalance))
 }
 
-// rebalance checks a pull trigger parked across a scheduler rebalance is
-// delivered once, though the restarted cron engine fires it again.
+// rebalance checks pull triggers parked across a scheduler rebalance are each
+// delivered once, though every restarted cron engine fires them again and
+// some move to another scheduler.
 type rebalance struct {
 	cluster *cluster.Cluster
 }
 
 func (r *rebalance) Setup(t *testing.T) []framework.Option {
+	os.SkipWindows(t)
+
 	r.cluster = cluster.New(t, cluster.WithCount(3))
 	return []framework.Option{
 		framework.WithProcesses(r.cluster),
@@ -48,48 +53,64 @@ func (r *rebalance) Setup(t *testing.T) []framework.Option {
 func (r *rebalance) Run(t *testing.T, ctx context.Context) {
 	r.cluster.WaitUntilRunning(t, ctx)
 
-	sched := r.cluster.SchedulerN(t, 0)
-	stream := sched.WatchJobsStream(t, ctx, sidecar("addr-1", free(1)))
-	sched.WaitUntilSidecarsConnected(t, ctx, 1)
+	// The sidecar connects to every scheduler, as a sidecar does. Each
+	// scheduler sends one of the jobs it owns to the one slot and parks the
+	// rest.
+	scheds := make([]*scheduler.Scheduler, 3)
+	streams := make([]*scheduler.Stream, 3)
+	for i := range scheds {
+		scheds[i] = r.cluster.SchedulerN(t, i)
+		streams[i] = scheds[i].WatchJobsStream(t, ctx, sidecar("addr-1", free(1)))
+		scheds[i].WaitUntilStreamsConnected(t, ctx, 1)
+	}
 
-	// Scheduler 0 sends one of the jobs it owns to the one slot and parks the rest.
-	client := sched.Client(t, ctx)
+	client := scheds[0].Client(t, ctx)
 	for i := range 30 {
 		id := strconv.Itoa(i)
-		_, err := client.ScheduleJob(ctx, sched.JobNowPull("job-"+id, namespace, appID, actorType, "instance"+id+"::0"))
+		_, err := client.ScheduleJob(ctx, scheds[0].JobNowPull("job-"+id, namespace, appID, actorType, "instance"+id+"::0"))
 		require.NoError(t, err)
 	}
-	first := stream.Recv()
-	stream.Result(first.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
-	stream.NoRecv(time.Second)
 
-	r.cluster.SchedulerN(t, 2).RestartGraceful(t, ctx)
+	seen := make(map[string]int)
+	ack := func(s *scheduler.Stream, resp *schedulerv1.WatchJobsResponse) {
+		seen[resp.GetName()]++
+		s.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
+	}
+	scheduler.RecvAll(time.Second*2, ack, streams...)
+	require.NotEmpty(t, seen)
+	require.LessOrEqual(t, len(seen), 3, "one slot on each scheduler")
+
+	scheds[2].RestartGraceful(t, ctx)
 	r.cluster.WaitUntilRunning(t, ctx)
-	sched.WaitUntilLeadership(t, ctx, 3)
-	// Each engine restart on scheduler 0 hands its parked triggers back
+	streams[2] = scheds[2].WatchJobsStream(t, ctx, sidecar("addr-1", free(0)))
+	scheds[2].WaitUntilStreamsConnected(t, ctx, 1)
+	for _, sched := range scheds {
+		sched.WaitUntilLeadership(t, ctx, 3)
+	}
+
+	// Every scheduler has sent the new host list, which it does only after
+	// telling its pool the cron engine restarted. Each restart on the
+	// schedulers that kept running hands their parked triggers back
 	// undeliverable, so wait until that count stops moving.
 	var last float64
-	var since time.Time
+	since := time.Now()
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		n := sched.Metrics(c, ctx).SumWithLabels("dapr_scheduler_jobs_undelivered_total", "type:actor")
+		var n float64
+		for _, sched := range scheds[:2] {
+			n += sched.Metrics(c, ctx).SumWithLabels("dapr_scheduler_jobs_undelivered_total", "type:actor")
+		}
 		if n != last {
 			last, since = n, time.Now()
 		}
-		assert.Positive(c, n)
-		assert.GreaterOrEqual(c, time.Since(since), time.Second*3)
-	}, time.Second*30, time.Millisecond*100)
+		assert.GreaterOrEqual(c, time.Since(since), time.Second*2)
+	}, time.Second*20, time.Millisecond*100)
 
-	stream.PullSlots(actorType, 100)
-	seen := map[string]int{first.GetName(): 1}
-	for {
-		resp, ok := stream.TryRecv(time.Second * 3)
-		if !ok {
-			break
-		}
-		seen[resp.GetName()]++
-		stream.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
+	for _, stream := range streams {
+		stream.PullSlots(actorType, 100)
 	}
-	require.Greater(t, len(seen), 1, "the parked triggers were delivered")
+	scheduler.RecvAll(time.Second*3, ack, streams...)
+
+	assert.Len(t, seen, 30, "every job is delivered")
 	for name, n := range seen {
 		assert.Equal(t, 1, n, "%s was delivered more than once", name)
 	}

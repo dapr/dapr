@@ -129,10 +129,12 @@ type ConnRun struct {
 	Fn func()
 }
 
-// CronRestart is sent when a cron engine starts.
+// CronRestart is sent when a cron engine starts. Flows pool -> namespaces ->
+// every connection loop -> every stream loop.
 type CronRestart struct {
 	*nsbase
 	*connbase
+	*streambase
 }
 
 // SchedulerInfoUpdate propagates the current scheduler cluster size and this

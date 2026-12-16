@@ -110,8 +110,10 @@ func (d *Dispatcher) SetRotation(schedulerIdx int) {
 	d.rotate = schedulerIdx
 }
 
-// DropParked resolves every parked or claim-held pull trigger UNDELIVERABLE.
-func (d *Dispatcher) DropParked() {
+// CronRestarted resolves every parked or claim-held pull trigger
+// UNDELIVERABLE, and marks every dispatched one as fired by the engine before
+// the restart. The new engine fires each of them again.
+func (d *Dispatcher) CronRestarted() {
 	for actorType, q := range d.pending {
 		q.drainAll(func(req *loops.TriggerRequest) {
 			d.backlog.add(req, -1)
@@ -123,6 +125,11 @@ func (d *Dispatcher) DropParked() {
 		if req := c.req; req != nil {
 			c.req = nil
 			req.ResultFn(api.TriggerResponseResult_UNDELIVERABLE)
+		}
+	}
+	for _, sc := range d.sidecars {
+		for _, f := range sc.flights {
+			f.oldEngine = true
 		}
 	}
 }

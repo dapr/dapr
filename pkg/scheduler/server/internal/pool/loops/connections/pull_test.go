@@ -40,7 +40,9 @@ type pullHarness struct {
 	c          *connections
 	events     chan loops.EventConn
 	dispatched []*loops.TriggerRequest
-	closes     int
+	// restarts counts the CronRestart events the stream was handed.
+	restarts int
+	closes   int
 }
 
 func newPullHarness(t *testing.T) *pullHarness {
@@ -70,6 +72,10 @@ func newPullHarness(t *testing.T) *pullHarness {
 		PullSlots:    []*schedulerv1pb.PullSlots{{ActorType: pullActorType, Free: 1}},
 	}
 	streamLoop := loopfake.New[loops.EventStream]().WithEnqueue(func(e loops.EventStream) {
+		if _, ok := e.(*loops.CronRestart); ok {
+			h.restarts++
+			return
+		}
 		h.dispatched = append(h.dispatched, e.(*loops.TriggerRequest))
 	})
 	h.c.streams[0] = h.c.streamPool.Add(store.Options{
@@ -214,4 +220,5 @@ func TestCronRestart_HandsBackHeldTriggers(t *testing.T) {
 	assert.NotContains(t, results, running, "a dispatched trigger stays with its sidecar")
 	assert.Equal(t, 0, h.c.concurrencyGates[pullActorType].pendingLen())
 	assert.Len(t, h.dispatched, 1)
+	assert.Equal(t, 1, h.restarts, "the stream registers its prefixes with the new engine")
 }

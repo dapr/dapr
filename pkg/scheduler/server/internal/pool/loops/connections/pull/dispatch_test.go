@@ -276,7 +276,7 @@ func TestDispatcher_OverwrittenJobDoesNotLeakInflight(t *testing.T) {
 	assert.Equal(t, uint32(0), h.gates[testActorType+":act"].current)
 }
 
-func TestDispatcher_DropParkedLeavesDispatchedAlone(t *testing.T) {
+func TestDispatcher_CronRestartedLeavesDispatchedAlone(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 1, 1)
 
@@ -286,7 +286,7 @@ func TestDispatcher_DropParkedLeavesDispatchedAlone(t *testing.T) {
 	h.handle(parked)
 	require.Equal(t, 1, h.d.pending[testActorType].len())
 
-	h.d.DropParked()
+	h.d.CronRestarted()
 	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, h.resultOf(t, parked))
 	assert.NotContains(t, h.results, running, "a dispatched trigger stays with its sidecar")
 	assert.NotContains(t, h.d.pending, testActorType)
@@ -295,7 +295,7 @@ func TestDispatcher_DropParkedLeavesDispatchedAlone(t *testing.T) {
 	assert.Len(t, h.dispatched[0], 1, "nothing is left to take the freed slot")
 }
 
-func TestDispatcher_DropParkedHandsBackAClaimHeldTrigger(t *testing.T) {
+func TestDispatcher_CronRestartedHandsBackAClaimHeldTrigger(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 0, 0)
 	h.dispatched = append(h.dispatched, nil)
@@ -309,7 +309,7 @@ func TestDispatcher_DropParkedHandsBackAClaimHeldTrigger(t *testing.T) {
 	h.handle(held)
 	require.Same(t, held, h.d.claims[key("wf::1::0")].req)
 
-	h.d.DropParked()
+	h.d.CronRestarted()
 	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, h.resultOf(t, held))
 	require.Contains(t, h.d.claims, key("wf::1::0"), "the claim stays for the trigger fired again")
 	assert.Nil(t, h.d.claims[key("wf::1::0")].req)
@@ -317,4 +317,44 @@ func TestDispatcher_DropParkedHandsBackAClaimHeldTrigger(t *testing.T) {
 	again := h.trigger("wf::1::0", "act")
 	h.handle(again)
 	assert.Same(t, again, h.d.claims[key("wf::1::0")].req)
+}
+
+func TestDispatcher_CronRestartedHandsBackARefusedFlight(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, 1, 1)
+	h.gates[testActorType] = &gate{limit: 10}
+
+	running := h.trigger("wf::1::0", "act")
+	h.handle(running)
+	require.Len(t, h.dispatched[0], 1)
+
+	h.d.CronRestarted()
+	running.Repark()
+	h.pump(t)
+
+	assert.Equal(t, api.TriggerResponseResult_UNDELIVERABLE, h.resultOf(t, running), "the new engine's trigger is the one delivered")
+	assert.NotContains(t, h.d.pending, testActorType)
+	assert.Empty(t, h.routed)
+	assert.Empty(t, h.d.sidecars[sidecarOf(0)].flights)
+	assert.Equal(t, uint32(0), h.gates[testActorType].current, "the shared gate is released")
+
+	h.report(0, 1)
+	assert.Len(t, h.dispatched[0], 1, "nothing is left to take the freed slot")
+}
+
+func TestDispatcher_CronRestartedReparksAFlightOfTheNewEngine(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, 1, 1)
+
+	h.d.CronRestarted()
+	fresh := h.trigger("wf::1::0", "act")
+	h.handle(fresh)
+	require.Len(t, h.dispatched[0], 1)
+
+	fresh.Repark()
+	h.pump(t)
+
+	assert.NotContains(t, h.results, fresh, "a refused trigger of the new engine is parked, not handed back")
+	require.Contains(t, h.d.pending, testActorType)
+	assert.Equal(t, 1, h.d.pending[testActorType].len())
 }
