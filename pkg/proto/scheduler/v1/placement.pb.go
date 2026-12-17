@@ -136,7 +136,6 @@ type ReportActorTypesRequest struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Msg:
-	//
 	//	*ReportActorTypesRequest_Report
 	//	*ReportActorTypesRequest_Ack
 	Msg isReportActorTypesRequest_Msg `protobuf_oneof:"msg"`

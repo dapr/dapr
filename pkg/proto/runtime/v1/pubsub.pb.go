@@ -389,7 +389,6 @@ type SubscribeTopicEventsRequestAlpha1 struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to SubscribeTopicEventsRequestType:
-	//
 	//	*SubscribeTopicEventsRequestAlpha1_InitialRequest
 	//	*SubscribeTopicEventsRequestAlpha1_EventProcessed
 	SubscribeTopicEventsRequestType isSubscribeTopicEventsRequestAlpha1_SubscribeTopicEventsRequestType `protobuf_oneof:"subscribe_topic_events_request_type"`
@@ -614,7 +613,6 @@ type SubscribeTopicEventsResponseAlpha1 struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to SubscribeTopicEventsResponseType:
-	//
 	//	*SubscribeTopicEventsResponseAlpha1_InitialResponse
 	//	*SubscribeTopicEventsResponseAlpha1_EventMessage
 	SubscribeTopicEventsResponseType isSubscribeTopicEventsResponseAlpha1_SubscribeTopicEventsResponseType `protobuf_oneof:"subscribe_topic_events_response_type"`

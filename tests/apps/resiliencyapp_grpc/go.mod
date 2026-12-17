@@ -1,6 +1,6 @@
 module github.com/dapr/dapr/tests/apps/resiliencyapp_grpc
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/dapr/dapr v1.7.4

@@ -101,10 +101,19 @@ func (s *validate) Run(t *testing.T, ctx context.Context) {
 	}))
 
 	client := s.workflow.BackendClient(t, ctx)
-	// A level the enum does not have fails the start.
+	// api.WithPriority rejects a level the enum does not have before sending.
 	_, err := client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("bad"),
 		api.WithPriority(protos.PriorityLevel(42)))
+	require.ErrorContains(t, err, "unknown priority level 42")
+
+	// The runtime rejects one sent anyway.
+	_, err = client.ScheduleNewWorkflow(ctx, "plain",
+		api.WithInstanceID("bad"),
+		func(req *protos.CreateInstanceRequest) error {
+			req.Priority = &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}
+			return nil
+		})
 	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 	_, err = client.FetchWorkflowMetadata(ctx, "bad")
 	require.Error(t, err, "a rejected start stores nothing")
