@@ -14,6 +14,7 @@ limitations under the License.
 package daprd
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -23,22 +24,23 @@ import (
 
 	"github.com/stretchr/testify/require"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	_ "modernc.org/sqlite"
 
 	configapi "github.com/dapr/dapr/pkg/apis/configuration/v1alpha1"
 )
 
 // macOS 15+ blocks mDNS multicast for unsigned binaries, so daprds on darwin
 // can't discover each other through the default standalone name resolver.
-// There, every daprd in the test run resolves app IDs through one shared SQLite
-// database instead, which keeps the single global namespace mDNS provides.
-// The database outlives any one test, so it is not under a t.TempDir.
-var sharedNRDBPath = sync.OnceValues(func() (string, error) {
-	dir, err := os.MkdirTemp("", "dapr-integration-nr-")
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "nr.db"), nil
-})
+// There, daprds resolve app IDs through a SQLite database instead.
+//
+// Each test has its own database, keyed by its *testing.T. The daprds of a
+// test case (created with the t given to Setup and Run) share one database, so
+// they resolve each other. One database for all the parallel tests made every
+// daprd wait for the same SQLite write lock: under load, a daprd failed with
+// SQLITE_BUSY at startup or at shutdown. A daprd created with a subtest's t
+// uses the database of that subtest, so daprds that call each other must be
+// created with the same t.
+var nrDBs sync.Map // *testing.T -> string
 
 func useSQLiteNameResolution() bool {
 	return runtime.GOOS == "darwin"
@@ -47,9 +49,28 @@ func useSQLiteNameResolution() bool {
 func sqliteNameResolutionDB(t *testing.T) string {
 	t.Helper()
 
-	path, err := sharedNRDBPath()
+	if path, ok := nrDBs.Load(t); ok {
+		return path.(string)
+	}
+
+	// The resolver sets journal_mode=WAL on each new connection. When the
+	// daprds of a test start together on a new file, two of them can try to
+	// change the journal mode at the same time. SQLite then returns
+	// SQLITE_BUSY at once, without a busy wait, and the daprd fails to start.
+	// The journal mode is stored in the file, so set it here, before any daprd
+	// opens the file.
+	path := filepath.Join(t.TempDir(), "nr.db")
+	db, err := sql.Open("sqlite", "file:"+path)
 	require.NoError(t, err)
-	return path
+	_, err = db.Exec("PRAGMA journal_mode=WAL")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	actual, loaded := nrDBs.LoadOrStore(t, path)
+	if !loaded {
+		t.Cleanup(func() { nrDBs.Delete(t) })
+	}
+	return actual.(string)
 }
 
 // NameResolutionSpec returns the name resolution spec for tests that set one
@@ -64,8 +85,8 @@ func NameResolutionSpec(t *testing.T) *configapi.NameResolutionSpec {
 	b, err := json.Marshal(map[string]string{
 		"connectionString": sqliteNameResolutionDB(t),
 		// The 1s default is too tight on loaded macOS runners when many
-		// concurrent invocations queue lookups on the shared database. 4s is
-		// the most the default 5s updateInterval allows.
+		// concurrent invocations queue lookups on the database. 4s is the
+		// most the default 5s updateInterval allows.
 		"timeout": "4s",
 	})
 	require.NoError(t, err)
