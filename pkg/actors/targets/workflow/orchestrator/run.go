@@ -630,9 +630,9 @@ func (o *orchestrator) injectTimerReminderEvent(ctx context.Context, reminder *a
 	// the save that records its TimerCreated is still in flight, possibly on
 	// the host that lost the actor to this one. Refuse it, as an activity
 	// result ahead of its TaskScheduled is refused: the timer reminder
-	// retries, each retry reads the store again, and past the commit timeout
-	// the save has landed or failed. The pending TimerFired is stamped when
-	// the turn armed it.
+	// retries, and each retry reads the store again. The pending TimerFired
+	// is stamped when the turn armed it. Past the window the save is fenced
+	// before the firing is dropped, below.
 	if verdict == timerFiringNotCreated && common.InSchedulingDurableWindow(timerEvent.GetTimestamp().AsTime()) {
 		o.invalidateCachedState()
 		return true, todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("firing of timer %d from reminder '%s': %s: %w", timerID, reminder.Name, reason, common.ErrSchedulingNotDurable))
@@ -648,9 +648,18 @@ func (o *orchestrator) injectTimerReminderEvent(ctx context.Context, reminder *a
 			return true, todo.RunCompletedFalse, err
 		}
 	}
-	if verdict == timerFiringOtherFireTime {
+	switch verdict {
+	case timerFiringOtherFireTime:
 		if err := o.rearmTimer(ctx, state, timerID, created); err != nil {
 			return true, todo.RunCompletedFalse, wferrors.NewRecoverable(err)
+		}
+	case timerFiringNotCreated:
+		// Past the window the arming turn's save can still be in flight: the
+		// turn stamps the firing before it creates reminders and dispatches
+		// work, and only then starts its save. Acking would delete the only
+		// reminder a save that lands later records a TimerCreated for.
+		if err := o.fenceInFlightSave(ctx, state); err != nil {
+			return true, todo.RunCompletedFalse, err
 		}
 	}
 	log.Infof("Workflow actor '%s': dropping the firing of timer %d from reminder '%s': %s", o.actorID, timerID, reminder.Name, reason)

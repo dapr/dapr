@@ -903,8 +903,8 @@ func Test_deleteCancelledEventTimers(t *testing.T) {
 
 // timerStore is one state store shared by every orchestrator built on it, as
 // the hosts of one app share theirs. The metadata row's ETag is its version,
-// and a save presenting another ETag fails as a store would. A save can be
-// held, to stand for one still in flight on another host.
+// and a save presenting another ETag fails as a store would. The first save
+// can be held, to stand for one still in flight on another host.
 type timerStore struct {
 	lock    sync.Mutex
 	rows    map[string][]byte
@@ -916,11 +916,14 @@ type timerStore struct {
 	// historyLoads counts bulk reads of history rows.
 	historyLoads atomic.Int32
 
-	// hold, when non-nil, holds every save until it is closed; held is
-	// closed when the first save is held.
+	// hold, when non-nil, holds the first save until it is closed; held is
+	// closed when that save is held.
 	hold     chan struct{}
 	held     chan struct{}
 	heldOnce sync.Once
+	// peerSaves, when set, makes the next write find the row moved on, as
+	// when a peer's save lands between a read and that write.
+	peerSaves atomic.Bool
 }
 
 func newTimerStore(t *testing.T, generation uint64, history []*backend.HistoryEvent) *timerStore {
@@ -938,6 +941,12 @@ func newTimerStore(t *testing.T, generation uint64, history []*backend.HistoryEv
 	require.NoError(t, err)
 	require.NoError(t, applyToStore(s.rows, req))
 	return s
+}
+
+func (s *timerStore) currentVersion() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.version
 }
 
 func (s *timerStore) etag() *string {
@@ -977,15 +986,21 @@ func (s *timerStore) fake() *statefake.Fake {
 		}).
 		WithTransactionalStateOperationFn(func(ctx context.Context, _ bool, req *actorapi.TransactionalRequest, _ bool) error {
 			if s.hold != nil {
-				s.heldOnce.Do(func() { close(s.held) })
-				select {
-				case <-s.hold:
-				case <-ctx.Done():
-					return ctx.Err()
+				first := false
+				s.heldOnce.Do(func() { close(s.held); first = true })
+				if first {
+					select {
+					case <-s.hold:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 				}
 			}
 			s.lock.Lock()
 			defer s.lock.Unlock()
+			if s.peerSaves.CompareAndSwap(true, false) {
+				s.version++
+			}
 			for _, op := range req.Operations {
 				if u, ok := op.Request.(actorapi.TransactionalUpsert); ok && u.Key == wfenginestate.MetadataKey && u.ETag != nil && *u.ETag != *s.etag() {
 					return errors.New("etag mismatch")
@@ -1006,6 +1021,8 @@ type timerHost struct {
 	lock    sync.Mutex
 	creates []*actorapi.CreateReminderRequest
 	driven  [][]*backend.HistoryEvent
+	// createErr, when set, fails every reminder create.
+	createErr error
 }
 
 // newTimerHost builds a host whose engine runs turn, or abandons every turn
@@ -1016,6 +1033,9 @@ func newTimerHost(t *testing.T, instanceID string, store *timerStore, turn func(
 	reminders := remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
 		h.lock.Lock()
 		defer h.lock.Unlock()
+		if h.createErr != nil {
+			return h.createErr
+		}
 		h.creates = append(h.creates, req)
 		return nil
 	})
@@ -1109,11 +1129,12 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 
 	type outcome int
 	const (
-		driven     outcome = iota // fed to a turn
-		acked                     // dropped: nil error, RunCompletedFalse
-		gone                      // the instance is gone: RunCompletedTrue
-		notDurable                // refused until its TimerCreated may be saved
-		staleCache                // refused until the cache is reloaded
+		driven      outcome = iota // fed to a turn
+		acked                      // dropped: nil error, RunCompletedFalse
+		gone                       // the instance is gone: RunCompletedTrue
+		notDurable                 // refused until its TimerCreated may be saved
+		staleCache                 // refused until the cache is reloaded
+		rearmFailed                // refused: the saved timer has no reminder yet
 	)
 
 	tests := map[string]struct {
@@ -1136,6 +1157,12 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 		// expMetaGets and expHistoryLoads count the store reads the firing
 		// is judged with.
 		expMetaGets, expHistoryLoads int32
+		// expFenced is whether the metadata row is rewritten before the
+		// drop, so a save still in flight elsewhere fails.
+		expFenced bool
+		// peerSaves lands a peer's save between the judging read and the
+		// fence; createFails fails the re-arm.
+		peerSaves, createFails bool
 	}{
 		"a firing of the timer history waits on drives a turn": {
 			cached: with(created(fireAt)), firingAt: fireAt, stamped: armedLongAgo, exp: driven,
@@ -1156,13 +1183,17 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 			exp: acked, expMetaGets: 1,
 		},
 		"a firing of a timer not created, armed past the window, is dropped": {
-			cached: base, firingAt: earlier, stamped: armedLongAgo, exp: acked, expMetaGets: 1,
+			cached: base, firingAt: earlier, stamped: armedLongAgo, exp: acked, expMetaGets: 1, expFenced: true,
+		},
+		"a drop whose fence finds a peer's save is retried, not acked": {
+			cached: base, firingAt: earlier, stamped: armedLongAgo, peerSaves: true,
+			exp: staleCache, expMetaGets: 1,
 		},
 		"a firing of a timer not created, armed inside the window, is refused": {
 			cached: base, firingAt: earlier, stamped: armedNow, exp: notDurable,
 		},
 		"a firing of a timer not created, stamped past the window ahead, is dropped": {
-			cached: base, firingAt: earlier, stamped: armedFarAhead, exp: acked, expMetaGets: 1,
+			cached: base, firingAt: earlier, stamped: armedFarAhead, exp: acked, expMetaGets: 1, expFenced: true,
 		},
 		"a firing of a newer generation, armed inside the window, is refused": {
 			cached: with(created(fireAt)), firingAt: fireAt, stamped: armedNow, generation: generation + 1,
@@ -1170,15 +1201,23 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 		},
 		"a firing of a newer generation, armed past the window, is dropped": {
 			cached: with(created(fireAt)), firingAt: fireAt, stamped: armedLongAgo, generation: generation + 1,
-			exp: acked, expMetaGets: 1,
+			exp: acked, expMetaGets: 1, expFenced: true,
 		},
 		"a drop judged on a stale cache is retried, not acked": {
 			cached: base, stored: with(created(earlier)), firingAt: earlier, stamped: armedLongAgo,
 			exp: staleCache, expMetaGets: 1,
 		},
+		"a re-arm judged on a stale cache is retried, not re-armed": {
+			cached: with(created(earlier)), stored: with(created(fireAt)), firingAt: later, stamped: armedLongAgo,
+			exp: staleCache, expMetaGets: 1,
+		},
+		"a re-arm that fails leaves the firing unacked": {
+			cached: with(created(fireAt)), firingAt: earlier, stamped: armedLongAgo, createFails: true,
+			exp: rearmFailed, expMetaGets: 1,
+		},
 		"a drop judged on a fresh load is not probed again": {
 			stored: base, firingAt: earlier, stamped: armedLongAgo,
-			exp: acked, expMetaGets: 1, expHistoryLoads: 1,
+			exp: acked, expMetaGets: 1, expHistoryLoads: 1, expFenced: true,
 		},
 		"a drop judged on a cache whose instance is gone acks the reminder": {
 			cached: base, noRow: true, firingAt: earlier, stamped: armedLongAgo,
@@ -1202,6 +1241,10 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 				store.version++ // a peer saved since the cache was loaded
 			}
 			h := newTimerHost(t, instanceID, store, nil)
+			if test.createFails {
+				h.createErr = status.Error(codes.ResourceExhausted, "scheduler is full")
+			}
+			store.peerSaves.Store(test.peerSaves)
 			if test.cached != nil {
 				h.orch.state = cachedWithETag(test.cached, "1")
 				h.orch.state.Generation = generation
@@ -1209,6 +1252,7 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 			}
 
 			firingGen := cmp.Or(test.generation, generation)
+			version := store.currentVersion()
 			completed, err := h.orch.runWorkflow(t.Context(), timerFiring(t, timerID, test.firingAt, test.stamped, firingGen))
 			creates, turns := h.snapshot()
 
@@ -1236,6 +1280,16 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 				require.Error(t, err)
 				assert.True(t, wferrors.IsRecoverable(err), "%v", err)
 				assert.False(t, common.IsSchedulingNotDurable(err), "%v", err)
+				assert.Nil(t, h.orch.state, "the retry must read the store again")
+			case rearmFailed:
+				assert.Equal(t, todo.RunCompletedFalse, completed)
+				require.Error(t, err, "the firing must stay until the timer is re-armed")
+				assert.True(t, wferrors.IsRecoverable(err), "%v", err)
+				assert.False(t, common.IsSchedulingNotDurable(err), "%v", err)
+			}
+			if !test.peerSaves {
+				fenced := store.currentVersion() != version
+				assert.Equal(t, test.expFenced, fenced, "metadata row rewritten")
 			}
 			if test.exp != driven {
 				assert.Empty(t, turns, "a firing that is not fed to a turn runs none")
@@ -1330,4 +1384,79 @@ func Test_runWorkflow_timerFiringAheadOfItsSave(t *testing.T) {
 	require.Len(t, turns, 1, "the retried firing drives a turn once the timer is saved")
 	require.Len(t, turns[0], 1)
 	assert.Equal(t, int32(0), turns[0][0].GetTimerFired().GetTimerId())
+}
+
+// Test_runWorkflow_timerFiringPastWindowFencesItsSave verifies that a firing
+// dropped past the window cannot strand a timer whose save is still in
+// flight. Host A runs a turn that arms timer 0 and holds its save, as when a
+// slow scheduler delays the save past the window and A loses the actor
+// mid-save. Host B gets the firing, judges it past the window and drops it,
+// but first rewrites the metadata row, so A's save fails its ETag check and
+// records no TimerCreated without a reminder. A's turn stays in the inbox
+// to run again and re-arm the timer.
+func Test_runWorkflow_timerFiringPastWindowFencesItsSave(t *testing.T) {
+	t.Parallel()
+
+	const instanceID = "wf-timer-past-window-fence"
+	history := terminalHistory(instanceID)[:2]
+	store := newTimerStore(t, 0, history)
+	store.rows["inbox-000000"], _ = proto.Marshal(&backend.HistoryEvent{
+		EventId: -1, Timestamp: timestamppb.Now(),
+		EventType: &protos.HistoryEvent_EventRaised{EventRaised: &protos.EventRaisedEvent{Name: "go"}},
+	})
+	meta, err := proto.Marshal(&backend.BackendWorkflowStateMetadata{InboxLength: 1, HistoryLength: uint64(len(history))})
+	require.NoError(t, err)
+	store.rows[wfenginestate.MetadataKey] = meta
+	store.hold, store.held = make(chan struct{}), make(chan struct{})
+
+	fireAt := timestamppb.Now()
+	applier := runtimestate.NewApplier("testapp", "default")
+	a := newTimerHost(t, instanceID, store, func(wi *backend.WorkflowWorkItem) {
+		for _, e := range wi.NewEvents {
+			_ = runtimestate.AddEvent(wi.State, e)
+		}
+		_, aerr := applier.Actions(wi.State, nil, []*protos.WorkflowAction{{
+			Id:                 0,
+			WorkflowActionType: &protos.WorkflowAction_CreateTimer{CreateTimer: &protos.CreateTimerAction{FireAt: fireAt}},
+		}}, nil, nil)
+		assert.NoError(t, aerr)
+	})
+	b := newTimerHost(t, instanceID, store, nil)
+
+	turnA := make(chan error, 1)
+	go func() {
+		_, aerr := a.orch.runWorkflow(t.Context(), &actorapi.Reminder{Name: "new-event-go"})
+		turnA <- aerr
+	}()
+	select {
+	case <-store.held:
+	case <-t.Context().Done():
+		require.FailNow(t, "host A's save was never held")
+	}
+	creates, _ := a.snapshot()
+	require.Len(t, creates, 1, "host A arms the timer before it saves")
+
+	// The firing as it reaches B once the window has passed.
+	var dt backend.DurableTimer
+	require.NoError(t, creates[0].Data.UnmarshalTo(&dt))
+	dt.TimerEvent.Timestamp = timestamppb.New(time.Now().Add(-2 * common.SchedulingDurableWindow()))
+	data, err := anypb.New(&dt)
+	require.NoError(t, err)
+
+	completed, err := b.orch.runWorkflow(t.Context(), &actorapi.Reminder{Name: creates[0].Name, Data: data})
+	require.NoError(t, err, "a firing past the window is dropped")
+	assert.Equal(t, todo.RunCompletedFalse, completed)
+	_, turns := b.snapshot()
+	assert.Empty(t, turns)
+
+	close(store.hold)
+	require.Error(t, <-turnA, "host A's save must fail its ETag check")
+
+	store.lock.Lock()
+	defer store.lock.Unlock()
+	var stored backend.BackendWorkflowStateMetadata
+	require.NoError(t, proto.Unmarshal(store.rows[wfenginestate.MetadataKey], &stored))
+	assert.Equal(t, uint64(len(history)), stored.GetHistoryLength(), "no TimerCreated may be saved")
+	assert.Equal(t, uint64(1), stored.GetInboxLength(), "the event A's turn ran on waits to run again")
+	assert.Contains(t, store.rows, "inbox-000000")
 }

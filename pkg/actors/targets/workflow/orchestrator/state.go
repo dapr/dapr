@@ -281,6 +281,31 @@ func (o *orchestrator) confirmCachedState(ctx context.Context, state *wfenginest
 	}
 }
 
+// fenceInFlightSave rewrites the metadata row unchanged, conditional on the
+// ETag state was read with, before a message is acked on the strength of
+// something the stored history lacks. A save still in flight from a host
+// that lost this actor carries that ETag too: it fails its check, and its
+// turn runs again against the store. If the conditional write fails, a save
+// has landed since state was read: the cache is dropped and the error is
+// recoverable, so the sender retries against the new history. A store that
+// serves no ETag cannot be fenced. Either way the cached ETag is no longer
+// the row's, so the cache is dropped.
+func (o *orchestrator) fenceInFlightSave(ctx context.Context, state *wfenginestate.State) error {
+	if state.MetadataETag() == nil {
+		return nil
+	}
+	req, err := state.GetMetadataFenceRequest(o.actorID)
+	if err != nil {
+		return err
+	}
+	err = o.actorState.TransactionalStateOperation(ctx, true, req, false)
+	o.invalidateCachedState()
+	if err != nil {
+		return wfengerrors.NewRecoverable(fmt.Errorf("failed to fence an in-flight save: %w", err))
+	}
+	return nil
+}
+
 // rowVerdict is what the store's metadata row says about a cached state.
 type rowVerdict int
 
