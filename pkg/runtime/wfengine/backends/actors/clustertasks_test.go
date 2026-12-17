@@ -263,7 +263,7 @@ func Test_onCompletion(t *testing.T) {
 		dereg()
 	})
 
-	t.Run("non-local placement falls back to the watch stream", func(t *testing.T) {
+	t.Run("non-local placement keeps the registration and watches", func(t *testing.T) {
 		t.Parallel()
 		be, _ := newClusterTasksTestBackendPlaced(t, false)
 
@@ -277,7 +277,7 @@ func Test_onCompletion(t *testing.T) {
 		})
 		t.Cleanup(dereg)
 
-		assert.Equal(t, 0, be.pending.Len(), "watch fallback must not hold a pending-map registration")
+		assert.Equal(t, 1, be.pending.Len(), "a result reported to this daprd must be delivered here")
 
 		require.NoError(t, be.CompleteWorkflowTask(ctx, &protos.WorkflowResponse{
 			InstanceId: "w2",
@@ -287,7 +287,7 @@ func Test_onCompletion(t *testing.T) {
 		case err := <-errCh:
 			require.NoError(t, err)
 		case <-ctx.Done():
-			require.Fail(t, "timed out waiting for the watch-stream delivery")
+			require.Fail(t, "timed out waiting for the delivery")
 		}
 		assert.Equal(t, "w2", (<-respCh).GetInstanceId())
 	})

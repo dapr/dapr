@@ -126,6 +126,20 @@ var testForceWatchFallback = envBudget("DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK"
 // it. Not a supported production knob.
 var testCutWatchResults = envBudget("DAPR_WORKFLOW_TEST_CUT_WATCH_RESULTS")
 
+// testRemoteAtDispatch is a test-only fault injection: the first N activity
+// waits find their executor key on another daprd when they register, as when
+// the registration's placement lookup is answered from a table that moved
+// the key after the dispatch. Not a supported production knob.
+var testRemoteAtDispatch = envBudget("DAPR_WORKFLOW_TEST_REMOTE_AT_DISPATCH")
+
+// testActivityWatchGate is a test-only fault injection: an activity watch
+// stream opens only once the file at this path exists, so a test can keep
+// completions parked on executor actors for as long as it needs. Not a
+// supported production knob.
+var testActivityWatchGate = sync.OnceValue(func() string {
+	return os.Getenv("DAPR_WORKFLOW_TEST_ACTIVITY_WATCH_GATE")
+})
+
 var errTestCutWatchResult = errors.New("TEST INJECTION: watch stream cut after the executor actor sent its completion")
 
 // testActivityWatchDelay is a test-only fault injection: on the watch-stream

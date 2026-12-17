@@ -66,7 +66,7 @@ type cancelscope struct {
 
 const (
 	cancelscopeInstances = 24
-	cancelscopeHold      = 15 * time.Second
+	cancelscopeHold      = 5 * time.Second
 )
 
 func (c *cancelscope) Setup(t *testing.T) []framework.Option {

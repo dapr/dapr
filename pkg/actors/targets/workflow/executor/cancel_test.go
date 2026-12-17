@@ -27,6 +27,14 @@ import (
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 )
 
+func cancelTypes(canc []parkedCancel) []string {
+	types := make([]string, 0, len(canc))
+	for _, c := range canc {
+		types = append(types, c.taskType)
+	}
+	return types
+}
+
 func typedWatchReq(taskType string) *internalsv1pb.InternalInvokeRequest {
 	return internalsv1pb.NewInternalInvokeRequest(MethodWatchComplete).
 		WithActor(haltTestActorType, "abc").
@@ -109,10 +117,7 @@ func Test_cancelsOfBothTypesAreHandedOff(t *testing.T) {
 		require.NoError(t, err)
 	}
 	_, canc := e.deactivate()
-	assert.ElementsMatch(t, []parkedCancel{
-		{taskType: TaskTypeWorkflow},
-		{taskType: TaskTypeActivity},
-	}, canc)
+	assert.ElementsMatch(t, []string{TaskTypeWorkflow, TaskTypeActivity}, cancelTypes(canc))
 }
 
 // Test_cancelWhoseSendFailedIsHandedOff: a watch stream is answered with a
@@ -128,7 +133,7 @@ func Test_cancelWhoseSendFailedIsHandedOff(t *testing.T) {
 	require.Equal(t, int32(codes.Aborted), res.GetStatus().GetCode())
 
 	_, canc := e.deactivate()
-	assert.Equal(t, []parkedCancel{{taskType: TaskTypeWorkflow}}, canc)
+	assert.Equal(t, []string{TaskTypeWorkflow}, cancelTypes(canc))
 }
 
 // Test_completionBeatsCancellation: a task's completion parked before its
@@ -182,7 +187,7 @@ func Test_retireDuringFailedCancelSendHandsItOff(t *testing.T) {
 
 	select {
 	case canc := <-retired:
-		assert.Equal(t, []parkedCancel{{taskType: TaskTypeWorkflow}}, canc)
+		assert.Equal(t, []string{TaskTypeWorkflow}, cancelTypes(canc))
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the retirement did not finish")
 	}

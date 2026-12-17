@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
@@ -104,9 +105,18 @@ type cancelRecord struct {
 	served bool
 	// handoffs is its handoff count, and movable whether a retiring actor
 	// may hand it off at all: not when it arrived by a forward that carries
-	// no count.
+	// no count. at is when it was first recorded on any actor.
 	handoffs int
 	movable  bool
+	at       time.Time
+}
+
+// parkedAtOr returns the parked time a handed-off result carries, or now.
+func parkedAtOr(m map[string]*internalsv1pb.ListStringValue, now time.Time) time.Time {
+	if at, ok := parkedAtIn(m); ok {
+		return at
+	}
+	return now
 }
 
 func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (res *internalsv1pb.InternalInvokeResponse, err error) {
@@ -183,6 +193,7 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		id = uuid.NewString()
 	}
 	d.Headers[MetadataDelivery] = &internalsv1pb.ListStringValue{Values: []string{id}}
+	d.Headers[MetadataParkedAt] = parkedAtValue(parkedAtOr(req.GetMetadata(), time.Now()))
 	data := req.GetMessage().GetData().GetValue()
 
 	// The waiter for this task normally lives on this host (it shares this
@@ -569,7 +580,7 @@ func (e *executor) cancel(req *internalsv1pb.InternalInvokeRequest) (func(), err
 	// forward that carries no handoff count (it never moves again).
 	taskType := taskTypeOf(req, e.actorID)
 	if e.cancels[taskType] == nil {
-		c := &cancelRecord{movable: !isForwarded(req)}
+		c := &cancelRecord{movable: !isForwarded(req), at: parkedAtOr(req.GetMetadata(), time.Now())}
 		if n, ok := handoffsIn(req.GetMetadata()); ok {
 			c.handoffs, c.movable = n, true
 		}
@@ -695,7 +706,7 @@ func (e *executor) deactivate() ([]*internalsv1pb.InternalInvokeResponse, []park
 	var canc []parkedCancel
 	for t, c := range e.cancels {
 		if !c.served && c.movable {
-			canc = append(canc, parkedCancel{taskType: t, handoffs: c.handoffs})
+			canc = append(canc, parkedCancel{taskType: t, handoffs: c.handoffs, at: c.at})
 		}
 	}
 	e.mu.Unlock()

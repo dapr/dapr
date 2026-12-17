@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -365,26 +366,131 @@ func Test_haltHandsOffAcrossConsecutiveRebalances(t *testing.T) {
 	assert.Equal(t, []byte("genuine"), watchOnce(t, f, key, TaskTypeWorkflow))
 }
 
-// Test_handoffBudget covers a completion that nothing consumes. It moves at
-// most maxHandoffs times, then a retirement drops it.
-func Test_handoffBudget(t *testing.T) {
+// parkedAtReq is completeReq for a result that first parked at at, as one
+// handed off from another daprd carries.
+func parkedAtReq(taskType string, data []byte, at time.Time) *internalsv1pb.InternalInvokeRequest {
+	req := completeReq(taskType, data)
+	req.Metadata[MetadataParkedAt] = parkedAtValue(at)
+	return req
+}
+
+// Test_handoffFollowsKeyBeyondCount covers a completion whose key moves more
+// often than maxHandoffs before its watcher takes it, as during worker churn.
+// It is younger than the handoff window, so it keeps following the key.
+func Test_handoffFollowsKeyBeyondCount(t *testing.T) {
 	t.Parallel()
 
 	f := newQueuedDeactivationHaltFactory(pending.New())
 	const key = "wf6"
 
-	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("orphan")))
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("genuine")))
 	require.NoError(t, err)
 
-	for round := range maxHandoffs {
+	for round := range maxHandoffs + 2 {
 		require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 		require.Eventually(t, func() bool { return parkedOn(f, key) }, 5*time.Second, 10*time.Millisecond,
 			"handoff %d did not arrive", round+1)
 	}
+	assert.Equal(t, []byte("genuine"), watchOnce(t, f, key, TaskTypeWorkflow))
+}
+
+// Test_handoffWindowEnds covers a completion that nothing consumed for longer
+// than the handoff window. A retirement drops it.
+func Test_handoffWindowEnds(t *testing.T) {
+	t.Parallel()
+
+	f := newQueuedDeactivationHaltFactory(pending.New())
+	const key = "wf6b"
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
+		parkedAtReq(TaskTypeWorkflow, []byte("orphan"), time.Now().Add(-handOffWindow-time.Second)))
+	require.NoError(t, err)
 
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 	assert.Never(t, func() bool { return parkedOn(f, key) }, time.Second, 50*time.Millisecond,
-		"a completion moved more than maxHandoffs times")
+		"a completion older than the handoff window was handed off")
+}
+
+// Test_cancelHandoffFollowsKeyBeyondCount: a cancellation handed off
+// maxHandoffs times already, and younger than the handoff window, is handed
+// off again.
+func Test_cancelHandoffFollowsKeyBeyondCount(t *testing.T) {
+	t.Parallel()
+
+	p := pending.New()
+	f := newHaltTestFactory(t, p)
+	const key = "abc::0::0"
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
+		internalsv1pb.NewInternalInvokeRequest(MethodCancel).
+			WithActor(haltTestActorType, key).
+			WithContentType(invokev1.ProtobufContentType).
+			WithMetadata(map[string][]string{
+				MetadataTaskType:  {TaskTypeActivity},
+				MetadataForwarded: {forwardedValue},
+				MetadataHandoffs:  {strconv.Itoa(maxHandoffs)},
+				MetadataParkedAt:  {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+			}))
+	require.NoError(t, err)
+
+	got := make(chan pending.Result, 1)
+	dereg := p.RegisterCallback(PendingKey(TaskTypeActivity, key), func(res pending.Result) {
+		got <- res
+	})
+	t.Cleanup(dereg)
+
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	select {
+	case res := <-got:
+		assert.True(t, res.Cancelled)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the cancellation was not handed off")
+	}
+}
+
+// Test_handOffStopsAtWindowEnd: a handoff whose key's owner cannot be reached
+// keeps trying until the result's handoff window ends, and then stops.
+func Test_handOffStopsAtWindowEnd(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	routerFake := routerfake.New().
+		WithCallWithoutRetriesFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			attempts.Add(1)
+			return nil, fmt.Errorf("failed to lookup actor: %w", messages.ErrActorNoAddress.WithFormat(req.GetActor().GetActorId()))
+		})
+	f := &factory{
+		actorType: haltTestActorType,
+		actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			return routerFake, nil
+		}),
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+	}
+	const key = "wf6c"
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
+		parkedAtReq(TaskTypeWorkflow, []byte("r"), time.Now().Add(-handOffWindow+time.Second)))
+	require.NoError(t, err)
+	require.NoError(t, f.HaltAll(t.Context()))
+
+	require.Eventually(t, func() bool { return attempts.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+	time.Sleep(2 * time.Second)
+	stopped := attempts.Load()
+	time.Sleep(time.Second + 200*time.Millisecond)
+	assert.Equal(t, stopped, attempts.Load(), "the handoff kept trying after its window ended")
+}
+
+// Test_handOffUntil: a handoff keeps trying until the end of the result's
+// handoff window, or for forwardTimeout when the result carries no parked
+// time.
+func Test_handOffUntil(t *testing.T) {
+	t.Parallel()
+
+	at := time.Now().Add(-time.Minute)
+	assert.Equal(t, at.Add(handOffWindow), handOffUntil(at))
+	assert.WithinDuration(t, time.Now().Add(forwardTimeout), handOffUntil(time.Time{}), time.Second)
 }
 
 // Test_idleRetirementHandsOffParkedCompletion covers a completion that parks

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +76,21 @@ type ClusterTasksBackend struct {
 	// cutWatchResults counts DAPR_WORKFLOW_TEST_CUT_WATCH_RESULTS
 	// injections.
 	cutWatchResults atomic.Int64
+	// remoteAtDispatch counts DAPR_WORKFLOW_TEST_REMOTE_AT_DISPATCH
+	// injections.
+	remoteAtDispatch atomic.Int64
+}
+
+// remoteAtDispatchForTest reports whether this activity wait must find its
+// executor key on another daprd when it registers, under
+// DAPR_WORKFLOW_TEST_REMOTE_AT_DISPATCH.
+func (be *ClusterTasksBackend) remoteAtDispatchForTest(taskType, key string) bool {
+	budget := testRemoteAtDispatch()
+	if budget == 0 || taskType != executor.TaskTypeActivity || be.remoteAtDispatch.Add(1) > budget {
+		return false
+	}
+	log.Warnf("TEST INJECTION: treating the executor key of activity task '%s' as on another daprd at registration", key)
+	return true
 }
 
 // cutWatchResultForTest reports whether this watch stream must drop the
@@ -301,9 +317,10 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 	ctx, cancel := context.WithTimeout(context.Background(), onCompletionClaimTimeout)
 	defer cancel()
 
-	if be.forceWatchFallbackForTest() {
+	forced := be.forceWatchFallbackForTest()
+	if forced {
 		log.Warnf("TEST INJECTION: using the watch-stream fallback for %s task '%s'", taskType, key)
-	} else if be.executorLocal(ctx, key) {
+	} else if !be.remoteAtDispatchForTest(taskType, key) && be.executorLocal(ctx, key) {
 		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteWaitLocal)
 
 		// Drain a parked stale payload WITHOUT consuming the registration:
@@ -319,13 +336,26 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		return deregister
 	}
 
-	// Non-local executor: the pending registration cannot be fed, so replace
-	// it with the watch stream. A delivery that raced the registration has
-	// already invoked cb; the watch just delivers again and the arbiter
-	// picks the winner.
-	deregister()
-
+	// Non-local executor key. The registration stays: the worker that runs
+	// the task is connected to this daprd and reports its result here, where
+	// it is delivered without leaving the process. A result reported to
+	// another daprd parks on the executor actor at the key's owner, which is
+	// watched for it. An activity waiter follows the key with the follower,
+	// which keeps watching until the key is local again or the wait ends,
+	// so neither a broken watch stream nor a further move fails the wait. A
+	// delivery that raced the registration has already invoked cb; the
+	// watch just delivers again and the arbiter picks the winner. Under the
+	// test injection the registration is dropped, so every result parks on
+	// the executor actor.
 	diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteWaitWatch)
+
+	if forced {
+		deregister()
+	} else if f != nil {
+		f.arm()
+		f.moved()
+		return deregister
+	}
 
 	wctx, wcancel := context.WithCancel(context.Background())
 	go func() {
@@ -356,14 +386,18 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 			}
 		}
 	}()
-	return wcancel
+	return func() {
+		deregister()
+		wcancel()
+	}
 }
 
-// follower keeps a local activity waiter reachable after placement moves its
-// executor key off this daprd. The waiter registered in the pending map while
-// the key was local. Completions sent to this daprd still reach it there, but
-// completions sent to any other daprd are forwarded to the executor actor at
-// the key's new owner, where nothing waits for them. The run-activity
+// follower keeps a local activity waiter reachable while its executor key is
+// on another daprd: when the key was there at registration, or placement
+// moves it off this daprd later. The waiter is registered in the pending map
+// either way. Completions sent to this daprd reach it there, but completions
+// sent to any other daprd are forwarded to the executor actor at the key's
+// owner, where nothing waits for them. The run-activity
 // reminder holds no placement claim, so the move does not cancel the activity
 // either. Without the follower the activity waits until something unrelated
 // ends the work item.
@@ -376,11 +410,12 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 // run again because of a move. A result delivered both ways is settled once
 // by durabletask's arbiter.
 //
-// The follower acts only once onCompletion has found the key local and
-// drained any parked payload. A move reported before then (a placement
-// dissemination can hold the lookup back) is kept and acted on at that point.
-// If the lookup finds the key elsewhere, the watch-stream fallback waits
-// instead and the follower never runs, so one wait never has two watches.
+// The follower acts only once onCompletion has looked the key up, and drained
+// any parked payload if the key is local. A move reported before then (a
+// placement dissemination can hold the lookup back) is kept and acted on at
+// that point. If the lookup finds the key elsewhere, onCompletion starts the
+// follower at once and opens no watch-stream fallback, so one wait never has
+// two watches.
 type follower struct {
 	be       *ClusterTasksBackend
 	taskType string
@@ -444,8 +479,8 @@ func (be *ClusterTasksBackend) newFollower(taskType, key string, newMsg func() p
 }
 
 // moved is called on the placement dissemination path each time the key is
-// found hosted elsewhere, so it only signals. The goroutine starts on the
-// first move.
+// found hosted elsewhere, and by onCompletion when the key is elsewhere at
+// registration, so it only signals. The goroutine starts on the first call.
 func (f *follower) moved() {
 	if f.ctx.Err() != nil {
 		return
@@ -464,8 +499,8 @@ func (f *follower) moved() {
 	}
 }
 
-// arm lets the follower act on moves, once onCompletion found the key local.
-// A move reported before then is acted on now.
+// arm lets the follower act on moves, once onCompletion has looked the key
+// up. A move reported before then is acted on now.
 func (f *follower) arm() {
 	f.lock.Lock()
 	f.armed = true
@@ -619,6 +654,19 @@ func (be *ClusterTasksBackend) watchCompletion(ctx context.Context, taskType, ke
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(d):
+		}
+	}
+	if gate := testActivityWatchGate(); gate != "" && taskType == executor.TaskTypeActivity {
+		log.Warnf("TEST INJECTION: holding the watch stream for activity task '%s' back until %s exists", key, gate)
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
 		}
 	}
 
