@@ -59,10 +59,6 @@ type factory struct {
 	pending      *pending.Pending
 	durables     *todo.Durables
 
-	// siblingPark is how long a sibling copy stays parked; zero means
-	// siblingParkWindow.
-	siblingPark time.Duration
-
 	// acked holds the deliveries acknowledged on this host before a copy
 	// handed off to it arrived; see ack.
 	acked ackedDeliveries
@@ -72,31 +68,43 @@ type factory struct {
 }
 
 // ackedDeliveries holds delivery IDs, each until the handoff window from
-// when it was added has passed: a handoff stops trying by then.
+// when it was added has passed: a handoff stops trying by then. Each records
+// whether only the twin's actor acknowledged it (see ackTwin).
 type ackedDeliveries struct {
 	mu    sync.Mutex
-	until map[string]time.Time
+	until map[string]ackedDelivery
 }
 
-func (a *ackedDeliveries) add(id string, now time.Time) {
+type ackedDelivery struct {
+	until    time.Time
+	fromTwin bool
+}
+
+func (a *ackedDeliveries) add(id string, now time.Time, fromTwin bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for k, until := range a.until {
-		if !now.Before(until) {
+	for k, ad := range a.until {
+		if !now.Before(ad.until) {
 			delete(a.until, k)
 		}
 	}
 	if a.until == nil {
-		a.until = make(map[string]time.Time)
+		a.until = make(map[string]ackedDelivery)
 	}
-	a.until[id] = now.Add(HandOffWindow)
+	if prev, ok := a.until[id]; ok && !prev.fromTwin {
+		fromTwin = false
+	}
+	a.until[id] = ackedDelivery{until: now.Add(HandOffWindow), fromTwin: fromTwin}
 }
 
-func (a *ackedDeliveries) has(id string, now time.Time) bool {
+func (a *ackedDeliveries) has(id string, now time.Time) (acked, fromTwin bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	until, ok := a.until[id]
-	return ok && now.Before(until)
+	ad, ok := a.until[id]
+	if !ok || !now.Before(ad.until) {
+		return false, false
+	}
+	return true, ad.fromTwin
 }
 
 func New(ctx context.Context, opts Options) (targets.Factory, error) {
@@ -125,7 +133,6 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		actors:       opts.Actors,
 		placement:    placement,
 		deactivateCh: deactivateCh,
-		siblingPark:  testSiblingParkWindow(),
 		pending:      opts.Pending,
 		durables:     opts.Durables,
 	}, nil

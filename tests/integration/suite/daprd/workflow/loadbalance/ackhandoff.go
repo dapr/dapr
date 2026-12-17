@@ -75,12 +75,9 @@ func (a *ackhandoff) Setup(t *testing.T) []framework.Option {
 			daprd.WithExecOptions(
 				// A result that reaches its key's owner before the watch
 				// stream does also parks a copy on the task's key in the
-				// other format, which nothing takes here. The copy's actor
-				// goes idle when the shortened park window ends.
-				exec.WithEnvVars(t,
-					"DAPR_WORKFLOW_TEST_ACK_GATE", a.gate,
-					"DAPR_WORKFLOW_TEST_SIBLING_PARK_WINDOW", "1s",
-				),
+				// other format, which nothing takes here. The waiter's
+				// acknowledgement of the result drops that copy too.
+				exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_ACK_GATE", a.gate),
 				exec.WithStdout(a.logline.Stdout()),
 				exec.WithStderr(a.logline.Stderr()),
 			),
@@ -186,13 +183,16 @@ func (a *ackhandoff) Run(t *testing.T, ctx context.Context) {
 	// new daprd's executor actors retire and hand it the results they hold.
 	// Each acknowledgement is held in a goroutine of its own, so its log
 	// line can come after the workflow completed: both counts are read
-	// again until they agree.
+	// again until they agree. A result that parked before its watch stream
+	// came has a twin on the task's key in the other format, which moves
+	// with its key too: only the handoffs from the tasks' own keys, which
+	// end in "::0", are counted.
 	disconnect()
 	var held int
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		held = a.logline.Count("TEST INJECTION: holding the acknowledgement of the activity completion")
 		assert.Positive(c, held, "no result reached daprd 0 on a watch stream")
-		assert.Equal(c, held, a.joined.Count("handed off a parked completion to the owner of its key"))
+		assert.Equal(c, held, a.joined.Count("::0': handed off a parked completion to the owner of its key"))
 	}, time.Second*15, time.Millisecond*10)
 	assert.Zero(t, a.joined.Count("failed to hand off a parked"))
 	executorType := a.workflow.ExecutorActorType(0)
@@ -202,6 +202,6 @@ func (a *ackhandoff) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, os.WriteFile(a.gate, nil, 0o600))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		n, _ := a.workflow.DaprN(0).ActiveActorCount(c, ctx, executorType)
-		assert.Zero(c, n, "executor actors on daprd 0 still hold results whose watchers acknowledged them")
+		assert.Zero(c, n, "executor actors on daprd 0 still hold results whose watchers acknowledged them, or their twins")
 	}, time.Second*10, time.Millisecond*10)
 }

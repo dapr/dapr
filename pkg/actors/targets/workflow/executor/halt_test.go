@@ -421,6 +421,28 @@ func Test_handoffWindowEnds(t *testing.T) {
 		"a completion older than the handoff window was handed off")
 }
 
+// Test_twinStopsAtBudget covers a twin whose other copy a waiter took on an
+// executor of a build without twins, which cannot acknowledge it. It stops
+// following its key once its handoff window and budget are spent, as any
+// result that nothing consumes.
+func Test_twinStopsAtBudget(t *testing.T) {
+	t.Parallel()
+
+	f := newQueuedDeactivationHaltFactory(pending.New())
+	const key = "wf::7::0"
+
+	req := movedReq(TaskTypeActivity, []byte("taken elsewhere"), time.Now().Add(-HandOffWindow-time.Second), maxHandoffs)
+	req.Metadata[MetadataDelivery] = &internalsv1pb.ListStringValue{Values: []string{"twin-7"}}
+	req.Metadata[MetadataTwin] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, parkedOn(f, key))
+
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+	assert.Never(t, func() bool { return parkedOn(f, key) }, time.Second, 50*time.Millisecond,
+		"a twin past its handoff window and budget was handed off")
+}
+
 // Test_handoffPastWindowWithMovesLeft covers a completion older than the
 // handoff window that has moves left of maxHandoffs. It is handed off, as a
 // build before the window hands it off, until its moves are spent.
@@ -750,7 +772,9 @@ func Test_handOffCancellationDoesNotWaitForBlockedCompletion(t *testing.T) {
 		assert.Fail(t, "the cancellation waited behind a completion of another type")
 	}
 
-	// Taking the first completion lets the second one park, which ends its
-	// handoff call.
-	assert.Equal(t, []byte("one"), watchOnce(t, f, "abc", TaskTypeWorkflow))
+	// Taking a completion lets the other one park, which ends its handoff
+	// call. The cancellation delivered on the new owner lets that actor
+	// retire and hand its completion on, so the two can reach the next actor
+	// in either order.
+	assert.Contains(t, []string{"one", "two"}, string(watchOnce(t, f, "abc", TaskTypeWorkflow)))
 }

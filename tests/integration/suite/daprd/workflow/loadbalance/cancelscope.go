@@ -213,6 +213,13 @@ func (c *cancelscope) Run(t *testing.T, ctx context.Context) {
 	released.Store(true)
 	close(release)
 
+	// A turn cancelled during the hold runs again only when the workflow
+	// janitor next looks at its workflow, every 20s. A second event starts a
+	// new turn on daprd 0 at once, so the test does not wait for the janitor.
+	for _, id := range colliders {
+		require.NoError(t, cl.RaiseEvent(ctx, id, "proceed"))
+	}
+
 	require.EventuallyWithT(t, func(col *assert.CollectT) {
 		for _, id := range slices.Concat(ids, colliders) {
 			meta, err := cl.FetchWorkflowMetadata(ctx, id)

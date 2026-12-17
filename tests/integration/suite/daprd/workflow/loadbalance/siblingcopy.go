@@ -41,9 +41,9 @@ func init() {
 // first. With no waiter and no watch stream there, the executor actor also
 // forwards a copy to the task's key in the format of daprds from before the
 // activity key change, which wait on that key during a rolling upgrade. No
-// such daprd runs here, so nothing takes the copy. Once the workflow
-// completed, every executor actor must go idle: the copy must not keep its
-// actor active.
+// such daprd runs here, so nothing takes the copy. The waiter takes the
+// result on the task's key, which drops the copy too: once the workflow
+// completed, every executor actor must go idle.
 type siblingcopy struct {
 	workflow *workflow.Workflow
 	gate     string
@@ -56,7 +56,6 @@ func (s *siblingcopy) Setup(t *testing.T) []framework.Option {
 		workflow.WithDaprdOptions(0, daprd.WithExecOptions(exec.WithEnvVars(t,
 			"DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK", "1000000",
 			"DAPR_WORKFLOW_TEST_ACTIVITY_WATCH_GATE", s.gate,
-			"DAPR_WORKFLOW_TEST_SIBLING_PARK_WINDOW", "1s",
 		))),
 	)
 

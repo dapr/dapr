@@ -183,22 +183,22 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	if isForwarded(req) {
 		d.Headers[MetadataForwarded] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
 	}
-	n, counted := handoffsIn(req.GetMetadata())
-	if counted {
+	if n, counted := handoffsIn(req.GetMetadata()); counted {
 		d.Headers[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
 	}
-	// A forwarded completion without a handoff count is a copy from the
-	// task's key in the other format (see forwardSibling).
-	sibling := isForwarded(req) && !counted
-	// A handed-off completion keeps the delivery ID it was sent under, so an
-	// acknowledgement that reaches this actor still matches it.
+	if isTwin(req.GetMetadata()) {
+		d.Headers[MetadataTwin] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
+	}
+	// A handed-off completion, and a twin, keep the delivery ID they were
+	// sent under, so an acknowledgement that reaches this actor still matches.
 	id := deliveryOf(req.GetMetadata())
 	handedOff := id != ""
 	if !handedOff {
 		id = uuid.NewString()
 	}
 	d.Headers[MetadataDelivery] = &internalsv1pb.ListStringValue{Values: []string{id}}
-	d.Headers[MetadataParkedAt] = parkedAtValue(parkedAtOr(req.GetMetadata(), time.Now()))
+	at := parkedAtOr(req.GetMetadata(), time.Now())
+	d.Headers[MetadataParkedAt] = parkedAtValue(at)
 	data := req.GetMessage().GetData().GetValue()
 
 	// The waiter for this task normally lives on this host (it shares this
@@ -211,8 +211,12 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// park are one critical section: a claim can never observe the channel
 	// empty after the map was checked but before the park lands.
 	e.mu.Lock()
-	if handedOff && e.receivedLocked(id) {
+	if handedOff && e.receivedLocked(d) {
+		idle := e.emptyLocked()
 		e.mu.Unlock()
+		if idle {
+			e.tryDeactivate()
+		}
 		return nil, nil
 	}
 	if run, deactivate, ok := e.deliverLocked(taskType, d, data); ok {
@@ -232,28 +236,24 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		return nil, targeterrors.NewClosed("executor")
 	}
 
-	parked := e.parkLocked(d)
-	if parked && sibling {
-		e.expireSiblingLater(id)
-	}
-	freed := e.slotFreed
-	forward := taskType == TaskTypeActivity && !isForwarded(req) && len(e.watchLock) == 0
-	e.mu.Unlock()
-
 	// No waiter is registered on this host. If no watch stream is parked on
-	// this actor either, and this call was not itself forwarded, forward once
-	// to the sibling-format rendezvous actor: during a rolling upgrade the
-	// waiter may rendezvous under the other version's activity key. Only
-	// activity keys have sibling forms, so workflow completions never
-	// forward (a workflow instance ID that happens to look like an activity
-	// key must not be rewritten).
-	if forward {
-		e.forwardSibling(ctx, data)
-	}
-
-	if parked {
+	// this actor either, and this call was not itself forwarded, a parked
+	// completion is forwarded once to the sibling-format rendezvous actor as
+	// its twin: during a rolling upgrade the waiter may rendezvous under the
+	// other version's activity key. Only activity keys have sibling forms, so
+	// workflow completions never forward (a workflow instance ID that happens
+	// to look like an activity key must not be rewritten).
+	forward := taskType == TaskTypeActivity && !isForwarded(req) && siblingRendezvousKey(e.actorID) != ""
+	twin := forward && len(e.watchLock) == 0
+	if e.parkTwinLocked(d, twin) {
+		e.mu.Unlock()
+		if twin {
+			e.forwardSibling(ctx, data, id, at)
+		}
 		return nil, nil
 	}
+	freed := e.slotFreed
+	e.mu.Unlock()
 
 	// The channel already holds an earlier parked completion (a superseded
 	// attempt). Wait until a receive frees the slot, then repeat the
@@ -288,8 +288,12 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 			e.mu.Unlock()
 			return nil, errCanceledBeforeSent
 		}
-		if handedOff && e.receivedLocked(id) {
+		if handedOff && e.receivedLocked(d) {
+			idle := e.emptyLocked()
 			e.mu.Unlock()
+			if idle {
+				e.tryDeactivate()
+			}
 			return nil, nil
 		}
 		if run, deactivate, ok := e.deliverLocked(taskType, d, data); ok {
@@ -303,39 +307,16 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 			e.mu.Unlock()
 			return nil, targeterrors.NewClosed("executor")
 		}
-		if e.parkLocked(d) {
-			if sibling {
-				e.expireSiblingLater(id)
-			}
+		twin := forward && len(e.watchLock) == 0
+		if e.parkTwinLocked(d, twin) {
 			e.mu.Unlock()
+			if twin {
+				e.forwardSibling(ctx, data, id, at)
+			}
 			return nil, nil
 		}
 		freed = e.slotFreed
 		e.mu.Unlock()
-	}
-}
-
-// expireSiblingLater drops the parked sibling copy with delivery ID id once
-// its park window ends, unless something took it by then.
-func (e *executor) expireSiblingLater(id string) {
-	window := e.siblingPark
-	if window <= 0 {
-		window = siblingParkWindow
-	}
-	time.AfterFunc(window, func() { e.expireSibling(id) })
-}
-
-// expireSibling drops the sibling copy with delivery ID id if nothing took
-// it, and deactivates the actor if it holds nothing else. A copy that a
-// watch stream took is held for its watcher instead, and stays.
-func (e *executor) expireSibling(id string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closedLocked() || !e.unparkLocked(id) {
-		return
-	}
-	if e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0 {
-		e.tryDeactivate()
 	}
 }
 
@@ -345,7 +326,9 @@ func (e *executor) expireSibling(id string) {
 // delivery also parks a copy that it can take and end on; the workflow-side
 // dedup guards discard the duplicate. The copy carries the forwarded marker
 // without a handoff count, so a retiring actor never hands it to another
-// waiter. Must be called with mu held.
+// waiter. A twin delivered here acknowledges its other copy, and the copy
+// parked for a stale watch stream is no longer marked. Must be called with mu
+// held.
 func (e *executor) deliverLocked(taskType string, d *internalsv1pb.InternalInvokeResponse, data []byte) (func(), bool, bool) {
 	if e.pending == nil {
 		return nil, false, false
@@ -355,6 +338,10 @@ func (e *executor) deliverLocked(taskType string, d *internalsv1pb.InternalInvok
 		return nil, false, false
 	}
 
+	if isTwin(d.GetHeaders()) {
+		e.ackTwin(deliveryOf(d.GetHeaders()))
+		delete(d.GetHeaders(), MetadataTwin)
+	}
 	delete(d.GetHeaders(), MetadataHandoffs)
 	d.Headers[MetadataForwarded] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
 	e.parkLocked(d)
@@ -370,6 +357,22 @@ func (e *executor) parkLocked(d *internalsv1pb.InternalInvokeResponse) bool {
 	default:
 		return false
 	}
+}
+
+// parkTwinLocked parks d as parkLocked does, marked as a twin when twin is
+// set. The mark is set before the park: a watch stream takes a parked
+// completion without mu. Must be called with mu held.
+func (e *executor) parkTwinLocked(d *internalsv1pb.InternalInvokeResponse, twin bool) bool {
+	if twin {
+		d.Headers[MetadataTwin] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
+	}
+	if e.parkLocked(d) {
+		return true
+	}
+	if twin {
+		delete(d.GetHeaders(), MetadataTwin)
+	}
+	return false
 }
 
 // slotFreedLocked wakes the completers that wait for a free completeCh slot.
@@ -479,14 +482,46 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 // superseded attempt is fed a copy so it terminates promptly (duplicates are
 // discarded by the workflow-side dedup guards), and the actor deactivates
 // when no watcher is parked and nothing displaced remains for the colliding
-// other task type.
+// other task type. A claimed twin acknowledges its other copy. d itself is
+// not changed: a claim can take a held completion that a watch stream is
+// still sending.
 func (e *executor) claimed(d *internalsv1pb.InternalInvokeResponse) *internalsv1pb.InternalInvokeResponse {
+	if isTwin(d.GetHeaders()) {
+		e.ackTwin(deliveryOf(d.GetHeaders()))
+	}
 	if len(e.watchLock) > 0 {
-		e.parkLocked(d)
+		e.parkLocked(withoutTwin(d))
 	} else if e.idleLocked() {
 		e.tryDeactivate()
 	}
 	return d
+}
+
+// withoutTwin returns d without the twin mark: d itself when it has none,
+// otherwise a new response that shares d's status and message, so d, which
+// may be in flight, is not changed.
+func withoutTwin(d *internalsv1pb.InternalInvokeResponse) *internalsv1pb.InternalInvokeResponse {
+	if !isTwin(d.GetHeaders()) {
+		return d
+	}
+	headers := make(map[string]*internalsv1pb.ListStringValue, len(d.GetHeaders()))
+	for k, v := range d.GetHeaders() {
+		if k != MetadataTwin {
+			headers[k] = v
+		}
+	}
+	return &internalsv1pb.InternalInvokeResponse{
+		Status:   d.GetStatus(),
+		Headers:  headers,
+		Trailers: d.GetTrailers(),
+		Message:  d.GetMessage(),
+	}
+}
+
+// emptyLocked reports whether the actor holds nothing and no watch stream is
+// parked on it. Must be called with mu held.
+func (e *executor) emptyLocked() bool {
+	return e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
 }
 
 // idleLocked reports whether the actor holds nothing that its idle
@@ -526,7 +561,8 @@ func (e *executor) holdLocked(d *internalsv1pb.InternalInvokeResponse) {
 // is held before the send so an acknowledgement racing it finds it. One whose
 // send failed is held for the next watch stream or claim. Either way a stream
 // that breaks does not lose it: a watcher whose stream broke watches again
-// and is served it first, and a retiring actor hands it off.
+// and is served it first, and a retiring actor hands it off. A twin that a
+// watcher without acknowledgements received acknowledges its other copy.
 func (e *executor) send(stream func(*internalsv1pb.InternalInvokeResponse) (bool, error), d *internalsv1pb.InternalInvokeResponse, acks bool) error {
 	keep := acks && deliveryOf(d.GetHeaders()) != ""
 	if keep {
@@ -535,10 +571,14 @@ func (e *executor) send(stream func(*internalsv1pb.InternalInvokeResponse) (bool
 		e.mu.Unlock()
 	}
 	_, err := stream(d)
-	if err != nil && !keep {
+	switch {
+	case keep:
+	case err != nil:
 		e.mu.Lock()
 		e.holdLocked(d)
 		e.mu.Unlock()
+	case isTwin(d.GetHeaders()):
+		e.ackTwin(deliveryOf(d.GetHeaders()))
 	}
 	return err
 }
@@ -566,65 +606,77 @@ func (e *executor) sendCancel(stream func(*internalsv1pb.InternalInvokeResponse)
 // copy can also arrive after the acknowledgement: an ack that finds no copy
 // is remembered on this host, and the copy is dropped when it arrives. Both
 // happen under mu, where a handed-off copy is checked before it is delivered
-// or parked, so a copy that arrives during the ack cannot slip past it.
+// or parked, so a copy that arrives during the ack cannot slip past it. A
+// settled twin acknowledges its other copy, unless this acknowledgement came
+// from there: the waiter took that one.
 func (e *executor) ack(req *internalsv1pb.InternalInvokeRequest) {
 	id := deliveryOf(req.GetMetadata())
 	if id == "" {
 		return
 	}
+	fromTwin := isTwin(req.GetMetadata())
 	e.mu.Lock()
-	if !e.settleLocked(id) {
-		e.acked.add(id, time.Now())
+	settled, twin := e.settleLocked(id)
+	switch {
+	case !settled:
+		e.acked.add(id, time.Now(), fromTwin)
+	case twin && !fromTwin:
+		e.ackTwin(id)
 	}
-	idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
+	idle := e.emptyLocked()
 	e.mu.Unlock()
 	if idle {
 		e.tryDeactivate()
 	}
 }
 
-// receivedLocked reports whether the completion with delivery ID id was
-// acknowledged on this host: its watcher received it, and a handed-off copy
-// of it is dropped. Must be called with mu held, where ack records it.
-func (e *executor) receivedLocked(id string) bool {
-	return e.acked.has(id, time.Now())
+// receivedLocked reports whether the handed-off completion d was
+// acknowledged on this host: its watcher received it, or its waiter took its
+// twin, and d is dropped. A twin dropped for its own watcher's
+// acknowledgement acknowledges its other copy. Must be called with mu held,
+// where ack records it.
+func (e *executor) receivedLocked(d *internalsv1pb.InternalInvokeResponse) bool {
+	id := deliveryOf(d.GetHeaders())
+	acked, fromTwin := e.acked.has(id, time.Now())
+	if acked && !fromTwin && isTwin(d.GetHeaders()) {
+		e.ackTwin(id)
+	}
+	return acked
 }
 
 // settleLocked removes every copy of the completion with delivery ID id that
 // the actor holds, held, displaced or parked, and reports whether there was
-// one. Must be called with mu held.
-func (e *executor) settleLocked(id string) bool {
-	settled := false
-	for e.takeHeldLocked(func(d *internalsv1pb.InternalInvokeResponse) bool {
-		return deliveryOf(d.GetHeaders()) == id
-	}) != nil {
+// one, and whether one was a twin. Must be called with mu held.
+func (e *executor) settleLocked(id string) (settled, twin bool) {
+	for {
+		d := e.takeHeldLocked(func(d *internalsv1pb.InternalInvokeResponse) bool {
+			return deliveryOf(d.GetHeaders()) == id
+		})
+		if d == nil {
+			break
+		}
+		settled = true
+		twin = twin || isTwin(d.GetHeaders())
+	}
+	if e.displaced != nil && deliveryOf(e.displaced.GetHeaders()) == id {
+		twin = twin || isTwin(e.displaced.GetHeaders())
+		e.displaced = nil
 		settled = true
 	}
-	unparked := e.unparkLocked(id)
-	return settled || unparked
-}
-
-// unparkLocked removes the copy of the completion with delivery ID id that
-// is displaced or parked, and reports whether there was one. Must be called
-// with mu held, where every park happens, so a parked completion of another
-// delivery can be put back.
-func (e *executor) unparkLocked(id string) bool {
-	unparked := false
-	if e.displaced != nil && deliveryOf(e.displaced.GetHeaders()) == id {
-		e.displaced = nil
-		unparked = true
-	}
+	// Every park happens under mu, so a parked completion of another
+	// delivery can be put back.
 	select {
 	case d := <-e.completeCh:
 		if deliveryOf(d.GetHeaders()) == id {
 			e.slotFreedLocked()
-			unparked = true
+			twin = twin || isTwin(d.GetHeaders())
+			settled = true
 		} else {
 			e.completeCh <- d
 		}
 	default:
 	}
-	return unparked
+	return settled, twin
 }
 
 // parkedTaskType reads the task type a parked completion was stamped with by

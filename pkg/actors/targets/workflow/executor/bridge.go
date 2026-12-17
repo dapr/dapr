@@ -50,6 +50,14 @@ const MetadataHandoffs = "handoffs"
 // watcher that acknowledges deliveries sends it back with MethodAck.
 const MetadataDelivery = "delivery"
 
+// MetadataTwin marks a completion of which a copy was forwarded to the task's
+// key in the other format (see forwardSibling). Both copies carry the same
+// delivery ID and keep the mark through every handoff. The executor actor
+// that hands one copy to its waiter acknowledges the other on the other key,
+// so that copy goes too. An acknowledgement that carries the mark is one such
+// acknowledgement, and is not sent on.
+const MetadataTwin = "twin"
+
 // MetadataWatchAcks marks a WatchComplete request whose watcher acknowledges
 // every completion it receives. The executor actor then keeps a completion it
 // sent until the acknowledgement arrives, so a stream that breaks after the
@@ -210,23 +218,16 @@ func isTaskID(s string) bool {
 // resources for long.
 const forwardTimeout = 10 * time.Second
 
-// siblingParkWindow is how long a sibling copy stays parked for a waiter of
-// the other daprd version to take it. A copy that nothing took by then is
-// dropped: on a cluster of one version nothing ever takes it, and it would
-// keep its actor active until the key moved.
-const siblingParkWindow = 30 * time.Second
-
-// testSiblingParkWindow is a test-only override of siblingParkWindow. Not a
-// supported production knob.
-var testSiblingParkWindow = sync.OnceValue(func() time.Duration {
-	return common.EnvDurationOr("DAPR_WORKFLOW_TEST_SIBLING_PARK_WINDOW", siblingParkWindow)
-})
-
 // forwardSibling forwards a completion to the sibling-format rendezvous
 // actor. It bridges rolling upgrades: a completion routed with one version's
 // activity rendezvous key still reaches a waiter that rendezvouses under the
 // other version's key, instead of waiting for the durable reminder retry.
 // Best effort; on failure the retry path still converges.
+//
+// The copy is the parked completion's twin: it carries the same delivery ID,
+// the time the completion first parked and a handoff count, so it follows its
+// key like any parked result, within the same handoff budget. Whichever copy
+// a waiter takes, its actor acknowledges the other (see ackTwin).
 //
 // The forward runs in its own goroutine with a bounded, detached context and
 // is deliberately not tracked by the actor's wait group: a slow cross-node
@@ -234,7 +235,7 @@ var testSiblingParkWindow = sync.OnceValue(func() time.Duration {
 // (Deactivate waits on the wait group, and the deactivation queue is drained
 // serially). The goroutine only touches the actor's immutable identity
 // fields, so it is safe past deactivation.
-func (e *executor) forwardSibling(ctx context.Context, data []byte) {
+func (e *executor) forwardSibling(ctx context.Context, data []byte, id string, at time.Time) {
 	sibling := siblingRendezvousKey(e.actorID)
 	if sibling == "" {
 		return
@@ -243,11 +244,11 @@ func (e *executor) forwardSibling(ctx context.Context, data []byte) {
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forwardTimeout)
 	go func() {
 		defer cancel()
-		e.callSibling(fctx, sibling, data)
+		e.callSibling(fctx, sibling, data, id, at)
 	}()
 }
 
-func (e *executor) callSibling(ctx context.Context, sibling string, data []byte) {
+func (e *executor) callSibling(ctx context.Context, sibling string, data []byte, id string, at time.Time) {
 	router, err := e.actors.Router(ctx)
 	if err != nil {
 		log.Debugf("Executor actor '%s': unable to forward completion to sibling rendezvous '%s': %s", e.actorID, sibling, err)
@@ -263,7 +264,11 @@ func (e *executor) callSibling(ctx context.Context, sibling string, data []byte)
 		WithContentType(invokev1.ProtobufContentType).
 		WithMetadata(map[string][]string{
 			MetadataForwarded: {forwardedValue},
+			MetadataHandoffs:  {"0"},
 			MetadataTaskType:  {TaskTypeActivity},
+			MetadataDelivery:  {id},
+			MetadataParkedAt:  {strconv.FormatInt(at.UnixMilli(), 10)},
+			MetadataTwin:      {forwardedValue},
 		})
 
 	if _, err = router.Call(ctx, freq); err != nil {
@@ -287,10 +292,11 @@ type parkedCancel struct {
 // stream attaches. Each request carries the forwarded marker, so the receiver
 // does not forward it to the sibling-format key, the next handoff count, and
 // the time the result first parked, so a result that nothing consumes stops
-// once both its handoff window and its handoff budget are spent. A copy of a
-// completion that the pending map already delivered, and a sibling copy,
-// carry the marker without a count and never move. In a background goroutine
-// like forwardSibling, each call retried until handOffUntil.
+// once both its handoff window and its handoff budget are spent. A twin keeps
+// its mark. A copy of a completion that the pending map already delivered,
+// and a sibling copy from a build before twins, carry the marker without a
+// count and never move. In a background goroutine like forwardSibling, each
+// call retried until handOffUntil.
 func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.InternalInvokeResponse, cancels []parkedCancel) {
 	type handoff struct {
 		req   *internalsv1pb.InternalInvokeRequest
@@ -321,6 +327,9 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		}
 		if id := deliveryOf(d.GetHeaders()); id != "" {
 			md[MetadataDelivery] = []string{id}
+		}
+		if isTwin(d.GetHeaders()) {
+			md[MetadataTwin] = []string{forwardedValue}
 		}
 		at, _ := parkedAtIn(d.GetHeaders())
 		if !at.IsZero() {
@@ -412,6 +421,21 @@ func handOffUntil(at time.Time, n int) time.Time {
 // shows up: the router would retry its own lookups for seconds per attempt,
 // logging each one.
 func (e *executor) handOffOne(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, what string, until time.Time) {
+	unreachable := testHandOffUnreachable()
+	if unreachable > 0 {
+		log.Warnf("TEST INJECTION: the owner of executor key '%s' is unreachable for %s", e.actorID, unreachable)
+	}
+	if err := e.callUntil(ctx, req, until, unreachable); err != nil {
+		log.Debugf("Executor actor '%s': failed to hand off a parked %s: %s", e.actorID, what, err)
+		return
+	}
+	log.Debugf("Executor actor '%s': handed off a parked %s to the owner of its key", e.actorID, what)
+}
+
+// callUntil makes req's call to the owner of its key, retried with backoff
+// while the owner cannot be reached, up to the given time. For the first
+// unreachable of that time, a test injection fails every attempt.
+func (e *executor) callUntil(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, until time.Time, unreachable time.Duration) error {
 	hctx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 
@@ -420,13 +444,8 @@ func (e *executor) handOffOne(ctx context.Context, req *internalsv1pb.InternalIn
 	bo.MaxInterval = handOffMaxRetryInterval
 	bo.MaxElapsedTime = 0 // hctx bounds the attempts
 
-	unreachable := testHandOffUnreachable()
-	if unreachable > 0 {
-		log.Warnf("TEST INJECTION: the owner of executor key '%s' is unreachable for %s", e.actorID, unreachable)
-	}
 	start := time.Now()
-
-	err := backoff.Retry(func() error {
+	return backoff.Retry(func() error {
 		if time.Since(start) < unreachable {
 			return errTestHandOffUnreachable
 		}
@@ -445,11 +464,39 @@ func (e *executor) handOffOne(ctx context.Context, req *internalsv1pb.InternalIn
 		}
 		return nil
 	}, backoff.WithContext(bo, hctx))
-	if err != nil {
-		log.Debugf("Executor actor '%s': failed to hand off a parked %s: %s", e.actorID, what, err)
+}
+
+// ackTwin acknowledges the completion with delivery ID id on the task's key
+// in the other format, where its twin waits, so the twin goes too: its waiter
+// took this copy. In the background like forwardSibling, retried within the
+// handoff window. An executor of a build without twins answers with an error,
+// and its copy then stays like any result nothing consumes: it follows its key
+// until its handoff budget is spent. Must not block: it is called with mu held.
+func (e *executor) ackTwin(id string) {
+	sibling := siblingRendezvousKey(e.actorID)
+	if sibling == "" || id == "" {
 		return
 	}
-	log.Debugf("Executor actor '%s': handed off a parked %s to the owner of its key", e.actorID, what)
+	req := internalsv1pb.
+		NewInternalInvokeRequest(MethodAck).
+		WithActor(e.actorType, sibling).
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{
+			MetadataDelivery: {id},
+			MetadataTwin:     {forwardedValue},
+		})
+	go func() {
+		if err := e.callUntil(context.Background(), req, time.Now().Add(HandOffWindow), 0); err != nil {
+			log.Debugf("Executor actor '%s': failed to acknowledge the twin of a completion on '%s': %s", e.actorID, sibling, err)
+		}
+	}()
+}
+
+// isTwin reports whether a request's metadata or a parked result's headers
+// carry the twin mark.
+func isTwin(m map[string]*internalsv1pb.ListStringValue) bool {
+	v, ok := m[MetadataTwin]
+	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == forwardedValue
 }
 
 // testHandOffUnreachable is a test-only fault injection: every handoff call

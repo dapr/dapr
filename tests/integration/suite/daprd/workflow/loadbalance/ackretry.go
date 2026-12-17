@@ -142,14 +142,7 @@ func (a *ackretry) Run(t *testing.T, ctx context.Context) {
 
 	// A new daprd of the app joins with a worker and takes about half of the
 	// keys.
-	// A result that reaches its key's owner before the watch stream does
-	// also parks a copy on the task's key in the other format, which nothing
-	// takes here. The copy's actor goes idle when the shortened park window
-	// ends.
-	joined := a.workflow.NewDaprd(t,
-		daprd.WithAppID(a.appID),
-		daprd.WithExecOptions(exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_SIBLING_PARK_WINDOW", "1s")),
-	)
+	joined := a.workflow.NewDaprd(t, daprd.WithAppID(a.appID))
 	joinedReg := task.NewTaskRegistry()
 	register(joinedReg)
 	version := a.workflow.PlacementVersion(t, ctx)
