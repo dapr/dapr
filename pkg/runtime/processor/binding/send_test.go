@@ -15,6 +15,7 @@ package binding
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
@@ -23,6 +24,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -32,9 +37,11 @@ import (
 	componentsV1alpha1 "github.com/dapr/dapr/pkg/apis/components/v1alpha1"
 	channelt "github.com/dapr/dapr/pkg/channel/testing"
 	"github.com/dapr/dapr/pkg/config"
+	diag "github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/healthz"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	"github.com/dapr/dapr/pkg/modes"
+	runtimev1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/dapr/pkg/runtime/channels"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
@@ -601,6 +608,85 @@ func TestBindingTracingHttp(t *testing.T) {
 		mockAppChannel.AssertCalled(t, "InvokeMethod", mock.Anything, mock.Anything)
 		assert.Len(t, mockAppChannel.Calls, 1)
 	})
+
+	t.Run("incoming traceparent and tracestate preserved with tracing enabled", func(t *testing.T) {
+		mockAppChannel := new(channelt.MockAppChannel)
+		mockAppChannel.On("InvokeMethod", mock.Anything, mock.Anything).Return(invokev1.NewInvokeMethodResponse(200, "OK", nil), nil)
+		bTracing := New(Options{
+			IsHTTP:         true,
+			Resiliency:     resiliency.New(log),
+			ComponentStore: compstore.New(),
+			Meta:           meta.New(meta.Options{}),
+			TracingSpec:    &config.TracingSpec{SamplingRate: "1"},
+		})
+		bTracing.channels = new(channels.Channels).WithAppChannel(mockAppChannel)
+
+		traceparent := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+		tracestate := "vendor=abc"
+		_, err := bTracing.sendBindingEventToApp(t.Context(), "mockBinding", []byte(""), map[string]string{
+			"traceparent": traceparent,
+			"tracestate":  tracestate,
+		})
+		require.NoError(t, err)
+		require.Len(t, mockAppChannel.Calls, 1)
+
+		req := mockAppChannel.Calls[0].Arguments.Get(1).(*invokev1.InvokeMethodRequest)
+		assert.Equal(t, []string{traceparent}, req.Metadata()["traceparent"].GetValues())
+		assert.Equal(t, []string{tracestate}, req.Metadata()["tracestate"].GetValues())
+
+		appCtx := mockAppChannel.Calls[0].Arguments.Get(0).(context.Context)
+		wantSC, ok := diag.SpanContextFromW3CString(traceparent)
+		require.True(t, ok)
+		wantSC = wantSC.WithTraceState(*diag.TraceStateFromW3CString(tracestate))
+		assert.True(t, trace.SpanContextFromContext(appCtx).Equal(wantSC))
+	})
+}
+
+type captureBindingTraceServer struct {
+	runtimev1pb.UnimplementedAppCallbackServer
+	req *runtimev1pb.BindingEventRequest
+	md  metadata.MD
+}
+
+func (s *captureBindingTraceServer) OnBindingEvent(ctx context.Context, in *runtimev1pb.BindingEventRequest) (*runtimev1pb.BindingEventResponse, error) {
+	s.req = in
+	s.md, _ = metadata.FromIncomingContext(ctx)
+	return &runtimev1pb.BindingEventResponse{}, nil
+}
+
+func TestBindingTracingGRPC(t *testing.T) {
+	capture := &captureBindingTraceServer{}
+	grpcServer, port := testinggrpc.StartTestAppCallbackGRPCServer(t, capture)
+	t.Cleanup(grpcServer.Stop)
+
+	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", port), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	mgr := manager.NewManager(nil, modes.StandaloneMode, &manager.AppChannelConfig{Port: port})
+	mgr.SetAppClientConn(conn)
+
+	b := New(Options{
+		IsHTTP:         false,
+		Resiliency:     resiliency.New(log),
+		ComponentStore: compstore.New(),
+		Meta:           meta.New(meta.Options{}),
+		GRPC:           mgr,
+		TracingSpec:    &config.TracingSpec{SamplingRate: "1"},
+	})
+
+	traceparent := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	tracestate := "vendor=abc"
+	_, err = b.sendBindingEventToApp(t.Context(), "mockBinding", []byte(""), map[string]string{
+		"traceparent": traceparent,
+		"tracestate":  tracestate,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, capture.req)
+	assert.Equal(t, traceparent, capture.req.GetMetadata()["traceparent"])
+	assert.Equal(t, tracestate, capture.req.GetMetadata()["tracestate"])
+	assert.Equal(t, []string{traceparent}, capture.md.Get("traceparent"))
+	assert.Equal(t, []string{tracestate}, capture.md.Get("tracestate"))
 }
 
 func TestBindingResiliency(t *testing.T) {

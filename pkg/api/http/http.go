@@ -447,18 +447,20 @@ func (a *api) onOutputBindingMessage(w nethttp.ResponseWriter, r *nethttp.Reques
 		return
 	}
 
-	// pass the trace context to output binding in metadata
+	// pass the trace context to output binding in metadata when the caller did not provide one
 	if span := diagUtils.SpanFromContext(r.Context()); span != nil {
 		sc := span.SpanContext()
 		if req.Metadata == nil {
 			req.Metadata = map[string]string{}
 		}
-		// if sc is not empty context, set traceparent Header.
-		if !sc.Equal(trace.SpanContext{}) {
-			req.Metadata[traceparentHeader] = diag.SpanContextToW3CString(sc)
-		}
-		if sc.TraceState().Len() > 0 {
-			req.Metadata[tracestateHeader] = diag.TraceStateToW3CString(sc)
+		if _, ok := req.Metadata[traceparentHeader]; !ok {
+			// if sc is not empty context, set traceparent Header.
+			if !sc.Equal(trace.SpanContext{}) {
+				req.Metadata[traceparentHeader] = diag.SpanContextToW3CString(sc)
+			}
+			if _, ok := req.Metadata[tracestateHeader]; !ok && sc.TraceState().Len() > 0 {
+				req.Metadata[tracestateHeader] = diag.TraceStateToW3CString(sc)
+			}
 		}
 	}
 
