@@ -1,6 +1,6 @@
 module github.com/dapr/dapr/tests/apps/pluggable_redis-pubsub
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/dapr-sandbox/components-go-sdk v0.3.0

@@ -344,14 +344,10 @@ func validateKeyAlgorithmCompatibility(key crypto.Signer, alg jwa.SignatureAlgor
 				return fmt.Errorf("ES512 requires a P-521 curve, got %s", ecKey.Curve.Params().Name)
 			}
 		}
-	case jwa.EdDSA:
-		// Ed25519 algorithm requires an Ed25519 key
-		_, ok := key.(ed25519.PrivateKey)
-		if !ok {
-			return fmt.Errorf("EdDSA algorithm requires an Ed25519 key, but got %T", key)
-		}
 	default:
-		return fmt.Errorf("unsupported signature algorithm: %s", alg)
+		// EdDSA is rejected on purpose: daprd parses JWT SVIDs with go-spiffe,
+		// which only accepts the RSA and ECDSA algorithms above.
+		return fmt.Errorf("unsupported signature algorithm: %s (supported: RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512)", alg)
 	}
 
 	return nil
