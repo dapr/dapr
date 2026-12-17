@@ -562,6 +562,32 @@ func TestPull_RotatesInTurnWhateverWakesItBetweenGrants(t *testing.T) {
 	}
 }
 
+func TestPull_GrantedDeliveryCountsOffWhatWaits(t *testing.T) {
+	t.Parallel()
+	p := NewPull(t.Context())
+	sl := newSlots(2)
+	a := grantStreamer(p, "sched-0", sl)
+	b := grantStreamer(p, "sched-1", sl)
+	p.demand(a, demandOf(1, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+	runGrants(t, p, sl)
+	nextGrant(t, a)
+
+	// The grant is delivered: the one trigger that waited on sched-0 is gone,
+	// though its next demand has not come yet. A wake from the other
+	// scheduler grants it nothing more, while a slot is free.
+	slot := p.delivered(a, true)
+	require.NotNil(t, slot)
+	require.True(t, slot.take())
+	p.demand(b, demandOf(0, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, 0))
+	assertNoMessage(t, a)
+	assertNoMessage(t, b)
+	assert.Equal(t, uint32(1), sl.heldNow())
+
+	// Its next demand says one more waits: that is granted.
+	p.demand(a, demandOf(1, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_NORMAL, 0))
+	nextGrant(t, a)
+}
+
 func TestPull_GrantsOnlyOnTheFirstStreamToAScheduler(t *testing.T) {
 	t.Parallel()
 	p := NewPull(t.Context())

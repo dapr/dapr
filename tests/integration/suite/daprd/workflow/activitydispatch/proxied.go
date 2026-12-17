@@ -26,7 +26,9 @@ import (
 	rtv1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/tests/integration/framework/process"
+	"github.com/dapr/dapr/tests/integration/framework/process/scheduler"
 	"github.com/dapr/dapr/tests/integration/framework/process/scheduler/cluster"
+	"github.com/dapr/dapr/tests/integration/framework/process/scheduler/etcd"
 	"github.com/dapr/dapr/tests/integration/framework/process/scheduler/proxy"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 )
@@ -35,8 +37,11 @@ import (
 const proxiedSchedulers = 3
 
 // proxied is a cluster of schedulers, each reached by the sidecars through
-// its own proxy, which records the pull messages that pass it.
+// its own proxy, which records the pull messages that pass it. The
+// schedulers share one etcd node rather than each embedding a member of an
+// etcd cluster, which takes seconds to form and to stop.
 type proxied struct {
+	etcd       *etcd.Etcd
 	schedulers *cluster.Cluster
 	proxies    []*proxy.Proxy
 	logs       []*pullLog
@@ -67,7 +72,17 @@ type pullLog struct {
 func newProxied(t *testing.T) *proxied {
 	t.Helper()
 
-	p := &proxied{schedulers: cluster.New(t, cluster.WithCount(proxiedSchedulers))}
+	db := etcd.New(t)
+	p := &proxied{
+		etcd: db,
+		schedulers: cluster.New(t,
+			cluster.WithCount(proxiedSchedulers),
+			cluster.WithSchedulerOptions(
+				scheduler.WithEmbed(false),
+				scheduler.WithClientEndpoints(db.Endpoints()...),
+			),
+		),
+	}
 	hosts := make(map[string]string, proxiedSchedulers)
 	for i := range proxiedSchedulers {
 		l := &pullLog{pullIDs: make(map[uint64]bool)}
@@ -83,10 +98,10 @@ func newProxied(t *testing.T) *proxied {
 	return p
 }
 
-// processes are the schedulers, then their proxies.
+// processes are etcd, the schedulers, then their proxies.
 func (p *proxied) processes() []process.Interface {
-	procs := make([]process.Interface, 0, 1+len(p.proxies))
-	procs = append(procs, p.schedulers)
+	procs := make([]process.Interface, 0, 2+len(p.proxies))
+	procs = append(procs, p.etcd, p.schedulers)
 	for _, px := range p.proxies {
 		procs = append(procs, px)
 	}
@@ -137,6 +152,14 @@ func (l *pullLog) response(resp *schedulerv1pb.WatchJobsResponse) {
 	l.pullIDs[resp.GetId()] = true
 	if resp.GetGranted() {
 		l.used++
+		// The scheduler and daprd count a granted delivery off the last
+		// demand, and the scheduler sends a demand again only when what waits
+		// differs from that count.
+		if w := l.demand.GetWaiting(); w > 1 {
+			l.demand = &schedulerv1pb.PullDemand{ActorType: l.demand.GetActorType(), Waiting: w - 1, Level: l.demand.GetLevel()}
+		} else {
+			l.demand = &schedulerv1pb.PullDemand{ActorType: l.demand.GetActorType()}
+		}
 	}
 }
 
@@ -194,6 +217,29 @@ func (p *proxied) waitConnected(t *testing.T, ctx context.Context, wf *workflow.
 			}
 		}
 	}, time.Second*20, time.Millisecond*10)
+}
+
+// waitWaiting waits until the schedulers have told the sidecar of want
+// activities of actorType waiting in all, and each one's backlog gauge agrees
+// with what it told. It returns each scheduler's state.
+func (p *proxied) waitWaiting(t *testing.T, ctx context.Context, actorType string, want uint32) []pullLogState {
+	t.Helper()
+	states := make([]pullLogState, len(p.logs))
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		var waiting uint32
+		for i, l := range p.logs {
+			states[i] = l.state()
+			waiting += states[i].waiting
+		}
+		assert.Equal(c, want, waiting, "the sidecar was told of every waiting activity")
+	}, time.Second*10, time.Millisecond*10)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		for i, st := range states {
+			backlog := p.schedulers.SchedulerN(t, i).Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType)
+			assert.InDelta(c, float64(st.waiting), backlog, 0, "scheduler %d", i)
+		}
+	}, time.Second*10, time.Millisecond*10)
+	return states
 }
 
 // backlog sums the pull backlog gauge of actorType over every scheduler.

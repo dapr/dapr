@@ -119,16 +119,8 @@ func (g *grantreplicas) Run(t *testing.T, ctx context.Context) {
 	// which tells the sidecar how many wait for it.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int64(slots), started.Load())
-		var waiting uint32
-		for i, l := range g.proxied.logs {
-			st := l.state()
-			waiting += st.waiting
-			backlog := g.proxied.schedulers.SchedulerN(t, i).Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType)
-			assert.InDelta(c, float64(st.waiting), backlog, 0, "scheduler %d", i)
-		}
-		assert.Equal(c, uint32(total-slots), waiting)
-	}, time.Second*30, time.Millisecond*50)
-	time.Sleep(time.Second)
+	}, time.Second*10, time.Millisecond*10)
+	g.proxied.waitWaiting(t, ctx, actorType, total-slots)
 	assert.Equal(t, int64(slots), started.Load(), "no more activities run than the sidecar has slots")
 
 	// Each finished activity frees one slot, granted to one scheduler, which
@@ -137,7 +129,7 @@ func (g *grantreplicas) Run(t *testing.T, ctx context.Context) {
 		releaseCh <- struct{}{}
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
 			assert.Equal(c, int64(i+1), started.Load())
-		}, time.Second*20, time.Millisecond*10)
+		}, time.Second*10, time.Millisecond*10)
 	}
 	close(releaseCh)
 	_, err = client.WaitForWorkflowCompletion(ctx, id)
@@ -147,8 +139,8 @@ func (g *grantreplicas) Run(t *testing.T, ctx context.Context) {
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		var granted, used, returned uint32
-		var deliveries []string
-		var results []schedulerv1pb.WatchJobsRequestResultStatus
+		deliveries := make([]string, 0, total)
+		results := make([]schedulerv1pb.WatchJobsRequestResultStatus, 0, total)
 		schedulersGranted := 0
 		for _, l := range g.proxied.logs {
 			st := l.state()
@@ -171,5 +163,5 @@ func (g *grantreplicas) Run(t *testing.T, ctx context.Context) {
 				assert.Equal(c, schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS, r)
 			}
 		}
-	}, time.Second*10, time.Millisecond*50)
+	}, time.Second*10, time.Millisecond*10)
 }

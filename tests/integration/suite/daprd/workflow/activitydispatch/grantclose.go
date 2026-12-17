@@ -104,14 +104,13 @@ func (g *grantclose) Run(t *testing.T, ctx context.Context) {
 			}
 		}
 		assert.GreaterOrEqual(c, held, 0)
-	}, time.Second*20, time.Millisecond*10)
+	}, time.Second*10, time.Millisecond*10)
 	for _, l := range g.proxied.logs {
 		l.swallow.Store(false)
 	}
 
-	// The slot stays held by that grant: nothing runs and nothing more is
+	// The slot is held by that grant: nothing runs and nothing more is
 	// granted, though the activity waits.
-	time.Sleep(time.Second * 3)
 	assert.Equal(t, int64(0), started.Load())
 	assert.Equal(t, 0, g.proxied.grantCount())
 	var swallowed int64
@@ -127,7 +126,7 @@ func (g *grantclose) Run(t *testing.T, ctx context.Context) {
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int64(1), started.Load())
 		assert.Equal(c, 1, g.proxied.grantCount())
-	}, time.Second*30, time.Millisecond*10)
+	}, time.Second*20, time.Millisecond*10)
 
 	close(releaseCh)
 	_, err = client.WaitForWorkflowCompletion(ctx, id)

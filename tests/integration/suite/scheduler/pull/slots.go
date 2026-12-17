@@ -16,7 +16,6 @@ package pull
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,8 +33,9 @@ func init() {
 // slots asserts the scheduler delivers pull triggers only against the slots
 // the sidecar grants: it tells the sidecar what waits, delivers nothing
 // before a grant and no more than granted, a result returns no slot, grants
-// for an actor type the stream does not host are ignored, and a grant beyond
-// what waits comes back with the next demand.
+// for an actor type the stream does not host are ignored, a granted delivery
+// counts off the demand on both sides so no new demand says the same, and a
+// grant beyond what waits comes back with the next demand.
 type slots struct {
 	scheduler *scheduler.Scheduler
 }
@@ -70,26 +70,30 @@ func (s *slots) Run(t *testing.T, ctx context.Context) {
 	assert.Equal(t, actorType, demand.GetActorType())
 	assert.Equal(t, schedulerv1.PriorityLevel_PRIORITY_LEVEL_NORMAL, demand.GetLevel())
 	assert.Equal(t, uint32(0), demand.GetReturned())
-	stream.NoRecv(time.Second * 2)
+	// Triggers and demands come in order: what the scheduler delivered before
+	// a demand is received before it.
+	stream.NothingDelivered()
 
+	// A grant of an actor type the stream does not host delivers nothing: it
+	// would come before the deliveries of the grant after it.
 	stream.Grant(unhosted, 5)
-	stream.NoRecv(time.Second * 2)
-
 	stream.Grant(actorType, 2)
 	first, second := stream.Recv(), stream.Recv()
 	assert.True(t, first.GetGranted())
 	assert.True(t, second.GetGranted())
-	stream.NoRecv(time.Second * 2)
-	demand = stream.WaitDemand(func(d *schedulerv1.PullDemand) bool { return d.GetWaiting() == 1 })
-	assert.Equal(t, uint32(0), demand.GetReturned(), "both granted slots were used")
+	assert.Subset(t, want, []string{first.GetName(), second.GetName()})
 
+	// One trigger still waits, as the sidecar counts from the demand of 3 and
+	// the two granted deliveries, so no demand follows them. A result returns
+	// no slot: had it, or had a third gone out on the two grants, the grant
+	// after it would all come back.
 	stream.Result(first.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
-	stream.NoRecv(time.Second * 2)
-
 	stream.Grant(actorType, 3)
 	third := stream.Recv()
+	assert.True(t, third.GetGranted())
 	assert.ElementsMatch(t, want, []string{first.GetName(), second.GetName(), third.GetName()})
-	demand = stream.WaitDemand(func(d *schedulerv1.PullDemand) bool { return d.GetWaiting() == 0 })
+	demand = stream.WaitDemand(func(d *schedulerv1.PullDemand) bool { return d.GetActorType() == actorType })
+	assert.Equal(t, uint32(0), demand.GetWaiting(), "the first demand after the demand of 3 comes once nothing waits")
 	assert.Equal(t, uint32(2), demand.GetReturned(), "the slots granted beyond what waited come back")
-	stream.NoRecv(time.Second * 2)
+	stream.NothingDelivered()
 }

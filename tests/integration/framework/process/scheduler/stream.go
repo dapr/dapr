@@ -83,9 +83,7 @@ func (s *Scheduler) WatchJobsStream(t *testing.T, ctx context.Context, initial *
 			}
 			if resp.GetGranted() {
 				st.lock.Lock()
-				if sl, ok := st.slots[resp.GetMetadata().GetTarget().GetActor().GetType()]; ok && sl.granted > 0 {
-					sl.granted--
-				}
+				st.slotsOf(resp.GetMetadata().GetTarget().GetActor().GetType()).delivered()
 				st.lock.Unlock()
 			}
 			st.ch <- resp
@@ -117,6 +115,20 @@ func (s *Stream) NoRecv(d time.Duration) {
 			require.Fail(s.t, "unexpected trigger", resp.GetName())
 		}
 	case <-time.After(d):
+	}
+}
+
+// NothingDelivered fails if a trigger is waiting to be received. Triggers and
+// demands are taken off the stream in the order they were sent, so after
+// WaitDemand it shows nothing was delivered before that demand.
+func (s *Stream) NothingDelivered() {
+	s.t.Helper()
+	select {
+	case resp, ok := <-s.ch:
+		if ok {
+			require.Fail(s.t, "unexpected trigger", resp.GetName())
+		}
+	default:
 	}
 }
 
@@ -229,6 +241,20 @@ func (s *Stream) slotsOf(actorType string) *streamSlots {
 		s.slots[actorType] = sl
 	}
 	return sl
+}
+
+// delivered counts a granted delivery off the slots granted and off the last
+// demand, as daprd does. The scheduler counts it off the same way and sends a
+// new demand only when what waits differs from that count.
+func (sl *streamSlots) delivered() {
+	if w := sl.demand.GetWaiting(); w > 1 {
+		sl.demand = &schedulerv1pb.PullDemand{ActorType: sl.demand.GetActorType(), Waiting: w - 1, Level: sl.demand.GetLevel()}
+	} else {
+		sl.demand = &schedulerv1pb.PullDemand{ActorType: sl.demand.GetActorType()}
+	}
+	if sl.granted > 0 {
+		sl.granted--
+	}
 }
 
 // grantable moves the free slots the last demand waits for onto granted, and

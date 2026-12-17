@@ -326,6 +326,27 @@ func TestDispatcher_DemandIsSentOncePerBurst(t *testing.T) {
 	assert.Zero(t, h.returned(0))
 }
 
+func TestDispatcher_DemandIsSentAfterAGrantedDelivery(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, 1, 0)
+	h.handle(h.trigger("wf-a::1::0", "act"))
+	h.pump(t)
+	require.Len(t, h.demands[0], 1)
+	assert.Equal(t, uint32(1), h.lastDemand(t, 0).GetWaiting())
+
+	// The grant takes the waiting trigger and another one parks before the
+	// flush: what waits is back to what the sidecar was told, but the
+	// sidecar counted the delivery off it, so it is told again.
+	h.grant(0, 1)
+	h.handle(h.trigger("wf-b::1::0", "act"))
+	h.pump(t)
+	require.Len(t, h.dispatched[0], 1)
+	assert.True(t, h.dispatched[0][0].Granted)
+	require.Len(t, h.demands[0], 2, "a granted delivery is followed by a demand")
+	assert.Equal(t, uint32(1), h.lastDemand(t, 0).GetWaiting())
+	assert.Zero(t, h.returned(0))
+}
+
 func TestDispatcher_UnusedGrantGoesBack(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 1, 0)

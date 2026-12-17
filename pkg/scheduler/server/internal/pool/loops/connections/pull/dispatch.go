@@ -155,7 +155,7 @@ func (d *Dispatcher) dispatch(req *loops.TriggerRequest, p *pool, g *grants) (di
 		return false, full
 	}
 	if g != nil {
-		g.credit--
+		g.spend()
 	}
 	req.Granted = g != nil
 

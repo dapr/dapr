@@ -39,6 +39,20 @@ type grants struct {
 	told   *schedulerv1pb.PullDemand
 }
 
+// spend uses one granted slot. The sidecar counts a granted delivery off the
+// demand it was told, so the next flush tells it again when as many wait as
+// before the delivery. Demands and deliveries go on the stream in order, so
+// both sides count the same.
+func (g *grants) spend() {
+	g.credit--
+	told := &schedulerv1pb.PullDemand{}
+	if w := g.told.GetWaiting(); w > 1 {
+		told.Waiting = w - 1
+		told.Level = g.told.GetLevel()
+	}
+	g.told = told
+}
+
 // sidecar is a sidecar's state on this scheduler: its live stream count and
 // the pull triggers dispatched to it that are not yet resolved.
 type sidecar struct {

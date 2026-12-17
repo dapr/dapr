@@ -96,64 +96,52 @@ func (g *grantlevel) Run(t *testing.T, ctx context.Context) {
 	actorType := "dapr.internal.default." + grantlevelAppID + ".activity"
 
 	// waitWaiting waits until the schedulers report want waiting, and returns
-	// the index of the one reporting high, or -1.
-	waitWaiting := func(want uint32) int {
+	// their states and the index of the one reporting high, or -1.
+	waitWaiting := func(want uint32) ([]pullLogState, int) {
 		t.Helper()
+		states := g.proxied.waitWaiting(t, ctx, actorType, want)
 		highIdx := -1
-		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.InDelta(c, float64(want), g.proxied.backlog(t, ctx, actorType), 0)
-			var waiting uint32
-			highIdx = -1
-			for i, l := range g.proxied.logs {
-				st := l.state()
-				waiting += st.waiting
-				if st.level == schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH {
-					assert.Equal(c, -1, highIdx, "only one scheduler holds the high activity")
-					highIdx = i
-				}
+		for i, st := range states {
+			if st.level == schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH {
+				assert.Equal(t, -1, highIdx, "only one scheduler holds the high activity")
+				highIdx = i
 			}
-			assert.Equal(c, want, waiting, "the sidecar was told of every waiting activity")
-		}, time.Second*30, time.Millisecond*50)
-		return highIdx
+		}
+		return states, highIdx
 	}
 
 	ids := make([]api.InstanceID, 0, 2+rounds)
 	ids = append(ids, h.call(t, ctx, client, "blocker", 1))
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, []string{"blocker"}, h.names())
-	}, time.Second*20, time.Millisecond*10)
+	}, time.Second*10, time.Millisecond*10)
 	ids = append(ids, h.call(t, ctx, client, "low", lows))
-	require.Equal(t, -1, waitWaiting(lows))
+	_, highIdx := waitWaiting(lows)
+	require.Equal(t, -1, highIdx)
+	assert.Equal(t, 1, g.proxied.grantCount(), "only the blocker was granted a slot")
 
 	for round := range rounds {
 		ids = append(ids, h.call(t, ctx, client, "high", 1))
-		highIdx := waitWaiting(lows + 1)
+		states, highIdx := waitWaiting(lows + 1)
 		require.GreaterOrEqual(t, highIdx, 0, "round %d: a scheduler reports the high activity waiting", round)
 		lowElsewhere := false
-		for i, l := range g.proxied.logs {
-			if st := l.state(); i != highIdx && st.waiting > 0 {
+		for i, st := range states {
+			if i != highIdx && st.waiting > 0 {
 				assert.Equal(t, schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_LOW, st.level, "round %d: scheduler %d", round, i)
 				lowElsewhere = true
 			}
 		}
 		require.True(t, lowElsewhere, "round %d: low activities wait on another scheduler than the high one", round)
-
-		granted := g.proxied.grantCount()
-		if round == 0 {
-			assert.Equal(t, 1, granted, "only the blocker was granted a slot")
-			time.Sleep(time.Second)
-			assert.Equal(t, []string{"blocker"}, h.names(), "nothing else runs while the only slot is busy")
-		} else {
-			// The sidecar takes in the high demand before the slot frees.
-			time.Sleep(time.Millisecond * 250)
-		}
+		assert.Len(t, h.names(), round+1, "round %d: nothing else runs while the only slot is busy", round)
 
 		// The running activity finishes: its slot goes to the scheduler
-		// reporting high.
+		// reporting high. The proxy recorded that demand just before passing
+		// it on, so the sidecar has it well before the slot frees.
+		granted := g.proxied.grantCount()
 		h.release <- struct{}{}
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
 			assert.Len(c, h.names(), round+2)
-		}, time.Second*20, time.Millisecond*10)
+		}, time.Second*10, time.Millisecond*10)
 		assert.Equal(t, "high", h.names()[round+1], "round %d: the highest waiting level gets the slot", round)
 		if grants := g.proxied.grantsSince(granted); assert.NotEmpty(t, grants) {
 			assert.Equal(t, highIdx, grants[0], "round %d: the slot is granted to the scheduler reporting high", round)

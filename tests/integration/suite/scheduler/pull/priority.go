@@ -94,6 +94,12 @@ func (p *priority) Run(t *testing.T, ctx context.Context) {
 		assert.True(t, resp.GetGranted())
 		stream.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
 	}
-	assert.Equal(t, uint32(0), stream.WaitDemand(func(d *schedulerv1.PullDemand) bool { return d.GetWaiting() == 0 }).GetReturned())
-	stream.NoRecv(time.Second)
+	// Each grant was used: the last delivery left nothing waiting, which the
+	// sidecar counts itself, so the next demand is the one returning a slot
+	// granted with nothing waiting, and it returns only that slot.
+	stream.Grant(actorType, 1)
+	demand := stream.WaitDemand(func(*schedulerv1.PullDemand) bool { return true })
+	assert.Equal(t, uint32(0), demand.GetWaiting())
+	assert.Equal(t, uint32(1), demand.GetReturned())
+	stream.NothingDelivered()
 }

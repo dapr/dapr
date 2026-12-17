@@ -81,23 +81,15 @@ func (g *grantrotate) Run(t *testing.T, ctx context.Context) {
 	blocker := h.call(t, ctx, client, "blocker", 1)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, []string{"blocker"}, h.names())
-	}, time.Second*20, time.Millisecond*10)
+	}, time.Second*10, time.Millisecond*10)
 	granted := g.proxied.grantCount()
 	work := h.call(t, ctx, client, "work", works)
 
 	remaining := make([]uint32, len(g.proxied.logs))
-	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, float64(works), g.proxied.backlog(t, ctx, actorType), 0)
-		var waiting uint32
-		for i, l := range g.proxied.logs {
-			remaining[i] = l.state().waiting
-			waiting += remaining[i]
-		}
-		assert.Equal(c, uint32(works), waiting, "the sidecar was told of every waiting activity")
-	}, time.Second*30, time.Millisecond*50)
 	schedulersWaiting := 0
-	for _, w := range remaining {
-		if w > 0 {
+	for i, st := range g.proxied.waitWaiting(t, ctx, actorType, works) {
+		remaining[i] = st.waiting
+		if st.waiting > 0 {
 			schedulersWaiting++
 		}
 	}
@@ -108,7 +100,7 @@ func (g *grantrotate) Run(t *testing.T, ctx context.Context) {
 		h.release <- struct{}{}
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
 			assert.Len(c, h.names(), i+2)
-		}, time.Second*20, time.Millisecond*10)
+		}, time.Second*10, time.Millisecond*10)
 	}
 	close(h.release)
 	for _, id := range []api.InstanceID{blocker, work} {

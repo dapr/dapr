@@ -149,13 +149,20 @@ func (ps *pullSlot) free() {
 }
 
 // delivered moves one of the slots granted on s onto a granted delivery, or
-// returns nil when the delivery used no grant.
+// returns nil when the delivery used no grant. The delivered trigger no longer
+// waits, so it is counted off the scheduler's last demand, as the scheduler
+// does: a wake before its next demand grants nothing for it.
 func (p *Pull) delivered(s *streamer, granted bool) *pullSlot {
 	if !granted {
 		return nil
 	}
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if w := s.demand.GetWaiting(); w > 1 {
+		s.demand = &schedulerv1pb.PullDemand{Waiting: w - 1, Level: s.demand.GetLevel()}
+	} else {
+		s.demand = &schedulerv1pb.PullDemand{}
+	}
 	if s.granted == 0 {
 		return nil
 	}
