@@ -172,12 +172,17 @@ func (h *DaprHandler) daprServiceName(appID string) string {
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	// var wrapper appsv1.Deployment | appsv1.StatefulSet
 	wrapper := r.newWrapper()
+	ownerKind := r.ownerKind(wrapper)
 
 	expectedService := false
 	err := r.Get(ctx, req.NamespacedName, wrapper.GetObject())
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Debugf("deployment has be deleted, %s", req.NamespacedName)
+			if err = r.ensureDaprServiceAbsent(ctx, req.Namespace, req.Name, ownerKind, ""); err != nil {
+				log.Errorf("failed to ensure dapr service absent, err: %v", err)
+				return ctrl.Result{Requeue: true}, err
+			}
 		} else {
 			log.Errorf("unable to get deployment, %s, err: %s", req.NamespacedName, err)
 			return ctrl.Result{}, err
@@ -185,9 +190,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	} else {
 		if wrapper.GetObject().GetDeletionTimestamp() != nil {
 			log.Debugf("deployment is being deleted, %s", req.NamespacedName)
-			return ctrl.Result{}, nil
+			if err = r.ensureDaprServiceAbsent(ctx, req.Namespace, req.Name, ownerKind, ""); err != nil {
+				log.Errorf("failed to ensure dapr service absent, err: %v", err)
+				return ctrl.Result{Requeue: true}, err
+			}
+		} else {
+			expectedService = r.isAnnotatedForDapr(wrapper)
+			if !expectedService {
+				if err = r.ensureDaprServiceAbsent(ctx, req.Namespace, req.Name, ownerKind, r.getAppID(wrapper)); err != nil {
+					log.Errorf("failed to ensure dapr service absent, err: %v", err)
+					return ctrl.Result{Requeue: true}, err
+				}
+			}
 		}
-		expectedService = r.isAnnotatedForDapr(wrapper)
 	}
 
 	if expectedService {
@@ -199,6 +214,62 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func (r *Reconciler) ownerKind(wrapper ObjectWrapper) string {
+	switch wrapper.GetObject().(type) {
+	case *appsv1.Deployment:
+		return "Deployment"
+	case *appsv1.StatefulSet:
+		return "StatefulSet"
+	case *argov1alpha1.Rollout:
+		return rollouts.RolloutKind
+	default:
+		return ""
+	}
+}
+
+// ensureDaprServiceAbsent removes Dapr companion Services owned by the workload.
+func (h *DaprHandler) ensureDaprServiceAbsent(ctx context.Context, namespace, ownerName, ownerKind, appID string) error {
+	var services corev1.ServiceList
+	if err := h.List(ctx, &services, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+
+	for i := range services.Items {
+		service := &services.Items[i]
+		owner := metaV1.GetControllerOf(service)
+		if owner == nil ||
+			owner.Name != ownerName ||
+			owner.Kind != ownerKind ||
+			!h.isDaprCompanionService(service) {
+			continue
+		}
+
+		if err := h.Delete(ctx, service); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			log.Errorf("unable to delete Dapr service, service: %s/%s, err: %s", namespace, service.Name, err)
+			return err
+		}
+
+		deletedAppID := service.Annotations[annotations.KeyAppID]
+		if deletedAppID == "" {
+			deletedAppID = appID
+		}
+		if deletedAppID != "" {
+			monitoring.RecordServiceDeletedCount(deletedAppID)
+		}
+		log.Debugf("deleted service: %s/%s", namespace, service.Name)
+	}
+
+	return nil
+}
+
+func (h *DaprHandler) isDaprCompanionService(service *corev1.Service) bool {
+	return service.Labels[annotations.KeyEnabled] == "true" &&
+		service.Annotations[annotations.KeyAppID] != ""
 }
 
 func (h *DaprHandler) ensureDaprServicePresent(ctx context.Context, namespace string, wrapper ObjectWrapper) error {

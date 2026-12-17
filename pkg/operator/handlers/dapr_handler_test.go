@@ -9,11 +9,13 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metaV1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/dapr/dapr/pkg/injector/annotations"
@@ -290,6 +292,289 @@ func TestPatchDaprService(t *testing.T) {
 	assert.Len(t, actualService.OwnerReferences, 1)
 	assert.Equal(t, "Deployment", actualService.OwnerReferences[0].Kind)
 	assert.Equal(t, "app", actualService.OwnerReferences[0].Name)
+}
+
+func TestEnsureDaprServiceAbsent(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+
+	const (
+		namespace = "test"
+		ownerName = "app"
+		appID     = "test"
+	)
+
+	controller := true
+	ownerUID := types.UID("owner-uid")
+	companionService := &corev1.Service{
+		ObjectMeta: metaV1.ObjectMeta{
+			Name:      "test-dapr",
+			Namespace: namespace,
+			Labels:    map[string]string{annotations.KeyEnabled: "true"},
+			Annotations: map[string]string{
+				annotations.KeyAppID: appID,
+			},
+			OwnerReferences: []metaV1.OwnerReference{
+				{
+					APIVersion: appsv1.SchemeGroupVersion.String(),
+					Kind:       "Deployment",
+					Name:       ownerName,
+					UID:        ownerUID,
+					Controller: &controller,
+				},
+			},
+		},
+	}
+	otherOwnerService := companionService.DeepCopy()
+	otherOwnerService.Name = "other-dapr"
+	otherOwnerService.OwnerReferences[0].Name = "other-app"
+	otherOwnerService.OwnerReferences[0].UID = types.UID("other-owner-uid")
+
+	userService := &corev1.Service{
+		ObjectMeta: metaV1.ObjectMeta{
+			Name:      "application",
+			Namespace: namespace,
+		},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(companionService, otherOwnerService, userService).Build()
+	testDaprHandler := getTestDaprHandler()
+	testDaprHandler.Client = cli
+
+	err := testDaprHandler.ensureDaprServiceAbsent(
+		t.Context(),
+		namespace,
+		ownerName,
+		"Deployment",
+		appID,
+	)
+	require.NoError(t, err)
+
+	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
+	require.True(t, apierrors.IsNotFound(err))
+
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: otherOwnerService.Name}, &corev1.Service{}))
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: userService.Name}, &corev1.Service{}))
+}
+
+func TestReconcileDeletesServiceWhenDaprDisabled(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+
+	const namespace = "test"
+	deploymentWrapper := getDeployment("test", "false")
+	deployment := deploymentWrapper.GetObject().(*appsv1.Deployment)
+	deployment.Namespace = namespace
+	deployment.UID = types.UID("deployment-uid")
+
+	controller := true
+	companionService := &corev1.Service{
+		ObjectMeta: metaV1.ObjectMeta{
+			Name:      "test-dapr",
+			Namespace: namespace,
+			Labels:    map[string]string{annotations.KeyEnabled: "true"},
+			Annotations: map[string]string{
+				annotations.KeyAppID: "test",
+			},
+			OwnerReferences: []metaV1.OwnerReference{
+				{
+					APIVersion: appsv1.SchemeGroupVersion.String(),
+					Kind:       "Deployment",
+					Name:       deployment.Name,
+					UID:        deployment.UID,
+					Controller: &controller,
+				},
+			},
+		},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(deployment, companionService).Build()
+	handler := getTestDaprHandler()
+	handler.Client = cli
+	handler.Scheme = s
+	reconciler := &Reconciler{
+		DaprHandler: handler,
+		newWrapper: func() ObjectWrapper {
+			return &DeploymentWrapper{}
+		},
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Namespace: namespace,
+			Name:      deployment.Name,
+		},
+	})
+	require.NoError(t, err)
+
+	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestReconcileDeletesServiceWhenDeploymentDeleting(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+
+	const namespace = "test"
+	deploymentWrapper := getDeployment("test", "true")
+	deployment := deploymentWrapper.GetObject().(*appsv1.Deployment)
+	deployment.Namespace = namespace
+	deployment.UID = types.UID("deployment-uid")
+	now := metaV1.Now()
+	deployment.DeletionTimestamp = &now
+	deployment.Finalizers = []string{"test.dapr.io/finalizer"}
+
+	companionService := getDaprCompanionService(namespace, "test-dapr", "test", "Deployment", deployment.Name, deployment.UID)
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(deployment, companionService).Build()
+	handler := getTestDaprHandler()
+	handler.Client = cli
+	handler.Scheme = s
+	reconciler := &Reconciler{
+		DaprHandler: handler,
+		newWrapper: func() ObjectWrapper {
+			return &DeploymentWrapper{}
+		},
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Namespace: namespace,
+			Name:      deployment.Name,
+		},
+	})
+	require.NoError(t, err)
+
+	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestReconcileDeletesServiceWhenDeploymentAlreadyDeleted(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+
+	const (
+		namespace = "test"
+		ownerName = "app"
+		appID     = "test"
+	)
+	companionService := getDaprCompanionService(namespace, "test-dapr", appID, "Deployment", ownerName, types.UID("old-deployment-uid"))
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(companionService).Build()
+	handler := getTestDaprHandler()
+	handler.Client = cli
+	handler.Scheme = s
+	reconciler := &Reconciler{
+		DaprHandler: handler,
+		newWrapper: func() ObjectWrapper {
+			return &DeploymentWrapper{}
+		},
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Namespace: namespace,
+			Name:      ownerName,
+		},
+	})
+	require.NoError(t, err)
+
+	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestReconcileCreatesServiceWhenManuallyDeletedFromDaprEnabledDeployment(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+
+	const namespace = "test"
+	deploymentWrapper := getDeployment("test", "true")
+	deployment := deploymentWrapper.GetObject().(*appsv1.Deployment)
+	deployment.Namespace = namespace
+	deployment.UID = types.UID("deployment-uid")
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(deployment).Build()
+	handler := getTestDaprHandler()
+	handler.Client = cli
+	handler.Scheme = s
+	reconciler := &Reconciler{
+		DaprHandler: handler,
+		newWrapper: func() ObjectWrapper {
+			return &DeploymentWrapper{}
+		},
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Namespace: namespace,
+			Name:      deployment.Name,
+		},
+	})
+	require.NoError(t, err)
+
+	var recreated corev1.Service
+	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: "test-dapr"}, &recreated)
+	require.NoError(t, err)
+	require.Equal(t, "test", recreated.Annotations[annotations.KeyAppID])
+	require.Len(t, recreated.OwnerReferences, 1)
+	require.Equal(t, deployment.Name, recreated.OwnerReferences[0].Name)
+	require.Equal(t, deployment.UID, recreated.OwnerReferences[0].UID)
+}
+
+func TestReconcileDisabledDeploymentWithManuallyDeletedServiceIsNoOp(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+
+	const namespace = "test"
+	deploymentWrapper := getDeployment("test", "false")
+	deployment := deploymentWrapper.GetObject().(*appsv1.Deployment)
+	deployment.Namespace = namespace
+	deployment.UID = types.UID("deployment-uid")
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(deployment).Build()
+	handler := getTestDaprHandler()
+	handler.Client = cli
+	handler.Scheme = s
+	reconciler := &Reconciler{
+		DaprHandler: handler,
+		newWrapper: func() ObjectWrapper {
+			return &DeploymentWrapper{}
+		},
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Namespace: namespace,
+			Name:      deployment.Name,
+		},
+	})
+	require.NoError(t, err)
+
+	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: "test-dapr"}, &corev1.Service{})
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func getDaprCompanionService(namespace, name, appID, ownerKind, ownerName string, ownerUID types.UID) *corev1.Service {
+	controller := true
+	return &corev1.Service{
+		ObjectMeta: metaV1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    map[string]string{annotations.KeyEnabled: "true"},
+			Annotations: map[string]string{
+				annotations.KeyAppID: appID,
+			},
+			OwnerReferences: []metaV1.OwnerReference{
+				{
+					APIVersion: appsv1.SchemeGroupVersion.String(),
+					Kind:       ownerKind,
+					Name:       ownerName,
+					UID:        ownerUID,
+					Controller: &controller,
+				},
+			},
+		},
+	}
 }
 
 func TestGetGRPCPort(t *testing.T) {
