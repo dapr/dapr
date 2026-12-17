@@ -51,7 +51,7 @@ metadata:
 spec:
   workflow:
     stateRetentionPolicy:
-      anyTerminal: "1s"
+      anyTerminal: "5s"
 `)),
 	)
 	return []framework.Option{framework.WithProcesses(r.workflow)}
