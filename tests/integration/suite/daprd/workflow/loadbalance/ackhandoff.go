@@ -182,13 +182,16 @@ func (a *ackhandoff) Run(t *testing.T, ctx context.Context) {
 			}
 		}
 	}, time.Second*15, time.Millisecond*100)
-	held := a.logline.Count("TEST INJECTION: holding the acknowledgement of the activity completion")
-	require.Positive(t, held, "no result reached daprd 0 on a watch stream")
-
 	// The new daprd's worker disconnects. The keys return to daprd 0, and the
 	// new daprd's executor actors retire and hand it the results they hold.
+	// Each acknowledgement is held in a goroutine of its own, so its log
+	// line can come after the workflow completed: both counts are read
+	// again until they agree.
 	disconnect()
+	var held int
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		held = a.logline.Count("TEST INJECTION: holding the acknowledgement of the activity completion")
+		assert.Positive(c, held, "no result reached daprd 0 on a watch stream")
 		assert.Equal(c, held, a.joined.Count("handed off a parked completion to the owner of its key"))
 	}, time.Second*15, time.Millisecond*10)
 	assert.Zero(t, a.joined.Count("failed to hand off a parked"))

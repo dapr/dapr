@@ -16,6 +16,8 @@ package loadbalance
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,9 +46,10 @@ func init() {
 
 // ackretry moves the executor keys of running activities to a new daprd, as
 // ackcut does, so daprd 0 receives their results on watch streams there, and
-// the new daprd's executor actors keep them until acknowledged. Every
-// attempt to acknowledge fails for the first 3s
-// (DAPR_WORKFLOW_TEST_ACK_UNREACHABLE). The acknowledgements must still
+// the new daprd's executor actors keep them until acknowledged. daprd 0
+// holds the acknowledgements back (DAPR_WORKFLOW_TEST_ACK_GATE) until the
+// test saw the results kept, and then every attempt to acknowledge fails for
+// 3s (DAPR_WORKFLOW_TEST_ACK_UNREACHABLE). The acknowledgements must still
 // arrive, and the executor actors that kept the results go idle. One that
 // never gets its acknowledgement keeps its result, and stays active, until
 // its key moves.
@@ -54,6 +57,7 @@ type ackretry struct {
 	workflow *workflow.Workflow
 	logline  *logline.LogLine
 	appID    string
+	gate     string
 }
 
 const (
@@ -63,6 +67,7 @@ const (
 
 func (a *ackretry) Setup(t *testing.T) []framework.Option {
 	a.appID = uuid.NewString()
+	a.gate = filepath.Join(t.TempDir(), "open")
 	a.logline = logline.New(t, logline.WithCaptureAll())
 	a.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
@@ -70,7 +75,10 @@ func (a *ackretry) Setup(t *testing.T) []framework.Option {
 		workflow.WithDaprdOptions(0,
 			daprd.WithAppID(a.appID),
 			daprd.WithExecOptions(
-				exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_ACK_UNREACHABLE", ackretryUnreachable.String()),
+				exec.WithEnvVars(t,
+					"DAPR_WORKFLOW_TEST_ACK_GATE", a.gate,
+					"DAPR_WORKFLOW_TEST_ACK_UNREACHABLE", ackretryUnreachable.String(),
+				),
 				exec.WithStdout(a.logline.Stdout()),
 				exec.WithStderr(a.logline.Stderr()),
 			),
@@ -171,16 +179,19 @@ func (a *ackretry) Run(t *testing.T, ctx context.Context) {
 			}
 		}
 	}, time.Second*15, time.Millisecond*100)
-	failing := a.logline.Count("TEST INJECTION: the acknowledgement of the activity completion")
-	require.Positive(t, failing, "no result reached daprd 0 on a watch stream")
-
 	executorType := a.workflow.ExecutorActorType(0)
-	n, _ := joined.ActiveActorCount(t, ctx, executorType)
-	require.GreaterOrEqual(t, n, failing, "the results are not kept on the new daprd's executor actors")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		held := a.logline.Count("TEST INJECTION: holding the acknowledgement of the activity completion")
+		assert.Positive(c, held, "no result reached daprd 0 on a watch stream")
+		n, _ := joined.ActiveActorCount(c, ctx, executorType)
+		assert.GreaterOrEqual(c, n, held, "the results are not kept on the new daprd's executor actors")
+	}, time.Second*10, time.Millisecond*10)
 
 	// The acknowledgements arrive once they stop failing, and the executor
 	// actors that kept the results go idle.
+	require.NoError(t, os.WriteFile(a.gate, nil, 0o600))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Positive(c, a.logline.Count("TEST INJECTION: the acknowledgement of the activity completion"), "no acknowledgement failed")
 		n, _ := joined.ActiveActorCount(c, ctx, executorType)
 		assert.Zero(c, n, "executor actors still keep results whose acknowledgements failed")
 	}, ackretryUnreachable+time.Second*10, time.Millisecond*100)

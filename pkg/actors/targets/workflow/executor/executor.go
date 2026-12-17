@@ -325,12 +325,13 @@ func (e *executor) expireSiblingLater(id string) {
 	time.AfterFunc(window, func() { e.expireSibling(id) })
 }
 
-// expireSibling drops the sibling copy with delivery ID id wherever the
-// actor still holds it, and deactivates the actor if it holds nothing else.
+// expireSibling drops the sibling copy with delivery ID id if nothing took
+// it, and deactivates the actor if it holds nothing else. A copy that a
+// watch stream took is held for its watcher instead, and stays.
 func (e *executor) expireSibling(id string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closedLocked() || !e.settleLocked(id) {
+	if e.closedLocked() || !e.unparkLocked(id) {
 		return
 	}
 	if e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0 {
@@ -590,32 +591,40 @@ func (e *executor) receivedLocked(id string) bool {
 }
 
 // settleLocked removes every copy of the completion with delivery ID id that
-// the actor holds, displaced or parked, and reports whether there was one.
-// Must be called with mu held, where every park happens, so a parked
-// completion of another delivery can be put back.
+// the actor holds, held, displaced or parked, and reports whether there was
+// one. Must be called with mu held.
 func (e *executor) settleLocked(id string) bool {
-	is := func(d *internalsv1pb.InternalInvokeResponse) bool {
-		return deliveryOf(d.GetHeaders()) == id
-	}
 	settled := false
-	for e.takeHeldLocked(is) != nil {
+	for e.takeHeldLocked(func(d *internalsv1pb.InternalInvokeResponse) bool {
+		return deliveryOf(d.GetHeaders()) == id
+	}) != nil {
 		settled = true
 	}
-	if e.displaced != nil && is(e.displaced) {
+	unparked := e.unparkLocked(id)
+	return settled || unparked
+}
+
+// unparkLocked removes the copy of the completion with delivery ID id that
+// is displaced or parked, and reports whether there was one. Must be called
+// with mu held, where every park happens, so a parked completion of another
+// delivery can be put back.
+func (e *executor) unparkLocked(id string) bool {
+	unparked := false
+	if e.displaced != nil && deliveryOf(e.displaced.GetHeaders()) == id {
 		e.displaced = nil
-		settled = true
+		unparked = true
 	}
 	select {
 	case d := <-e.completeCh:
-		if is(d) {
+		if deliveryOf(d.GetHeaders()) == id {
 			e.slotFreedLocked()
-			settled = true
+			unparked = true
 		} else {
 			e.completeCh <- d
 		}
 	default:
 	}
-	return settled
+	return unparked
 }
 
 // parkedTaskType reads the task type a parked completion was stamped with by

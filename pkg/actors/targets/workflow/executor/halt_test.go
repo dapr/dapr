@@ -374,6 +374,15 @@ func parkedAtReq(taskType string, data []byte, at time.Time) *internalsv1pb.Inte
 	return req
 }
 
+// movedReq is a completion that first parked at the given time and was
+// handed off n times since.
+func movedReq(taskType string, data []byte, at time.Time, n int) *internalsv1pb.InternalInvokeRequest {
+	req := parkedAtReq(taskType, data, at)
+	req.Metadata[MetadataForwarded] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
+	req.Metadata[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
+	return req
+}
+
 // Test_handoffFollowsKeyBeyondCount covers a completion whose key moves more
 // often than maxHandoffs before its watcher takes it, as during worker churn.
 // It is younger than the handoff window, so it keeps following the key.
@@ -395,7 +404,8 @@ func Test_handoffFollowsKeyBeyondCount(t *testing.T) {
 }
 
 // Test_handoffWindowEnds covers a completion that nothing consumed for longer
-// than the handoff window. A retirement drops it.
+// than the handoff window, and that was handed off maxHandoffs times. A
+// retirement drops it.
 func Test_handoffWindowEnds(t *testing.T) {
 	t.Parallel()
 
@@ -403,12 +413,71 @@ func Test_handoffWindowEnds(t *testing.T) {
 	const key = "wf6b"
 
 	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
-		parkedAtReq(TaskTypeWorkflow, []byte("orphan"), time.Now().Add(-HandOffWindow-time.Second)))
+		movedReq(TaskTypeWorkflow, []byte("orphan"), time.Now().Add(-HandOffWindow-time.Second), maxHandoffs))
 	require.NoError(t, err)
 
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 	assert.Never(t, func() bool { return parkedOn(f, key) }, time.Second, 50*time.Millisecond,
 		"a completion older than the handoff window was handed off")
+}
+
+// Test_handoffPastWindowWithMovesLeft covers a completion older than the
+// handoff window that has moves left of maxHandoffs. It is handed off, as a
+// build before the window hands it off, until its moves are spent.
+func Test_handoffPastWindowWithMovesLeft(t *testing.T) {
+	t.Parallel()
+
+	f := newQueuedDeactivationHaltFactory(pending.New())
+	const key = "wf6d"
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
+		movedReq(TaskTypeWorkflow, []byte("late"), time.Now().Add(-HandOffWindow-time.Second), maxHandoffs-1))
+	require.NoError(t, err)
+
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+	require.Eventually(t, func() bool { return parkedOn(f, key) }, 5*time.Second, 10*time.Millisecond,
+		"a completion past its window with a move left was not handed off")
+
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+	assert.Never(t, func() bool { return parkedOn(f, key) }, time.Second, 50*time.Millisecond,
+		"a completion past its window was handed off after its moves were spent")
+}
+
+// Test_cancelHandoffPastWindowWithMovesLeft: a cancellation older than the
+// handoff window that has moves left of maxHandoffs is handed off.
+func Test_cancelHandoffPastWindowWithMovesLeft(t *testing.T) {
+	t.Parallel()
+
+	p := pending.New()
+	f := newHaltTestFactory(t, p)
+	const key = "abc::0::1"
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
+		internalsv1pb.NewInternalInvokeRequest(MethodCancel).
+			WithActor(haltTestActorType, key).
+			WithContentType(invokev1.ProtobufContentType).
+			WithMetadata(map[string][]string{
+				MetadataTaskType:  {TaskTypeActivity},
+				MetadataForwarded: {forwardedValue},
+				MetadataHandoffs:  {"0"},
+				MetadataParkedAt:  {strconv.FormatInt(time.Now().Add(-HandOffWindow-time.Second).UnixMilli(), 10)},
+			}))
+	require.NoError(t, err)
+
+	got := make(chan pending.Result, 1)
+	dereg := p.RegisterCallback(PendingKey(TaskTypeActivity, key), func(res pending.Result) {
+		got <- res
+	})
+	t.Cleanup(dereg)
+
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	select {
+	case res := <-got:
+		assert.True(t, res.Cancelled)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the cancellation was not handed off")
+	}
 }
 
 // Test_cancelHandoffFollowsKeyBeyondCount: a cancellation handed off
@@ -450,7 +519,8 @@ func Test_cancelHandoffFollowsKeyBeyondCount(t *testing.T) {
 }
 
 // Test_handOffStopsAtWindowEnd: a handoff whose key's owner cannot be reached
-// keeps trying until the result's handoff window ends, and then stops.
+// keeps trying until the result's handoff window ends, and then stops, once
+// the result has no moves left of maxHandoffs.
 func Test_handOffStopsAtWindowEnd(t *testing.T) {
 	t.Parallel()
 
@@ -471,7 +541,7 @@ func Test_handOffStopsAtWindowEnd(t *testing.T) {
 	const key = "wf6c"
 
 	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
-		parkedAtReq(TaskTypeWorkflow, []byte("r"), time.Now().Add(-HandOffWindow+time.Second)))
+		movedReq(TaskTypeWorkflow, []byte("r"), time.Now().Add(-HandOffWindow+time.Second), maxHandoffs))
 	require.NoError(t, err)
 	require.NoError(t, f.HaltAll(t.Context()))
 
@@ -483,14 +553,18 @@ func Test_handOffStopsAtWindowEnd(t *testing.T) {
 }
 
 // Test_handOffUntil: a handoff keeps trying until the end of the result's
-// handoff window, or for forwardTimeout when the result carries no parked
-// time.
+// handoff window, or for forwardTimeout while it has moves left of
+// maxHandoffs, whichever is later.
 func Test_handOffUntil(t *testing.T) {
 	t.Parallel()
 
 	at := time.Now().Add(-time.Minute)
-	assert.Equal(t, at.Add(HandOffWindow), handOffUntil(at))
-	assert.WithinDuration(t, time.Now().Add(forwardTimeout), handOffUntil(time.Time{}), time.Second)
+	assert.Equal(t, at.Add(HandOffWindow), handOffUntil(at, 0))
+	assert.Equal(t, at.Add(HandOffWindow), handOffUntil(at, maxHandoffs))
+	assert.WithinDuration(t, time.Now().Add(forwardTimeout), handOffUntil(time.Time{}, 0), time.Second)
+	late := time.Now().Add(-HandOffWindow - time.Second)
+	assert.WithinDuration(t, time.Now().Add(forwardTimeout), handOffUntil(late, maxHandoffs-1), time.Second)
+	assert.Equal(t, late.Add(HandOffWindow), handOffUntil(late, maxHandoffs))
 }
 
 // Test_idleRetirementHandsOffParkedCompletion covers a completion that parks
@@ -640,4 +714,43 @@ func Test_cancelAfterRetirementIsRetried(t *testing.T) {
 	res, err := f.GetOrCreate(key).InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
 	require.NoError(t, err)
 	assert.Equal(t, int32(codes.Aborted), res.GetStatus().GetCode())
+}
+
+// Test_handOffCancellationDoesNotWaitForBlockedCompletion covers a retiring
+// actor that holds two workflow completions and an activity cancellation.
+// At the key's new owner the second completion waits for the slot that the
+// first one parks in, for as long as nothing takes it. The cancellation is
+// of another type, so it must not wait behind that completion.
+func Test_handOffCancellationDoesNotWaitForBlockedCompletion(t *testing.T) {
+	t.Parallel()
+
+	p := pending.New()
+	f := newHaltTestFactory(t, p)
+	a := f.GetOrCreate("abc")
+
+	_, err := a.InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("one")))
+	require.NoError(t, err)
+	require.Equal(t, []byte("one"), watchServed(t, a, true, nil).data)
+	_, err = a.InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("two")))
+	require.NoError(t, err)
+	_, err = a.InvokeMethod(t.Context(), cancelReq(TaskTypeActivity))
+	require.NoError(t, err)
+
+	got := make(chan pending.Result, 1)
+	t.Cleanup(p.RegisterCallback(PendingKey(TaskTypeActivity, "abc"), func(res pending.Result) {
+		got <- res
+	}))
+
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	select {
+	case res := <-got:
+		assert.True(t, res.Cancelled)
+	case <-time.After(5 * time.Second):
+		assert.Fail(t, "the cancellation waited behind a completion of another type")
+	}
+
+	// Taking the first completion lets the second one park, which ends its
+	// handoff call.
+	assert.Equal(t, []byte("one"), watchOnce(t, f, "abc", TaskTypeWorkflow))
 }

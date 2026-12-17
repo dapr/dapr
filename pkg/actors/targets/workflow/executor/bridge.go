@@ -57,8 +57,9 @@ const MetadataDelivery = "delivery"
 // not send it and is served as before.
 const MetadataWatchAcks = "watchacks"
 
-// maxHandoffs is the handoff budget of a parked result that carries no
-// parked time, as one from an older build may not.
+// maxHandoffs is the handoff budget of a parked result, as on builds before
+// the handoff window: a result with moves left of it is handed off however
+// long ago it parked.
 const maxHandoffs = 3
 
 // MetadataParkedAt carries the time, in Unix milliseconds, at which a result
@@ -72,8 +73,9 @@ const MetadataParkedAt = "parkedat"
 // its watcher takes the result, and while no daprd hosts the executor actor
 // type a handoff waits for one. Dropping a result whose waiter still waits
 // leaves the workflow stuck, as nothing else settles the wait while the
-// worker stays connected. The window still stops a result that nothing
-// consumes from following every retirement forever.
+// worker stays connected. Past the window, a result follows its key only
+// while it has moves left of maxHandoffs, so one that nothing consumes stops
+// following every retirement.
 const HandOffWindow = 30 * time.Minute
 
 func parkedAtIn(m map[string]*internalsv1pb.ListStringValue) (time.Time, bool) {
@@ -92,14 +94,12 @@ func parkedAtValue(at time.Time) *internalsv1pb.ListStringValue {
 	return &internalsv1pb.ListStringValue{Values: []string{strconv.FormatInt(at.UnixMilli(), 10)}}
 }
 
-// mayHandOff reports whether a result still follows its key: one that first
-// parked at the given time is within its handoff window. A zero time means
-// it carries no parked time, and its handoff count n decides, as before.
+// mayHandOff reports whether a result handed off n times so far still
+// follows its key: it has moves left of maxHandoffs, or it first parked at
+// the given time and is within its handoff window. A zero time means it
+// carries no parked time.
 func mayHandOff(at time.Time, n int, now time.Time) bool {
-	if at.IsZero() {
-		return n < maxHandoffs
-	}
-	return now.Sub(at) < HandOffWindow
+	return n < maxHandoffs || (!at.IsZero() && now.Sub(at) < HandOffWindow)
 }
 
 const (
@@ -280,16 +280,17 @@ type parkedCancel struct {
 }
 
 // handOff sends what a retiring actor still held to the actor that now owns
-// its key: each parked completion, then the recorded cancellation. After a
+// its key: each parked completion, then the recorded cancellations. A
+// cancellation of a task type that no completion has goes at once. After a
 // rebalance the owner is another host. After an idle deactivation it is this
 // host, where the call creates a fresh actor, which is where the next watch
 // stream attaches. Each request carries the forwarded marker, so the receiver
 // does not forward it to the sibling-format key, the next handoff count, and
 // the time the result first parked, so a result that nothing consumes stops
-// once its handoff window ends. A copy of a completion that the pending map
-// already delivered, and a sibling copy, carry the marker without a count and
-// never move. In a background goroutine like forwardSibling, each call
-// retried until the result's handoff window ends.
+// once both its handoff window and its handoff budget are spent. A copy of a
+// completion that the pending map already delivered, and a sibling copy,
+// carry the marker without a count and never move. In a background goroutine
+// like forwardSibling, each call retried until handOffUntil.
 func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.InternalInvokeResponse, cancels []parkedCancel) {
 	type handoff struct {
 		req   *internalsv1pb.InternalInvokeRequest
@@ -297,7 +298,13 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		until time.Time
 	}
 
-	var calls []handoff
+	// calls go one after another: they go to the same key, and the receiver
+	// parks one completion at a time. apart holds cancellations of a task
+	// type that no completion here has. A completion of another type that
+	// waits for the receiver's slot, which can take the whole window, does
+	// not hold them up, and they cannot end its wait.
+	var calls, apart []handoff
+	completionTypes := make(map[string]bool)
 	for _, d := range parked {
 		n, ok := nextHandoff(d.GetHeaders())
 		if !ok {
@@ -307,7 +314,9 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 			MetadataForwarded: {forwardedValue},
 			MetadataHandoffs:  {strconv.Itoa(n)},
 		}
-		if taskType := parkedTaskType(d); taskType != "" {
+		taskType := parkedTaskType(d)
+		completionTypes[taskType] = true
+		if taskType != "" {
 			md[MetadataTaskType] = []string{taskType}
 		}
 		if id := deliveryOf(d.GetHeaders()); id != "" {
@@ -319,7 +328,7 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		}
 		calls = append(calls, handoff{
 			what:  "completion",
-			until: handOffUntil(at),
+			until: handOffUntil(at, n-1),
 			req: internalsv1pb.
 				NewInternalInvokeRequest(MethodComplete).
 				WithActor(e.actorType, e.actorID).
@@ -340,39 +349,54 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		if !canc.at.IsZero() {
 			md[MetadataParkedAt] = []string{strconv.FormatInt(canc.at.UnixMilli(), 10)}
 		}
-		calls = append(calls, handoff{
+		c := handoff{
 			what:  "cancellation",
-			until: handOffUntil(canc.at),
+			until: handOffUntil(canc.at, canc.handoffs),
 			req: internalsv1pb.
 				NewInternalInvokeRequest(MethodCancel).
 				WithActor(e.actorType, e.actorID).
 				WithContentType(invokev1.ProtobufContentType).
 				WithMetadata(md),
-		})
+		}
+		// An untyped completion, from a build before the type stamp, may
+		// be of either type.
+		if completionTypes[canc.taskType] || completionTypes[""] {
+			calls = append(calls, c)
+		} else {
+			apart = append(apart, c)
+		}
 	}
-	if len(calls) == 0 {
+	if len(calls)+len(apart) == 0 {
 		return
 	}
 
-	log.Debugf("Executor actor '%s': handing off %d parked result(s) to the owner of its key", e.actorID, len(calls))
+	log.Debugf("Executor actor '%s': handing off %d parked result(s) to the owner of its key", e.actorID, len(calls)+len(apart))
 	hctx := context.WithoutCancel(ctx)
-	go func() {
-		// One after another: they go to the same key, and the receiver
-		// parks one completion at a time.
-		for _, c := range calls {
-			e.handOffOne(hctx, c.req, c.what, c.until)
+	for _, cs := range [][]handoff{calls, apart} {
+		if len(cs) == 0 {
+			continue
 		}
-	}()
+		go func() {
+			for _, c := range cs {
+				e.handOffOne(hctx, c.req, c.what, c.until)
+			}
+		}()
+	}
 }
 
-// handOffUntil is when the handoff of a result stops trying: the end of its
-// handoff window, which starts when it first parked, or forwardTimeout from
-// now for a result that carries no parked time (a zero time).
-func handOffUntil(at time.Time) time.Time {
-	if at.IsZero() {
-		return time.Now().Add(forwardTimeout)
+// handOffUntil is when the handoff of a result handed off n times so far
+// stops trying: the end of its handoff window, which starts when it first
+// parked (a zero time when it carries none), or forwardTimeout from now while
+// it has moves left of maxHandoffs, whichever is later.
+func handOffUntil(at time.Time, n int) time.Time {
+	var until time.Time
+	if n < maxHandoffs {
+		until = time.Now().Add(forwardTimeout)
 	}
-	return at.Add(HandOffWindow)
+	if end := at.Add(HandOffWindow); !at.IsZero() && end.After(until) {
+		until = end
+	}
+	return until
 }
 
 // handOffOne makes one handoff call, retried until until. HaltAll
