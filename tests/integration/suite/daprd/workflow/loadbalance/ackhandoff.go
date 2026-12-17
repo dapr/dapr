@@ -73,7 +73,14 @@ func (a *ackhandoff) Setup(t *testing.T) []framework.Option {
 		workflow.WithDaprdOptions(0,
 			daprd.WithAppID(a.appID),
 			daprd.WithExecOptions(
-				exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_ACK_GATE", a.gate),
+				// A result that reaches its key's owner before the watch
+				// stream does also parks a copy on the task's key in the
+				// other format, which nothing takes here. The copy's actor
+				// goes idle when the shortened park window ends.
+				exec.WithEnvVars(t,
+					"DAPR_WORKFLOW_TEST_ACK_GATE", a.gate,
+					"DAPR_WORKFLOW_TEST_SIBLING_PARK_WINDOW", "1s",
+				),
 				exec.WithStdout(a.logline.Stdout()),
 				exec.WithStderr(a.logline.Stderr()),
 			),

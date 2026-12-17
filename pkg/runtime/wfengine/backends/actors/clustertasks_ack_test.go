@@ -16,6 +16,7 @@ package actors
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -112,4 +113,64 @@ func Test_watchCompletionAcknowledges(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond)
 		})
 	}
+}
+
+// Test_ackRetriedUntilItArrives: the acknowledgement of a completion received
+// on a watch stream fails a few times, as when the executor actor's daprd
+// cannot be reached for longer than one attempt's timeout. It is retried
+// until it arrives, and not after, so the executor actor does not keep the
+// completion for good.
+func Test_ackRetriedUntilItArrives(t *testing.T) {
+	t.Parallel()
+
+	data, err := proto.Marshal(&protos.ActivityResponse{Result: wrapperspb.String("done")})
+	require.NoError(t, err)
+
+	const failures = 3
+	var lock sync.Mutex
+	var attempts int
+	routerFake := routerfake.New().
+		WithCallStreamFn(func(_ context.Context, _ *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+			_, serr := stream(&internalsv1pb.InternalInvokeResponse{
+				Status: &internalsv1pb.Status{},
+				Headers: map[string]*internalsv1pb.ListStringValue{
+					executor.MetadataDelivery: {Values: []string{"d-1"}},
+				},
+				Message: &commonv1pb.InvokeResponse{Data: &anypb.Any{Value: data}},
+			})
+			return serr
+		}).
+		WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			if req.GetMessage().GetMethod() == executor.MethodAck {
+				lock.Lock()
+				defer lock.Unlock()
+				attempts++
+				if attempts <= failures {
+					return nil, errors.New("the executor actor's daprd is unreachable")
+				}
+			}
+			return &internalsv1pb.InternalInvokeResponse{}, nil
+		})
+	be, err := NewClusterTasksBackend(ClusterTasksBackendOptions{
+		Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			return routerFake, nil
+		}),
+		ExecutorActorType: moveTestExecutorType,
+		Pending:           pending.New(),
+	})
+	require.NoError(t, err)
+
+	var resp protos.ActivityResponse
+	require.NoError(t, be.watchCompletion(t.Context(), executor.TaskTypeActivity, "wf::0::0", &resp))
+
+	assert.Eventually(t, func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return attempts == failures+1
+	}, 10*time.Second, 10*time.Millisecond, "the acknowledgement was not retried until it arrived")
+	assert.Never(t, func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return attempts > failures+1
+	}, 500*time.Millisecond, 10*time.Millisecond, "the acknowledgement was retried after it arrived")
 }

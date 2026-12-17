@@ -16,6 +16,7 @@ package wfengine
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/dapr/dapr/pkg/runtime/compstore"
 	backendactors "github.com/dapr/dapr/pkg/runtime/wfengine/backends/actors"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/inprocess"
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
@@ -129,26 +131,38 @@ func TestEngine_WorkItemDisconnectionStreamCancelled(t *testing.T) {
 }
 
 // TestEngine_ReconnectDuringDisconnectSweep covers a worker reconnecting while
-// the last worker's disconnect still cancels a waiter on another daprd, a
-// call that takes seconds while no daprd hosts the executor actor type. The
-// disconnect waits for it without actorRegLock, so the reconnect does not
-// wait for it, and the workflow actor types stay registered.
-func TestEngine_ReconnectDuringDisconnectSweep(t *testing.T) {
+// the last worker's disconnect still cancels a waiter. The disconnect waits
+// for it without actorRegLock, so the reconnect does not wait for it, and the
+// workflow actor types stay registered.
+// blockingCancelledWaiter registers a waiter for a workflow turn whose
+// executor actor is on another daprd. Its callback signals on cancelling
+// when the waiter is cancelled, and blocks until release is closed. The
+// release is closed when the test ends too.
+func blockingCancelledWaiter(t *testing.T, wfe *engine) (<-chan struct{}, func()) {
+	t.Helper()
 	cancelling := make(chan struct{}, 1)
-	release := make(chan struct{})
-	routerFake := routerfake.New().
-		WithCallFn(func(ctx context.Context, _ *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+	unblock := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+
+	dereg := wfe.backend.OnWorkflowTaskCompletion(&protos.WorkflowRequest{InstanceId: "sweep-test"},
+		func(_ *protos.WorkflowResponse, err error) {
+			if !errors.Is(err, api.ErrTaskCancelled) {
+				return
+			}
 			select {
 			case cancelling <- struct{}{}:
 			default:
 			}
-			select {
-			case <-release:
-				return new(internalsv1pb.InternalInvokeResponse), nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}).
+			<-unblock
+		})
+	t.Cleanup(dereg)
+	return cancelling, release
+}
+
+func TestEngine_ReconnectDuringDisconnectSweep(t *testing.T) {
+	routerFake := routerfake.New().
 		WithCallStreamFn(func(ctx context.Context, _ *internalsv1pb.InternalInvokeRequest, _ func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 			<-ctx.Done()
 			return ctx.Err()
@@ -183,11 +197,11 @@ func TestEngine_ReconnectDuringDisconnectSweep(t *testing.T) {
 
 	require.NoError(t, wfe.onWorkItemConnection(t.Context()))
 
-	// The executor actor for the key is on another daprd, so the waiter is
-	// a watch stream, and its cancellation a call to that actor.
-	dereg := wfe.backend.OnWorkflowTaskCompletion(&protos.WorkflowRequest{InstanceId: "sweep-test"},
-		func(*protos.WorkflowResponse, error) {})
-	t.Cleanup(dereg)
+	// The executor actor for the key is on another daprd. The waiter keeps
+	// its registration here, so the disconnect cancels it in the pending
+	// map, which runs its callback on the sweep: a callback that blocks
+	// holds the sweep in flight.
+	cancelling, release := blockingCancelledWaiter(t, wfe)
 
 	disconnected := make(chan error, 1)
 	go func() {
@@ -210,7 +224,7 @@ func TestEngine_ReconnectDuringDisconnectSweep(t *testing.T) {
 		require.Fail(t, "the reconnect waited for the disconnect's cancellation")
 	}
 
-	close(release)
+	release()
 	select {
 	case err = <-disconnected:
 		require.NoError(t, err)
@@ -230,21 +244,7 @@ func TestEngine_ReconnectDuringDisconnectSweep(t *testing.T) {
 // sweep settled: the disconnect releases them then and kicks runFallback. A
 // halt before that would wait on turns whose cancellation it took away.
 func TestEngine_FallbackWaitsForDisconnectSweep(t *testing.T) {
-	cancelling := make(chan struct{}, 1)
-	release := make(chan struct{})
 	routerFake := routerfake.New().
-		WithCallFn(func(ctx context.Context, _ *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
-			select {
-			case cancelling <- struct{}{}:
-			default:
-			}
-			select {
-			case <-release:
-				return new(internalsv1pb.InternalInvokeResponse), nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}).
 		WithCallStreamFn(func(ctx context.Context, _ *internalsv1pb.InternalInvokeRequest, _ func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 			<-ctx.Done()
 			return ctx.Err()
@@ -283,11 +283,11 @@ func TestEngine_FallbackWaitsForDisconnectSweep(t *testing.T) {
 	wfe.actorsRegistered = true
 	wfe.getWorkItemsCount.Store(1)
 
-	// The executor actor for the key is on another daprd, so the waiter is
-	// a watch stream, and its cancellation a call to that actor.
-	dereg := wfe.backend.OnWorkflowTaskCompletion(&protos.WorkflowRequest{InstanceId: "sweep-test"},
-		func(*protos.WorkflowResponse, error) {})
-	t.Cleanup(dereg)
+	// The executor actor for the key is on another daprd. The waiter keeps
+	// its registration here, so the disconnect cancels it in the pending
+	// map, which runs its callback on the sweep: a callback that blocks
+	// holds the sweep in flight.
+	cancelling, release := blockingCancelledWaiter(t, wfe)
 
 	disconnected := make(chan error, 1)
 	go func() {
@@ -312,7 +312,7 @@ func TestEngine_FallbackWaitsForDisconnectSweep(t *testing.T) {
 	assert.True(t, wfe.actorsRegistered, "stopFallback released the types while the sweep was in flight")
 	wfe.actorRegLock.Unlock()
 
-	close(release)
+	release()
 	select {
 	case err = <-disconnected:
 		require.NoError(t, err)

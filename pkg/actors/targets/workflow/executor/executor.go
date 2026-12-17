@@ -183,17 +183,19 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	if isForwarded(req) {
 		d.Headers[MetadataForwarded] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
 	}
-	if n, ok := handoffsIn(req.GetMetadata()); ok {
+	n, counted := handoffsIn(req.GetMetadata())
+	if counted {
 		d.Headers[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
 	}
+	// A forwarded completion without a handoff count is a copy from the
+	// task's key in the other format (see forwardSibling).
+	sibling := isForwarded(req) && !counted
 	// A handed-off completion keeps the delivery ID it was sent under, so an
-	// acknowledgement that reaches this actor still matches it. One whose
-	// acknowledgement arrived first was received already.
+	// acknowledgement that reaches this actor still matches it.
 	id := deliveryOf(req.GetMetadata())
-	if id == "" {
+	handedOff := id != ""
+	if !handedOff {
 		id = uuid.NewString()
-	} else if e.acked.has(id, time.Now()) {
-		return nil, nil
 	}
 	d.Headers[MetadataDelivery] = &internalsv1pb.ListStringValue{Values: []string{id}}
 	d.Headers[MetadataParkedAt] = parkedAtValue(parkedAtOr(req.GetMetadata(), time.Now()))
@@ -209,6 +211,10 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// park are one critical section: a claim can never observe the channel
 	// empty after the map was checked but before the park lands.
 	e.mu.Lock()
+	if handedOff && e.receivedLocked(id) {
+		e.mu.Unlock()
+		return nil, nil
+	}
 	if run, deactivate, ok := e.deliverLocked(taskType, d, data); ok {
 		e.mu.Unlock()
 		if deactivate {
@@ -227,6 +233,9 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	}
 
 	parked := e.parkLocked(d)
+	if parked && sibling {
+		e.expireSiblingLater(id)
+	}
 	freed := e.slotFreed
 	forward := taskType == TaskTypeActivity && !isForwarded(req) && len(e.watchLock) == 0
 	e.mu.Unlock()
@@ -279,6 +288,10 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 			e.mu.Unlock()
 			return nil, errCanceledBeforeSent
 		}
+		if handedOff && e.receivedLocked(id) {
+			e.mu.Unlock()
+			return nil, nil
+		}
 		if run, deactivate, ok := e.deliverLocked(taskType, d, data); ok {
 			e.mu.Unlock()
 			if deactivate {
@@ -291,11 +304,37 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 			return nil, targeterrors.NewClosed("executor")
 		}
 		if e.parkLocked(d) {
+			if sibling {
+				e.expireSiblingLater(id)
+			}
 			e.mu.Unlock()
 			return nil, nil
 		}
 		freed = e.slotFreed
 		e.mu.Unlock()
+	}
+}
+
+// expireSiblingLater drops the parked sibling copy with delivery ID id once
+// its park window ends, unless something took it by then.
+func (e *executor) expireSiblingLater(id string) {
+	window := e.siblingPark
+	if window <= 0 {
+		window = siblingParkWindow
+	}
+	time.AfterFunc(window, func() { e.expireSibling(id) })
+}
+
+// expireSibling drops the sibling copy with delivery ID id wherever the
+// actor still holds it, and deactivates the actor if it holds nothing else.
+func (e *executor) expireSibling(id string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closedLocked() || !e.settleLocked(id) {
+		return
+	}
+	if e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0 {
+		e.tryDeactivate()
 	}
 }
 
@@ -524,22 +563,30 @@ func (e *executor) sendCancel(stream func(*internalsv1pb.InternalInvokeResponse)
 // displaced if the actor that sent it retired and handed it to this one,
 // the key's new owner, where the acknowledgement goes too. The handed-off
 // copy can also arrive after the acknowledgement: an ack that finds no copy
-// is remembered on this host, and the copy is dropped when it arrives.
+// is remembered on this host, and the copy is dropped when it arrives. Both
+// happen under mu, where a handed-off copy is checked before it is delivered
+// or parked, so a copy that arrives during the ack cannot slip past it.
 func (e *executor) ack(req *internalsv1pb.InternalInvokeRequest) {
 	id := deliveryOf(req.GetMetadata())
 	if id == "" {
 		return
 	}
 	e.mu.Lock()
-	settled := e.settleLocked(id)
-	idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
-	e.mu.Unlock()
-	if !settled {
+	if !e.settleLocked(id) {
 		e.acked.add(id, time.Now())
 	}
+	idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
+	e.mu.Unlock()
 	if idle {
 		e.tryDeactivate()
 	}
+}
+
+// receivedLocked reports whether the completion with delivery ID id was
+// acknowledged on this host: its watcher received it, and a handed-off copy
+// of it is dropped. Must be called with mu held, where ack records it.
+func (e *executor) receivedLocked(id string) bool {
+	return e.acked.has(id, time.Now())
 }
 
 // settleLocked removes every copy of the completion with delivery ID id that

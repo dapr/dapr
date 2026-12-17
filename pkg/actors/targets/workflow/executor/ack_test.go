@@ -324,3 +324,41 @@ func Test_ackBeforeHandedOffCopyDropsIt(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, served{data: []byte("s"), id: "d2"}, watchServed(t, f.GetOrCreate("abc"), true, nil))
 }
+
+// Test_ackWhileHandedOffCopyWaitsDropsIt: the copy that a retiring actor
+// hands to the key's new owner waits there for the slot, which an earlier
+// completion holds, when its acknowledgement arrives and finds no copy. Once
+// the slot is freed, the copy must be dropped, not parked for a watcher that
+// already received it.
+func Test_ackWhileHandedOffCopyWaitsDropsIt(t *testing.T) {
+	t.Parallel()
+	e, f := newClaimTestExecutor(t)
+
+	_, err := e.InvokeMethod(t.Context(), handedOffReq("d1", []byte("first")))
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		_, cerr := e.InvokeMethod(t.Context(), handedOffReq("d2", []byte("second")))
+		done <- cerr
+	}()
+	select {
+	case cerr := <-done:
+		require.Fail(t, "the copy did not wait for the slot", "error: %v", cerr)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	_, err = e.InvokeMethod(t.Context(), ackReq("d2"))
+	require.NoError(t, err)
+
+	res, err := e.InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("first"), res.GetMessage().GetData().GetValue())
+	select {
+	case cerr := <-done:
+		require.NoError(t, cerr)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the copy still waits after the slot was freed")
+	}
+	requireNothingServed(t, func() targets.Interface { return f.GetOrCreate("abc") }, true)
+}

@@ -199,7 +199,10 @@ func (h *handoffmoves) Run(t *testing.T, ctx context.Context) {
 	const (
 		handedOff = "handed off a parked completion to the owner of its key"
 		failed    = "failed to hand off a parked"
-		roundDone = "Dissemination complete for version"
+		// A round's completion, as a daprd logs it when the placement
+		// service serves placement, and when the scheduler does.
+		roundDone   = "Dissemination complete for version"
+		roundDoneV2 = "Dissemination round seq="
 	)
 	handingOff := regexp.MustCompile(`handing off (\d+) parked result\(s\)`)
 	announced := func(i int) int {
@@ -211,11 +214,14 @@ func (h *handoffmoves) Run(t *testing.T, ctx context.Context) {
 		}
 		return n
 	}
+	rounds := func(o int) int {
+		return h.logs[o].Count(roundDone) + h.logs[o].Count(roundDoneV2)
+	}
 	round := func(o int, change func()) {
-		before := h.logs[o].Count(roundDone)
+		before := rounds(o)
 		change()
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.Greater(c, h.logs[o].Count(roundDone), before)
+			assert.Greater(c, rounds(o), before)
 		}, time.Second*15, time.Millisecond*10)
 	}
 	settled := func(i int) {

@@ -66,7 +66,7 @@ const maxHandoffs = 3
 // handoff.
 const MetadataParkedAt = "parkedat"
 
-// handOffWindow is how long after it first parked a result keeps following
+// HandOffWindow is how long after it first parked a result keeps following
 // its key, and how long a handoff keeps trying to reach the key's owner.
 // During worker churn, any number of placement rounds can move a key before
 // its watcher takes the result, and while no daprd hosts the executor actor
@@ -74,7 +74,7 @@ const MetadataParkedAt = "parkedat"
 // leaves the workflow stuck, as nothing else settles the wait while the
 // worker stays connected. The window still stops a result that nothing
 // consumes from following every retirement forever.
-const handOffWindow = 30 * time.Minute
+const HandOffWindow = 30 * time.Minute
 
 func parkedAtIn(m map[string]*internalsv1pb.ListStringValue) (time.Time, bool) {
 	v, ok := m[MetadataParkedAt]
@@ -99,7 +99,7 @@ func mayHandOff(at time.Time, n int, now time.Time) bool {
 	if at.IsZero() {
 		return n < maxHandoffs
 	}
-	return now.Sub(at) < handOffWindow
+	return now.Sub(at) < HandOffWindow
 }
 
 const (
@@ -209,6 +209,18 @@ func isTaskID(s string) bool {
 // durable reminder retry converges without it), so it must never hold
 // resources for long.
 const forwardTimeout = 10 * time.Second
+
+// siblingParkWindow is how long a sibling copy stays parked for a waiter of
+// the other daprd version to take it. A copy that nothing took by then is
+// dropped: on a cluster of one version nothing ever takes it, and it would
+// keep its actor active until the key moved.
+const siblingParkWindow = 30 * time.Second
+
+// testSiblingParkWindow is a test-only override of siblingParkWindow. Not a
+// supported production knob.
+var testSiblingParkWindow = sync.OnceValue(func() time.Duration {
+	return common.EnvDurationOr("DAPR_WORKFLOW_TEST_SIBLING_PARK_WINDOW", siblingParkWindow)
+})
 
 // forwardSibling forwards a completion to the sibling-format rendezvous
 // actor. It bridges rolling upgrades: a completion routed with one version's
@@ -360,7 +372,7 @@ func handOffUntil(at time.Time) time.Time {
 	if at.IsZero() {
 		return time.Now().Add(forwardTimeout)
 	}
-	return at.Add(handOffWindow)
+	return at.Add(HandOffWindow)
 }
 
 // handOffOne makes one handoff call, retried until until. HaltAll

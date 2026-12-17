@@ -403,7 +403,7 @@ func Test_handoffWindowEnds(t *testing.T) {
 	const key = "wf6b"
 
 	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
-		parkedAtReq(TaskTypeWorkflow, []byte("orphan"), time.Now().Add(-handOffWindow-time.Second)))
+		parkedAtReq(TaskTypeWorkflow, []byte("orphan"), time.Now().Add(-HandOffWindow-time.Second)))
 	require.NoError(t, err)
 
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
@@ -471,7 +471,7 @@ func Test_handOffStopsAtWindowEnd(t *testing.T) {
 	const key = "wf6c"
 
 	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(),
-		parkedAtReq(TaskTypeWorkflow, []byte("r"), time.Now().Add(-handOffWindow+time.Second)))
+		parkedAtReq(TaskTypeWorkflow, []byte("r"), time.Now().Add(-HandOffWindow+time.Second)))
 	require.NoError(t, err)
 	require.NoError(t, f.HaltAll(t.Context()))
 
@@ -489,7 +489,7 @@ func Test_handOffUntil(t *testing.T) {
 	t.Parallel()
 
 	at := time.Now().Add(-time.Minute)
-	assert.Equal(t, at.Add(handOffWindow), handOffUntil(at))
+	assert.Equal(t, at.Add(HandOffWindow), handOffUntil(at))
 	assert.WithinDuration(t, time.Now().Add(forwardTimeout), handOffUntil(time.Time{}), time.Second)
 }
 

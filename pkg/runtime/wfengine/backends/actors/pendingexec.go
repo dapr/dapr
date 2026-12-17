@@ -148,6 +148,15 @@ var testAckGate = sync.OnceValue(func() string {
 	return os.Getenv("DAPR_WORKFLOW_TEST_ACK_GATE")
 })
 
+// testAckUnreachable is a test-only fault injection: every attempt to
+// acknowledge a completion received on a watch stream fails, until this long
+// after the acknowledgement started. Not a supported production knob.
+var testAckUnreachable = sync.OnceValue(func() time.Duration {
+	return common.EnvDurationOr("DAPR_WORKFLOW_TEST_ACK_UNREACHABLE", 0)
+})
+
+var errTestAckUnreachable = errors.New("TEST INJECTION: the executor actor is unreachable for the acknowledgement")
+
 var errTestCutWatchResult = errors.New("TEST INJECTION: watch stream cut after the executor actor sent its completion")
 
 // testActivityWatchDelay is a test-only fault injection: on the watch-stream

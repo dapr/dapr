@@ -59,6 +59,10 @@ type factory struct {
 	pending      *pending.Pending
 	durables     *todo.Durables
 
+	// siblingPark is how long a sibling copy stays parked; zero means
+	// siblingParkWindow.
+	siblingPark time.Duration
+
 	// acked holds the deliveries acknowledged on this host before a copy
 	// handed off to it arrived; see ack.
 	acked ackedDeliveries
@@ -85,7 +89,7 @@ func (a *ackedDeliveries) add(id string, now time.Time) {
 	if a.until == nil {
 		a.until = make(map[string]time.Time)
 	}
-	a.until[id] = now.Add(handOffWindow)
+	a.until[id] = now.Add(HandOffWindow)
 }
 
 func (a *ackedDeliveries) has(id string, now time.Time) bool {
@@ -121,6 +125,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		actors:       opts.Actors,
 		placement:    placement,
 		deactivateCh: deactivateCh,
+		siblingPark:  testSiblingParkWindow(),
 		pending:      opts.Pending,
 		durables:     opts.Durables,
 	}, nil

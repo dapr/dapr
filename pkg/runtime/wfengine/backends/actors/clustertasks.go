@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
@@ -789,16 +790,18 @@ func (be *ClusterTasksBackend) watchCompletion(ctx context.Context, taskType, ke
 	return err
 }
 
-// ackTimeout bounds the acknowledgement of a completion received on a watch
-// stream, retries included. Nothing waits for an acknowledgement, so it
-// never holds up a shutdown.
+// ackTimeout bounds each attempt to acknowledge a completion received on a
+// watch stream. Nothing waits for an acknowledgement, so it never holds up a
+// shutdown.
 const ackTimeout = 10 * time.Second
 
 // ackDelivery acknowledges a completion received on a watch stream, so its
 // executor actor stops holding it. It runs after the receiver has the
-// completion and does not delay it. If it fails, the executor actor keeps the
-// completion: it is served again to the next watch stream of its key, where
-// a duplicate is discarded, and handed off with the actor when it retires.
+// completion and does not delay it. A failed attempt is retried: until the
+// acknowledgement arrives, the executor actor keeps the completion and does
+// not deactivate idle. If it still fails at the end of the handoff window,
+// the completion stays until a watch stream of its key takes it, where a
+// duplicate is discarded, or the actor retires.
 func (be *ClusterTasksBackend) ackDelivery(ctx context.Context, taskType, key, delivery string) {
 	if gate := testAckGate(); gate != "" {
 		log.Warnf("TEST INJECTION: holding the acknowledgement of the %s completion for '%s' back until %s exists", taskType, key, gate)
@@ -814,13 +817,14 @@ func (be *ClusterTasksBackend) ackDelivery(ctx context.Context, taskType, key, d
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, ackTimeout)
+	// The executor actor keeps the completion until the acknowledgement
+	// arrives, and its handoffs carry it for at most the handoff window, so
+	// the acknowledgement is retried for that long. A call that reaches no
+	// actor creates one, which records the acknowledgement, so the actor
+	// being gone ends the retries too.
+	wctx, cancel := context.WithTimeout(ctx, executor.HandOffWindow)
 	defer cancel()
 
-	router, err := be.actors.Router(ctx)
-	if err != nil {
-		return
-	}
 	req := internalsv1pb.
 		NewInternalInvokeRequest(executor.MethodAck).
 		WithActor(be.executorActorType, key).
@@ -829,7 +833,48 @@ func (be *ClusterTasksBackend) ackDelivery(ctx context.Context, taskType, key, d
 			executor.MetadataTaskType: {taskType},
 			executor.MetadataDelivery: {delivery},
 		})
-	if _, err := router.Call(ctx, req); err != nil {
-		log.Debugf("Failed to acknowledge the %s completion for '%s' received on a watch stream: %s; its executor actor keeps it", taskType, key, err)
+
+	unreachable := testAckUnreachable()
+	if unreachable > 0 {
+		log.Warnf("TEST INJECTION: the acknowledgement of the %s completion for '%s' fails for %s", taskType, key, unreachable)
+	}
+	start := time.Now()
+
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = ackRetryInterval
+	bo.MaxInterval = ackMaxRetryInterval
+	bo.MaxElapsedTime = 0 // wctx bounds the attempts
+
+	var failed bool
+	err := backoff.RetryNotify(func() error {
+		if time.Since(start) < unreachable {
+			return errTestAckUnreachable
+		}
+		actx, acancel := context.WithTimeout(wctx, ackTimeout)
+		defer acancel()
+		router, err := be.actors.Router(actx)
+		if err != nil {
+			return err
+		}
+		_, err = router.Call(actx, req)
+		return err
+	}, backoff.WithContext(bo, wctx), func(err error, _ time.Duration) {
+		if !failed {
+			failed = true
+			log.Debugf("Failed to acknowledge the %s completion for '%s' received on a watch stream: %s; retrying", taskType, key, err)
+		}
+	})
+	switch {
+	case err != nil:
+		log.Warnf("Gave up acknowledging the %s completion for '%s' received on a watch stream: %s; its executor actor keeps it until the key moves", taskType, key, err)
+	case failed:
+		log.Debugf("Acknowledged the %s completion for '%s' received on a watch stream after retrying", taskType, key)
 	}
 }
+
+// ackRetryInterval and ackMaxRetryInterval bound the pause between
+// acknowledgement attempts.
+const (
+	ackRetryInterval    = 100 * time.Millisecond
+	ackMaxRetryInterval = 2 * time.Second
+)
