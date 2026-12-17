@@ -79,6 +79,42 @@ type ClusterTasksBackend struct {
 	// remoteAtDispatch counts DAPR_WORKFLOW_TEST_REMOTE_AT_DISPATCH
 	// injections.
 	remoteAtDispatch atomic.Int64
+
+	// watchOnly counts, by pending key, the waits of this daprd that are not
+	// in the pending map and wait on the watch stream alone: those of the
+	// DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK injection. Guarded by
+	// watchOnlyLock.
+	watchOnly     map[string]int
+	watchOnlyLock sync.Mutex
+}
+
+// trackWatchOnly counts a wait on the watch stream alone under pk until the
+// returned func is called.
+func (be *ClusterTasksBackend) trackWatchOnly(pk string) func() {
+	be.watchOnlyLock.Lock()
+	defer be.watchOnlyLock.Unlock()
+	if be.watchOnly == nil {
+		be.watchOnly = make(map[string]int)
+	}
+	be.watchOnly[pk]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			be.watchOnlyLock.Lock()
+			defer be.watchOnlyLock.Unlock()
+			if be.watchOnly[pk]--; be.watchOnly[pk] <= 0 {
+				delete(be.watchOnly, pk)
+			}
+		})
+	}
+}
+
+// watchingOnly reports whether a wait under pk waits on the watch stream
+// alone.
+func (be *ClusterTasksBackend) watchingOnly(pk string) bool {
+	be.watchOnlyLock.Lock()
+	defer be.watchOnlyLock.Unlock()
+	return be.watchOnly[pk] > 0
 }
 
 // remoteAtDispatchForTest reports whether this activity wait must find its
@@ -220,8 +256,18 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 // that its result was not saved.
 var errNotSavedByOwner = errors.New("the daprd that owns the task did not save the result")
 
+// cancelTask cancels the wait of this daprd for a task. Every caller cancels
+// a task this daprd dispatched, and every such wait is registered in the
+// pending map until it ends, except one waiting on the watch stream alone,
+// which the executor actor at the key's owner cancels. With neither, the
+// wait has ended, and a cancellation recorded on the executor actor could
+// only reach a later attempt of the task.
 func (be *ClusterTasksBackend) cancelTask(ctx context.Context, taskType, key string) error {
-	if be.pending.Cancel(executor.PendingKey(taskType, key)) {
+	pk := executor.PendingKey(taskType, key)
+	if be.pending.Cancel(pk) {
+		return nil
+	}
+	if !be.watchingOnly(pk) {
 		return nil
 	}
 
@@ -351,6 +397,7 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 
 	if forced {
 		deregister()
+		deregister = be.trackWatchOnly(executor.PendingKey(taskType, key))
 	} else if f != nil {
 		f.arm()
 		f.moved()
@@ -694,6 +741,7 @@ func (be *ClusterTasksBackend) watchCompletion(ctx context.Context, taskType, ke
 	// that keeps completions until acknowledged stamps; one from an older
 	// build stamps none and expects no acknowledgement.
 	var delivery string
+	var cancelled bool
 	err = router.CallStream(ctx, sreq, func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
 		if res == nil {
 			return false, errors.New("received nil response from task completion")
@@ -708,8 +756,12 @@ func (be *ClusterTasksBackend) watchCompletion(ctx context.Context, taskType, ke
 			return false, fmt.Errorf("%w: received completion for task type %q while watching %q", errWrongTaskType, v.GetValues()[0], taskType)
 		}
 
+		// Received without an error: on a local call the executor actor
+		// gets this return as its send's, and a failed send would leave the
+		// cancellation to be handed off to a later attempt.
 		if res.GetStatus().GetCode() == int32(codes.Aborted) {
-			return false, api.ErrTaskCancelled
+			cancelled = true
+			return true, nil
 		}
 
 		if taskType == executor.TaskTypeActivity && be.cutWatchResultForTest() {
@@ -726,6 +778,9 @@ func (be *ClusterTasksBackend) watchCompletion(ctx context.Context, taskType, ke
 		}
 		return true, nil
 	})
+	if err == nil && cancelled {
+		return api.ErrTaskCancelled
+	}
 	if err == nil && delivery != "" {
 		// The watch may end with the wait, so the acknowledgement does not
 		// take its cancellation.
@@ -745,6 +800,20 @@ const ackTimeout = 10 * time.Second
 // completion: it is served again to the next watch stream of its key, where
 // a duplicate is discarded, and handed off with the actor when it retires.
 func (be *ClusterTasksBackend) ackDelivery(ctx context.Context, taskType, key, delivery string) {
+	if gate := testAckGate(); gate != "" {
+		log.Warnf("TEST INJECTION: holding the acknowledgement of the %s completion for '%s' back until %s exists", taskType, key, gate)
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, ackTimeout)
 	defer cancel()
 

@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets"
@@ -54,6 +55,36 @@ func ackReq(id string) *internalsv1pb.InternalInvokeRequest {
 type served struct {
 	data []byte
 	id   string
+}
+
+// awaitRetirementDrain returns once a retirement of e has closed it and
+// taken what it held at the close, which happen in one critical section
+// under mu, and is waiting for the calls still in flight.
+func awaitRetirementDrain(t *testing.T, e *executor) {
+	t.Helper()
+	select {
+	case <-e.closeCh:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the retirement did not close the actor")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	require.True(t, e.closedLocked())
+}
+
+// handedOffReq is the completion a retiring actor hands to the key's new
+// owner after sending it under the delivery ID id.
+func handedOffReq(id string, data []byte) *internalsv1pb.InternalInvokeRequest {
+	return internalsv1pb.NewInternalInvokeRequest(MethodComplete).
+		WithActor(haltTestActorType, "abc").
+		WithData(data).
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{
+			MetadataTaskType:  {TaskTypeWorkflow},
+			MetadataForwarded: {forwardedValue},
+			MetadataHandoffs:  {"1"},
+			MetadataDelivery:  {id},
+		})
 }
 
 // watchServed runs one watch stream on a and returns what it was served. The
@@ -233,7 +264,7 @@ func Test_retireDuringFailedSendKeepsCompletion(t *testing.T) {
 		parked, _ := e.deactivate()
 		retired <- parked
 	}()
-	require.Eventually(t, e.closed.Load, 5*time.Second, time.Millisecond)
+	awaitRetirementDrain(t, e)
 	close(release)
 
 	select {
@@ -243,4 +274,53 @@ func Test_retireDuringFailedSendKeepsCompletion(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the retirement did not finish")
 	}
+}
+
+// Test_ackSettlesHandedOffCopy: the actor that sent a completion retired
+// before its watcher acknowledged it, and handed it to the key's new owner,
+// where it is parked, or displaced by a claim of the other task type. The
+// acknowledgement goes to the new owner and must settle that copy: no later
+// watch stream or claim is served it.
+func Test_ackSettlesHandedOffCopy(t *testing.T) {
+	t.Parallel()
+
+	for name, displace := range map[string]bool{"parked": false, "displaced": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e, f := newClaimTestExecutor(t)
+
+			_, err := e.InvokeMethod(t.Context(), handedOffReq("d1", []byte("r")))
+			require.NoError(t, err)
+			if displace {
+				res, cerr := e.InvokeMethod(t.Context(), claimReq(TaskTypeActivity))
+				require.NoError(t, cerr)
+				require.Equal(t, int32(codes.NotFound), res.GetStatus().GetCode())
+			}
+			_, err = e.InvokeMethod(t.Context(), ackReq("d1"))
+			require.NoError(t, err)
+
+			requireNothingServed(t, func() targets.Interface { return f.GetOrCreate("abc") }, true)
+			res, err := e.InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
+			require.NoError(t, err)
+			assert.Equal(t, int32(codes.NotFound), res.GetStatus().GetCode())
+		})
+	}
+}
+
+// Test_ackBeforeHandedOffCopyDropsIt: the acknowledgement reaches the key's
+// new owner before the copy that the retiring actor hands it. The copy is
+// dropped when it arrives, and another delivery still parks.
+func Test_ackBeforeHandedOffCopyDropsIt(t *testing.T) {
+	t.Parallel()
+	e, f := newClaimTestExecutor(t)
+
+	_, err := e.InvokeMethod(t.Context(), ackReq("d1"))
+	require.NoError(t, err)
+	_, err = e.InvokeMethod(t.Context(), handedOffReq("d1", []byte("r")))
+	require.NoError(t, err)
+	requireNothingServed(t, func() targets.Interface { return f.GetOrCreate("abc") }, true)
+
+	_, err = e.InvokeMethod(t.Context(), handedOffReq("d2", []byte("s")))
+	require.NoError(t, err)
+	assert.Equal(t, served{data: []byte("s"), id: "d2"}, watchServed(t, f.GetOrCreate("abc"), true, nil))
 }

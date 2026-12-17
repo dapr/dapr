@@ -75,6 +75,10 @@ func (c *cancelscope) Setup(t *testing.T) []framework.Option {
 	c.workflow = workflow.New(t,
 		workflow.WithDaprds(1),
 		workflow.WithClusteredDeployment(true),
+		// The turns are cancelled as they register on a daprd with no
+		// worker. The staged operations preview fails such a turn before it
+		// registers, and stages its event instead.
+		workflow.WithStagedOperations(false),
 		workflow.WithDaprdOptions(0, daprd.WithAppID(c.appID)),
 	)
 

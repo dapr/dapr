@@ -182,7 +182,7 @@ func Test_retireDuringFailedCancelSendHandsItOff(t *testing.T) {
 		_, canc := e.deactivate()
 		retired <- canc
 	}()
-	require.Eventually(t, e.closed.Load, 5*time.Second, time.Millisecond)
+	awaitRetirementDrain(t, e)
 	close(release)
 
 	select {
@@ -191,6 +191,47 @@ func Test_retireDuringFailedCancelSendHandsItOff(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the retirement did not finish")
 	}
+}
+
+// Test_claimDuringFailedCancelSendKeepsItServed: a claim of the task type is
+// answered with the cancellation while a watch stream is sending it, and the
+// send then fails. The claim was served it, so a retirement must not hand
+// it off, where it could reach a later attempt.
+func Test_claimDuringFailedCancelSendKeepsItServed(t *testing.T) {
+	t.Parallel()
+	e, _ := newClaimTestExecutor(t)
+
+	_, err := e.InvokeMethod(t.Context(), cancelReq(TaskTypeWorkflow))
+	require.NoError(t, err)
+
+	sending, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = e.InvokeStream(t.Context(), typedWatchReq(TaskTypeWorkflow), func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
+			close(sending)
+			<-release
+			return true, errors.New("stream broke")
+		})
+	}()
+	select {
+	case <-sending:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the watch stream was served nothing")
+	}
+
+	res, err := e.InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
+	require.NoError(t, err)
+	require.Equal(t, int32(codes.Aborted), res.GetStatus().GetCode())
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the watch stream did not end")
+	}
+
+	_, canc := e.deactivate()
+	assert.Empty(t, canc, "a retirement hands off a cancellation that a claim was served")
 }
 
 // Test_blockedCompleterSeesEarlierCancel: a completion finds the slot taken

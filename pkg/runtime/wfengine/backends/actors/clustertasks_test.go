@@ -222,16 +222,39 @@ func Test_onCompletion(t *testing.T) {
 		require.ErrorIs(t, cbErr, api.ErrTaskCancelled)
 	})
 
-	t.Run("parked cancellation is claimed at registration", func(t *testing.T) {
+	// The cancellation of a wait that has ended, such as one the disconnect
+	// sweep took before the wait settled, must not be recorded on the
+	// executor actor, where a later attempt of the task would get it.
+	t.Run("a cancellation that finds no wait does not reach a later one", func(t *testing.T) {
 		t.Parallel()
 		be := newClusterTasksTestBackend(t)
 
 		require.NoError(t, be.CancelActivityTask(ctx, "a4", 0))
 
-		var cbErr error
 		fired := false
 		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
 			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a4"},
+			TaskId:           0,
+		}, func(*protos.ActivityResponse, error) {
+			fired = true
+		})
+		t.Cleanup(dereg)
+
+		assert.False(t, fired, "a later wait got the cancellation of one that had ended")
+	})
+
+	t.Run("a wait on the watch stream alone is cancelled at the executor actor", func(t *testing.T) {
+		t.Parallel()
+		be := newClusterTasksTestBackend(t)
+
+		untrack := be.trackWatchOnly(executor.PendingKey(executor.TaskTypeActivity, common.ActivityActorID("a5", 0)))
+		require.NoError(t, be.CancelActivityTask(ctx, "a5", 0))
+		untrack()
+
+		var cbErr error
+		fired := false
+		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a5"},
 			TaskId:           0,
 		}, func(_ *protos.ActivityResponse, err error) {
 			fired, cbErr = true, err

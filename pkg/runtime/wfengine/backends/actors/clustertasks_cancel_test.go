@@ -35,7 +35,10 @@ import (
 // Test_watchCompletionCancellationOfOtherType: an executor actor answers a
 // watch stream with a cancellation that carries its task type. A cancellation
 // of the colliding other task type must not cancel this task; one of this
-// type, or one from an older build without a type, does.
+// type, or one from an older build without a type, does. A cancellation the
+// watcher takes is received without an error: on a local call the executor
+// actor gets the callback's return as its send's, and would hand off a
+// cancellation whose send failed.
 func Test_watchCompletionCancellationOfOtherType(t *testing.T) {
 	t.Parallel()
 
@@ -50,6 +53,7 @@ func Test_watchCompletionCancellationOfOtherType(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
+			var sendErr error
 			routerFake := routerfake.New().
 				WithCallStreamFn(func(_ context.Context, _ *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 					res := &internalsv1pb.InternalInvokeResponse{
@@ -59,8 +63,8 @@ func Test_watchCompletionCancellationOfOtherType(t *testing.T) {
 					if tc.cancelType != "" {
 						res.Headers[executor.MetadataTaskType] = &internalsv1pb.ListStringValue{Values: []string{tc.cancelType}}
 					}
-					_, err := stream(res)
-					return err
+					_, sendErr = stream(res)
+					return sendErr
 				})
 			be, err := NewClusterTasksBackend(ClusterTasksBackendOptions{
 				Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
@@ -74,6 +78,7 @@ func Test_watchCompletionCancellationOfOtherType(t *testing.T) {
 			err = be.watchCompletion(t.Context(), executor.TaskTypeActivity, "wf::0::0", new(protos.ActivityResponse))
 			if tc.cancels {
 				require.ErrorIs(t, err, api.ErrTaskCancelled)
+				assert.NoError(t, sendErr, "the watcher took the cancellation with an error")
 				return
 			}
 			require.ErrorIs(t, err, errWrongTaskType)

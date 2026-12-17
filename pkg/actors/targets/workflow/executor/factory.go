@@ -16,6 +16,7 @@ package executor
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/actors/api"
@@ -58,8 +59,40 @@ type factory struct {
 	pending      *pending.Pending
 	durables     *todo.Durables
 
+	// acked holds the deliveries acknowledged on this host before a copy
+	// handed off to it arrived; see ack.
+	acked ackedDeliveries
+
 	table sync.Map
 	lock  sync.Mutex
+}
+
+// ackedDeliveries holds delivery IDs, each until the handoff window from
+// when it was added has passed: a handoff stops trying by then.
+type ackedDeliveries struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func (a *ackedDeliveries) add(id string, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for k, until := range a.until {
+		if !now.Before(until) {
+			delete(a.until, k)
+		}
+	}
+	if a.until == nil {
+		a.until = make(map[string]time.Time)
+	}
+	a.until[id] = now.Add(handOffWindow)
+}
+
+func (a *ackedDeliveries) has(id string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	until, ok := a.until[id]
+	return ok && now.Before(until)
 }
 
 func New(ctx context.Context, opts Options) (targets.Factory, error) {

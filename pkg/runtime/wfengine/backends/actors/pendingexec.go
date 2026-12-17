@@ -140,6 +140,14 @@ var testActivityWatchGate = sync.OnceValue(func() string {
 	return os.Getenv("DAPR_WORKFLOW_TEST_ACTIVITY_WATCH_GATE")
 })
 
+// testAckGate is a test-only fault injection: the acknowledgement of a
+// completion received on a watch stream is sent only once the file at this
+// path exists, so a test can move the key before it arrives. Not a
+// supported production knob.
+var testAckGate = sync.OnceValue(func() string {
+	return os.Getenv("DAPR_WORKFLOW_TEST_ACK_GATE")
+})
+
 var errTestCutWatchResult = errors.New("TEST INJECTION: watch stream cut after the executor actor sent its completion")
 
 // testActivityWatchDelay is a test-only fault injection: on the watch-stream

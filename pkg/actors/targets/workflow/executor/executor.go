@@ -187,10 +187,13 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		d.Headers[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
 	}
 	// A handed-off completion keeps the delivery ID it was sent under, so an
-	// acknowledgement that reaches this actor still matches it.
+	// acknowledgement that reaches this actor still matches it. One whose
+	// acknowledgement arrived first was received already.
 	id := deliveryOf(req.GetMetadata())
 	if id == "" {
 		id = uuid.NewString()
+	} else if e.acked.has(id, time.Now()) {
+		return nil, nil
 	}
 	d.Headers[MetadataDelivery] = &internalsv1pb.ListStringValue{Values: []string{id}}
 	d.Headers[MetadataParkedAt] = parkedAtValue(parkedAtOr(req.GetMetadata(), time.Now()))
@@ -500,41 +503,72 @@ func (e *executor) send(stream func(*internalsv1pb.InternalInvokeResponse) (bool
 	return err
 }
 
-// sendCancel answers a watch stream with a cancellation of taskType. Served,
-// a retiring actor no longer hands it off, so it cannot reach a later
-// attempt's waiter; if the send failed it was not served, and stays for the
-// next watch stream or claim.
+// sendCancel answers a watch stream with a cancellation of taskType. Once the
+// send succeeded it is served, and a retiring actor no longer hands it off,
+// so it cannot reach a later attempt's waiter. A failed send leaves it as it
+// is: served if a claim took it while the send was under way, otherwise kept
+// for the next watch stream or claim. A retirement reads it only after this
+// stream returned.
 func (e *executor) sendCancel(stream func(*internalsv1pb.InternalInvokeResponse) (bool, error), taskType string, c *cancelRecord) error {
+	if _, err := stream(abortedResponse(taskType)); err != nil {
+		return err
+	}
 	e.mu.Lock()
-	wasServed := c.served
 	c.served = true
 	e.mu.Unlock()
-	_, err := stream(abortedResponse(taskType))
-	if err != nil && !wasServed {
-		e.mu.Lock()
-		c.served = false
-		e.mu.Unlock()
-	}
-	return err
+	return nil
 }
 
-// ack settles a held completion: its watcher received it. An ack that
-// matches nothing (a duplicate, or one that reached an actor the completion
-// never was on) does nothing.
+// ack settles a completion its watcher received: every copy of it on this
+// actor goes. A copy is held here if this actor sent it, and parked or
+// displaced if the actor that sent it retired and handed it to this one,
+// the key's new owner, where the acknowledgement goes too. The handed-off
+// copy can also arrive after the acknowledgement: an ack that finds no copy
+// is remembered on this host, and the copy is dropped when it arrives.
 func (e *executor) ack(req *internalsv1pb.InternalInvokeRequest) {
 	id := deliveryOf(req.GetMetadata())
 	if id == "" {
 		return
 	}
 	e.mu.Lock()
-	e.takeHeldLocked(func(d *internalsv1pb.InternalInvokeResponse) bool {
-		return deliveryOf(d.GetHeaders()) == id
-	})
+	settled := e.settleLocked(id)
 	idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
 	e.mu.Unlock()
+	if !settled {
+		e.acked.add(id, time.Now())
+	}
 	if idle {
 		e.tryDeactivate()
 	}
+}
+
+// settleLocked removes every copy of the completion with delivery ID id that
+// the actor holds, displaced or parked, and reports whether there was one.
+// Must be called with mu held, where every park happens, so a parked
+// completion of another delivery can be put back.
+func (e *executor) settleLocked(id string) bool {
+	is := func(d *internalsv1pb.InternalInvokeResponse) bool {
+		return deliveryOf(d.GetHeaders()) == id
+	}
+	settled := false
+	for e.takeHeldLocked(is) != nil {
+		settled = true
+	}
+	if e.displaced != nil && is(e.displaced) {
+		e.displaced = nil
+		settled = true
+	}
+	select {
+	case d := <-e.completeCh:
+		if is(d) {
+			e.slotFreedLocked()
+			settled = true
+		} else {
+			e.completeCh <- d
+		}
+	default:
+	}
+	return settled
 }
 
 // parkedTaskType reads the task type a parked completion was stamped with by
