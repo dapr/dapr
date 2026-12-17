@@ -582,10 +582,15 @@ func (s *State) ClearInbox() {
 // written as inbox keys. Unlike app-delivered events (whose durable home is
 // their inbox row, written before their trigger reminder), a TimerFired's
 // durable home is the scheduler job itself: the job carries the full event
-// payload and is only acked — and deleted — after the run that consumed the
-// event has committed it to history. Until then any failure or stall leaves
-// the job un-acked and the scheduler re-delivers it, so an inbox row would be
-// a second delivery source for the same event, not added durability.
+// payload and is acked — and deleted — only after the run that consumed the
+// event has committed it to history, or without a run when the stored history
+// is not waiting on that firing: it is from an earlier generation, its timer
+// has already fired, it is due at another time than the saved timer, or its
+// timer is still not created once the turn that armed it has had time to
+// save (see the orchestrator's injectTimerReminderEvent). Until then any
+// failure or stall leaves the job un-acked and the scheduler re-delivers it,
+// so an inbox row would be a second delivery source for the same event, not
+// added durability.
 // Timer events can still sit in s.Inbox when a save happens mid-run (workflow
 // stall, abandoned continue-as-new); persisting or counting them would declare
 // inbox keys that don't exist in the store, making every subsequent
