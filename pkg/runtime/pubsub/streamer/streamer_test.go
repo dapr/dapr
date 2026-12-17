@@ -15,6 +15,7 @@ package streamer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -34,11 +35,16 @@ type fakeStream struct {
 	recv chan *rtv1pb.SubscribeTopicEventsRequestAlpha1
 	// unblock, when set, holds each Send after its message was taken.
 	unblock chan struct{}
+	// sendErr, when set, fails every Send.
+	sendErr error
 }
 
 func (f *fakeStream) Context() context.Context { return f.ctx }
 
 func (f *fakeStream) Send(resp *rtv1pb.SubscribeTopicEventsResponseAlpha1) error {
+	if f.sendErr != nil {
+		return f.sendErr
+	}
 	f.sent <- resp
 	if f.unblock != nil {
 		<-f.unblock
@@ -323,4 +329,41 @@ func TestPublishOnClosedStreamIsSubscriptionClosed(t *testing.T) {
 
 	_, err := s.Publish(t.Context(), msg)
 	require.ErrorIs(t, err, rtpubsub.ErrSubscriptionClosed)
+}
+
+// A send that fails because the stream closed is a closed subscription, so the
+// subscription leaves the message for redelivery. Any other send failure stays
+// retriable.
+func TestPublishSendFailure(t *testing.T) {
+	for _, closed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream closed %t", closed), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if closed {
+				cancel()
+			}
+
+			s := New(t.Context(), Options{}).(*streamer)
+			c := &conn{
+				stream:           &fakeStream{ctx: ctx, sendErr: errors.New("transport is closing")},
+				connectionID:     1,
+				closeCh:          make(chan struct{}),
+				ready:            make(chan struct{}),
+				publishResponses: make(PublishResponses),
+				inFlight:         make(map[string]chan struct{}),
+			}
+			close(c.ready)
+			s.subscribers[s.StreamerKey("mypub", "a")] = Connections{1: c}
+
+			_, err := s.Publish(t.Context(), &rtpubsub.SubscribedMessage{
+				CloudEvent:        map[string]any{"id": "msg1"},
+				Topic:             "a",
+				SubscriptionTopic: "a",
+				PubSub:            "mypub",
+				SubscriberID:      1,
+			})
+			require.Error(t, err)
+			assert.Equal(t, closed, errors.Is(err, rtpubsub.ErrSubscriptionClosed))
+		})
+	}
 }

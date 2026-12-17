@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
+
 	contribContenttype "github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
@@ -384,6 +386,12 @@ func New(opts Options) (*Subscription, error) {
 		policyRunner := resiliency.NewRunner[any](ctx, policyDef)
 		_, err = policyRunner(func(ctx context.Context) (any, error) {
 			pErr := s.postman.Deliver(ctx, sm)
+			if errors.Is(pErr, rtpubsub.ErrSubscriptionClosed) {
+				// Retrying cannot reach a closed stream, and a later attempt,
+				// such as one an open circuit breaker rejects, would replace
+				// the closure that leaves the message for redelivery.
+				return nil, backoff.Permanent(pErr)
+			}
 
 			var rErr *rterrors.RetriableError
 			if errors.As(pErr, &rErr) {

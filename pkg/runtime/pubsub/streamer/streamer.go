@@ -259,6 +259,13 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	}
 
 	if err != nil {
+		select {
+		case <-connection.closeCh:
+			return nil, rtpubsub.ErrSubscriptionClosed
+		case <-connection.stream.Context().Done():
+			return nil, rtpubsub.ErrSubscriptionClosed
+		default:
+		}
 		err = fmt.Errorf("error returned from app while processing pub/sub event %v: %w", msg.CloudEvent[contribpubsub.IDField], rterrors.NewRetriable(err))
 		log.Debug(err)
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
