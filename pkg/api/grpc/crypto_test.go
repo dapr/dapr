@@ -632,7 +632,8 @@ func TestCryptoAlpha1ClientDisconnect(t *testing.T) {
 
 	_, err = stream.Recv()
 	require.NoError(t, err)
-	require.Greater(t, processing(), baseline)
+	// The header can arrive before the producer has started on the segments
+	require.Eventually(t, func() bool { return processing() > baseline }, 10*time.Second, 10*time.Millisecond)
 
 	cancel()
 	<-sendDone

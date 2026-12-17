@@ -55,7 +55,17 @@ func (k *kem) Setup(t *testing.T) []framework.Option {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, alg+".other.pem"), other, 0o600))
 	}
 
-	k.daprd = daprd.New(t, daprd.WithResourceFiles(localStorageComponent(dir)))
+	k.daprd = daprd.New(t, daprd.WithResourceFiles(fmt.Sprintf(`apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: mycrypto
+spec:
+  type: crypto.dapr.localstorage
+  version: v1
+  metadata:
+    - name: path
+      value: '%s'
+`, dir)))
 
 	return []framework.Option{
 		framework.WithProcesses(k.daprd),
@@ -64,7 +74,6 @@ func (k *kem) Setup(t *testing.T) []framework.Option {
 
 func (k *kem) Run(t *testing.T, ctx context.Context) {
 	k.daprd.WaitUntilRunning(t, ctx)
-	grpcClient := k.daprd.GRPCClient(t, ctx)
 	httpClient := client.HTTP(t)
 
 	// More than one segment
@@ -92,17 +101,17 @@ func (k *kem) Run(t *testing.T, ctx context.Context) {
 
 		t.Run(alg+" grpc", func(t *testing.T) {
 			for _, encKey := range []string{public, private} {
-				enc, err := encrypt(ctx, grpcClient, encKey, alg, message)
+				enc, err := k.daprd.Encrypt(t, ctx, "mycrypto", encKey, alg, message)
 				require.NoError(t, err)
 				assert.Contains(t, string(enc[:64]), fmt.Sprintf(`"kw":%d`, map[string]int{"MLKEM768-X25519": 6, "MLKEM1024-P384": 7}[alg]))
 
-				dec, err := decrypt(ctx, grpcClient, private, enc)
+				dec, err := k.daprd.Decrypt(t, ctx, "mycrypto", private, enc)
 				require.NoError(t, err)
 				assert.Equal(t, message, dec)
 
-				_, err = decrypt(ctx, grpcClient, other, enc)
+				_, err = k.daprd.Decrypt(t, ctx, "mycrypto", other, enc)
 				require.Error(t, err)
-				_, err = decrypt(ctx, grpcClient, public, enc)
+				_, err = k.daprd.Decrypt(t, ctx, "mycrypto", public, enc)
 				require.Error(t, err)
 			}
 		})
@@ -121,14 +130,14 @@ func (k *kem) Run(t *testing.T, ctx context.Context) {
 			assert.NotEqual(t, http.StatusOK, status)
 
 			// Documents are interchangeable between the two APIs
-			dec, err := decrypt(ctx, grpcClient, private, enc)
+			dec, err := k.daprd.Decrypt(t, ctx, "mycrypto", private, enc)
 			require.NoError(t, err)
 			assert.Equal(t, message, dec)
 		})
 
 		t.Run(alg+" key cannot be used with other algorithms", func(t *testing.T) {
 			for _, otherAlg := range []string{"AES", "A256CBC", "RSA"} {
-				_, err := encrypt(ctx, grpcClient, private, otherAlg, message)
+				_, err := k.daprd.Encrypt(t, ctx, "mycrypto", private, otherAlg, message)
 				require.Error(t, err)
 			}
 		})

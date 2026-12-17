@@ -92,7 +92,7 @@ func (m *mldsa) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	meta, err := client0.WaitForWorkflowCompletion(ctx, id, api.WithFetchPayloads(true))
 	require.NoError(t, err)
-	require.True(t, api.WorkflowMetadataIsComplete(meta),
+	require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus(),
 		"root workflow must complete; mixed-algorithm propagation must verify at every hop")
 	assert.Equal(t, int64(2), m.leafApps.Load(), "leaf must observe history from both upstream apps")
 

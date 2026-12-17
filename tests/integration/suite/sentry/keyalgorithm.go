@@ -57,33 +57,19 @@ type keyalgorithm struct {
 	given     *procsentry.Sentry
 }
 
-func ecKey(curve elliptic.Curve) func(crypto.PublicKey) bool {
-	return func(pub crypto.PublicKey) bool {
-		key, ok := pub.(*ecdsa.PublicKey)
-		return ok && key.Curve == curve
-	}
-}
-
 var caKeyAlgorithms = map[string]func(crypto.PublicKey) bool{
 	"ed25519": func(pub crypto.PublicKey) bool {
 		_, ok := pub.(ed25519.PublicKey)
 		return ok
 	},
-	"ecdsa-p256": ecKey(elliptic.P256()),
-	"ecdsa-p384": ecKey(elliptic.P384()),
+	"ecdsa-p256": cert.IsECDSAKey(elliptic.P256()),
+	"ecdsa-p384": cert.IsECDSAKey(elliptic.P384()),
 	"rsa-3072": func(pub crypto.PublicKey) bool {
 		key, ok := pub.(*rsa.PublicKey)
 		return ok && key.N.BitLen() == 3072
 	},
-	"mldsa65": mldsaKey(mldsa.MLDSA65()),
-	"mldsa87": mldsaKey(mldsa.MLDSA87()),
-}
-
-func mldsaKey(params mldsa.Parameters) func(crypto.PublicKey) bool {
-	return func(pub crypto.PublicKey) bool {
-		key, ok := pub.(*mldsa.PublicKey)
-		return ok && key.Parameters() == params
-	}
+	"mldsa65": cert.IsMLDSAKey(mldsa.MLDSA65()),
+	"mldsa87": cert.IsMLDSAKey(mldsa.MLDSA87()),
 }
 
 func (k *keyalgorithm) Setup(t *testing.T) []framework.Option {
@@ -138,7 +124,7 @@ func (k *keyalgorithm) Run(t *testing.T, ctx context.Context) {
 
 			// Sentry's own identity keeps the default workload key algorithm.
 			sentryCert := cert.CaptureServingCert(t, ctx, sentry.Address())
-			assert.True(t, ecKey(elliptic.P384())(sentryCert.PublicKey), "sentry key is %T", sentryCert.PublicKey)
+			assert.True(t, cert.IsECDSAKey(elliptic.P384())(sentryCert.PublicKey), "sentry key is %T", sentryCert.PublicKey)
 			require.NoError(t, sentryCert.CheckSignatureFrom(issuers[0]))
 
 			sidecar := daprd.New(t,
@@ -156,7 +142,7 @@ func (k *keyalgorithm) Run(t *testing.T, ctx context.Context) {
 			sidecar.WaitUntilRunning(t, ctx)
 
 			daprdCert := cert.CaptureServingCert(t, ctx, "localhost:"+strconv.Itoa(sidecar.InternalGRPCPort()))
-			assert.True(t, ecKey(elliptic.P384())(daprdCert.PublicKey), "daprd key is %T", daprdCert.PublicKey)
+			assert.True(t, cert.IsECDSAKey(elliptic.P384())(daprdCert.PublicKey), "daprd key is %T", daprdCert.PublicKey)
 			require.NoError(t, daprdCert.CheckSignatureFrom(issuers[0]))
 			require.Len(t, daprdCert.URIs, 1)
 			assert.Equal(t, "spiffe://public/ns/default/keyalgorithm", daprdCert.URIs[0].String())

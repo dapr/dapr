@@ -63,7 +63,7 @@ func (d *defaults) Setup(t *testing.T) []framework.Option {
 }
 
 func (d *defaults) Run(t *testing.T, ctx context.Context) {
-	isP384 := ecKey(elliptic.P384())
+	isP384 := cert.IsECDSAKey(elliptic.P384())
 
 	readFile := func(t *testing.T, sentry *procsentry.Sentry, name string) []byte {
 		t.Helper()

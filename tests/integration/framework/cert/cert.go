@@ -15,9 +15,11 @@ package cert
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	cryptotls "crypto/tls"
@@ -139,4 +141,22 @@ func IssuedSVID(t *testing.T, id spiffeid.ID, issChain []*x509.Certificate, issK
 	require.NoError(t, err)
 
 	return &x509svid.SVID{ID: id, Certificates: append([]*x509.Certificate{cert}, issChain...), PrivateKey: key}
+}
+
+// IsECDSAKey returns a predicate which reports whether a public key is an
+// ECDSA key on the given curve.
+func IsECDSAKey(curve elliptic.Curve) func(crypto.PublicKey) bool {
+	return func(pub crypto.PublicKey) bool {
+		key, ok := pub.(*ecdsa.PublicKey)
+		return ok && key.Curve == curve
+	}
+}
+
+// IsMLDSAKey returns a predicate which reports whether a public key is an
+// ML-DSA key of the given parameter set.
+func IsMLDSAKey(params mldsa.Parameters) func(crypto.PublicKey) bool {
+	return func(pub crypto.PublicKey) bool {
+		key, ok := pub.(*mldsa.PublicKey)
+		return ok && key.Parameters() == params
+	}
 }

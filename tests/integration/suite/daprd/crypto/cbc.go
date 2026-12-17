@@ -15,9 +15,7 @@ package crypto
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,8 +23,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
-	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/suite"
@@ -51,45 +47,7 @@ func (c *cbc) Setup(t *testing.T) []framework.Option {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), key, 0o600))
 	}
 
-	c.daprd = daprd.New(t, daprd.WithResourceFiles(localStorageComponent(dir)))
-
-	return []framework.Option{
-		framework.WithProcesses(c.daprd),
-	}
-}
-
-func (c *cbc) Run(t *testing.T, ctx context.Context) {
-	c.daprd.WaitUntilRunning(t, ctx)
-	client := c.daprd.GRPCClient(t, ctx)
-
-	for alg, key := range map[string]string{
-		"A128CBC":       "aes128",
-		"A192CBC":       "aes192",
-		"A256CBC":       "aes256",
-		"A256CBC-NOPAD": "aes256",
-	} {
-		t.Run(alg, func(t *testing.T) {
-			enc, err := encrypt(ctx, client, key, alg, []byte("hello"))
-			require.NoError(t, err)
-			dec, err := decrypt(ctx, client, key, enc)
-			require.NoError(t, err)
-			assert.Equal(t, "hello", string(dec))
-		})
-	}
-
-	// A failed call must also not block daprd from shutting down
-	t.Run("wrong key", func(t *testing.T) {
-		enc, err := encrypt(ctx, client, "aes256", "A256CBC", []byte("hello"))
-		require.NoError(t, err)
-		_, err = decrypt(ctx, client, "aes128", enc)
-		require.ErrorContains(t, err, "failed to validate the document's signature")
-		_, err = encrypt(ctx, client, "aes128", "A256CBC", []byte("hello"))
-		require.Error(t, err)
-	})
-}
-
-func localStorageComponent(dir string) string {
-	return fmt.Sprintf(`apiVersion: dapr.io/v1alpha1
+	c.daprd = daprd.New(t, daprd.WithResourceFiles(fmt.Sprintf(`apiVersion: dapr.io/v1alpha1
 kind: Component
 metadata:
   name: mycrypto
@@ -99,76 +57,38 @@ spec:
   metadata:
     - name: path
       value: '%s'
-`, dir)
-}
+`, dir)))
 
-func encrypt(ctx context.Context, client rtv1.DaprClient, key, alg string, data []byte) ([]byte, error) {
-	// Cancelling closes the stream when returning early on an error, so daprd can shut down
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	stream, err := client.EncryptAlpha1(ctx)
-	if err != nil {
-		return nil, err
-	}
-	err = stream.Send(&rtv1.EncryptRequest{
-		Options: &rtv1.EncryptRequestOptions{
-			ComponentName:    "mycrypto",
-			KeyName:          key,
-			KeyWrapAlgorithm: alg,
-		},
-		Payload: &commonv1.StreamPayload{Data: data},
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err = stream.CloseSend(); err != nil {
-		return nil, err
-	}
-	var out []byte
-	for {
-		resp, err := stream.Recv()
-		out = append(out, resp.GetPayload().GetData()...)
-		if errors.Is(err, io.EOF) {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
+	return []framework.Option{
+		framework.WithProcesses(c.daprd),
 	}
 }
 
-func decrypt(ctx context.Context, client rtv1.DaprClient, key string, data []byte) ([]byte, error) {
-	// Cancelling closes the stream when returning early on an error, so daprd can shut down
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+func (c *cbc) Run(t *testing.T, ctx context.Context) {
+	c.daprd.WaitUntilRunning(t, ctx)
 
-	stream, err := client.DecryptAlpha1(ctx)
-	if err != nil {
-		return nil, err
+	for alg, key := range map[string]string{
+		"A128CBC":       "aes128",
+		"A192CBC":       "aes192",
+		"A256CBC":       "aes256",
+		"A256CBC-NOPAD": "aes256",
+	} {
+		t.Run(alg, func(t *testing.T) {
+			enc, err := c.daprd.Encrypt(t, ctx, "mycrypto", key, alg, []byte("hello"))
+			require.NoError(t, err)
+			dec, err := c.daprd.Decrypt(t, ctx, "mycrypto", key, enc)
+			require.NoError(t, err)
+			assert.Equal(t, "hello", string(dec))
+		})
 	}
-	err = stream.Send(&rtv1.DecryptRequest{
-		Options: &rtv1.DecryptRequestOptions{
-			ComponentName: "mycrypto",
-			KeyName:       key,
-		},
-		Payload: &commonv1.StreamPayload{Data: data},
+
+	// A failed call must also not block daprd from shutting down
+	t.Run("wrong key", func(t *testing.T) {
+		enc, err := c.daprd.Encrypt(t, ctx, "mycrypto", "aes256", "A256CBC", []byte("hello"))
+		require.NoError(t, err)
+		_, err = c.daprd.Decrypt(t, ctx, "mycrypto", "aes128", enc)
+		require.ErrorContains(t, err, "failed to validate the document's signature")
+		_, err = c.daprd.Encrypt(t, ctx, "mycrypto", "aes128", "A256CBC", []byte("hello"))
+		require.Error(t, err)
 	})
-	if err != nil {
-		return nil, err
-	}
-	if err = stream.CloseSend(); err != nil {
-		return nil, err
-	}
-	var out []byte
-	for {
-		resp, err := stream.Recv()
-		out = append(out, resp.GetPayload().GetData()...)
-		if errors.Is(err, io.EOF) {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
 }
