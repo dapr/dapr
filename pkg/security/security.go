@@ -54,10 +54,15 @@ import (
 var log = logger.NewLogger("dapr.runtime.security")
 
 func init() {
-	// jwx v2 accepted RSA JWKs of any size and any "use" value. Keep accepting
-	// them: the jwx v3 defaults reject RSA keys under 2048 bits and "use" values
-	// other than "sig" and "enc".
-	jwk.Configure(jwk.WithMinRSAModulusBits(0), jwk.WithStrictKeyUsage(false))
+	// jwx v3 rejects RSA keys under 2048 bits, and fails a whole JWKS that holds
+	// one key it cannot parse. With these options small RSA keys parse, and a
+	// key in a set that still cannot be parsed is kept as a jwk.UnsupportedKey,
+	// so the rest of the set works. components-contrib's common/jwkcompat sets
+	// the same options.
+	jwk.Configure(
+		jwk.WithMinRSAModulusBits(0),
+		jwk.WithStrictKeySetParsing(false),
+	)
 }
 
 // Handler implements middleware for client and server connection security.
