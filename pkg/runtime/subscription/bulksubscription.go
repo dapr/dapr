@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/dapr/components-contrib/contenttype"
@@ -336,11 +337,25 @@ func (s *Subscription) createEnvelopeAndInvokeSubscriber(ctx context.Context, bu
 	return e
 }
 
+// canRetryBulkDeadLetter reports whether a failed enriched bulk dead-letter
+// publish is safe to retry without error details. It is not when the publish
+// context has ended, when the resiliency policy timed out, or when the circuit
+// breaker refused the call.
+func canRetryBulkDeadLetter(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	return !resiliency.IsTimeoutExeceeded(err) && !resiliency.IsCircuitBreakerError(err)
+}
+
 // retryBulkDeadLetterWithoutDetails republishes, without error details, only
 // the entries the first attempt failed. Entries that were published are not
 // sent again. When the first attempt reported no failed IDs, every entry is
-// retried. It returns an error when no entry can be retried. The request is built from the pre-publish snapshot so the topic is
+// retried. The request is built from the pre-publish snapshot so the topic is
 // the logical dead-letter topic, not one the adapter already rewrote.
+//
+// It returns an error when no entry can be retried, and when the retry itself
+// reports failed entries, so a partial batch is never treated as delivered.
 func (s *Subscription) retryBulkDeadLetterWithoutDetails(ctx context.Context, snapshot contribpubsub.BulkPublishRequest,
 	entries []contribpubsub.BulkMessageEntry, failed []contribpubsub.BulkPublishResponseFailedEntry,
 ) error {
@@ -362,8 +377,14 @@ func (s *Subscription) retryBulkDeadLetterWithoutDetails(ctx context.Context, sn
 		return errors.New("bulk dead-letter publish failed and no failed entries matched the request")
 	}
 
-	_, err := s.adapter.BulkPublish(ctx, &retry, rtpubsub.TransportModeGRPC)
-	return err
+	resp, err := s.adapter.BulkPublish(ctx, &retry, rtpubsub.TransportModeGRPC)
+	if err != nil {
+		return err
+	}
+	if len(resp.FailedEntries) > 0 {
+		return fmt.Errorf("%d bulk dead-letter entries failed on retry without error details", len(resp.FailedEntries))
+	}
+	return nil
 }
 
 // sendBulkToDeadLetter sends the bulk message to deadletter topic.
@@ -438,7 +459,11 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 	defer cancel()
 
 	resp, err := s.adapter.BulkPublish(pubCtx, req, rtpubsub.TransportModeGRPC)
-	if err != nil && enriched {
+	// A timeout, an open circuit breaker, or an expired publish context means
+	// the outcome of the enriched publish is unknown or the component is not
+	// accepting work. Retrying those could duplicate entries that were already
+	// stored or fail again, so only entries the broker rejected are retried.
+	if err != nil && enriched && canRetryBulkDeadLetter(pubCtx, err) {
 		log.Warnf("failed to publish bulk dead-letter entries with error details, retrying the failed entries without details: %v", err)
 		err = s.retryBulkDeadLetterWithoutDetails(pubCtx, origReq, origEntries, resp.FailedEntries)
 	}
