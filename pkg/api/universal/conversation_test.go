@@ -1,12 +1,15 @@
 package universal
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/langchaingo/llms"
 
+	"github.com/dapr/components-contrib/conversation"
 	"github.com/dapr/components-contrib/conversation/echo"
+	contribmeta "github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/dapr/pkg/messages"
 	runtimev1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
@@ -263,6 +266,104 @@ func TestConverseAlpha2Reasoning(t *testing.T) {
 			message := resp.GetOutputs()[0].GetChoices()[0].GetMessage()
 			require.Equal(t, tc.expectedResult, message.Reasoning)
 			require.NotContains(t, message.GetContent(), "earlier thought", "reasoning must not leak into the content")
+		})
+	}
+}
+
+// captureConversation records the messages the conversation API hands to the
+// component, and answers with a fixed reply.
+type captureConversation struct {
+	reply    string
+	messages []llms.MessageContent
+}
+
+func (c *captureConversation) Init(context.Context, conversation.Metadata) error { return nil }
+
+func (c *captureConversation) Converse(_ context.Context, req *conversation.Request) (*conversation.Response, error) {
+	c.messages = *req.Message
+	return &conversation.Response{Outputs: []conversation.Result{{
+		StopReason: "stop",
+		Choices:    []conversation.Choice{{FinishReason: "stop", Message: conversation.Message{Content: c.reply}}},
+	}}}, nil
+}
+
+func (c *captureConversation) GetComponentMetadata() contribmeta.MetadataMap { return nil }
+
+func (c *captureConversation) Close() error { return nil }
+
+// TestConverseAlpha2ScrubPII verifies that every alpha2 message type is
+// scrubbed when the input asks for it, and the returned content when the
+// request does, and that nothing is scrubbed otherwise.
+func TestConverseAlpha2ScrubPII(t *testing.T) {
+	const (
+		componentName = "test-capture"
+		email         = "my email is test@example.com"
+		scrubbedEmail = "my email is <EMAIL_ADDRESS>"
+	)
+
+	content := []*runtimev1pb.ConversationMessageContent{{Text: email}}
+	inputs := []*runtimev1pb.ConversationMessage{
+		{MessageTypes: &runtimev1pb.ConversationMessage_OfDeveloper{OfDeveloper: &runtimev1pb.ConversationMessageOfDeveloper{Content: content}}},
+		{MessageTypes: &runtimev1pb.ConversationMessage_OfSystem{OfSystem: &runtimev1pb.ConversationMessageOfSystem{Content: content}}},
+		{MessageTypes: &runtimev1pb.ConversationMessage_OfUser{OfUser: &runtimev1pb.ConversationMessageOfUser{Content: content}}},
+		{MessageTypes: &runtimev1pb.ConversationMessage_OfAssistant{OfAssistant: &runtimev1pb.ConversationMessageOfAssistant{Content: content}}},
+		{MessageTypes: &runtimev1pb.ConversationMessage_OfTool{OfTool: &runtimev1pb.ConversationMessageOfTool{ToolId: ptr.Of("call-1"), Name: "lookup", Content: content}}},
+	}
+
+	// textOf returns the text the component received for a message.
+	textOf := func(t *testing.T, message llms.MessageContent) string {
+		t.Helper()
+		require.Len(t, message.Parts, 1)
+		switch part := message.Parts[0].(type) {
+		case llms.TextContent:
+			return part.Text
+		case llms.ToolCallResponse:
+			return part.Content
+		default:
+			require.Failf(t, "unexpected part", "%T", part)
+			return ""
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		scrubInput  bool
+		scrubOutput bool
+		wantInput   string
+		wantOutput  string
+	}{
+		{name: "no scrubbing", wantInput: email, wantOutput: email},
+		{name: "input scrubbed", scrubInput: true, wantInput: scrubbedEmail, wantOutput: email},
+		{name: "output scrubbed", scrubOutput: true, wantInput: email, wantOutput: scrubbedEmail},
+		{name: "both scrubbed", scrubInput: true, scrubOutput: true, wantInput: scrubbedEmail, wantOutput: scrubbedEmail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			component := &captureConversation{reply: email}
+			compStore := compstore.New()
+			compStore.AddConversation(componentName, component)
+			fakeAPI := &Universal{
+				logger:     testLogger,
+				resiliency: resiliency.New(nil),
+				compStore:  compStore,
+			}
+
+			resp, err := fakeAPI.ConverseAlpha2(t.Context(), &runtimev1pb.ConversationRequestAlpha2{
+				Name:     componentName,
+				ScrubPii: ptr.Of(tc.scrubOutput),
+				Inputs: []*runtimev1pb.ConversationInputAlpha2{{
+					Messages: inputs,
+					ScrubPii: ptr.Of(tc.scrubInput),
+				}},
+			})
+			require.NoError(t, err)
+
+			require.Len(t, component.messages, len(inputs))
+			for i, message := range component.messages {
+				require.Equal(t, tc.wantInput, textOf(t, message), "message %d (%s)", i, message.Role)
+			}
+			require.Len(t, resp.GetOutputs(), 1)
+			require.Len(t, resp.GetOutputs()[0].GetChoices(), 1)
+			require.Equal(t, tc.wantOutput, resp.GetOutputs()[0].GetChoices()[0].GetMessage().GetContent())
 		})
 	}
 }
