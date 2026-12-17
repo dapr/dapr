@@ -15,13 +15,16 @@ package diagnostics
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opencensus.io/stats/view"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	grpcMetadata "google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/api/grpc/metadata"
 	"github.com/dapr/dapr/pkg/config"
@@ -123,6 +126,32 @@ func TestStreamingServerInterceptor(t *testing.T) {
 		assert.Equal(t, "grpc_server_method", rows[0].Tags[1].Key.Name())
 		assert.Equal(t, "grpc_server_status", rows[0].Tags[2].Key.Name())
 	})
+
+	t.Run("proxy request, undefined codes share the Unknown status", func(t *testing.T) {
+		m := newGRPCMetrics()
+		meter := view.NewMeter()
+		meter.Start()
+		t.Cleanup(func() {
+			meter.Stop()
+		})
+		require.NoError(t, m.Init(meter, "test", config.LoadDefaultConfiguration().GetMetricsSpec().GetLatencyDistribution(log)))
+
+		i := m.StreamingServerInterceptor()
+		s := &fakeProxyStream{
+			appID: "test",
+		}
+		for code := range codes.Code(20) {
+			f := func(srv any, stream grpc.ServerStream) error {
+				return status.Error(1000+code, "failed")
+			}
+			require.Error(t, i(nil, s, &grpc.StreamServerInfo{FullMethod: "/appv1.Test"}, f))
+		}
+
+		rows, err := meter.RetrieveData("grpc.io/server/completed_rpcs")
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, codes.Unknown.String(), rows[0].Tags[2].Value)
+	})
 }
 
 func TestStreamingClientInterceptor(t *testing.T) {
@@ -187,4 +216,23 @@ func TestStreamingClientInterceptor(t *testing.T) {
 		assert.Equal(t, "grpc_client_method", rows[0].Tags[1].Key.Name())
 		assert.Equal(t, "grpc_client_status", rows[0].Tags[2].Key.Name())
 	})
+}
+
+func TestGRPCStatusLabel(t *testing.T) {
+	tests := map[string]struct {
+		err error
+		exp string
+	}{
+		"nil is OK":                   {nil, "OK"},
+		"defined code":                {status.Error(codes.Internal, "x"), "Internal"},
+		"last defined code":           {status.Error(codes.Unauthenticated, "x"), "Unauthenticated"},
+		"first undefined code":        {status.Error(codes.Unauthenticated+1, "x"), "Unknown"},
+		"large undefined code":        {status.Error(codes.Code(7770001), "x"), "Unknown"},
+		"error without a gRPC status": {errors.New("x"), "Unknown"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.exp, GRPCStatusLabel(test.err))
+		})
+	}
 }

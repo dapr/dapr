@@ -25,6 +25,7 @@ import (
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -36,7 +37,11 @@ import (
 
 var log = logger.NewLogger("dapr.runtime.actors.targets.orchestrator")
 
-type EventSink func(*backend.WorkflowMetadata)
+// EventSink is handed a workflow's metadata after every save of its state,
+// the one that creates it included, with the tags of its ExecutionStarted
+// event, which the metadata does not carry. tags is the event's own map and
+// must not be modified.
+type EventSink func(ometa *backend.WorkflowMetadata, tags map[string]string)
 
 type orchestrator struct {
 	*factory
@@ -129,6 +134,7 @@ type orchestrator struct {
 
 	signing  *signing.Signing
 	messages *messages.Messages
+	ordering *ordering.Ordering
 }
 
 type streamFn struct {
@@ -267,8 +273,26 @@ func (o *orchestrator) isRetired() bool {
 	return o.retired
 }
 
+type deactivationReason int
+
+const (
+	deactivationReasonActorLifecycle deactivationReason = iota
+	deactivationReasonWorkflowDriven
+)
+
 // DeactivateActor implements actors.InternalActor
 func (o *orchestrator) Deactivate(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonActorLifecycle)
+}
+
+// DeactivateWorkflowDriven deactivates the actor for a workflow-driven reason
+// (such as force purge), closing active streams without marking them as
+// transient actor-lifecycle interruptions.
+func (o *orchestrator) DeactivateWorkflowDriven(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonWorkflowDriven)
+}
+
+func (o *orchestrator) deactivateWithReason(ctx context.Context, reason deactivationReason) error {
 	unlock, err := o.lock.ContextLock(ctx)
 	if targeterrors.IsStalled(err) {
 		// The actor is parked in the stall hold; wake it so its invocation
@@ -301,8 +325,12 @@ func (o *orchestrator) Deactivate(ctx context.Context) error {
 	o.retireLock.Unlock()
 	o.lock.Close()
 	o.foldFlush()
+	closeErr := targeterrors.NewClosed("deactivated")
+	if reason == deactivationReasonActorLifecycle {
+		closeErr = targeterrors.NewClosedUnavailable("deactivated")
+	}
 	for _, stream := range o.streamFns {
-		stream.errCh <- targeterrors.NewClosed("deactivated")
+		stream.errCh <- closeErr
 	}
 	clear(o.streamFns)
 	o.signing.Reset()

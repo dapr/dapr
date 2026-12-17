@@ -286,6 +286,7 @@ func (abe *Actors) DrainActors(ctx context.Context) error {
 		abe.activityActorType,
 		abe.retentionerActorType,
 		abe.executorActorType,
+		abe.orderingActorType,
 	)
 	return nil
 }
@@ -301,6 +302,7 @@ func (abe *Actors) executorFactory(ctx context.Context) (table.ActorTypeFactory,
 			ActorType: abe.executorActorType,
 			Actors:    abe.actors,
 			Pending:   abe.pendingCompletions,
+			Durables:  abe.durables,
 		})
 		if err != nil {
 			return table.ActorTypeFactory{}, err

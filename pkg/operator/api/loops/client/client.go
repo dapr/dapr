@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/pkg/operator/api/loops"
 	"github.com/dapr/dapr/pkg/operator/api/loops/sender"
 	"github.com/dapr/dapr/pkg/operator/api/loops/stream"
+	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
 	"github.com/dapr/dapr/pkg/runtime/meta"
 	"github.com/dapr/kit/concurrency"
 	"github.com/dapr/kit/events/loop"
@@ -131,7 +132,20 @@ func (c *Client[T]) handleResourceUpdate(ctx context.Context, e *loops.ResourceU
 		return nil
 	}
 
-	if c.processSecrets != nil {
+	// A DELETED event only tells the sidecar which resource to close, and is
+	// also what an app receives when it is removed from the resource's scopes.
+	// Never resolve secrets for it.
+	if c.processSecrets != nil && e.EventType != operatorv1pb.ResourceEventType_DELETED {
+		// The manifest shares its metadata with the informer cache and every
+		// other watcher of this resource, so resolve secrets into a deep copy.
+		obj := r.ClientObject().DeepCopyObject()
+		cp, ok := any(obj).(*T)
+		if !ok {
+			return fmt.Errorf("error copying %s %s in namespace %s: unexpected type %T",
+				r.Kind(), r.GetName(), c.namespace, obj)
+		}
+		r = *cp
+
 		if err := c.processSecrets(ctx, &r, c.namespace, c.kubeClient); err != nil {
 			return fmt.Errorf("error processing %s %s secrets in namespace %s: %w",
 				r.Kind(), r.GetName(), c.namespace, err)
