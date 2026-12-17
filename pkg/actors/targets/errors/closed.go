@@ -13,18 +13,41 @@ limitations under the License.
 
 package errors
 
-import "errors"
+import (
+	"errors"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
 
 type closed struct {
 	method string
+}
+
+type closedUnavailableError struct {
+	closed
 }
 
 func NewClosed(method string) error {
 	return &closed{method: method}
 }
 
+// NewClosedUnavailable returns a closed error that gRPC surfaces as
+// Unavailable, for an actor closed by a lifecycle event that callers can retry.
+func NewClosedUnavailable(method string) error {
+	return &closedUnavailableError{closed{method: method}}
+}
+
 func (c *closed) Error() string {
 	return "actor is closed, cannot handle " + c.method
+}
+
+func (c *closedUnavailableError) Unwrap() error {
+	return &c.closed
+}
+
+func (c *closedUnavailableError) GRPCStatus() *status.Status {
+	return status.New(codes.Unavailable, c.Error())
 }
 
 func IsClosed(err error) bool {
