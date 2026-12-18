@@ -72,6 +72,48 @@ type server struct {
 	servers            []*http.Server
 	profilingListeners []net.Listener
 	wg                 sync.WaitGroup
+	unused             unusedConns
+}
+
+// unusedConns tracks the connections that were accepted but have not sent a
+// request yet. http.Server.Shutdown waits up to 5 seconds for each of them
+// (golang/go#22682), which is the whole default graceful shutdown period, so
+// they are closed when the server closes.
+type unusedConns struct {
+	lock   sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
+}
+
+func (u *unusedConns) connState(conn net.Conn, state http.ConnState) {
+	u.lock.Lock()
+	defer u.lock.Unlock()
+
+	if state != http.StateNew {
+		delete(u.conns, conn)
+		return
+	}
+
+	if u.closed {
+		conn.Close()
+		return
+	}
+
+	if u.conns == nil {
+		u.conns = make(map[net.Conn]struct{})
+	}
+	u.conns[conn] = struct{}{}
+}
+
+func (u *unusedConns) close() {
+	u.lock.Lock()
+	defer u.lock.Unlock()
+
+	u.closed = true
+	for conn := range u.conns {
+		conn.Close()
+	}
+	u.conns = nil
 }
 
 // NewServerOpts are the options for NewServer.
@@ -154,6 +196,7 @@ func (s *server) StartNonBlocking(ctx context.Context) error {
 			Handler:           handler,
 			ReadHeaderTimeout: 10 * time.Second,
 			MaxHeaderBytes:    s.config.ReadBufferSize,
+			ConnState:         s.unused.connState,
 			Addr:              listener.Addr().String(),
 		}
 		s.servers = append(s.servers, srv)
@@ -182,6 +225,7 @@ func (s *server) StartNonBlocking(ctx context.Context) error {
 			Handler:           publicR,
 			ReadHeaderTimeout: 10 * time.Second,
 			MaxHeaderBytes:    s.config.ReadBufferSize,
+			ConnState:         s.unused.connState,
 		}
 		s.servers = append(s.servers, healthServer)
 
@@ -217,6 +261,7 @@ func (s *server) StartNonBlocking(ctx context.Context) error {
 				Handler:           http.DefaultServeMux,
 				ReadHeaderTimeout: 10 * time.Second,
 				MaxHeaderBytes:    s.config.ReadBufferSize,
+				ConnState:         s.unused.connState,
 			}
 			s.servers = append(s.servers, profServer)
 
@@ -249,6 +294,8 @@ func (s *server) Close() error {
 	// Rather, we want the context to cancel after the timeout.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+
+	s.unused.close()
 
 	s.wg.Add(len(s.servers))
 	errs := make([]error, len(s.servers))

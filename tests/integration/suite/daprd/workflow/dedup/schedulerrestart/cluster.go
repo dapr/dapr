@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/iowriter/logger"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
@@ -98,6 +99,23 @@ func (s *schedulercluster) Run(t *testing.T, ctx context.Context) {
 		s.schedulers[i].WaitUntilRunning(t, ctx)
 	}
 	s.daprd.WaitUntilRunning(t, ctx)
+
+	// daprd first learns of one scheduler and then of all three. On each new
+	// host list it replaces its scheduler streams and clients, which cancels
+	// the workflow turn a stream is delivering and the reminder create that
+	// turn has in flight, though the scheduler may still commit it: the turn
+	// is then run again and schedules the activity a second time under a new
+	// execution ID, which is not a redelivery and is not deduplicated.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		resp, err := s.daprd.GRPCClient(t, ctx).GetMetadata(ctx, new(rtv1.GetMetadataRequest))
+		if assert.NoError(c, err) {
+			assert.ElementsMatch(c, []string{
+				s.schedulers[0].Address(),
+				s.schedulers[1].Address(),
+				s.schedulers[2].Address(),
+			}, resp.GetScheduler().GetConnectedAddresses())
+		}
+	}, 20*time.Second, 10*time.Millisecond)
 
 	var calls atomic.Int32
 	holdCh := make(chan struct{})

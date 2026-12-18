@@ -160,9 +160,10 @@ func helloWorldCloudEvent(id, topic string) []byte {
 		id, topic)
 }
 
-// PublishCloudEvents delivers one cloud event per ID to daprd on topic, in
-// order. The pluggable component dispatches messages to daprd concurrently, so
-// they are spaced out to keep this order in a bulk subscriber's batch.
+// PublishCloudEvents delivers one cloud event per ID to daprd on topic. The
+// component sends them in order, but daprd dispatches the messages of a
+// pluggable component concurrently, so a subscriber may see them in any order,
+// including within a bulk subscriber's batch.
 func (b *Broker) PublishCloudEvents(t *testing.T, ctx context.Context, topic string, ids ...string) {
 	t.Helper()
 
