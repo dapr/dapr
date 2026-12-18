@@ -924,6 +924,8 @@ type timerStore struct {
 	// peerSaves, when set, makes the next write find the row moved on, as
 	// when a peer's save lands between a read and that write.
 	peerSaves atomic.Bool
+	// noETags makes the store serve no ETags.
+	noETags bool
 }
 
 func newTimerStore(t *testing.T, generation uint64, history []*backend.HistoryEvent) *timerStore {
@@ -950,6 +952,9 @@ func (s *timerStore) currentVersion() int {
 }
 
 func (s *timerStore) etag() *string {
+	if s.noETags {
+		return nil
+	}
 	etag := strconv.Itoa(s.version)
 	return &etag
 }
@@ -1002,7 +1007,7 @@ func (s *timerStore) fake() *statefake.Fake {
 				s.version++
 			}
 			for _, op := range req.Operations {
-				if u, ok := op.Request.(actorapi.TransactionalUpsert); ok && u.Key == wfenginestate.MetadataKey && u.ETag != nil && *u.ETag != *s.etag() {
+				if u, ok := op.Request.(actorapi.TransactionalUpsert); ok && u.Key == wfenginestate.MetadataKey && u.ETag != nil && s.etag() != nil && *u.ETag != *s.etag() {
 					return errors.New("etag mismatch")
 				}
 			}
@@ -1163,6 +1168,11 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 		// peerSaves lands a peer's save between the judging read and the
 		// fence; createFails fails the re-arm.
 		peerSaves, createFails bool
+		// unsaved puts changes in the cached state that were never saved, as
+		// an inbox event appended to the cache and an absorbed certificate.
+		unsaved bool
+		// noETags makes the store serve no ETags.
+		noETags bool
 	}{
 		"a firing of the timer history waits on drives a turn": {
 			cached: with(created(fireAt)), firingAt: fireAt, stamped: armedLongAgo, exp: driven,
@@ -1183,17 +1193,21 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 			exp: acked, expMetaGets: 1,
 		},
 		"a firing of a timer not created, armed past the window, is dropped": {
-			cached: base, firingAt: earlier, stamped: armedLongAgo, exp: acked, expMetaGets: 1, expFenced: true,
+			cached: base, firingAt: earlier, stamped: armedLongAgo, exp: acked, expMetaGets: 2, expFenced: true,
 		},
 		"a drop whose fence finds a peer's save is retried, not acked": {
 			cached: base, firingAt: earlier, stamped: armedLongAgo, peerSaves: true,
-			exp: staleCache, expMetaGets: 1,
+			exp: staleCache, expMetaGets: 2,
+		},
+		"a fence writes back the stored row, not the cache's unsaved changes": {
+			cached: base, unsaved: true, firingAt: earlier, stamped: armedLongAgo,
+			exp: acked, expMetaGets: 2, expFenced: true,
 		},
 		"a firing of a timer not created, armed inside the window, is refused": {
 			cached: base, firingAt: earlier, stamped: armedNow, exp: notDurable,
 		},
 		"a firing of a timer not created, stamped past the window ahead, is dropped": {
-			cached: base, firingAt: earlier, stamped: armedFarAhead, exp: acked, expMetaGets: 1, expFenced: true,
+			cached: base, firingAt: earlier, stamped: armedFarAhead, exp: acked, expMetaGets: 2, expFenced: true,
 		},
 		"a firing of a newer generation, armed inside the window, is refused": {
 			cached: with(created(fireAt)), firingAt: fireAt, stamped: armedNow, generation: generation + 1,
@@ -1201,7 +1215,7 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 		},
 		"a firing of a newer generation, armed past the window, is dropped": {
 			cached: with(created(fireAt)), firingAt: fireAt, stamped: armedLongAgo, generation: generation + 1,
-			exp: acked, expMetaGets: 1, expFenced: true,
+			exp: acked, expMetaGets: 2, expFenced: true,
 		},
 		"a drop judged on a stale cache is retried, not acked": {
 			cached: base, stored: with(created(earlier)), firingAt: earlier, stamped: armedLongAgo,
@@ -1217,7 +1231,11 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 		},
 		"a drop judged on a fresh load is not probed again": {
 			stored: base, firingAt: earlier, stamped: armedLongAgo,
-			exp: acked, expMetaGets: 1, expHistoryLoads: 1, expFenced: true,
+			exp: acked, expMetaGets: 2, expHistoryLoads: 1, expFenced: true,
+		},
+		"a drop on a store that serves no ETag is not fenced": {
+			stored: base, noETags: true, firingAt: earlier, stamped: armedLongAgo,
+			exp: acked, expMetaGets: 1, expHistoryLoads: 1,
 		},
 		"a drop judged on a cache whose instance is gone acks the reminder": {
 			cached: base, noRow: true, firingAt: earlier, stamped: armedLongAgo,
@@ -1237,6 +1255,7 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 				stored = nil
 			}
 			store := newTimerStore(t, generation, stored)
+			store.noETags = test.noETags
 			if test.stored != nil && test.cached != nil {
 				store.version++ // a peer saved since the cache was loaded
 			}
@@ -1250,9 +1269,19 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 				h.orch.state.Generation = generation
 				h.orch.primeCachedState(h.orch.state, nil)
 			}
+			if test.unsaved {
+				h.orch.state.Inbox = append(h.orch.state.Inbox, &backend.HistoryEvent{
+					EventId: -1, Timestamp: timestamppb.Now(),
+					EventType: &protos.HistoryEvent_EventRaised{EventRaised: &protos.EventRaisedEvent{Name: "unsaved"}},
+				})
+				h.orch.state.ExternalSigningCertificates = append(h.orch.state.ExternalSigningCertificates, &backend.ExternalSigningCertificate{})
+			}
 
 			firingGen := cmp.Or(test.generation, generation)
 			version := store.currentVersion()
+			store.lock.Lock()
+			storedMeta := slices.Clone(store.rows[wfenginestate.MetadataKey])
+			store.lock.Unlock()
 			completed, err := h.orch.runWorkflow(t.Context(), timerFiring(t, timerID, test.firingAt, test.stamped, firingGen))
 			creates, turns := h.snapshot()
 
@@ -1266,6 +1295,9 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 			case acked:
 				assert.Equal(t, todo.RunCompletedFalse, completed)
 				require.NoError(t, err, "the firing must be acked")
+				if test.expFenced {
+					assert.Nil(t, h.orch.state, "a fence moves the row past the cached ETag")
+				}
 			case gone:
 				assert.Equal(t, todo.RunCompletedTrue, completed)
 				require.NoError(t, err)
@@ -1292,6 +1324,9 @@ func Test_runWorkflow_staleTimerFiring(t *testing.T) {
 				assert.Equal(t, test.expFenced, fenced, "metadata row rewritten")
 			}
 			if test.exp != driven {
+				store.lock.Lock()
+				assert.Equal(t, storedMeta, store.rows[wfenginestate.MetadataKey], "the metadata row must be stored as it was")
+				store.lock.Unlock()
 				assert.Empty(t, turns, "a firing that is not fed to a turn runs none")
 				assert.Equal(t, test.expMetaGets, store.metaGets.Load(), "metadata reads")
 				assert.Equal(t, test.expHistoryLoads, store.historyLoads.Load(), "history loads")

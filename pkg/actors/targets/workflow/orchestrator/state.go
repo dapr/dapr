@@ -281,25 +281,45 @@ func (o *orchestrator) confirmCachedState(ctx context.Context, state *wfenginest
 	}
 }
 
-// fenceInFlightSave rewrites the metadata row unchanged, conditional on the
-// ETag state was read with, before a message is acked on the strength of
-// something the stored history lacks. A save still in flight from a host
+// fenceInFlightSave rewrites the stored metadata row unchanged, conditional
+// on the ETag state was read with, before a message is acked on the strength
+// of something the stored history lacks. A save still in flight from a host
 // that lost this actor carries that ETag too: it fails its check, and its
-// turn runs again against the store. If the conditional write fails, a save
-// has landed since state was read: the cache is dropped and the error is
-// recoverable, so the sender retries against the new history. A store that
-// serves no ETag cannot be fenced. Either way the cached ETag is no longer
-// the row's, so the cache is dropped.
+// turn runs again against the store. The row written back is the one the
+// store holds, not one built from state, which can hold changes that were
+// never saved. A store that serves no ETag cannot be fenced. Any failure,
+// whether a save that landed since state was read, a store error or the end
+// of ctx, is recoverable, so the sender retries against the store. Either way
+// the cached ETag is no longer the row's, so the cache is dropped.
 func (o *orchestrator) fenceInFlightSave(ctx context.Context, state *wfenginestate.State) error {
-	if state.MetadataETag() == nil {
+	etag := state.MetadataETag()
+	if etag == nil {
 		return nil
 	}
-	req, err := state.GetMetadataFenceRequest(o.actorID)
+	defer o.invalidateCachedState()
+	res, err := o.actorState.Get(ctx, &actorsapi.GetStateRequest{
+		ActorType: o.actorType,
+		ActorID:   o.actorID,
+		Key:       wfenginestate.MetadataKey,
+	}, false)
 	if err != nil {
-		return err
+		return wfengerrors.NewRecoverable(fmt.Errorf("failed to fence an in-flight save: %w", err))
 	}
-	err = o.actorState.TransactionalStateOperation(ctx, true, req, false)
-	o.invalidateCachedState()
+	if res == nil || len(res.Data) == 0 || res.ETag == nil || *res.ETag != *etag {
+		return wfengerrors.NewRecoverable(errors.New("failed to fence an in-flight save: the metadata row has changed; reloading"))
+	}
+	err = o.actorState.TransactionalStateOperation(ctx, true, &actorsapi.TransactionalRequest{
+		ActorType: o.actorType,
+		ActorID:   o.actorID,
+		Operations: []actorsapi.TransactionalOperation{{
+			Operation: actorsapi.Upsert,
+			Request: actorsapi.TransactionalUpsert{
+				Key:   wfenginestate.MetadataKey,
+				Value: res.Data,
+				ETag:  etag,
+			},
+		}},
+	}, false)
 	if err != nil {
 		return wfengerrors.NewRecoverable(fmt.Errorf("failed to fence an in-flight save: %w", err))
 	}

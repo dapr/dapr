@@ -712,7 +712,15 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 		}
 	}
 
-	metaProto, err := s.marshalMetadata(inbox)
+	metaProto, err := proto.Marshal(&backend.BackendWorkflowStateMetadata{
+		InboxLength:                      uint64(len(inbox)),
+		HistoryLength:                    uint64(len(s.History)),
+		Generation:                       s.Generation,
+		SignatureLength:                  uint64(len(s.Signatures)),
+		SigningCertificateLength:         uint64(len(s.SigningCertificates)),
+		ExternalSigningCertificateLength: uint64(len(s.ExternalSigningCertificates)),
+		Ordering:                         s.Ordering,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -740,44 +748,6 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 	})
 
 	return req, nil
-}
-
-// GetMetadataFenceRequest returns a transaction that rewrites the metadata
-// row as s describes it, conditional on the ETag s was read with. Run against
-// an unchanged store it changes nothing but the row's version, so a save that
-// presents the same ETag afterwards fails. s must hold no unsaved change.
-func (s *State) GetMetadataFenceRequest(actorID string) (*api.TransactionalRequest, error) {
-	if s.metadataETag == nil {
-		return nil, ErrMetadataETagLost
-	}
-	metaProto, err := s.marshalMetadata(s.persistableInbox())
-	if err != nil {
-		return nil, err
-	}
-	return &api.TransactionalRequest{
-		ActorType: s.workflowActorType,
-		ActorID:   actorID,
-		Operations: []api.TransactionalOperation{{
-			Operation: api.Upsert,
-			Request: api.TransactionalUpsert{
-				Key:   MetadataKey,
-				Value: metaProto,
-				ETag:  s.metadataETag,
-			},
-		}},
-	}, nil
-}
-
-func (s *State) marshalMetadata(inbox []*backend.HistoryEvent) ([]byte, error) {
-	return proto.Marshal(&backend.BackendWorkflowStateMetadata{
-		InboxLength:                      uint64(len(inbox)),
-		HistoryLength:                    uint64(len(s.History)),
-		Generation:                       s.Generation,
-		SignatureLength:                  uint64(len(s.Signatures)),
-		SigningCertificateLength:         uint64(len(s.SigningCertificates)),
-		ExternalSigningCertificateLength: uint64(len(s.ExternalSigningCertificates)),
-		Ordering:                         s.Ordering,
-	})
 }
 
 // String implements fmt.Stringer and is primarily used for debugging purposes.
