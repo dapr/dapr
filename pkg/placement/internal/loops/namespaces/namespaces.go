@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dapr/dapr/pkg/placement/internal/authorizer"
@@ -40,6 +41,10 @@ type Options struct {
 type disseminatorLoop struct {
 	connections uint64
 	loop        loop.Interface[loops.EventDisseminator]
+
+	// closing tells the disseminator to drop what is queued ahead of the
+	// Shutdown its loop is closed with.
+	closing *atomic.Bool
 }
 
 // namespaces is the main control loop for managing stream
@@ -102,7 +107,9 @@ func (n *namespaces) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 
 	dissLoop, ok := n.disseminators[ns]
 	if !ok {
+		dissClosing := new(atomic.Bool)
 		loop := disseminator.New(disseminator.Options{
+			Closing:                     dissClosing,
 			ReplicationFactor:           n.replicationFactor,
 			NamespaceLoop:               n.loop,
 			Authorizer:                  n.authorizer,
@@ -134,6 +141,7 @@ func (n *namespaces) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 		dissLoop = &disseminatorLoop{
 			loop:        loop,
 			connections: 0,
+			closing:     dissClosing,
 		}
 
 		n.disseminators[add.InitialHost.GetNamespace()] = dissLoop
@@ -158,10 +166,11 @@ func (n *namespaces) handleCloseStream(closeStream *loops.ConnCloseStream) error
 	if dissLoop.connections == 0 {
 		delete(n.disseminators, closeStream.Namespace)
 
-		// Close only returns once the disseminator has handled every event
-		// still in its queue, whose length is up to the clients of that
+		// Close only returns once the disseminator has been through every
+		// event still in its queue, whose length is up to the clients of that
 		// namespace. Tear it down in the background rather than blocking this
 		// loop, which serves every namespace.
+		dissLoop.closing.Store(true)
 		closing := make(chan struct{})
 		n.closing.Store(closeStream.Namespace, closing)
 		n.wg.Go(func() {
@@ -198,6 +207,7 @@ func (n *namespaces) handleShutdown(shutdown *loops.Shutdown) error {
 	defer n.wg.Wait()
 
 	for _, conn := range n.disseminators {
+		conn.closing.Store(true)
 		conn.loop.Close(shutdown)
 	}
 

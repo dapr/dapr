@@ -56,10 +56,10 @@ func (a *activityclustered) Setup(t *testing.T) []framework.Option {
 
 func (a *activityclustered) Run(t *testing.T, ctx context.Context) {
 	a.workflow.WaitUntilRunning(t, ctx)
-	workers := []*workflow.RawWorker{
-		a.workflow.ConnectRawWorkerN(t, ctx, 0, protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE),
-		a.workflow.ConnectRawWorkerN(t, ctx, 1, protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE),
-	}
+	// The publish is held for longer than a daprd waits for running actor
+	// calls when a new placement table arrives, so no table may still be on
+	// its way.
+	workers := a.workflow.ConnectRawWorkers(t, ctx, protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE)
 	cl := a.workflow.ManagementClient(t, ctx)
 	activities := []<-chan *protos.WorkItem{workers[0].ServeOneActivity(ctx), workers[1].ServeOneActivity(ctx)}
 	id := workflow.StartWorkflow(t, ctx, cl, "durable-activity-clustered")
