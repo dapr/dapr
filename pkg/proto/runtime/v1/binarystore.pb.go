@@ -44,7 +44,6 @@ type SetBinaryFileRequestAlpha1 struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to SetBinaryFileRequestType:
-	//
 	//	*SetBinaryFileRequestAlpha1_InitialRequest
 	//	*SetBinaryFileRequestAlpha1_Payload
 	SetBinaryFileRequestType isSetBinaryFileRequestAlpha1_SetBinaryFileRequestType `protobuf_oneof:"set_binary_file_request_type"`

@@ -46,5 +46,5 @@ func (s *servingcerted) Setup(t *testing.T) []framework.Option {
 func (s *servingcerted) Run(t *testing.T, ctx context.Context) {
 	s.sentry.WaitUntilRunning(t, ctx)
 	s.placement.WaitUntilRunning(t, ctx)
-	cert.AssertEd25519ServingCert(t, ctx, s.placement.Address())
+	cert.AssertECDSAP384ServingCert(t, ctx, s.placement.Address())
 }
