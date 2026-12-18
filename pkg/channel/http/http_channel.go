@@ -624,7 +624,6 @@ func (h *Channel) constructRequest(ctx context.Context, req *invokev1.InvokeMeth
 
 	uri.Fragment = ""
 	uri.RawFragment = ""
-	uri.ForceQuery = false
 
 	if len(method) > 0 {
 		if method[0] != '/' {
@@ -639,7 +638,12 @@ func (h *Channel) constructRequest(ctx context.Context, req *invokev1.InvokeMeth
 		}
 		uri.Path += method
 	}
-	uri.RawQuery = req.EncodeHTTPQueryString()
+	if query := req.EncodeHTTPQueryString(); query != "" {
+		if uri.RawQuery != "" {
+			uri.RawQuery += "&"
+		}
+		uri.RawQuery += query
+	}
 
 	channelReq, err := http.NewRequestWithContext(ctx, verb, uri.String(), req.RawData())
 	if err != nil {

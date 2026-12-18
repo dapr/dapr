@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	compapi "github.com/dapr/dapr/pkg/apis/components/v1alpha1"
+	httpEndpointapi "github.com/dapr/dapr/pkg/apis/httpEndpoint/v1alpha1"
 	"github.com/dapr/dapr/pkg/apphealth"
 	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
@@ -94,6 +95,35 @@ func TestConstructRequestReservedCharactersInMethod(t *testing.T) {
 			require.Equal(t, tt.expectedRawPath, httpReq.URL.EscapedPath())
 			require.Equal(t, tt.expectedRawQuery, httpReq.URL.RawQuery)
 			require.Empty(t, httpReq.URL.Fragment)
+		})
+	}
+}
+
+func TestConstructRequestBaseQuery(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		method    string
+		query     string
+		wantPath  string
+		wantQuery string
+	}{
+		{name: "empty method and query", wantPath: "/path", wantQuery: "api-version=1"},
+		{name: "method only", method: "child", wantPath: "/path/child", wantQuery: "api-version=1"},
+		{name: "query only", query: "q=a%23b", wantPath: "/path", wantQuery: "api-version=1&q=a%23b"},
+		{name: "method and query", method: "child", query: "q=a%23b", wantPath: "/path/child", wantQuery: "api-version=1&q=a%23b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &Channel{compStore: compstore.New()}
+			h.compStore.AddHTTPEndpoint(httpEndpointapi.HTTPEndpoint{
+				ObjectMeta: metav1.ObjectMeta{Name: "external"},
+				Spec:       httpEndpointapi.HTTPEndpointSpec{BaseURL: "http://localhost:3000/path?api-version=1"},
+			})
+			req := invokev1.NewInvokeMethodRequest(tt.method).WithHTTPExtension(http.MethodGet, tt.query)
+			defer req.Close()
+			httpReq, err := h.constructRequest(t.Context(), req, "external")
+			require.NoError(t, err)
+			require.Equal(t, tt.wantPath, httpReq.URL.Path)
+			require.Equal(t, tt.wantQuery, httpReq.URL.RawQuery)
 		})
 	}
 }

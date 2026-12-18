@@ -654,22 +654,22 @@ func Test_isOperationAllowedByAccessControlPolicyEncoded(t *testing.T) {
 		rule(config.DenyAccess, "/foo%20bar", "*"),
 	}
 
-	t.Run("http matches the decoded path without parameters", func(t *testing.T) {
+	t.Run("http matches the literal path without parameters", func(t *testing.T) {
 		acl := parse(t, true, config.AllowAccess, denyList...)
 		for op, allowed := range map[string]bool{
 			"/public":         true,
 			"/public;x":       true,
 			"/files/%2A":      true,
-			"/admin%zz":       false,
-			"/public%zz":      false,
-			"/%61dmin":        false,
-			"/%41dmin":        false,
+			"/admin%zz":       true,
+			"/public%zz":      true,
+			"/%61dmin":        true,
+			"/%41dmin":        true,
 			"/admin;x":        false,
-			"/admin%3Bx":      false,
-			"/%61dmin/secret": false,
+			"/admin%3Bx":      true,
+			"/%61dmin/secret": true,
 			"/admin;x/secret": false,
 			"foo%20bar":       false,
-			"foo bar":         false,
+			"foo bar":         true,
 			// Dropping the parameters leaves a dot or empty segment.
 			"/public/..;x/admin": false,
 			"/public/.;x/admin":  false,
@@ -688,11 +688,12 @@ func Test_isOperationAllowedByAccessControlPolicyEncoded(t *testing.T) {
 		)
 		for op, allowed := range map[string]bool{
 			"/public":       true,
-			"/%70ublic":     true,
+			"/%70ublic":     false,
 			"/public;admin": false,
 			"/docs/a;v=1":   true,
 			"/files/%2A":    true,
 			"/files/%2a":    true,
+			"/files/%252A":  false,
 			"/files/*":      false,
 			"/files/secret": false,
 		} {
@@ -704,8 +705,8 @@ func Test_isOperationAllowedByAccessControlPolicyEncoded(t *testing.T) {
 	t.Run("http merges rules that resolve to the same operation, deny wins", func(t *testing.T) {
 		acl := parse(t, true, config.AllowAccess,
 			rule(config.DenyAccess, "/admin", "GET"),
-			rule(config.DenyAccess, "/%61dmin", "POST"),
-			rule(config.AllowAccess, "/%41DMIN", "GET", "DELETE"),
+			rule(config.DenyAccess, "/ADMIN", "POST"),
+			rule(config.AllowAccess, "/Admin", "GET", "DELETE"),
 		)
 		for verb, allowed := range map[common.HTTPExtension_Verb]bool{
 			common.HTTPExtension_GET:    false,
