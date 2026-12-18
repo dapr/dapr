@@ -124,6 +124,30 @@ func TestEscapeAndTruncateDetails(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("marker branch does not split escape sequence", func(t *testing.T) {
+		in := strings.Repeat("a", 1007) + "é" + strings.Repeat("x", 100)
+		got := escapeAndTruncateDetails(in, 1024)
+		assert.Equal(t, strings.Repeat("a", 1007)+truncatedSuffix, got)
+		base, ok := strings.CutSuffix(got, truncatedSuffix)
+		require.True(t, ok)
+		_, err := strconv.Unquote(`"` + base + `"`)
+		require.NoError(t, err)
+	})
+
+	t.Run("metadata path enforces 8 KiB cap", func(t *testing.T) {
+		req := &contribpubsub.PublishRequest{Data: []byte("raw")}
+		big := strings.Repeat("a", MaxDeadLetterErrorDetailsMetadataMaxLen+500)
+		applied := EnrichDeadLetterRequest(req, big, DeadLetterErrorDetailsConfig{
+			Enabled:    true,
+			MaxLen:     MaxDeadLetterErrorDetailsMaxLen,
+			RawPayload: true,
+		}, false)
+		require.True(t, applied)
+		got := req.Metadata[RawErrorMetadataKey]
+		assert.Equal(t, MaxDeadLetterErrorDetailsMetadataMaxLen, len(got))
+		assert.True(t, strings.HasSuffix(got, truncatedSuffix))
+	})
+
 	t.Run("newline is escaped after truncate", func(t *testing.T) {
 		got := escapeAndTruncateDetails("line1\nline2", 1024)
 		assert.Equal(t, `line1\nline2`, got)
