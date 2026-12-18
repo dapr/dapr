@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	stdstrings "strings"
 
@@ -177,17 +178,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	err := r.Get(ctx, req.NamespacedName, wrapper.GetObject())
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			log.Debugf("deployment has be deleted, %s", req.NamespacedName)
+			// Kubernetes garbage collection handles owned Services after workload deletion.
+			return ctrl.Result{}, nil
 		} else {
 			log.Errorf("unable to get deployment, %s, err: %s", req.NamespacedName, err)
 			return ctrl.Result{}, err
 		}
 	} else {
 		if wrapper.GetObject().GetDeletionTimestamp() != nil {
-			log.Debugf("deployment is being deleted, %s", req.NamespacedName)
+			// Do not override an orphan deletion request; leave dependent deletion to Kubernetes.
 			return ctrl.Result{}, nil
+		} else {
+			expectedService = r.isAnnotatedForDapr(wrapper)
+			if !expectedService {
+				if err = r.ensureDaprServiceAbsent(ctx, req.Namespace, wrapper.GetObject(), r.getAppID(wrapper)); err != nil {
+					log.Errorf("failed to ensure dapr service absent, err: %v", err)
+					return ctrl.Result{Requeue: true}, err
+				}
+			}
 		}
-		expectedService = r.isAnnotatedForDapr(wrapper)
 	}
 
 	if expectedService {
@@ -199,6 +208,74 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func (r *Reconciler) ownerKind(wrapper ObjectWrapper) string {
+	return r.ownerKindForObject(wrapper.GetObject())
+}
+
+func (r *Reconciler) ownerKindForObject(workload client.Object) string {
+	switch workload.(type) {
+	case *appsv1.Deployment:
+		return "Deployment"
+	case *appsv1.StatefulSet:
+		return "StatefulSet"
+	case *argov1alpha1.Rollout:
+		return rollouts.RolloutKind
+	default:
+		return ""
+	}
+}
+
+// ensureDaprServiceAbsent removes Dapr companion Services owned by the workload.
+func (h *DaprHandler) ensureDaprServiceAbsent(ctx context.Context, namespace string, workload client.Object, appID string) error {
+	var services corev1.ServiceList
+	if err := h.List(ctx, &services, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+
+	for i := range services.Items {
+		service := &services.Items[i]
+		owner := metaV1.GetControllerOf(service)
+		if owner == nil ||
+			!h.isReconciled(owner) ||
+			owner.Name != workload.GetName() ||
+			owner.UID != workload.GetUID() ||
+			owner.Kind != (&Reconciler{}).ownerKindForObject(workload) ||
+			!h.isDaprCompanionService(service) {
+			continue
+		}
+
+		if service.DeletionTimestamp != nil {
+			log.Infof("Dapr companion service %s/%s is already being deleted", namespace, service.Name)
+			continue
+		}
+
+		uid, resourceVersion := service.UID, service.ResourceVersion
+		if err := h.Delete(ctx, service, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			log.Errorf("unable to delete Dapr service, service: %s/%s, err: %s", namespace, service.Name, err)
+			return err
+		}
+
+		deletedAppID := service.Annotations[annotations.KeyAppID]
+		if deletedAppID == "" {
+			deletedAppID = appID
+		}
+		if deletedAppID != "" {
+			monitoring.RecordServiceDeletedCount(deletedAppID)
+		}
+		log.Debugf("deleted service: %s/%s", namespace, service.Name)
+	}
+
+	return nil
+}
+
+func (h *DaprHandler) isDaprCompanionService(service *corev1.Service) bool {
+	return service.Labels[annotations.KeyEnabled] == "true" &&
+		service.Annotations[annotations.KeyAppID] != ""
 }
 
 func (h *DaprHandler) ensureDaprServicePresent(ctx context.Context, namespace string, wrapper ObjectWrapper) error {
@@ -221,6 +298,10 @@ func (h *DaprHandler) ensureDaprServicePresent(ctx context.Context, namespace st
 		}
 		log.Errorf("unable to get service, %s, err: %s", daprSvcName, err)
 		return err
+	}
+	owner := metaV1.GetControllerOf(&daprSvc)
+	if owner == nil || !h.isReconciled(owner) || owner.Name != wrapper.GetObject().GetName() || owner.UID != wrapper.GetObject().GetUID() || owner.Kind != (&Reconciler{}).ownerKind(wrapper) {
+		return fmt.Errorf("Dapr companion service %s is already present but is not owned by workload %s/%s; refusing to replace it", daprSvcName, namespace, wrapper.GetObject().GetName())
 	}
 
 	err = h.patchDaprService(ctx, daprSvcName, wrapper, daprSvc)
