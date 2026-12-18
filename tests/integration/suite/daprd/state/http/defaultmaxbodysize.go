@@ -88,6 +88,6 @@ func (d *defaultmaxbodysize) Run(t *testing.T, ctx context.Context) {
 	assert.Len(t, got, 10<<20+2)
 
 	code, body = save(t, "too-large", 17<<20)
-	assert.GreaterOrEqual(t, code, http.StatusBadRequest, body)
-	assert.Less(t, code, http.StatusInternalServerError, body)
+	assert.Equal(t, http.StatusBadRequest, code, body)
+	assert.Contains(t, body, "stream too large")
 }
