@@ -26,9 +26,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jws"
-	jwx_jwt "github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jws"
+	jwx_jwt "github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -207,14 +207,16 @@ func (s *spiffeAuth) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err, "JWT should be valid and signed by Sentry")
 
 		// Verify the SPIFFE ID is the correct app identity.
-		sub, ok := tkn.Get("sub")
+		var sub any
+		ok = tkn.Get("sub", &sub) == nil
 		require.True(t, ok, "JWT should have a sub claim")
 		subStr, ok := sub.(string)
 		require.True(t, ok)
 		assert.Contains(t, subStr, "spiffe-mcp-app", "sub claim should contain the app ID")
 
 		// Verify the audience matches what was configured.
-		aud, ok := tkn.Get("aud")
+		var aud any
+		ok = tkn.Get("aud", &aud) == nil
 		require.True(t, ok, "JWT should have an aud claim")
 		audList, ok := aud.([]string)
 		require.True(t, ok)
@@ -222,14 +224,18 @@ func (s *spiffeAuth) Run(t *testing.T, ctx context.Context) {
 
 		// The audience is not pre-registered with Sentry, so the token was minted
 		// on demand with the on-demand lifetime.
-		assert.Equal(t, 5*time.Minute, tkn.Expiration().Sub(tkn.IssuedAt()))
+		exp, _ := tkn.Expiration()
+		iat, _ := tkn.IssuedAt()
+		assert.Equal(t, 5*time.Minute, exp.Sub(iat))
 		msg, err := jws.Parse([]byte(tokenRaw))
 		require.NoError(t, err)
 		require.Len(t, msg.Signatures(), 1)
-		assert.NotEmpty(t, msg.Signatures()[0].ProtectedHeaders().KeyID(), "JWT should carry a kid header")
+		kid, _ := msg.Signatures()[0].ProtectedHeaders().KeyID()
+		assert.NotEmpty(t, kid, "JWT should carry a kid header")
 
 		// Verify issuer matches Sentry's OIDC issuer.
-		issuer, _ := tkn.Get("iss")
+		var issuer any
+		_ = tkn.Get("iss", &issuer)
 		assert.Equal(t, discovery.Issuer, issuer, "issuer should match Sentry OIDC")
 	})
 }

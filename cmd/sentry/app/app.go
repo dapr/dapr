@@ -136,6 +136,7 @@ func Run() {
 	cfg.JWT.JWKSPath = jwksPath
 	cfg.JWT.SigningAlgorithm = opts.JWT.SigningAlgorithm
 	cfg.TrustDomain = opts.TrustDomain
+	cfg.CAKeyAlgorithm = opts.CAKeyAlgorithm
 	cfg.Port = opts.Port
 	cfg.ListenAddress = opts.ListenAddress
 	cfg.Mode = modes.DaprMode(opts.Mode)
