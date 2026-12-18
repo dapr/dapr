@@ -33,15 +33,14 @@ func TestChildStartPriority(t *testing.T) {
 
 	started := &protos.ExecutionStartedEvent{
 		Name:     "parent",
-		Priority: &protos.Priority{PriorityLevel: levelLow.Enum(), FairnessWeight: new(uint32(4))},
+		Priority: &protos.Priority{PriorityLevel: levelLow.Enum()},
 	}
 
 	o := &orchestrator{factory: &factory{}}
 	got := o.childStartPriority(started)
-	assert.Equal(t, levelLow, got.GetPriorityLevel(), "no spec: the parent's start value")
-	assert.Equal(t, uint32(4), got.GetFairnessWeight())
-	assert.NotSame(t, started.GetPriority(), got, "a copy, not the parent's")
-	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "no spec and no start value")
+	assert.Equal(t, levelLow, got.GetPriorityLevel(), "no spec: the parent's start level")
+	assert.NotSame(t, started.GetPriority(), got, "a new message, not the parent's")
+	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "no spec and no start level")
 
 	spec := &config.WorkflowSpec{Priority: &config.WorkflowPriority{
 		Default:   &config.PriorityValues{PriorityLevel: new(config.PriorityLevelHigh), FairnessWeight: new(uint32(2))},
@@ -52,23 +51,15 @@ func TestChildStartPriority(t *testing.T) {
 	got = o.childStartPriority(started)
 	require.NotNil(t, got)
 	assert.Equal(t, levelCritical, got.GetPriorityLevel(), "the parent's entry")
-	assert.Equal(t, uint32(4), got.GetFairnessWeight(), "the parent's start weight")
-	assert.NotSame(t, started.GetPriority(), got, "a new message, not the parent's")
 
 	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "the parent's default is not passed on")
 	got = o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other", Priority: &protos.Priority{PriorityLevel: levelLow.Enum()}})
 	assert.Equal(t, levelLow, got.GetPriorityLevel(), "the parent's start level")
-	assert.Nil(t, got.FairnessWeight, "no weight from the parent's default")
 }
 
 func TestPriorityOf(t *testing.T) {
 	t.Parallel()
 
-	assert.Nil(t, priorityOf("", 0))
-	got := priorityOf(config.PriorityLevelLow, 0)
-	assert.Equal(t, levelLow, got.GetPriorityLevel())
-	assert.Nil(t, got.FairnessWeight)
-	got = priorityOf("", 9)
-	assert.Nil(t, got.PriorityLevel)
-	assert.Equal(t, uint32(9), got.GetFairnessWeight())
+	assert.Nil(t, priorityOf(""))
+	assert.Equal(t, levelLow, priorityOf(config.PriorityLevelLow).GetPriorityLevel())
 }

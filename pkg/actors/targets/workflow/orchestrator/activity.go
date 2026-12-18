@@ -138,8 +138,9 @@ func (o *orchestrator) callActivity(ctx context.Context, e *backend.HistoryEvent
 	if executionID != "" {
 		meta[todo.MetadataParentExecutionID] = []string{executionID}
 	}
+	callLevel, _ := config.PriorityLevelOf(ts.GetPriority().GetPriorityLevel())
 	startLevel, _ := config.PriorityLevelOf(start.GetPriorityLevel())
-	level, weight := o.priority.ActivitySentPriority(workflowName, ts.GetName(), startLevel, start.GetFairnessWeight())
+	level, weight := o.priority.ActivitySentPriority(workflowName, ts.GetName(), callLevel, startLevel)
 	if level != "" {
 		meta[todo.MetadataActivityPriorityLevel] = []string{level}
 	}

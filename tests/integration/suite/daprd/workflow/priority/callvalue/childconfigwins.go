@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package startvalue
+package callvalue
 
 import (
 	"context"
@@ -32,17 +32,16 @@ import (
 )
 
 func init() {
-	suite.Register(new(weightonly))
+	suite.Register(new(childconfigwins))
 }
 
-// weightonly checks a start value with only a weight leaves the level to the
-// default.
-type weightonly struct {
+// childconfigwins checks the child's config entry level beats the call's.
+type childconfigwins struct {
 	workflow *workflow.Workflow
 }
 
-func (s *weightonly) Setup(t *testing.T) []framework.Option {
-	s.workflow = workflow.New(t,
+func (c *childconfigwins) Setup(t *testing.T) []framework.Option {
+	c.workflow = workflow.New(t,
 		workflow.WithFastPath(false),
 		workflow.WithDaprdOptions(0, daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
 kind: Configuration
@@ -57,19 +56,25 @@ spec:
       default:
         priorityLevel: high
         fairnessWeight: 2
+      workflows:
+        - name: parent
+          priorityLevel: critical
+          fairnessWeight: 6
+        - name: child
+          priorityLevel: normal
 `)),
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(s.workflow),
+		framework.WithProcesses(c.workflow),
 	}
 }
 
-func (s *weightonly) Run(t *testing.T, ctx context.Context) {
-	s.workflow.WaitUntilRunning(t, ctx)
+func (c *childconfigwins) Run(t *testing.T, ctx context.Context) {
+	c.workflow.WaitUntilRunning(t, ctx)
 
 	release := make(chan struct{})
-	registry := s.workflow.Registry()
+	registry := c.workflow.Registry()
 	require.NoError(t, registry.AddActivityN("act", func(ctx task.ActivityContext) (any, error) {
 		select {
 		case <-release:
@@ -77,23 +82,25 @@ func (s *weightonly) Run(t *testing.T, ctx context.Context) {
 		}
 		return nil, nil
 	}))
-	require.NoError(t, registry.AddWorkflowN("wf", func(ctx *task.WorkflowContext) (any, error) {
+	require.NoError(t, registry.AddWorkflowN("parent", func(ctx *task.WorkflowContext) (any, error) {
+		return nil, ctx.CallChildWorkflow("child",
+			task.WithChildWorkflowPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW)).Await(nil)
+	}))
+	require.NoError(t, registry.AddWorkflowN("child", func(ctx *task.WorkflowContext) (any, error) {
 		return nil, ctx.CallActivity("act").Await(nil)
 	}))
 
-	client := s.workflow.BackendClient(t, ctx)
-	id, err := client.ScheduleNewWorkflow(ctx, "wf",
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, 4))
+	client := c.workflow.BackendClient(t, ctx)
+	id, err := client.ScheduleNewWorkflow(ctx, "parent")
 	require.NoError(t, err)
 
-	sched := s.workflow.SchedulerClientN(t, ctx, 0)
+	sched := c.workflow.SchedulerClientN(t, ctx, 0)
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
-		jobs, listErr := s.workflow.ListActivityReminders(ctx, sched, 0)
+		jobs, listErr := c.workflow.ListActivityReminders(ctx, sched, 0)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// The start value sets weight 4 but no level, so the default's high applies.
-			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_HIGH, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(4), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_NORMAL, meta.GetPriority().GetLevel())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 

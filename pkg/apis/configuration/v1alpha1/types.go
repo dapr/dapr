@@ -267,12 +267,14 @@ type ActivityConcurrencyLimit struct {
 
 // WorkflowPriority is the level and weight of the application's workflows and activities.
 type WorkflowPriority struct {
-	// Default applies to every workflow and activity without an entry of its
-	// own or of its calling workflow.
+	// Default applies to a workflow or activity whose level or weight is not
+	// set by its own entry, its calling workflow's entry, or a level set on
+	// its start request or call.
 	// +optional
 	Default *PriorityValues `json:"default,omitempty"`
-	// Workflows lists per-workflow-name values, inherited by the activities
-	// the workflow calls.
+	// Workflows lists per-workflow-name values. The activities a workflow
+	// calls inherit them, and its child workflows inherit the level. A level
+	// set on the call beats the inherited one.
 	// +optional
 	Workflows []NamedPriorityValues `json:"workflows,omitempty"`
 	// Activities lists per-activity-name values.
