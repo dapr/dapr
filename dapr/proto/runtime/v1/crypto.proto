@@ -205,7 +205,8 @@ message EncryptRequestOptions {
   // Name (or name/version) of the key. Required.
   string key_name = 2 [json_name="keyName"];
   // Key wrapping algorithm to use. Required.
-  // Supported options include: A256KW (alias: AES), A128CBC, A192CBC, A256CBC, RSA-OAEP-256 (alias: RSA).
+  // Supported options include: A256KW (alias: AES), A128CBC, A192CBC, A256CBC, RSA-OAEP-256 (alias: RSA),
+  // and the post-quantum hybrid algorithms MLKEM768-X25519 and MLKEM1024-P384.
   string key_wrap_algorithm = 3;
   // Cipher used to encrypt data (optional): "aes-gcm" (default) or "chacha20-poly1305"
   string data_encryption_cipher = 10;

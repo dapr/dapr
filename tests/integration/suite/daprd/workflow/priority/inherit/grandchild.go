@@ -34,8 +34,8 @@ func init() {
 	suite.Register(new(grandchild))
 }
 
-// grandchild checks a grandchild inherits its grandparent's level and weight
-// through a child with no config entry.
+// grandchild checks a grandchild inherits its grandparent's level through a
+// child with no config entry.
 type grandchild struct {
 	workflow *workflow.Workflow
 }
@@ -99,9 +99,9 @@ func (g *grandchild) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := g.workflow.ListActivityReminders(ctx, sched, 0)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// child and grandchild have no config entry, so parent's critical 6 is inherited by the grandchild.
+			// child and grandchild have no config entry, so parent's critical is inherited by the grandchild, with the default's weight 2.
 			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_CRITICAL, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(6), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 

@@ -15,7 +15,6 @@ package bundle
 
 import (
 	"crypto"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
@@ -24,16 +23,17 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+
+	"github.com/dapr/kit/crypto/spiffe"
 )
 
-const (
-	// DefaultKeyThumbprintAlgorithm
-	DefaultKeyThumbprintAlgorithm = crypto.SHA256
-	// DefaultJWTSignatureAlgorithm is set to RS256 by default as it is the most compatible algorithm.
-	DefaultJWTSignatureAlgorithm = jwa.RS256
-)
+// DefaultKeyThumbprintAlgorithm
+const DefaultKeyThumbprintAlgorithm = crypto.SHA256
+
+// DefaultJWTSignatureAlgorithm is set to RS256 by default as it is the most compatible algorithm.
+var DefaultJWTSignatureAlgorithm = jwa.RS256()
 
 // Bundle is the bundle of certificates and keys used by the CA.
 type Bundle struct {
@@ -42,7 +42,13 @@ type Bundle struct {
 }
 
 type OptionsX509 struct {
-	X509RootKey      crypto.Signer
+	// X509RootKey is the root key. Optional: when nil, a key is generated with
+	// KeyAlgorithm.
+	X509RootKey crypto.Signer
+	// KeyAlgorithm is the algorithm of the generated issuer key, and of the
+	// root key when X509RootKey is nil. The zero value is Ed25519, which is
+	// not the Dapr default: pass spiffe.DefaultKeyAlgorithm for that.
+	KeyAlgorithm     spiffe.KeyAlgorithm
 	TrustDomain      string
 	AllowedClockSkew time.Duration
 	OverrideCATTL    *time.Duration // Optional override for CA TTL
@@ -85,15 +91,23 @@ func GenerateX509(opts OptionsX509) (*X509, error) {
 		return nil, fmt.Errorf("failed to generate root cert: %w", err)
 	}
 
-	rootCertDER, err := x509.CreateCertificate(rand.Reader, rootCert, rootCert, opts.X509RootKey.Public(), opts.X509RootKey)
+	rootKey := opts.X509RootKey
+	if rootKey == nil {
+		rootKey, err = spiffe.GenerateKey(opts.KeyAlgorithm)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate root key: %w", err)
+		}
+	}
+
+	rootCertDER, err := x509.CreateCertificate(rand.Reader, rootCert, rootCert, rootKey.Public(), rootKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign root certificate: %w", err)
 	}
 	trustAnchors := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootCertDER})
 
-	_, issKey, err := ed25519.GenerateKey(rand.Reader)
+	issKey, err := spiffe.GenerateKey(opts.KeyAlgorithm)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to generate issuer key: %w", err)
 	}
 	issKeyDer, err := x509.MarshalPKCS8PrivateKey(issKey)
 	if err != nil {
@@ -105,7 +119,7 @@ func GenerateX509(opts OptionsX509) (*X509, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate issuer cert: %w", err)
 	}
-	issCertDER, err := x509.CreateCertificate(rand.Reader, issCert, rootCert, issKey.Public(), opts.X509RootKey)
+	issCertDER, err := x509.CreateCertificate(rand.Reader, issCert, rootCert, issKey.Public(), rootKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign issuer cert: %w", err)
 	}
@@ -128,7 +142,7 @@ func GenerateX509(opts OptionsX509) (*X509, error) {
 func GenerateJWT(opts OptionsJWT) (*JWT, error) {
 	log.Debugf("Generating JWT bundle with trust domain %s", opts.TrustDomain)
 
-	jwtKey, err := jwk.FromRaw(opts.JWTRootKey)
+	jwtKey, err := jwk.Import(opts.JWTRootKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create JWK from key: %w", err)
 	}

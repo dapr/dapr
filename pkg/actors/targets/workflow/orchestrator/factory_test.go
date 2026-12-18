@@ -18,9 +18,12 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/fake"
@@ -31,6 +34,7 @@ import (
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/backend"
 	"github.com/dapr/kit/logger"
 )
@@ -244,4 +248,104 @@ func mapLen(ff *factory) int {
 		return true
 	})
 	return i
+}
+
+func Test_Deactivate_streamDeactivationReasons(t *testing.T) {
+	tests := map[string]struct {
+		deactivate func(*orchestrator, context.Context) error
+		code       codes.Code
+	}{
+		"actor-lifecycle": {
+			deactivate: (*orchestrator).Deactivate,
+			code:       codes.Unavailable,
+		},
+		"workflow-driven": {
+			deactivate: (*orchestrator).DeactivateWorkflowDriven,
+			code:       codes.Unknown,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := newWakeHarness(t, name+"-stream-wf", true)
+			h.primeRunning(t, name+"-stream-wf", 0)
+
+			req := &internalsv1pb.InternalInvokeRequest{
+				Message: &commonv1pb.InvokeRequest{
+					Method: todo.WaitForRuntimeStatus,
+				},
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- h.orch.InvokeStream(t.Context(), req, func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
+					return false, nil
+				})
+			}()
+
+			assert.Eventually(t, func() bool {
+				unlock, err := h.orch.lock.ContextLock(t.Context())
+				if err != nil {
+					return false
+				}
+				defer unlock()
+				return len(h.orch.streamFns) == 1
+			}, time.Second*5, time.Millisecond*10)
+
+			require.NoError(t, tc.deactivate(h.orch, t.Context()))
+
+			select {
+			case err := <-errCh:
+				require.Error(t, err)
+				assert.True(t, targeterrors.IsClosed(err))
+				assert.Equal(t, tc.code, status.Code(err))
+				assert.Contains(t, err.Error(), "actor is closed, cannot handle deactivated")
+			case <-time.After(time.Second * 5):
+				t.Fatal("timed out waiting for stream to close")
+			}
+		})
+	}
+}
+
+func Test_ReapIdle_closesActiveStreamWithUnavailable(t *testing.T) {
+	t.Setenv("DAPR_WORKFLOW_REAPER_SCAN_INTERVAL", "10ms")
+	t.Setenv("DAPR_WORKFLOW_REAPER_IDLE_TTL", "1m")
+
+	h := newWakeHarness(t, "reap-stream-wf", true)
+	h.primeRunning(t, "reap-stream-wf", 0)
+
+	req := &internalsv1pb.InternalInvokeRequest{
+		Message: &commonv1pb.InvokeRequest{
+			Method: todo.WaitForRuntimeStatus,
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- h.orch.InvokeStream(t.Context(), req, func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
+			return false, nil
+		})
+	}()
+
+	require.Eventually(t, func() bool {
+		unlock, err := h.orch.lock.ContextLock(t.Context())
+		if err != nil {
+			return false
+		}
+		defer unlock()
+		return len(h.orch.streamFns) == 1
+	}, time.Second*5, time.Millisecond*10)
+
+	// Age lastActive past the 1m idle TTL now that the stream is registered.
+	h.orch.lastActive.Store(time.Now().Add(-2 * time.Minute).UnixNano())
+
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+		assert.True(t, targeterrors.IsClosed(err))
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+		assert.Contains(t, err.Error(), "actor is closed, cannot handle deactivated")
+	case <-time.After(time.Second * 5):
+		t.Fatal("timed out waiting for idle reaper to close stream")
+	}
 }

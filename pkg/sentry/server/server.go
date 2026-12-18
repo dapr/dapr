@@ -231,6 +231,10 @@ func (s *Server) signCertificate(ctx context.Context, req *sentryv1pb.SignCertif
 		TTLOverride:     res.CertTTL,
 		Extensions:      res.Extensions,
 	})
+	if errors.Is(err, ca.ErrPublicKeyNotAllowed) {
+		log.Debugf("Rejected CSR for %s/%s: %v", namespace, req.GetId(), err)
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err != nil {
 		log.Errorf("Error signing identity: %v", err)
 		return nil, status.Error(codes.Internal, "failed to sign certificate")
