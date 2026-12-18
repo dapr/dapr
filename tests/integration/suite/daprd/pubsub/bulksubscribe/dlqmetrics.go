@@ -88,7 +88,9 @@ func (m *dlqMetrics) Run(t *testing.T, ctx context.Context) {
 
 	ids := []string{"e0", "e1", "e2", "e3"}
 	m.broker.PublishCloudEvents(t, ctx, "dlqmetrics", ids...)
-	assert.Equal(t, ids, m.sub.ReceiveBulkEventIDs(t, ctx))
+	// daprd dispatches the messages of a pluggable component concurrently, so
+	// the entries of the bulk message are in no particular order.
+	assert.ElementsMatch(t, ids, m.sub.ReceiveBulkEventIDs(t, ctx))
 
 	deadLettered := make([]string, 0, len(ids))
 	for range ids {
