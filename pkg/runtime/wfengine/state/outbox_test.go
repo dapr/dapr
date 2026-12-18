@@ -15,6 +15,8 @@ package state
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -123,6 +125,26 @@ func TestOutbox(t *testing.T) {
 		save(t, rows, got)
 		assert.NotContains(t, rows, outboxKey)
 		assert.False(t, load(t, rows).HasOutbox())
+	})
+
+	t.Run("a tombstone empties the outbox it holds and keeps the row for the purge", func(t *testing.T) {
+		t.Parallel()
+		rows := map[string][]byte{}
+		s := NewState(testOpts())
+		s.ApplyRuntimeStateChanges(turn(false, startedEvent(0, "exec-1"), sentEvent(1, "b")))
+		save(t, rows, s)
+
+		got, err := MarkAsTamperFailed(t.Context(), memStore(rows), "wf-1", testOpts(), load(t, rows), errors.New("inbox tampered"))
+		require.NoError(t, err)
+		assert.False(t, got.HasOutbox())
+		require.Contains(t, rows, outboxKey)
+
+		req, err := got.GetPurgeRequest("wf-1")
+		require.NoError(t, err)
+		assert.True(t, slices.ContainsFunc(req.Operations, func(op api.TransactionalOperation) bool {
+			d, ok := op.Request.(api.TransactionalDelete)
+			return ok && d.Key == outboxKey
+		}))
 	})
 
 	t.Run("reset drops the outbox", func(t *testing.T) {

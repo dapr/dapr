@@ -36,8 +36,9 @@ func init() {
 }
 
 // retention sends an event to a workflow whose app is stopped and completes
-// the sender with the event still owed. The retention purge removes the
-// sender's state, its outbox row included.
+// the sender with the event still owed. Retention does not purge the sender
+// while the event is owed. Once the app is back and the event delivered, the
+// retention purge removes the sender's state.
 type retention struct {
 	workflow *workflow.Workflow
 }
@@ -51,7 +52,7 @@ metadata:
 spec:
   workflow:
     stateRetentionPolicy:
-      anyTerminal: "5s"
+      anyTerminal: "1s"
 `)),
 	)
 	return []framework.Option{framework.WithProcesses(r.workflow)}
@@ -59,7 +60,7 @@ spec:
 
 func (r *retention) Run(t *testing.T, ctx context.Context) {
 	r.workflow.WaitUntilRunning(t, ctx)
-	newParked(t, ctx, r.workflow, "sendevent-retention-app", "retention-target")
+	target := newParked(t, ctx, r.workflow, "sendevent-retention-app", "retention-target")
 	w := r.workflow.ConnectRawWorker(t, ctx)
 	cl := r.workflow.ManagementClient(t, ctx)
 
@@ -74,11 +75,13 @@ func (r *retention) Run(t *testing.T, ctx context.Context) {
 	meta, err := cl.WaitForWorkflowCompletion(ctx, sender)
 	require.NoError(t, err)
 	require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus())
-	require.True(t, r.workflow.HasOutbox(t, ctx, string(sender)), "the event is still owed at completion")
+	time.Sleep(3 * time.Second)
+	require.True(t, r.workflow.HasOutbox(t, ctx, string(sender)), "retention must not purge a sender that owes an event")
 
+	assert.Equal(t, `"never"`, target.resume(t, ctx))
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.False(c, slices.ContainsFunc(r.workflow.DB().StateKeys(t, ctx), func(k string) bool {
 			return strings.Contains(k, "||"+string(sender)+"||")
-		}), "retention must purge the sender, its outbox included")
-	}, 20*time.Second, 100*time.Millisecond)
+		}), "retention must purge the sender once its event is delivered")
+	}, 30*time.Second, 100*time.Millisecond)
 }

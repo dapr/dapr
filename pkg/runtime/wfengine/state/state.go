@@ -1410,6 +1410,10 @@ func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID str
 		return s, nil
 	}
 
+	if s.outboxPersisted || len(s.outbox) > 0 {
+		wfLogger.Warnf("%s: workflow failed as tampered; sent events not yet delivered will not be delivered", actorID)
+	}
+
 	s.AddToHistory(&backend.HistoryEvent{
 		EventId:   -1,
 		Timestamp: timestamppb.Now(),
@@ -1434,6 +1438,10 @@ func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID str
 	}
 
 	s.ResetChangeTracking()
+	// A tombstoned workflow does not deliver its sent events: a load skips
+	// its outbox, and a delivery already holding this state finds it empty.
+	// The row stays, so the purge that deletes it warns too.
+	s.outbox = nil
 
 	// Refresh the metadata ETag so a subsequent save by the caller (e.g. an
 	// addWorkflowEvent that landed on this same actor right after we
@@ -1548,6 +1556,12 @@ func verifyCertAppIdentity(certChainDER []byte, expectedAppID, expectedNamespace
 }
 
 func (s *State) GetPurgeRequest(actorID string) (*api.TransactionalRequest, error) {
+	// A normal purge waits for the outbox to empty, so a row left here is
+	// a force purge, or a tombstoned workflow whose outbox is never parsed.
+	if s.outboxPersisted {
+		wfLogger.Warnf("%s: purge drops sent events not yet delivered", actorID)
+	}
+
 	inboxLen := len(s.Inbox)
 	historyLen := len(s.History)
 	signingCertLen := len(s.SigningCertificates)
