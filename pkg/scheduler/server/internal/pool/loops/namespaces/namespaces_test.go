@@ -208,6 +208,54 @@ func Test_Namespaces(t *testing.T) {
 		assert.Nil(t, suite.cancelCalled.Load())
 	})
 
+	t.Run("a cron restart has the streams of every namespace register their prefixes again", func(t *testing.T) {
+		t.Parallel()
+
+		suite := newSuite(t)
+
+		sc1 := newClientServer(t)
+		sc2 := newClientServer(t)
+		suite.connLoop.Enqueue(&loops.ConnAdd{
+			Channel: sc1.serverstream,
+			Cancel:  sc1.closeserver,
+			Request: &schedulerv1pb.WatchJobsRequestInitial{
+				AppId:      "app1",
+				Namespace:  "ns1",
+				ActorTypes: []string{"type1"},
+			},
+		})
+		suite.connLoop.Enqueue(&loops.ConnAdd{
+			Channel: sc2.serverstream,
+			Cancel:  sc2.closeserver,
+			Request: &schedulerv1pb.WatchJobsRequestInitial{
+				AppId:      "app2",
+				Namespace:  "ns2",
+				ActorTypes: []string{"type2"},
+				AcceptJobTypes: []schedulerv1pb.JobTargetType{
+					schedulerv1pb.JobTargetType_JOB_TARGET_TYPE_ACTOR_REMINDER,
+				},
+			},
+		})
+
+		registered := func() []string {
+			suite.prefixesMu.Lock()
+			defer suite.prefixesMu.Unlock()
+			return slices.Clone(*suite.prefixes)
+		}
+		want := []string{"app||ns1||app1||", "actorreminder||ns1||type1||", "actorreminder||ns2||type2||"}
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.ElementsMatch(c, want, registered())
+		}, time.Second*5, time.Millisecond*10)
+
+		suite.connLoop.Enqueue(new(loops.CronRestart))
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.ElementsMatch(c, slices.Concat(want, want), registered())
+		}, time.Second*5, time.Millisecond*10)
+
+		suite.connLoop.Close(new(loops.Shutdown))
+		assert.Nil(t, suite.cancelCalled.Load())
+	})
+
 	t.Run("killing the stream should see the connection deleted", func(t *testing.T) {
 		t.Parallel()
 

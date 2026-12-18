@@ -272,6 +272,18 @@ func (p *Pool) Trigger(job *internalsv1pb.JobEvent, fn func(api.TriggerResponseR
 	})
 }
 
+// CronRestarted hands back every trigger the pool holds for a gate or a pull
+// slot.
+func (p *Pool) CronRestarted() {
+	select {
+	case <-p.readyCh:
+	default:
+		return
+	}
+
+	p.nsLoop.Enqueue(new(loops.CronRestart))
+}
+
 // SetSchedulerInfo publishes the scheduler cluster size and this scheduler's
 // index into the pool. The update fans out through the namespaces loop to
 // every connection loop so concurrency gate shares stay in sync with

@@ -88,6 +88,11 @@ func (n *namespaces) Handle(ctx context.Context, event loops.EventNS) error {
 		return n.handleTriggerRequest(e)
 	case *loops.SchedulerInfoUpdate:
 		return n.handleSchedulerInfoUpdate(e)
+	case *loops.CronRestart:
+		for _, connLoop := range n.connections {
+			connLoop.loop.Enqueue(e)
+		}
+		return nil
 	case *loops.PullSlotsUpdate:
 		n.forward(e.Namespace, e)
 		return nil

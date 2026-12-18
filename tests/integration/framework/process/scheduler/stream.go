@@ -71,6 +71,27 @@ func (s *Stream) Recv() *schedulerv1pb.WatchJobsResponse {
 	}
 }
 
+// Drain calls fn with every trigger already delivered on any of streams, and
+// the stream it came on, without waiting for more. A closed stream is
+// skipped. Call it in the condition of an EventuallyWithT that waits on the
+// scheduler's state.
+func Drain(fn func(*Stream, *schedulerv1pb.WatchJobsResponse), streams ...*Stream) {
+	for _, s := range streams {
+	stream:
+		for {
+			select {
+			case resp, ok := <-s.ch:
+				if !ok {
+					break stream
+				}
+				fn(s, resp)
+			default:
+				break stream
+			}
+		}
+	}
+}
+
 // NoRecv fails if a trigger is delivered on the stream within d.
 func (s *Stream) NoRecv(d time.Duration) {
 	s.t.Helper()
