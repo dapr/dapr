@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -481,6 +482,40 @@ func TestReconcileDeletesServiceWhenDeploymentAlreadyDeleted(t *testing.T) {
 
 	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
 	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestReconcileSkipsCompanionServiceAlreadyDeleting(t *testing.T) {
+	for _, workloadExists := range []bool{true, false} {
+		t.Run(fmt.Sprintf("workloadExists=%t", workloadExists), func(t *testing.T) {
+			s := runtime.NewScheme()
+			require.NoError(t, scheme.AddToScheme(s))
+			const namespace = "test"
+			deploymentWrapper := getDeployment("test", "false")
+			deployment := deploymentWrapper.GetObject().(*appsv1.Deployment)
+			deployment.Namespace = namespace
+			deployment.UID = types.UID("deployment-uid")
+			service := getDaprCompanionService(namespace, "test-dapr", "test", "Deployment", deployment.Name, deployment.UID)
+			now := metaV1.Now()
+			service.DeletionTimestamp = &now
+			service.Finalizers = []string{"test.dapr.io/finalizer"}
+
+			builder := fake.NewClientBuilder().WithScheme(s).WithObjects(service)
+			if workloadExists {
+				builder = builder.WithObjects(deployment)
+			}
+			cli := builder.Build()
+			handler := getTestDaprHandler()
+			handler.Client = cli
+			handler.Scheme = s
+			reconciler := &Reconciler{DaprHandler: handler, newWrapper: func() ObjectWrapper { return &DeploymentWrapper{} }}
+			request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: deployment.Name}}
+			_, err := reconciler.Reconcile(t.Context(), request)
+			require.NoError(t, err)
+			var remaining corev1.Service
+			require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: service.Name}, &remaining))
+			require.NotNil(t, remaining.DeletionTimestamp)
+		})
+	}
 }
 
 func TestReconcileCreatesServiceWhenManuallyDeletedFromDaprEnabledDeployment(t *testing.T) {

@@ -246,7 +246,13 @@ func (h *DaprHandler) ensureDaprServiceAbsent(ctx context.Context, namespace, ow
 			continue
 		}
 
-		if err := h.Delete(ctx, service); err != nil {
+		if service.DeletionTimestamp != nil {
+			log.Infof("Dapr companion service %s/%s is already being deleted", namespace, service.Name)
+			continue
+		}
+
+		uid, resourceVersion := service.UID, service.ResourceVersion
+		if err := h.Delete(ctx, service, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
