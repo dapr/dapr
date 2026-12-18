@@ -1739,7 +1739,12 @@ func (abe *Actors) haltLocalActor(ctx context.Context, id api.InstanceID) {
 	}
 	hctx, cancel := context.WithTimeout(ctx, forcePurgeHaltTimeout)
 	defer cancel()
-	if err := target.Deactivate(hctx); err != nil {
+	if wd, ok := target.(interface{ DeactivateWorkflowDriven(context.Context) error }); ok {
+		err = wd.DeactivateWorkflowDriven(hctx)
+	} else {
+		err = target.Deactivate(hctx)
+	}
+	if err != nil {
 		log.Warnf("Force purge of '%s': failed to halt the resident actor, stale in-memory state remains until the next write or idle reap: %v", id, err)
 	}
 }

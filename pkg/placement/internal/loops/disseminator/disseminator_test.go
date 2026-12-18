@@ -14,11 +14,14 @@ limitations under the License.
 package disseminator
 
 import (
+	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/pkg/placement/internal/loops"
 	"github.com/dapr/dapr/pkg/placement/internal/loops/disseminator/store"
@@ -655,4 +658,79 @@ func TestStoreCollectOrphans_NoOrphans(t *testing.T) {
 	}, &orphans)
 
 	assert.Empty(t, orphans)
+}
+
+// Once the loop is being closed, what is queued ahead of the Shutdown must
+// not be worked through: a backlog of reports from a host without actor types
+// otherwise costs a table push each before placement can exit.
+func TestHandle_Closing_DropsQueuedEvents(t *testing.T) {
+	d := newTestDisseminator(t)
+	d.closing = new(atomic.Bool)
+	withActors := addFakeStream(d, 0, []string{"actorA"})
+	noActors := addFakeStream(d, 1, nil)
+
+	report := &loops.ReportedHost{
+		StreamIDx: 1,
+		Host: &v1pb.Host{
+			Id: "noactors", Namespace: "default",
+			Operation: v1pb.HostOperation_REPORT,
+		},
+	}
+
+	require.NoError(t, d.Handle(t.Context(), report))
+	assert.Equal(t, int32(1), noActors.enqueued.Load(), "a report is answered with a table push while running")
+
+	d.closing.Store(true)
+
+	for range 1000 {
+		require.NoError(t, d.Handle(t.Context(), report))
+	}
+	require.NoError(t, d.Handle(t.Context(), &loops.ConnCloseStream{StreamIDx: 0}))
+	require.NoError(t, d.Handle(t.Context(), &loops.DisseminationTimeout{Version: d.currentVersion}))
+	require.NoError(t, d.Handle(t.Context(), &loops.CoalesceFire{}))
+
+	assert.Equal(t, int32(1), noActors.enqueued.Load(), "no table push once closing")
+	assert.Equal(t, int32(0), withActors.enqueued.Load())
+	assert.Len(t, d.streams, 2, "streams are left for the Shutdown to close")
+	assert.Empty(t, withActors.closeCh)
+	assert.Equal(t, v1pb.HostOperation_REPORT, d.currentOperation)
+}
+
+// A connection which is still queued when the loop is closed has an RPC
+// waiting for its cancel.
+func TestHandle_Closing_CancelsQueuedConnAdd(t *testing.T) {
+	d := newTestDisseminator(t)
+	d.closing = new(atomic.Bool)
+	d.closing.Store(true)
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	t.Cleanup(func() { cancel(nil) })
+
+	require.NoError(t, d.Handle(t.Context(), &loops.ConnAdd{
+		InitialHost: host("queued", "actorA"),
+		Cancel:      cancel,
+	}))
+	assert.Empty(t, d.streams)
+	require.NoError(t, ctx.Err())
+
+	errShutdown := errors.New("shutting down")
+	require.NoError(t, d.Handle(t.Context(), &loops.Shutdown{Error: errShutdown}))
+	assert.ErrorIs(t, context.Cause(ctx), errShutdown)
+}
+
+// A table request which is still queued when the loop is closed has a
+// requester waiting for its answer.
+func TestHandle_Closing_AnswersTableRequest(t *testing.T) {
+	d := newTestDisseminator(t)
+	d.closing = new(atomic.Bool)
+	d.closing.Store(true)
+	addFakeStream(d, 0, []string{"actorA"})
+
+	var got *v1pb.StatePlacementTable
+	require.NoError(t, d.Handle(t.Context(), &loops.NamespaceTableRequest{
+		Table: func(table *v1pb.StatePlacementTable) { got = table },
+	}))
+	if assert.NotNil(t, got) {
+		assert.Len(t, got.GetHosts(), 1)
+	}
 }

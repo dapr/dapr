@@ -140,11 +140,18 @@ func (a *anthropicWIF) Run(t *testing.T, ctx context.Context) {
 	// rejected had its jti been reused.
 	exchanged := a.anthropic.Exchanged()
 	require.Len(t, exchanged, 2)
-	assert.NotEqual(t, exchanged[0].JwtID(), exchanged[1].JwtID())
+	jti0, _ := exchanged[0].JwtID()
+	jti1, _ := exchanged[1].JwtID()
+	assert.NotEqual(t, jti0, jti1)
 	for _, tkn := range exchanged {
-		assert.Equal(t, "spiffe://public/ns/default/wif-app", tkn.Subject())
-		assert.Equal(t, issuer, tkn.Issuer())
-		assert.Equal(t, []string{anthropic.Audience}, tkn.Audience())
-		assert.Equal(t, 5*time.Minute, tkn.Expiration().Sub(tkn.IssuedAt()))
+		sub, _ := tkn.Subject()
+		iss, _ := tkn.Issuer()
+		aud, _ := tkn.Audience()
+		exp, _ := tkn.Expiration()
+		iat, _ := tkn.IssuedAt()
+		assert.Equal(t, "spiffe://public/ns/default/wif-app", sub)
+		assert.Equal(t, issuer, iss)
+		assert.Equal(t, []string{anthropic.Audience}, aud)
+		assert.Equal(t, 5*time.Minute, exp.Sub(iat))
 	}
 }

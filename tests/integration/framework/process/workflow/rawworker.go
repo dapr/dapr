@@ -85,6 +85,43 @@ func (w *Workflow) ConnectRawWorkerN(t *testing.T, ctx context.Context, index in
 	return rw
 }
 
+// ConnectRawWorkers opens a RawWorker that advertises caps on every daprd,
+// one daprd at a time, and returns them by daprd index once every daprd has
+// applied the placement table that holds them all.
+//
+// A daprd registers its workflow actor types when its first worker connects,
+// and placement then disseminates a new table to every daprd. A daprd which
+// applies a table cancels the workflow turns it still runs after it waited
+// 2s for them, so a test whose turn must not be cut short starts its
+// workflow only after the last table is applied.
+func (w *Workflow) ConnectRawWorkers(t *testing.T, ctx context.Context, caps ...protos.WorkerCapability) []*RawWorker {
+	t.Helper()
+
+	workers := make([]*RawWorker, len(w.daprds))
+	rounds := make([]float64, len(w.daprds))
+	for i := range w.daprds {
+		for j := range w.daprds {
+			rounds[j] = w.placementRounds(t, ctx, j)
+		}
+		workers[i] = w.ConnectRawWorkerN(t, ctx, i, caps...)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.True(c, w.HostsActorType(c, ctx, i, w.ExecutorActorType(i)))
+			for j := range w.daprds {
+				assert.Greater(c, w.placementRounds(c, ctx, j), rounds[j],
+					"daprd %d must apply the table with the actor types of daprd %d", j, i)
+			}
+		}, time.Second*20, time.Millisecond*10)
+	}
+	return workers
+}
+
+// placementRounds returns how many placement dissemination rounds the daprd
+// at index has seen through: it counts a round when it receives the unlock,
+// which placement sends once every daprd has applied the round's table.
+func (w *Workflow) placementRounds(t assert.TestingT, ctx context.Context, index int) float64 {
+	return w.DaprN(index).Metrics(t, ctx).SumWithLabels("dapr_runtime_actor_table_operation_recv_total", "operation:unlock")
+}
+
 // Client is the task hub client the worker answers its work items with.
 func (r *RawWorker) Client() protos.TaskHubSidecarServiceClient {
 	return r.client

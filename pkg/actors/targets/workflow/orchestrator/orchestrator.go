@@ -299,8 +299,26 @@ func (o *orchestrator) holdStreamUntilRetiredForTest(ctx context.Context) {
 	}
 }
 
+type deactivationReason int
+
+const (
+	deactivationReasonActorLifecycle deactivationReason = iota
+	deactivationReasonWorkflowDriven
+)
+
 // DeactivateActor implements actors.InternalActor
 func (o *orchestrator) Deactivate(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonActorLifecycle)
+}
+
+// DeactivateWorkflowDriven deactivates the actor for a workflow-driven reason
+// (such as force purge), closing active streams without marking them as
+// transient actor-lifecycle interruptions.
+func (o *orchestrator) DeactivateWorkflowDriven(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonWorkflowDriven)
+}
+
+func (o *orchestrator) deactivateWithReason(ctx context.Context, reason deactivationReason) error {
 	unlock, err := o.lock.ContextLock(ctx)
 	if targeterrors.IsStalled(err) {
 		// The actor is parked in the stall hold; wake it so its invocation
@@ -333,8 +351,12 @@ func (o *orchestrator) Deactivate(ctx context.Context) error {
 	o.retireLock.Unlock()
 	o.lock.Close()
 	o.foldFlush()
+	closeErr := targeterrors.NewClosed("deactivated")
+	if reason == deactivationReasonActorLifecycle {
+		closeErr = targeterrors.NewClosedUnavailable("deactivated")
+	}
 	for _, stream := range o.streamFns {
-		stream.errCh <- targeterrors.NewClosed("deactivated")
+		stream.errCh <- closeErr
 	}
 	clear(o.streamFns)
 	o.signing.Reset()
