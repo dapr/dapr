@@ -25,9 +25,11 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -59,6 +61,71 @@ func hasUnfiredTimers(rs *protos.WorkflowRuntimeState) bool {
 		}
 	}
 	return created > fired
+}
+
+// timerFiringVerdict is what history says of a timer reminder's firing.
+type timerFiringVerdict int
+
+const (
+	// timerFiringMatches: the firing resolves a timer history is waiting on.
+	timerFiringMatches timerFiringVerdict = iota
+	// timerFiringAlreadyFired: history records the timer as fired, so the
+	// firing is a redelivery.
+	timerFiringAlreadyFired
+	// timerFiringNotCreated: history holds no TimerCreated for the timer.
+	// Either the turn that created it failed to save, or its save is still
+	// in flight, on this host or another one.
+	timerFiringNotCreated
+	// timerFiringOtherFireTime: history's TimerCreated is due at another time
+	// than the firing.
+	timerFiringOtherFireTime
+)
+
+// judgeTimerFiring reports what history says of a timer reminder's firing
+// tf, the timer's TimerCreated when the firing matches it or is due at
+// another time, and a reason for the log when the firing does not match.
+//
+// A turn arms its timers before it saves, so when the save fails, the turn's
+// timer reminders stay armed for timers history never records. The turn that
+// runs again creates each timer afresh under the same ID, with a later fire
+// time, and the earlier reminder's firing would complete the new timer early.
+// Such a firing names no TimerCreated in history, or names one due at another
+// time. Each timer reminder carries its TimerCreated's FireAt, so a firing or
+// timer with no FireAt is matched by ID alone.
+func judgeTimerFiring(history []*backend.HistoryEvent, tf *protos.TimerFiredEvent) (timerFiringVerdict, *protos.TimerCreatedEvent, string) {
+	id := tf.GetTimerId()
+	var created *protos.TimerCreatedEvent
+	for _, e := range history {
+		if fired := e.GetTimerFired(); fired != nil && fired.GetTimerId() == id {
+			return timerFiringAlreadyFired, nil, fmt.Sprintf("timer %d has already fired", id)
+		}
+		if tc := e.GetTimerCreated(); tc != nil && e.GetEventId() == id {
+			created = tc
+		}
+	}
+	switch {
+	case created == nil:
+		return timerFiringNotCreated, nil, fmt.Sprintf("the workflow has not created timer %d", id)
+	case created.GetFireAt() != nil && tf.GetFireAt() != nil && !created.GetFireAt().AsTime().Equal(tf.GetFireAt().AsTime()):
+		return timerFiringOtherFireTime, created, fmt.Sprintf("it is due at %s, but timer %d is due at %s", tf.GetFireAt().AsTime().Format(time.RFC3339Nano), id, created.GetFireAt().AsTime().Format(time.RFC3339Nano))
+	}
+	return timerFiringMatches, created, ""
+}
+
+// rearmTimer puts back the reminder of timer id, created as created, at its
+// saved fire time. A firing due at another time is the only job left for the
+// timer when the turn that armed it upserted the saved timer's job away, so
+// it is dropped only once the saved timer has its job again. If that job is
+// still pending, this rewrites it with the same due time.
+func (o *orchestrator) rearmTimer(ctx context.Context, state *wfenginestate.State, id int32, created *protos.TimerCreatedEvent) error {
+	pending := &backend.HistoryEvent{
+		EventId:   -1,
+		Timestamp: timestamppb.Now(),
+		EventType: &protos.HistoryEvent_TimerFired{
+			TimerFired: &protos.TimerFiredEvent{TimerId: id, FireAt: created.GetFireAt()},
+		},
+	}
+	return o.createTimer(ctx, pending, state.Generation, o.getExecutionStartedEvent(state).GetName())
 }
 
 // timerReminderName returns the deterministic reminder name for a timer with

@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
@@ -90,7 +91,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	// delivered one.
 	wasCompleted := runtimestate.IsCompleted(o.rstate)
 
-	if done, c, terr := o.injectTimerReminderEvent(reminder, state); done {
+	if done, c, terr := o.injectTimerReminderEvent(ctx, reminder, state, fresh); done {
 		return c, terr
 	}
 
@@ -584,9 +585,11 @@ func (o *orchestrator) signOutgoingHistories(wi *backend.WorkflowWorkItem, creat
 	return nil
 }
 
-// injectTimerReminderEvent feeds a fired durable timer into the inbox.
+// injectTimerReminderEvent feeds a fired durable timer into the inbox, or
+// acks a firing of a timer the history is not waiting on (see
+// judgeTimerFiring). fresh reports whether state was loaded by this call.
 // Reports whether the caller must return, and with what.
-func (o *orchestrator) injectTimerReminderEvent(reminder *actorapi.Reminder, state *wfenginestate.State) (bool, todo.RunCompleted, error) {
+func (o *orchestrator) injectTimerReminderEvent(ctx context.Context, reminder *actorapi.Reminder, state *wfenginestate.State, fresh bool) (bool, todo.RunCompleted, error) {
 	if !strings.HasPrefix(reminder.Name, "timer-") || runtimestate.IsCompleted(o.rstate) {
 		return false, todo.RunCompletedFalse, nil
 	}
@@ -608,11 +611,59 @@ func (o *orchestrator) injectTimerReminderEvent(reminder *actorapi.Reminder, sta
 	if timerEvent.GetTimerFired() == nil {
 		return true, todo.RunCompletedTrue, fmt.Errorf("workflow actor '%s': timer reminder contains non-TimerFired event type %T", o.actorID, timerEvent.GetEventType())
 	}
-	// timer fired event is precreated at the moment of creating the timer
-	// set the timestamp to now so it is accurately recorded in the history
-	timerEvent.Timestamp = timestamppb.Now()
-	state.Inbox = append(state.Inbox, timerEvent)
-	return false, todo.RunCompletedFalse, nil
+	timerID := timerEvent.GetTimerFired().GetTimerId()
+	verdict, created, reason := judgeTimerFiring(state.History, timerEvent.GetTimerFired())
+	if gen := durableTimer.GetGeneration(); gen > state.Generation {
+		// Armed by a continue-as-new turn whose save history does not show:
+		// the history judged above is another generation's.
+		verdict, created, reason = timerFiringNotCreated, nil, fmt.Sprintf("it is from generation %d, but the workflow is at generation %d", gen, state.Generation)
+	}
+	if verdict == timerFiringMatches {
+		// timer fired event is precreated at the moment of creating the timer
+		// set the timestamp to now so it is accurately recorded in the history
+		timerEvent.Timestamp = timestamppb.Now()
+		state.Inbox = append(state.Inbox, timerEvent)
+		return false, todo.RunCompletedFalse, nil
+	}
+
+	// A turn arms its timers before it saves, so the firing can arrive while
+	// the save that records its TimerCreated is still in flight, possibly on
+	// the host that lost the actor to this one. Refuse it, as an activity
+	// result ahead of its TaskScheduled is refused: the timer reminder
+	// retries, and each retry reads the store again. The pending TimerFired
+	// is stamped when the turn armed it. Past the window the save is fenced
+	// before the firing is dropped, below.
+	if verdict == timerFiringNotCreated && common.InSchedulingDurableWindow(timerEvent.GetTimestamp().AsTime()) {
+		o.invalidateCachedState()
+		return true, todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("firing of timer %d from reminder '%s': %s: %w", timerID, reminder.Name, reason, common.ErrSchedulingNotDurable))
+	}
+
+	// Judge a drop on the stored history: a cache that trails a peer's save
+	// may not hold the TimerCreated yet.
+	if !fresh {
+		if err := o.confirmCachedState(ctx, state); err != nil {
+			if errors.Is(err, api.ErrInstanceNotFound) {
+				return true, todo.RunCompletedTrue, nil
+			}
+			return true, todo.RunCompletedFalse, err
+		}
+	}
+	switch verdict {
+	case timerFiringOtherFireTime:
+		if err := o.rearmTimer(ctx, state, timerID, created); err != nil {
+			return true, todo.RunCompletedFalse, wferrors.NewRecoverable(err)
+		}
+	case timerFiringNotCreated:
+		// Past the window the arming turn's save can still be in flight: the
+		// turn stamps the firing before it creates reminders and dispatches
+		// work, and only then starts its save. Acking would delete the only
+		// reminder a save that lands later records a TimerCreated for.
+		if err := o.fenceInFlightSave(ctx, state); err != nil {
+			return true, todo.RunCompletedFalse, err
+		}
+	}
+	log.Infof("Workflow actor '%s': dropping the firing of timer %d from reminder '%s': %s", o.actorID, timerID, reminder.Name, reason)
+	return true, todo.RunCompletedFalse, nil
 }
 
 // injectCascadeTerminateEvent feeds a reminder-delivered recursive terminate
@@ -1090,11 +1141,13 @@ func (o *orchestrator) stripUnmatchedResolutions(state *wfenginestate.State, rs 
 		}
 		k, _ := resolves(ev)
 		if ev.GetTimerFired() != nil {
-			// A timer firing has no inbox row to keep: its durable home is
-			// the timer's reminder. The timer is not recorded as fired, so
-			// when the workflow creates it again it gets a new reminder,
-			// which fires at once.
-			log.Warnf("Workflow actor '%s': dropping the firing of timer %d, which the workflow has not created; it fires again when the workflow creates it", o.actorID, k.id)
+			// A timer reminder's firing reaches a turn only when history
+			// holds its TimerCreated (injectTimerReminderEvent), and daprd
+			// saves no inbox row for a firing, so one unmatched here came
+			// from elsewhere, such as an inbox row another writer saved. It
+			// has no row worth keeping: a timer's durable home is its
+			// reminder.
+			log.Warnf("Workflow actor '%s': dropping the firing of timer %d from the inbox, which the workflow has not created", o.actorID, k.id)
 			continue
 		}
 		if keep && !passedID(state.History, k.id) && !passedID(events, k.id) {
