@@ -14,6 +14,7 @@ limitations under the License.
 package actors
 
 import (
+	"hash/fnv"
 	"os"
 	"strconv"
 	"sync"
@@ -34,10 +35,64 @@ type activityExecutions struct {
 	lock      sync.Mutex
 	held      map[string]int
 	resolvers map[string]*func()
+
+	// deliveries serializes the deliveries of results to one key's waiter,
+	// striped by key, and attempts holds the delivery in progress for a
+	// key; see checkDelivery.
+	deliveries [64]sync.Mutex
+	attempts   map[string]*deliveryAttempt
+}
+
+type deliveryAttempt struct {
+	taken bool
 }
 
 func newActivityExecutions() *activityExecutions {
-	return &activityExecutions{held: make(map[string]int), resolvers: make(map[string]*func())}
+	return &activityExecutions{
+		held:      make(map[string]int),
+		resolvers: make(map[string]*func()),
+		attempts:  make(map[string]*deliveryAttempt),
+	}
+}
+
+// checkDelivery runs deliver, which hands an activity result for key to the
+// engine, and reports whether the engine took it. The engine completes the
+// work item on the goroutine that delivers the result it takes, and discards
+// another dispatch's result by its completion token without completing
+// anything. Deliveries to one key run one at a time, so a completion of the
+// key's work item while deliver runs is this delivery's (see taken).
+func (a *activityExecutions) checkDelivery(key string, deliver func()) bool {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	mu := &a.deliveries[h.Sum32()%uint32(len(a.deliveries))]
+	mu.Lock()
+	defer mu.Unlock()
+
+	attempt := new(deliveryAttempt)
+	a.lock.Lock()
+	a.attempts[key] = attempt
+	a.lock.Unlock()
+
+	deliver()
+
+	a.lock.Lock()
+	delete(a.attempts, key)
+	taken := attempt.taken
+	a.lock.Unlock()
+	return taken
+}
+
+// taken records that key's work item completed, for the delivery in
+// progress, if any.
+func (a *activityExecutions) taken(key string) {
+	if a == nil {
+		return
+	}
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	if attempt := a.attempts[key]; attempt != nil {
+		attempt.taken = true
+	}
 }
 
 func activityExecutionKey(instanceID string, taskID int32) string {
@@ -117,6 +172,19 @@ var testDropActivityCompletions = envBudget("DAPR_WORKFLOW_TEST_DROP_ACTIVITY_CO
 // actor resolve to different hosts, as during a rebalance. Not a supported
 // production knob.
 var testForceWatchFallback = envBudget("DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK")
+
+// testLegacyActivityWaiters reports whether
+// DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK is set to a count. Activity waiters then
+// behave as a release-1.19 daprd's do, which keeps the executor actor's
+// service to such waiters, during a rolling upgrade, under test. Any positive
+// count turns it on for every activity waiter of the daprd, for its life. The
+// knob's count of forced watch streams is shared by workflow and activity
+// waiters, as on release 1.19: a waiter past it watches only when its key's
+// executor actor is on another daprd, and otherwise claims what is parked
+// and waits in the pending map.
+func testLegacyActivityWaiters() bool {
+	return testForceWatchFallback() != 0
+}
 
 // testActivityWatchDelay is a test-only fault injection: on the watch-stream
 // fallback, an activity completion wait holds each stream back for the given

@@ -30,6 +30,7 @@ import (
 	contribstate "github.com/dapr/components-contrib/state"
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wfengerrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
@@ -496,11 +497,14 @@ func (o *orchestrator) cleanupWorkflowStateInternal(ctx context.Context, state *
 	// still owed: clear it only once the rows are actually gone, or a purge
 	// that failed to delete anything would let a create through while the
 	// instance and its outstanding activity are both still live.
+	// The report rows go with the instance's rows, whatever else failed: a
+	// retry of the purge finds no instance.
 	var rowsDeleted atomic.Bool
 	defer func() {
 		o.invalidateCachedState()
 		if rowsDeleted.Load() {
 			o.activityResultAwaited.Store(false)
+			o.purgeLocalReportRows(state)
 		}
 	}()
 
@@ -641,6 +645,18 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 
 	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
+}
+
+// purgeLocalReportRows has the report rows a purged instance's activities on
+// this app may have left deleted, off the purge's path; see the report
+// package. Best effort: a row left behind is never read again.
+func (o *orchestrator) purgeLocalReportRows(state *wfenginestate.State) {
+	if o.purgeReportRows == nil {
+		return
+	}
+	if ids := report.LocalTaskIDs(state.History, o.appID); len(ids) > 0 {
+		o.purgeReportRows(o.actorID, ids, time.Now())
+	}
 }
 
 // retentionPurgeIsStale reports whether a retention purge names a different

@@ -15,6 +15,9 @@ package upgrade
 
 import (
 	"context"
+	"fmt"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,14 +54,7 @@ type Upgrade struct {
 func New(t *testing.T, fopts ...Option) *Upgrade {
 	t.Helper()
 
-	legacy := binary.EnvValue("daprd_legacy")
-	if legacy == "" {
-		t.Skip("DAPR_INTEGRATION_DAPRD_LEGACY_PATH not set")
-	}
-	if workflow.ClusteredDeploymentFromEnv() || workflow.FastPathFromEnv() ||
-		workflow.SigningFromEnv() || workflow.SchedulerPlacementFromEnv() {
-		t.Skip("upgrade tests run in the default workflow mode only")
-	}
+	legacy := legacyPath(t)
 
 	var opts options
 	for _, fopt := range fopts {
@@ -87,6 +83,41 @@ func New(t *testing.T, fopts ...Option) *Upgrade {
 	}
 
 	return u
+}
+
+// LegacyDaprd returns the path of the release daprd at
+// DAPR_INTEGRATION_DAPRD_LEGACY_PATH, for a test that runs it beside daprds
+// under test in a cluster of its own. It skips the test as New does, and when
+// the release is older than major.minor.
+func LegacyDaprd(t *testing.T, major, minor int) string {
+	t.Helper()
+
+	legacy := legacyPath(t)
+	out, err := exec.Command(legacy, "--version").Output()
+	require.NoError(t, err)
+	version := strings.TrimSpace(string(out))
+	var gotMajor, gotMinor int
+	if _, err := fmt.Sscanf(version, "%d.%d", &gotMajor, &gotMinor); err != nil {
+		t.Skipf("the legacy daprd reports no release version: %q", version)
+	}
+	if gotMajor < major || (gotMajor == major && gotMinor < minor) {
+		t.Skipf("the legacy daprd is release %s, older than %d.%d", version, major, minor)
+	}
+	return legacy
+}
+
+func legacyPath(t *testing.T) string {
+	t.Helper()
+
+	legacy := binary.EnvValue("daprd_legacy")
+	if legacy == "" {
+		t.Skip("DAPR_INTEGRATION_DAPRD_LEGACY_PATH not set")
+	}
+	if workflow.ClusteredDeploymentFromEnv() || workflow.FastPathFromEnv() ||
+		workflow.SigningFromEnv() || workflow.SchedulerPlacementFromEnv() {
+		t.Skip("upgrade tests run in the default workflow mode only")
+	}
+	return legacy
 }
 
 func (u *Upgrade) Run(t *testing.T, ctx context.Context) {

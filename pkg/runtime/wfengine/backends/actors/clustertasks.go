@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,21 @@ type ClusterTasksBackendOptions struct {
 	// Durables receives the outcome a forwarded completion's owner reports;
 	// see completeTask. Optional.
 	Durables *todo.Durables
+
+	// OnNonLocalActivity is called with the key of an activity waiter that
+	// registers while the key's executor actor is on another daprd: a
+	// completion forwarded to the key's owner cannot reach it.
+	OnNonLocalActivity func(key string)
+
+	// CheckDelivery runs deliver, which hands an activity result to the
+	// engine, and reports whether the engine took it. Nil takes every
+	// delivery as taken.
+	CheckDelivery func(key string, deliver func()) bool
+
+	// DispatchOf, when set, returns the dispatch of an activity key that a
+	// waiter registering now waits for (see orphans.dispatchOf), which its
+	// pending registration carries.
+	DispatchOf func(key string) any
 }
 
 // ClusterTasksBackend rendezvouses pending work-item waiters with the
@@ -66,6 +82,10 @@ type ClusterTasksBackend struct {
 	executorActorType string
 	pending           *pending.Pending
 	durables          *todo.Durables
+
+	onNonLocal    func(key string)
+	checkDelivery func(key string, deliver func()) bool
+	dispatchOf    func(key string) any
 
 	// forcedWatchFallbacks counts DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK
 	// injections.
@@ -96,6 +116,9 @@ func NewClusterTasksBackend(opts ClusterTasksBackendOptions) (*ClusterTasksBacke
 		executorActorType: opts.ExecutorActorType,
 		pending:           opts.Pending,
 		durables:          opts.Durables,
+		onNonLocal:        opts.OnNonLocalActivity,
+		checkDelivery:     opts.CheckDelivery,
+		dispatchOf:        opts.DispatchOf,
 	}, nil
 }
 
@@ -150,7 +173,11 @@ func (be *ClusterTasksBackend) CancelWorkflowTask(ctx context.Context, id api.In
 // failed attempt and can tell that a retry may follow a delivery whose
 // answer was lost; see completeDurably.
 func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, token string, data []byte) error {
-	if be.pending.Deliver(executor.PendingKey(taskType, key), data) {
+	received := time.Now()
+	// A local waiter that discards the result, as another dispatch's of the
+	// same key, is not its waiter: the dispatch it is for waits on another
+	// daprd, so the result is forwarded as if no waiter were here.
+	if found, accepted := be.pending.DeliverChecked(executor.PendingKey(taskType, key), data); found && accepted {
 		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteCompleteLocal)
 		return nil
 	}
@@ -168,6 +195,7 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 		WithMetadata(map[string][]string{
 			executor.MetadataTaskType:        {taskType},
 			executor.MetadataCompletionToken: {token},
+			executor.MetadataReceivedMs:      {strconv.FormatInt(received.UnixMilli(), 10)},
 		})
 
 	res, err := router.CallWithoutRetries(ctx, req)
@@ -175,6 +203,19 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 		return err
 	}
 	diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteCompleteActor)
+
+	// The key's owner had no waiter for an activity result, as when
+	// placement moved the key after the dispatch, and wrote it as a report
+	// row for the daprd that dispatched it (see executor.completeUnwaited).
+	// The row is durable, but the workflow does not have the result yet, so
+	// the answer does not carry the durable header.
+	if v, ok := res.GetHeaders()[executor.MetadataReportRow]; ok && len(v.GetValues()) > 0 && v.GetValues()[0] == metadataTrue {
+		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteReportRow)
+		if be.durables != nil {
+			be.durables.Fulfil(taskType, key, token, todo.NewReportRowDurable())
+		}
+		return nil
+	}
 
 	if v, ok := res.GetHeaders()[executor.MetadataSaved]; ok && len(v.GetValues()) > 0 && be.durables != nil {
 		durable := todo.NewDurable()
@@ -260,19 +301,35 @@ const onCompletionClaimTimeout = 30 * time.Second
 const watchRewatchDelay = 100 * time.Millisecond
 
 func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() proto.Message, cb func(proto.Message, error)) func() {
-	deliver := func(res pending.Result) {
+	deliver := func(res pending.Result) bool {
 		if res.Cancelled {
 			cb(nil, api.ErrTaskCancelled)
-			return
+			return true
 		}
 		m := newMsg()
-		cb(m, proto.Unmarshal(res.Data, m))
+		if err := proto.Unmarshal(res.Data, m); err != nil {
+			cb(m, err)
+			return true
+		}
+		if taskType != executor.TaskTypeActivity || be.checkDelivery == nil {
+			cb(m, nil)
+			return true
+		}
+		return be.checkDelivery(key, func() { cb(m, nil) })
 	}
 
-	deregister := be.pending.RegisterCallback(executor.PendingKey(taskType, key), deliver)
+	var dispatch any
+	if taskType == executor.TaskTypeActivity && be.dispatchOf != nil {
+		dispatch = be.dispatchOf(key)
+	}
+	deregister := be.pending.RegisterDispatchCallback(executor.PendingKey(taskType, key), dispatch, deliver)
 
 	ctx, cancel := context.WithTimeout(context.Background(), onCompletionClaimTimeout)
 	defer cancel()
+
+	if taskType == executor.TaskTypeActivity && !testLegacyActivityWaiters() {
+		return be.onActivityCompletion(ctx, key, newMsg, cb, deregister)
+	}
 
 	if be.forceWatchFallbackForTest() {
 		log.Warnf("TEST INJECTION: using the watch-stream fallback for %s task '%s'", taskType, key)
@@ -327,6 +384,29 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		}
 	}()
 	return wcancel
+}
+
+// onActivityCompletion finishes the registration of an activity waiter. The
+// waiter stays in the pending map whether or not its key's executor actor is
+// on this daprd: a result reported here reaches it directly. When the
+// executor actor is elsewhere, a result reported to another daprd and
+// forwarded to it finds no waiter there, and is written as a report row,
+// which the waiter reads (orphans.go). There is no watch stream for the
+// result.
+func (be *ClusterTasksBackend) onActivityCompletion(ctx context.Context, key string, newMsg func() proto.Message, cb func(proto.Message, error), deregister func()) func() {
+	if !be.executorLocal(ctx, key) {
+		if be.onNonLocal != nil {
+			be.onNonLocal(key)
+		}
+		return deregister
+	}
+
+	// Nothing is claimed from the executor actor here: the engine registers
+	// before it sends the work item, so what is parked there is another
+	// dispatch's, a copy kept for the watch stream of a daprd that predates
+	// report rows.
+	diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, executor.TaskTypeActivity, diag.CompletionRouteWaitLocal)
+	return deregister
 }
 
 // claimParked drains a completion or cancellation for key that was parked on

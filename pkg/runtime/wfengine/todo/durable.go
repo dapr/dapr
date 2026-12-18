@@ -37,10 +37,26 @@ type Durable struct {
 	lock sync.Mutex
 	err  error
 	done chan struct{}
+	row  bool
 }
 
 func NewDurable() *Durable {
 	return &Durable{done: make(chan struct{})}
+}
+
+// NewReportRowDurable returns the outcome of a result written as a report
+// row for the daprd that dispatched it: durable, but not saved in the
+// workflow, so the answer does not carry DurableHeader.
+func NewReportRowDurable() *Durable {
+	d := &Durable{done: make(chan struct{}), row: true}
+	close(d.done)
+	return d
+}
+
+// ReportRow reports whether the result was written as a report row rather
+// than saved in the workflow.
+func (d *Durable) ReportRow() bool {
+	return d.row
 }
 
 // Settle records the outcome: nil once the result is saved, or the error

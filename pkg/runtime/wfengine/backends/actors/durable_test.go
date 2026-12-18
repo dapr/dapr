@@ -408,3 +408,21 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 		require.NoError(t, abe.CompleteWorkflowTask(t.Context(), &protos.WorkflowResponse{InstanceId: "wf1", CompletionToken: "t1"}))
 	})
 }
+
+// A result written as a report row by a retry is answered OK without the
+// durable header, even after an earlier attempt failed: the row is durable,
+// but the workflow does not have the result yet.
+func TestCompleteDurablyReportRow(t *testing.T) {
+	abe := newDurableBackend()
+	attempts := 0
+	err := abe.completeDurably(t.Context(), "activity", "wf1::1::0", "tok", func() error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("forward failed")
+		}
+		abe.durables.Fulfil("activity", "wf1::1::0", "tok", todo.NewReportRowDurable())
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts)
+}

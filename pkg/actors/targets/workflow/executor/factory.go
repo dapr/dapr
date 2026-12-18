@@ -16,12 +16,14 @@ package executor
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/internal/placement"
 	"github.com/dapr/dapr/pkg/actors/targets"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -47,6 +49,25 @@ type Options struct {
 	// work item its result ended in, so the completion is answered once the
 	// result is saved. Optional.
 	Durables *todo.Durables
+
+	// Reports, when set, saves an activity result that reaches an executor
+	// actor with no waiter for it; see completeUnwaited. Nil keeps such a
+	// result parked in memory only, as daprds that predate it do.
+	Reports *report.Store
+
+	// OnHaltNonHosted, when set, is called on every placement change with
+	// the predicate of the actors this daprd still hosts.
+	OnHaltNonHosted func(hosted func(*api.LookupActorRequest) bool)
+
+	// OnHaltAll, when set, is called when every actor of the type halts
+	// because this daprd lost its placement connection.
+	OnHaltAll func()
+
+	// PredatesDispatch, when set, reports whether an activity result
+	// received at the given time predates dispatch, the dispatch a pending
+	// waiter was registered for, by more than the clock skew allowed. It
+	// runs under the pending map's lock.
+	PredatesDispatch func(dispatch any, received time.Time) bool
 }
 
 type factory struct {
@@ -57,6 +78,11 @@ type factory struct {
 	deactivateCh chan *executor
 	pending      *pending.Pending
 	durables     *todo.Durables
+	reports      *report.Store
+	onHalt       func(func(*api.LookupActorRequest) bool)
+	onHaltAll    func()
+	// predatesDispatch is Options.PredatesDispatch.
+	predatesDispatch func(dispatch any, received time.Time) bool
 
 	table sync.Map
 	lock  sync.Mutex
@@ -90,6 +116,11 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		deactivateCh: deactivateCh,
 		pending:      opts.Pending,
 		durables:     opts.Durables,
+		reports:      opts.Reports,
+		onHalt:       opts.OnHaltNonHosted,
+		onHaltAll:    opts.OnHaltAll,
+
+		predatesDispatch: opts.PredatesDispatch,
 	}, nil
 }
 
@@ -116,11 +147,23 @@ func (f *factory) initExecutor(a any, actorID string) *executor {
 	act.cancelCh = make(chan struct{})
 	act.closeCh = make(chan struct{})
 	act.watchLock = make(chan struct{}, 1)
+	act.nudged = make(chan struct{})
+	act.nudgeGen = 0
+	act.nudgeWatchers = 0
+	act.waiting = nil
+	act.taken = nil
 
 	return act
 }
 
 func (f *factory) HaltAll(ctx context.Context) error {
+	// Only a halt on the loss of placement can hide a move of a key: a
+	// re-registration of the type, a DeactivateAll or a shutdown halts with
+	// placement in place, and any move then comes to HaltNonHosted.
+	if f.onHaltAll != nil && (f.placement == nil || !f.placement.Ready()) {
+		f.onHaltAll()
+	}
+
 	f.lock.Lock()
 	defer f.lock.Unlock()
 
@@ -140,6 +183,10 @@ func (f *factory) DeactivateAll(ctx context.Context) error {
 }
 
 func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorRequest) bool) error {
+	if f.onHalt != nil {
+		f.onHalt(fn)
+	}
+
 	f.lock.Lock()
 	defer f.lock.Unlock()
 

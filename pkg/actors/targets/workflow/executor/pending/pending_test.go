@@ -16,6 +16,7 @@ package pending
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -206,4 +207,98 @@ func Test_concurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestDeliverChecked(t *testing.T) {
+	p := New()
+	found, accepted := p.DeliverChecked("k", []byte("x"))
+	assert.False(t, found)
+	assert.False(t, accepted)
+
+	take := false
+	dereg := p.RegisterCheckedCallback("k", func(Result) bool { return take })
+	found, accepted = p.DeliverChecked("k", []byte("x"))
+	assert.True(t, found)
+	assert.False(t, accepted, "the waiter discarded it")
+	take = true
+	found, accepted = p.DeliverChecked("k", []byte("x"))
+	assert.True(t, found)
+	assert.True(t, accepted)
+	dereg()
+
+	defer p.RegisterCallback("u", func(Result) {})()
+	_, accepted = p.DeliverChecked("u", []byte("x"))
+	assert.True(t, accepted, "an unchecked waiter takes every delivery")
+}
+
+// The cond of DeliverCheckedIf and CancelIf is given the dispatch the waiter
+// was registered for, under the registry lock: a registration that starts
+// while it runs, as a later dispatch's of the key, waits for the call, which
+// goes to the waiter cond was asked about. A cond that says no leaves the
+// waiter alone.
+func Test_deliverCheckedIf(t *testing.T) {
+	for name, tc := range map[string]struct {
+		call func(p *Pending, cond func(any) bool) bool
+		want Result
+	}{
+		"deliver": {
+			call: func(p *Pending, cond func(any) bool) bool {
+				found, _ := p.DeliverCheckedIf("a/1", []byte("result"), cond)
+				return found
+			},
+			want: Result{Data: []byte("result")},
+		},
+		"cancel": {
+			call: func(p *Pending, cond func(any) bool) bool { return p.CancelIf("a/1", cond) },
+			want: Result{Cancelled: true},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := New()
+			var lock sync.Mutex
+			got := map[string][]Result{}
+			record := func(who string) func(Result) bool {
+				return func(r Result) bool {
+					lock.Lock()
+					defer lock.Unlock()
+					got[who] = append(got[who], r)
+					return true
+				}
+			}
+			t.Cleanup(p.RegisterDispatchCallback("a/1", "earlier", record("earlier")))
+
+			var asked []any
+			assert.False(t, tc.call(p, func(d any) bool {
+				asked = append(asked, d)
+				return false
+			}))
+			lock.Lock()
+			assert.Empty(t, got)
+			lock.Unlock()
+
+			starting := make(chan struct{})
+			registered := make(chan struct{})
+			assert.True(t, tc.call(p, func(d any) bool {
+				asked = append(asked, d)
+				go func() {
+					close(starting)
+					t.Cleanup(p.RegisterDispatchCallback("a/1", "later", record("later")))
+					close(registered)
+				}()
+				<-starting
+				select {
+				case <-registered:
+				case <-time.After(100 * time.Millisecond):
+				}
+				return true
+			}))
+			<-registered
+			assert.Equal(t, []any{"earlier", "earlier"}, asked)
+			lock.Lock()
+			defer lock.Unlock()
+			assert.Empty(t, got["later"], "the later waiter got the call")
+			assert.Contains(t, got["earlier"], tc.want)
+			assert.Len(t, got["earlier"], 2, "the call, and the cancellation of the earlier waiter as the later one registered")
+		})
+	}
 }

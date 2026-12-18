@@ -94,6 +94,12 @@ type Options struct {
 	Detached *detached.Runner
 
 	Priority *config.WorkflowSpec
+
+	// PurgeReportRows, when set, has the report rows of the given tasks of
+	// an instance purged at purgedAt that ran on this app deleted, later and
+	// without blocking; see the report package. Set under
+	// WorkflowsClusteredDeployment when rows cannot expire.
+	PurgeReportRows func(instanceID string, taskIDs []int32, purgedAt time.Time)
 }
 
 type factory struct {
@@ -153,6 +159,8 @@ type factory struct {
 
 	rootCtx  context.Context
 	detached *detached.Runner
+
+	purgeReportRows func(instanceID string, taskIDs []int32, purgedAt time.Time)
 
 	table sync.Map
 	lock  sync.Mutex
@@ -226,6 +234,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		wakeCancel:             wakeCancel,
 		rootCtx:                ctx,
 		detached:               det,
+		purgeReportRows:        opts.PurgeReportRows,
 	}
 
 	// The worker pool and reaper are factory-lifetime: they exit when ctx, the

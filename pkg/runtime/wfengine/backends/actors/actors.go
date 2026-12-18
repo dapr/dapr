@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator"
@@ -97,6 +98,10 @@ type Options struct {
 	// the cluster tasks backend uses actors to share the state of pending tasks
 	// allowing to deploy multiple daprd replicas and expose them through a loadbalancer
 	EnableClusteredDeployment bool
+
+	// ActorStateTTL is whether the ActorStateTTL feature is on. Report rows
+	// (see orphans.go) then expire after reportRowTTL.
+	ActorStateTTL bool
 
 	// Enables a feature to make activities send their results to workflow when
 	// the workflow is running on a different application. Useful when using
@@ -170,6 +175,15 @@ type Actors struct {
 	// durables hands a completion call the Durable of the work item its
 	// result ended in; see completeDurably.
 	durables *todo.Durables
+
+	// orphans finds the results of this daprd's activity dispatches that a
+	// forward cannot bring to their waiter; nil without
+	// WorkflowsClusteredDeployment. See orphans.go.
+	orphans *orphans
+	reports *report.Store
+	// rowPurges deletes the report rows of purged instances when rows
+	// cannot expire; nil otherwise.
+	rowPurges *rowPurges
 
 	// activityCommitted counts activity work items handed to the engine and
 	// not yet completed or abandoned, against activityCap. See credits.go.
@@ -269,15 +283,33 @@ func New(opts Options) (*Actors, error) {
 
 	var pendingTasksBackend PendingTasksBackend
 	var pendingCompletions *pending.Pending
+	var orphanWaiters *orphans
+	var reports *report.Store
+	activityExecs := newActivityExecutions()
 	durables := todo.NewDurables()
 	if opts.EnableClusteredDeployment {
 		pendingCompletions = pending.New()
+		var ttl time.Duration
+		if opts.ActorStateTTL {
+			ttl = reportRowTTL
+		}
+		reports = report.New(opts.Actors, actorTypes.Activity, ttl)
+		var onNonLocal func(string)
+		var dispatchOf func(string) any
+		if !testLegacyActivityWaiters() {
+			orphanWaiters = newOrphans(opts.Actors, actorTypes.Executor, pendingCompletions, reports)
+			onNonLocal = orphanWaiters.markOrphaned
+			dispatchOf = orphanWaiters.dispatchOf
+		}
 		var err error
 		pendingTasksBackend, err = NewClusterTasksBackend(ClusterTasksBackendOptions{
-			Actors:            opts.Actors,
-			ExecutorActorType: actorTypes.Executor,
-			Pending:           pendingCompletions,
-			Durables:          durables,
+			Actors:             opts.Actors,
+			ExecutorActorType:  actorTypes.Executor,
+			Pending:            pendingCompletions,
+			Durables:           durables,
+			OnNonLocalActivity: onNonLocal,
+			CheckDelivery:      activityExecs.checkDelivery,
+			DispatchOf:         dispatchOf,
 		})
 		if err != nil {
 			return nil, err
@@ -306,8 +338,11 @@ func New(opts Options) (*Actors, error) {
 		actors:                 opts.Actors,
 		resiliency:             opts.Resiliency,
 		pendingTasksBackend:    trackedPendingTasksBackend,
-		activityExecs:          newActivityExecutions(),
+		activityExecs:          activityExecs,
 		durables:               durables,
+		orphans:                orphanWaiters,
+		reports:                reports,
+		rowPurges:              newRowPurges(reports, instanceExists(opts.Actors, actorTypes.Workflow)),
 		compStore:              opts.ComponentStore,
 		turns:                  newTurnQueue(),
 		activityWorkItemChan:   make(chan *backend.ActivityWorkItem, 1),
@@ -384,6 +419,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
 		Priority:               abe.priority,
+		PurgeReportRows:        abe.rowPurges.purgeFunc(),
 		Scheduler: func(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 			log.Debugf("%s: scheduling workflow execution with durabletask engine", wi.InstanceID)
 
@@ -424,8 +460,14 @@ func (abe *Actors) factoryOptions() workflow.Options {
 				return actorerrors.ErrNoCapacity
 			}
 
+			if abe.orphans != nil {
+				abe.orphans.track(wi)
+			}
 			select {
 			case <-ctx.Done(): // engine is shutting down
+				if abe.orphans != nil {
+					abe.orphans.untrack(wi)
+				}
 				abe.releaseActivity()
 				return ctx.Err()
 			case abe.activityWorkItemChan <- wi: // blocks until the engine is ready to process the work item
@@ -881,6 +923,9 @@ func (abe *Actors) getWorkflowMetadataRemote(ctx context.Context, id api.Instanc
 // an unexpected failure in the workflow activity execution pipeline.
 func (abe *Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
 	defer abe.releaseActivity()
+	if abe.orphans != nil {
+		abe.orphans.untrack(wi)
+	}
 
 	log.Warnf("%s: aborting activity execution (::%d)", wi.InstanceID, wi.NewEvent.GetEventId())
 
@@ -995,9 +1040,23 @@ func (abe *Actors) uniqueEventTimestamp() *timestamppb.Timestamp {
 	}
 }
 
+// ActivityDispatched records the completion token of an activity work item as
+// it goes to a worker of this daprd, which the engine mints and does not
+// tell the backend otherwise. A refused report that carries another token
+// is then not this dispatch's; see orphans.ownRefusal.
+func (abe *Actors) ActivityDispatched(instanceID string, taskID int32, token string) {
+	if abe.orphans != nil {
+		abe.orphans.dispatchedToken(common.ActivityActorID(instanceID, taskID), token)
+	}
+}
+
 // CompleteActivityWorkItem implements backend.Backend
 func (abe *Actors) CompleteActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
 	defer abe.releaseActivity()
+	abe.activityExecs.taken(common.ActivityActorID(string(wi.InstanceID), wi.NewEvent.GetEventId()))
+	if abe.orphans != nil {
+		abe.orphans.untrack(wi)
+	}
 
 	abe.fulfilActivityDurable(wi)
 	// Sending true signals the waiting activity actor to complete the execution normally.
@@ -1226,6 +1285,12 @@ func (abe *Actors) Start(ctx context.Context) error {
 	abe.detachedLock.Lock()
 	abe.detached = detached.New(ctx)
 	abe.detachedLock.Unlock()
+	if abe.orphans != nil {
+		go abe.orphans.run(ctx)
+	}
+	if abe.rowPurges != nil {
+		go abe.rowPurges.run(ctx)
+	}
 	return nil
 }
 
@@ -1689,9 +1754,9 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 		return err
 	}
 
-	if err = concurrency.Join(ctx, append(deleteReminders, func(ctx context.Context) error {
+	if err = abe.deletePurged(ctx, id, s.History, func(ctx context.Context) error {
 		return astate.TransactionalStateOperation(ctx, true, req, false)
-	})...); err != nil {
+	}, deleteReminders); err != nil {
 		return err
 	}
 
@@ -1701,6 +1766,24 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 	abe.haltPurgedActors(ctx, id)
 
 	return nil
+}
+
+// deletePurged runs the deletes of a force purge, and queues the report rows
+// of the instance's tasks once its state rows are deleted, whatever the
+// reminder deletes did: a retry of the purge finds no instance.
+func (abe *Actors) deletePurged(ctx context.Context, id api.InstanceID, history []*protos.HistoryEvent, deleteState concurrency.Runner, deleteReminders []concurrency.Runner) error {
+	var rowsDeleted atomic.Bool
+	err := concurrency.Join(ctx, append(deleteReminders, func(ctx context.Context) error {
+		if err := deleteState(ctx); err != nil {
+			return err
+		}
+		rowsDeleted.Store(true)
+		return nil
+	})...)
+	if rowsDeleted.Load() {
+		abe.rowPurges.add(id.String(), report.LocalTaskIDs(history, abe.appID), time.Now())
+	}
+	return err
 }
 
 // haltPurgedActors evicts this instance's workflow actor from this host and,

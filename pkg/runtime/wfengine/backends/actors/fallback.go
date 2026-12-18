@@ -298,12 +298,19 @@ func (abe *Actors) DrainActors(ctx context.Context) error {
 // one has an executor.
 func (abe *Actors) executorFactory(ctx context.Context) (table.ActorTypeFactory, error) {
 	if abe.enableClusteredDeployment {
-		factory, err := executor.New(ctx, executor.Options{
+		opts := executor.Options{
 			ActorType: abe.executorActorType,
 			Actors:    abe.actors,
 			Pending:   abe.pendingCompletions,
 			Durables:  abe.durables,
-		})
+			Reports:   abe.reports,
+		}
+		if abe.orphans != nil {
+			opts.OnHaltNonHosted = abe.orphans.scan
+			opts.OnHaltAll = abe.orphans.markAllOrphaned
+			opts.PredatesDispatch = abe.orphans.predates
+		}
+		factory, err := executor.New(ctx, opts)
 		if err != nil {
 			return table.ActorTypeFactory{}, err
 		}

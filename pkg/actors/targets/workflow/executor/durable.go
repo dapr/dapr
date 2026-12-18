@@ -16,6 +16,7 @@ package executor
 import (
 	"context"
 	"strconv"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -33,7 +34,84 @@ const (
 	// "false" when it was not. A call that delivered nothing on this daprd,
 	// or whose result no work item took, does not set it.
 	MetadataSaved = "saved"
+
+	// MetadataDelivered is a response header of Complete: "true" when the
+	// result was handed to a waiter on this daprd. Daprds that predate it set
+	// no such header.
+	MetadataDelivered = "delivered"
+
+	// MetadataReportRow is a response header of Complete: "true" when an
+	// activity result with no waiter on this daprd was written as a report
+	// row (see the report package) for the daprd that dispatched it. The row
+	// is durable, but the workflow does not have the result yet.
+	MetadataReportRow = "reportrow"
+
+	// MetadataNudge marks a WatchComplete stream that wants to be told when
+	// a report row is written for its key: a response with MetadataReportRow
+	// "true", which carries the report written and its MetadataSavedMs, or
+	// no report when the row refused one, which has the dispatcher read the
+	// row. A stream that attaches after a write in the actor's activation
+	// gets the last one at once. Daprds that predate it serve the stream as
+	// a watch for the result itself.
+	MetadataNudge = "nudge"
+
+	// MetadataSavedMs is the save time, in Unix milliseconds, of the report
+	// a nudge carries, which tells it apart in its row.
+	MetadataSavedMs = "savedms"
+
+	// MetadataNudgeOpen marks every response on a nudge stream of an owner
+	// that writes report rows. Each attach of a stream first sends it alone,
+	// with no report, so the dispatcher knows its stream is open, after a
+	// reconnect too, and that its owner has nothing parked for it to claim.
+	MetadataNudgeOpen = "nudgeopen"
+
+	// MetadataClaimResult marks a Claim that takes only a parked result and
+	// leaves a parked cancellation for the waiter it is for. Daprds that
+	// predate it serve the claim as before.
+	MetadataClaimResult = "claimresult"
+
+	// MetadataTakenToken is the metadata of Taken: the completion token of
+	// the result taken.
+	MetadataTakenToken = "takentoken"
+
+	// MetadataReceivedMs is the time, in Unix milliseconds, a daprd first
+	// received an activity result from its worker. Complete carries it, and
+	// so does every forward and handoff of the result, and a report row
+	// saves the result with it: a re-save, as of a copy handed off when its
+	// actor retired, never makes a result look newer than it is to the age
+	// guard of a later dispatch of its key. A completion without it, from a
+	// daprd that predates it, counts as received when it arrives.
+	MetadataReceivedMs = "receivedms"
+
+	headerTrue = "true"
 )
+
+func metadataTrue(md map[string]*internalsv1pb.ListStringValue, key string) bool {
+	v, ok := md[key]
+	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == headerTrue
+}
+
+// receivedOf returns the time md says its result was first received, and
+// whether it says so; the present time when it does not.
+func receivedOf(md map[string]*internalsv1pb.ListStringValue) (time.Time, bool) {
+	if v := md[MetadataReceivedMs].GetValues(); len(v) > 0 {
+		if ms, err := strconv.ParseInt(v[0], 10, 64); err == nil {
+			return time.UnixMilli(ms), true
+		}
+	}
+	return time.Now(), false
+}
+
+func headerResponse(headers map[string]string) *internalsv1pb.InternalInvokeResponse {
+	res := &internalsv1pb.InternalInvokeResponse{
+		Status:  &internalsv1pb.Status{Code: int32(codes.OK)},
+		Headers: make(map[string]*internalsv1pb.ListStringValue, len(headers)),
+	}
+	for k, v := range headers {
+		res.Headers[k] = &internalsv1pb.ListStringValue{Values: []string{v}}
+	}
+	return res
+}
 
 func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 	if v, ok := req.GetMetadata()[MetadataCompletionToken]; ok && len(v.GetValues()) > 0 {
@@ -49,17 +127,23 @@ func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 // activity work item hands over a Durable only when its worker advertised
 // WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, so other activity completions are
 // answered at once.
-func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func()) (*internalsv1pb.InternalInvokeResponse, error) {
+func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func() bool) (*internalsv1pb.InternalInvokeResponse, error) {
+	delivered := map[string]string{MetadataDelivered: headerTrue}
 	if e.durables == nil {
-		run()
-		return nil, nil
+		if !run() {
+			return e.rejected(ctx, req)
+		}
+		return headerResponse(delivered), nil
 	}
 
 	receipt := e.durables.Expect(taskTypeOf(req, e.actorID), e.actorID, completionTokenOf(req))
-	run()
+	accepted := run()
 	durable := receipt.Close()
+	if !accepted {
+		return e.rejected(ctx, req)
+	}
 	if durable == nil {
-		return nil, nil
+		return headerResponse(delivered), nil
 	}
 
 	// A save that settled as ctx ended is still reported.
@@ -73,10 +157,6 @@ func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.Intern
 		}
 	}
 
-	return &internalsv1pb.InternalInvokeResponse{
-		Status: &internalsv1pb.Status{Code: int32(codes.OK)},
-		Headers: map[string]*internalsv1pb.ListStringValue{
-			MetadataSaved: {Values: []string{strconv.FormatBool(durable.Err() == nil)}},
-		},
-	}, nil
+	delivered[MetadataSaved] = strconv.FormatBool(durable.Err() == nil)
+	return headerResponse(delivered), nil
 }

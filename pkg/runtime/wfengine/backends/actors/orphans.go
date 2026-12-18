@@ -1,0 +1,1107 @@
+/*
+Copyright 2026 The Dapr Authors
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package actors
+
+import (
+	"context"
+	"errors"
+	"hash/fnv"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc/codes"
+
+	"github.com/dapr/dapr/pkg/actors"
+	actorsapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
+	diag "github.com/dapr/dapr/pkg/diagnostics"
+	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
+	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	wfstate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
+	"github.com/dapr/durabletask-go/backend"
+)
+
+const (
+	// orphanFirstCheck is how long after a waiter is orphaned it is first
+	// checked: long enough for a report sent at the same time to be written.
+	orphanFirstCheck = time.Second
+	// orphanMaxInterval caps the doubling interval of an orphan's checks
+	// while it has no open nudge stream.
+	orphanMaxInterval = 30 * time.Second
+	// streamCheckInterval spaces an orphan's checks while its nudge stream
+	// is open, which brings every report: the checks are a safety net.
+	streamCheckInterval = 5 * time.Minute
+	// sweepAge and sweepInterval: a waiter that was never seen orphaned is
+	// still checked every sweepInterval once it is sweepAge old. Placement
+	// reports a moved key to this daprd before any other daprd routes by the
+	// new table, but a daprd that lost placement for a while can miss the
+	// table in which its key was elsewhere.
+	sweepAge      = 10 * time.Minute
+	sweepInterval = 10 * time.Minute
+	// rowClockSkew: a report row written this long before a dispatch cannot
+	// be that dispatch's result, whatever the clocks of the daprd that wrote
+	// it and of this daprd.
+	rowClockSkew = 30 * time.Second
+	// orphanCheckConcurrency bounds the checks in flight at once.
+	orphanCheckConcurrency = 16
+	// orphanCheckTimeout bounds one check.
+	orphanCheckTimeout = 30 * time.Second
+	// haltNudgePace spaces the opening of the nudge streams of waiters
+	// orphaned together, by a placement change or HaltAll: 500 a second.
+	// A waiter whose key is elsewhere at registration opens its stream at
+	// once, as a daprd of release 1.19 opens its result watch there.
+	haltNudgePace = 2 * time.Millisecond
+	// reportRowTTL is how long a report row lives under the ActorStateTTL
+	// feature: far longer than a dispatcher waits to read it.
+	reportRowTTL = 24 * time.Hour
+	// purgeRowPace paces a purge's reads of report rows.
+	purgeRowPace = 10 * time.Millisecond
+	// takenTimeout bounds the call that tells a key's owner that a result
+	// was taken from the row.
+	takenTimeout = 10 * time.Second
+	metadataTrue = "true"
+)
+
+// orphans finds the results of this daprd's activity dispatches that a
+// forward cannot bring to their waiter.
+//
+// A result reported to another daprd is forwarded to the executor actor at
+// the owner of the activity's key, which delivers it into the waiter there.
+// When the waiter is not on that owner, the owner writes the result as a
+// report row in the activity actor's state (see executor.completeUnwaited).
+// A waiter is orphaned when its key's owner is, or was, another daprd: at
+// registration, at a placement change that moved the key, and when this
+// daprd lost its placement connection (HaltAll), after which the key can map
+// back here before this daprd ever sees it elsewhere. An orphaned waiter
+// reads its key's row from its own app's state, first one second after it
+// was orphaned and then at doubling intervals up to orphanMaxInterval, while
+// it has no nudge stream open. A nudge stream to the key's owner, opened when
+// the waiter is orphaned, brings each report written there as it is written,
+// which is delivered at once; while it is open, the waiter reads its row once
+// at every hello of the stream, and otherwise only every streamCheckInterval,
+// as a safety net. A waiter that never looked orphaned is still read every
+// sweepInterval once it is sweepAge old.
+//
+// The row's result is delivered into the waiter, where the engine checks its
+// completion token as for any delivery, and the activity actor publishes it
+// to the workflow as usual. A refusal of the dispatch's own report fails its
+// wait, so that the activity runs again (see failWait). A dispatch removes
+// from the row the report it took, the refusal it failed on, and what
+// predates it (see Prune); a report the engine discarded, or one saved since
+// the dispatch and not taken, stays for the dispatch it is for, until the
+// row expires or the workflow is purged. The owner keeps a copy of each
+// result for a waiter of an older daprd; a dispatch that took its report, if
+// the report has a completion token, tells it, which drops the copy (see
+// tookReport).
+type orphans struct {
+	actors            actors.Interface
+	executorActorType string
+	pending           *pending.Pending
+	reports           *report.Store
+
+	// lock guards items and what they hold. Nothing calls into the pending
+	// map or an executor actor while holding it: a pending cond takes it
+	// (see waitsFor), under the pending map's lock.
+	lock  sync.Mutex
+	items map[string]*orphanItem
+	wake  chan struct{}
+	// runCtx is the context of run, which nudge streams live under; nil
+	// before run starts.
+	runCtx context.Context
+	// pace spaces the opening of nudge streams of waiters orphaned together.
+	pace pacer
+
+	// now is the clock; replaced in tests.
+	now func() time.Time
+	// skew is rowClockSkew, which a test can shorten.
+	skew time.Duration
+}
+
+type orphanItem struct {
+	wi         *backend.ActivityWorkItem
+	key        string
+	dispatched time.Time
+	// token is the completion token of the dispatch, once its work item went
+	// to a worker of this daprd; see dispatchedToken. Guarded by lock.
+	token    string
+	orphaned bool
+	next     time.Time
+	interval time.Duration
+	checking bool
+	// recheck asks for a check as soon as the one running ends.
+	recheck bool
+	// streamOpen: the nudge stream is open to an owner that writes report
+	// rows, which has said so; see executor.MetadataNudgeOpen.
+	streamOpen bool
+	stopNudge  context.CancelFunc
+	// rejected holds the reports of the key's row that the engine discarded
+	// for this dispatch, which it is not given again.
+	rejected map[reportID]struct{}
+	// legacyHold is when this daprd may next claim from, or watch, the key's
+	// owner as a daprd that predates report rows, after it gave such an
+	// owner back something that was not its own; legacyBackoff the hold it
+	// set, doubled at each give-back.
+	legacyHold    time.Time
+	legacyBackoff time.Duration
+}
+
+func newOrphans(a actors.Interface, executorActorType string, p *pending.Pending, reports *report.Store) *orphans {
+	return &orphans{
+		actors:            a,
+		executorActorType: executorActorType,
+		pending:           p,
+		reports:           reports,
+		items:             make(map[string]*orphanItem),
+		wake:              make(chan struct{}, 1),
+		now:               time.Now,
+		// DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW is test only, not a supported
+		// setting.
+		skew: common.EnvDurationOr("DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW", rowClockSkew),
+	}
+}
+
+func orphanKey(wi *backend.ActivityWorkItem) string {
+	return common.ActivityActorID(string(wi.InstanceID), wi.NewEvent.GetEventId())
+}
+
+// track records a dispatch, before its waiter registers. A dispatch of the
+// same key replaces an older one, whose waiter its registration replaces.
+func (o *orphans) track(wi *backend.ActivityWorkItem) {
+	key := orphanKey(wi)
+	now := o.now()
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	if old := o.items[key]; old != nil && old.stopNudge != nil {
+		old.stopNudge()
+	}
+	o.items[key] = &orphanItem{
+		wi:         wi,
+		key:        key,
+		dispatched: now,
+		next:       now.Add(sweepAge),
+	}
+}
+
+// dispatchOf returns the dispatch of key that this daprd tracks, for the
+// waiter registering now: a dispatch is tracked before its work item goes to
+// the engine, which registers the waiter. nil when none is.
+func (o *orphans) dispatchOf(key string) any {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	if item := o.items[key]; item != nil {
+		return item
+	}
+	return nil
+}
+
+// predates reports whether an activity result received at received predates
+// dispatch, which a waiter was registered for (see dispatchOf), by more than
+// the clock skew allowed: it is an earlier dispatch's, as for a report in the
+// row. A waiter registered for no dispatch of this daprd's takes it. It runs
+// under the pending map's lock, and takes no lock: a dispatch's time is set
+// before it is tracked.
+func (o *orphans) predates(dispatch any, received time.Time) bool {
+	item, ok := dispatch.(*orphanItem)
+	return ok && received.Before(item.dispatched.Add(-o.skew))
+}
+
+// waitsFor returns the pending cond for a waiter of item: one registered for
+// item, or, registered for no dispatch, while item is the dispatch of its key.
+func (o *orphans) waitsFor(item *orphanItem) func(any) bool {
+	return func(dispatch any) bool {
+		if dispatch != nil {
+			return dispatch == item
+		}
+		return o.tracked(item)
+	}
+}
+
+// untrack forgets a dispatch once its work item has completed or been
+// abandoned.
+func (o *orphans) untrack(wi *backend.ActivityWorkItem) {
+	key := orphanKey(wi)
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	if item := o.items[key]; item != nil && item.wi == wi {
+		if item.stopNudge != nil {
+			item.stopNudge()
+		}
+		delete(o.items, key)
+	}
+}
+
+func (o *orphans) tracked(item *orphanItem) bool {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	return o.items[item.key] == item
+}
+
+// markOrphaned marks the waiter of key orphaned as it registers, its key's
+// owner being another daprd, and opens its nudge stream at once; see orphans.
+func (o *orphans) markOrphaned(key string) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	o.markOrphanedLocked(o.items[key], false)
+}
+
+// markAllOrphaned marks every tracked waiter orphaned, when this daprd lost
+// its placement connection.
+func (o *orphans) markAllOrphaned() {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	for _, item := range o.items {
+		o.markOrphanedLocked(item, true)
+	}
+}
+
+// scan marks orphaned the waiters whose key this daprd no longer hosts.
+func (o *orphans) scan(hosted func(*actorsapi.LookupActorRequest) bool) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	for key, item := range o.items {
+		if !item.orphaned && !hosted(&actorsapi.LookupActorRequest{ActorType: o.executorActorType, ActorID: key}) {
+			o.markOrphanedLocked(item, true)
+		}
+	}
+}
+
+// markOrphanedLocked marks item orphaned and opens its nudge stream: paced,
+// for waiters orphaned together.
+func (o *orphans) markOrphanedLocked(item *orphanItem, paced bool) {
+	if item == nil || item.orphaned {
+		return
+	}
+	item.orphaned = true
+	item.interval = orphanFirstCheck
+	item.next = o.now().Add(orphanFirstCheck)
+	o.startNudgeLocked(item, paced)
+	diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), executor.TaskTypeActivity, diag.CompletionRouteWaitOrphan)
+}
+
+// startNudgeLocked opens item's nudge stream, unless it has one or run has
+// not started; run's checks open it then.
+func (o *orphans) startNudgeLocked(item *orphanItem, paced bool) {
+	if o.runCtx == nil || item.stopNudge != nil {
+		return
+	}
+	nctx, cancel := context.WithCancel(o.runCtx)
+	item.stopNudge = cancel
+	go o.nudge(nctx, item, paced)
+}
+
+// run checks due waiters until ctx ends.
+func (o *orphans) run(ctx context.Context) {
+	o.lock.Lock()
+	o.runCtx = ctx
+	o.lock.Unlock()
+
+	sem := make(chan struct{}, orphanCheckConcurrency)
+	ticker := time.NewTicker(orphanFirstCheck / 2)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-o.wake:
+		}
+		for _, item := range o.due() {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			go func(item *orphanItem) {
+				defer func() { <-sem }()
+				o.check(ctx, item)
+			}(item)
+		}
+	}
+}
+
+// due takes the waiters whose check is due, marking them checking. An
+// orphaned waiter marked before run started opens its nudge stream here.
+func (o *orphans) due() []*orphanItem {
+	now := o.now()
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	var due []*orphanItem
+	for _, item := range o.items {
+		if item.checking || now.Before(item.next) {
+			continue
+		}
+		item.checking = true
+		if item.orphaned {
+			o.startNudgeLocked(item, true)
+		}
+		due = append(due, item)
+	}
+	return due
+}
+
+// check reads the report row of item's key and delivers its reports to
+// item's waiter, then fails the wait on the refusal of the dispatch's own
+// report (see failWait), then claims a result parked by a daprd that predates
+// report rows. A dispatch changes its row only to remove the report it took,
+// the refusal it failed on, and the reports and refusals that predate it
+// (see Prune), which are earlier dispatches'. A report the engine rejected,
+// or one saved since the dispatch that it did not take, stays for the
+// dispatch whose report it is, and a check of a dispatch that has settled or
+// been replaced changes nothing.
+func (o *orphans) check(ctx context.Context, item *orphanItem) {
+	defer o.reschedule(item)
+	if !o.tracked(item) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, orphanCheckTimeout)
+	defer cancel()
+
+	row, _, err := o.reports.Load(ctx, item.key)
+	if err != nil {
+		log.Debugf("Failed to read the report row of activity '%s'; reading it again later: %v", item.key, err)
+		return
+	}
+	if row != nil {
+		// What predates the dispatch is earlier dispatches': it goes, so
+		// that a row they filled makes room for this dispatch's report.
+		before := item.dispatched.Add(-o.skew)
+		if slices.ContainsFunc(row.Reports, func(r report.Report) bool { return r.SavedAt().Before(before) }) ||
+			slices.ContainsFunc(row.Refusals, func(r report.Refusal) bool { return r.At.Before(before) }) {
+			if err := o.reports.Prune(ctx, item.key, before); err != nil {
+				log.Debugf("Failed to prune the report row of activity '%s': %v", item.key, err)
+			}
+		}
+		// Newest first. A report saved before the dispatch is another
+		// dispatch's.
+		for _, r := range slices.Backward(row.Reports) {
+			if o.skipReport(item, r) {
+				continue
+			}
+			rowOwner := o.ownerWritesRows(item)
+			taken, settled, rejected := o.deliver(item, r.Response)
+			if taken {
+				log.Debugf("Activity '%s' took its result from a report row", item.key)
+				diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, executor.TaskTypeActivity, diag.CompletionRouteOrphanReport)
+				o.tookReport(ctx, item, r, rowOwner)
+				return
+			}
+			if settled {
+				return
+			}
+			if rejected {
+				o.rejectedReport(item, r)
+			}
+		}
+		if r, ok := o.ownRefusal(item, row.Refusals); ok {
+			o.failWait(ctx, item, r)
+			return
+		}
+	}
+
+	if !o.mayClaim(item) {
+		return
+	}
+	o.claimed(ctx, item)
+}
+
+// ownRefusal returns the refusal of item's key's row that belongs to item's
+// dispatch: the one that carries its completion token, when both are known;
+// otherwise, as for a report, one made since the dispatch. A refusal that
+// carries another dispatch's token is never item's, so a later dispatch does
+// not fail on an earlier one's late report.
+func (o *orphans) ownRefusal(item *orphanItem, refusals []report.Refusal) (report.Refusal, bool) {
+	o.lock.Lock()
+	token := item.token
+	o.lock.Unlock()
+	for _, r := range slices.Backward(refusals) {
+		switch {
+		case r.At.Before(item.dispatched.Add(-o.skew)):
+		case r.Token == "" || token == "":
+			return r, true
+		case r.Token == token:
+			return r, true
+		}
+	}
+	return report.Refusal{}, false
+}
+
+// failWait fails the wait of item's dispatch, whose report its key's row
+// refused, as it did not fit beside the reports the row holds: no waiting
+// dispatch may depend on its worker to send the report again. The engine
+// abandons the work item, and the activity runs again. The refusal goes, so
+// that the dispatch that runs it again does not fail on it too.
+func (o *orphans) failWait(ctx context.Context, item *orphanItem, refusal report.Refusal) {
+	if !o.tracked(item) {
+		return
+	}
+	// Before its waiter registers, the refusal stays for a later check.
+	if !o.pending.CancelIf(executor.PendingKey(executor.TaskTypeActivity, item.key), o.waitsFor(item)) {
+		return
+	}
+	log.Warnf("A report of activity '%s' did not fit its report row: failed its wait so that it runs again", item.key)
+	if err := o.reports.RemoveRefusal(ctx, item.key, refusal); err != nil {
+		log.Debugf("Failed to remove a refusal from the report row of activity '%s': %v", item.key, err)
+	}
+}
+
+// dispatchedToken records the completion token of the dispatch of key, as its
+// work item goes to a worker of this daprd.
+func (o *orphans) dispatchedToken(key, token string) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	if item := o.items[key]; item != nil {
+		item.token = token
+	}
+}
+
+// mayClaim reports whether item's check claims from the key's owner, which
+// only an owner that predates report rows needs: item is orphaned (a key
+// never seen elsewhere is owned here), its nudge stream has not shown an
+// owner of this version, and no give-back holds it off.
+func (o *orphans) mayClaim(item *orphanItem) bool {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	return item.orphaned && !item.streamOpen && !o.now().Before(item.legacyHold)
+}
+
+// streamOpened records a hello on item's nudge stream: the stream attached,
+// or attached again, to an owner that writes report rows, and item's checks
+// slow to streamCheckInterval. Every hello, the first one and each after a
+// reconnect by this daprd or by the actor router within one stream call,
+// reads the row once at once. The owner pushes only the reports written in
+// its executor actor's present activation: a report can have been written
+// before that actor was activated, or its push lost as an earlier one
+// closed.
+func (o *orphans) streamOpened(item *orphanItem) {
+	o.lock.Lock()
+	item.streamOpen = true
+	o.lock.Unlock()
+	o.checkSoon(item)
+}
+
+// streamClosed records that item's nudge stream ended: its checks resume at
+// orphanFirstCheck, doubling, until a stream opens again. It reports whether
+// the stream had been open.
+func (o *orphans) streamClosed(item *orphanItem) bool {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	if !item.streamOpen {
+		return false
+	}
+	item.streamOpen = false
+	if o.items[item.key] != item || item.checking {
+		return true
+	}
+	item.interval = orphanFirstCheck
+	if at := o.now().Add(orphanFirstCheck); item.next.After(at) {
+		item.next = at
+	}
+	return true
+}
+
+// claimed claims a result parked on the key's owner by a daprd that predates
+// report rows, and delivers it to item's waiter. An owner of this version
+// hands nothing to such a claim. One the waiter does not take was parked for
+// a waiter of an older daprd, whose dispatch of the key is another: it is
+// given back to the owner, as is a parked cancellation it hands over.
+func (o *orphans) claimed(ctx context.Context, item *orphanItem) {
+	data, cancelled := o.claim(ctx, item.key)
+	switch {
+	case cancelled:
+		o.giveBack(ctx, item, nil)
+	case len(data) > 0:
+		if taken, _, _ := o.deliver(item, data); !taken {
+			o.giveBack(ctx, item, data)
+		}
+	}
+}
+
+// legacyHoldMin and legacyHoldMax bound the hold on claiming from, and
+// watching, an owner that predates report rows after item gave it back
+// something that was not its own. Such an owner hands over what it holds
+// first, so until its own waiter takes it, a claim only takes it again.
+const (
+	legacyHoldMin = orphanMaxInterval
+	legacyHoldMax = sweepInterval
+)
+
+// legacyHeld returns how long item still holds off claiming from, and
+// watching, an owner that predates report rows.
+func (o *orphans) legacyHeld(item *orphanItem) time.Duration {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	return item.legacyHold.Sub(o.now())
+}
+
+// heldLegacy sets item's hold after a give-back, doubling it each time.
+func (o *orphans) heldLegacy(item *orphanItem) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	item.legacyBackoff = min(max(item.legacyBackoff*2, legacyHoldMin), legacyHoldMax)
+	item.legacyHold = o.now().Add(item.legacyBackoff)
+}
+
+// giveBack hands a result, or with nil data a cancellation, that this daprd
+// took from the key's owner but is not its own, back to the owner, which
+// keeps it for its waiter again.
+// item then holds off claiming from, and watching, the owner for a while.
+func (o *orphans) giveBack(ctx context.Context, item *orphanItem, data []byte) {
+	o.heldLegacy(item)
+	key := item.key
+	router, err := o.actors.Router(ctx)
+	if err != nil {
+		return
+	}
+	method := executor.MethodComplete
+	if data == nil {
+		method = executor.MethodCancel
+	}
+	req := internalsv1pb.
+		NewInternalInvokeRequest(method).
+		WithActor(o.executorActorType, key).
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{executor.MetadataTaskType: {executor.TaskTypeActivity}})
+	if data != nil {
+		req = req.WithData(data)
+	}
+	if _, err := router.Call(ctx, req); err != nil {
+		log.Warnf("Failed to give a result of activity '%s' back to the owner of its key: %v", key, err)
+	}
+}
+
+// deliver hands data to item's waiter. taken reports whether the engine took
+// it; settled whether item is no longer the waiting dispatch of its key, taken
+// or not. A dispatch that settled meanwhile, or was replaced by a newer
+// dispatch of the key, is not delivered to.
+//
+// rejected reports whether item's waiter was there and the engine discarded
+// data, as another dispatch's: it never takes the same report.
+func (o *orphans) deliver(item *orphanItem, data []byte) (taken, settled, rejected bool) {
+	if !o.tracked(item) {
+		return false, true, false
+	}
+	// Only to item's own waiter: a later dispatch of the key is tracked
+	// before its waiter registers, while the earlier one's waits on.
+	found, taken := o.pending.DeliverCheckedIf(executor.PendingKey(executor.TaskTypeActivity, item.key), data, o.waitsFor(item))
+	settled = taken || !o.tracked(item)
+	return taken, settled, found && !settled
+}
+
+// reschedule sets item's next check: doubling while it is orphaned, every
+// sweepInterval otherwise.
+func (o *orphans) reschedule(item *orphanItem) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	item.checking = false
+	if item.recheck {
+		item.recheck = false
+		item.interval = orphanFirstCheck
+		item.next = o.now()
+		return
+	}
+	switch {
+	case item.orphaned && item.streamOpen:
+		item.next = o.now().Add(streamCheckInterval)
+	case item.orphaned:
+		item.interval = min(item.interval*2, orphanMaxInterval)
+		item.next = o.now().Add(item.interval)
+	default:
+		item.next = o.now().Add(sweepInterval)
+	}
+}
+
+// checkSoon brings item's next check forward to now.
+func (o *orphans) checkSoon(item *orphanItem) {
+	o.lock.Lock()
+	if o.items[item.key] == item {
+		item.next = o.now()
+		item.interval = orphanFirstCheck
+		// A check running now may have read the row before the write
+		// that brought this: it checks again when it ends.
+		item.recheck = item.checking
+	}
+	o.lock.Unlock()
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
+}
+
+// claim takes a result parked on the executor actor at the key's owner. It
+// asks for a result only: a parked cancellation is a waiter of a daprd that
+// predates report rows, which cancels only its own dispatches, never this
+// one. An owner of such a daprd ignores the ask and can hand one over:
+// cancelled. Not found and any error return nothing: the next check tries
+// again.
+func (o *orphans) claim(ctx context.Context, key string) (data []byte, cancelled bool) {
+	router, err := o.actors.Router(ctx)
+	if err != nil {
+		return nil, false
+	}
+	req := internalsv1pb.
+		NewInternalInvokeRequest(executor.MethodClaim).
+		WithActor(o.executorActorType, key).
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{
+			executor.MetadataTaskType:    {executor.TaskTypeActivity},
+			executor.MetadataClaimResult: {metadataTrue},
+		})
+	res, err := router.Call(ctx, req)
+	switch {
+	case err != nil:
+		return nil, false
+	case res.GetStatus().GetCode() == int32(codes.Aborted):
+		return nil, true
+	case res.GetStatus().GetCode() != int32(codes.OK):
+		return nil, false
+	}
+	return res.GetMessage().GetData().GetValue(), false
+}
+
+// nudgeRetry bounds the pause before a nudge stream is opened again;
+// nudgeReopen is the pause after an open stream ended, as when the key's
+// owner retired its executor actor or the key moved, doubling while the
+// stream fails to open.
+const (
+	nudgeRetry  = 30 * time.Second
+	nudgeReopen = 50 * time.Millisecond
+)
+
+// nudge keeps a nudge stream open to the executor actor at the owner of
+// item's key, for as long as ctx lives, and delivers each report written for
+// the key as it is written. An owner that predates nudge streams serves the
+// stream as a watch for the result, which is delivered. A paced stream waits
+// its turn among those of waiters orphaned together.
+func (o *orphans) nudge(ctx context.Context, item *orphanItem, paced bool) {
+	if paced && !o.pace.wait(ctx, haltNudgePace) {
+		return
+	}
+	pause := nudgeReopen
+	for ctx.Err() == nil {
+		err := o.watchNudge(ctx, item)
+		wasOpen := o.streamClosed(item)
+		if ctx.Err() != nil {
+			return
+		}
+		switch {
+		case wasOpen:
+			pause = nudgeReopen
+		case err != nil:
+			log.Debugf("Nudge stream for activity '%s' ended: %v", item.key, err)
+			pause = min(pause*2, nudgeRetry)
+		default:
+			// An owner that predates nudge streams answered as to a watch.
+			pause = orphanFirstCheck
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(max(pause, o.legacyHeld(item))):
+		}
+	}
+}
+
+var errNudgeUnexpected = errors.New("unexpected nudge stream response")
+
+func (o *orphans) watchNudge(ctx context.Context, item *orphanItem) error {
+	router, err := o.actors.Router(ctx)
+	if err != nil {
+		return err
+	}
+	req := internalsv1pb.
+		NewInternalInvokeRequest(executor.MethodWatchComplete).
+		WithActor(o.executorActorType, item.key).
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{
+			executor.MetadataTaskType: {executor.TaskTypeActivity},
+			executor.MetadataNudge:    {metadataTrue},
+		})
+	return router.CallStream(ctx, req, func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
+		if res == nil {
+			return false, errNudgeUnexpected
+		}
+		if firstHeader(res, executor.MetadataReportRow) == metadataTrue {
+			o.nudged(item, res)
+			return false, nil
+		}
+		if firstHeader(res, executor.MetadataNudgeOpen) == metadataTrue {
+			o.streamOpened(item)
+			return false, nil
+		}
+		// An owner that predates nudge streams served a parked result, or a
+		// parked cancellation, as to a result watcher. The result is
+		// delivered; the stream then ends, and is opened again.
+		data := res.GetMessage().GetData().GetValue()
+		switch code := res.GetStatus().GetCode(); {
+		case code == int32(codes.Aborted):
+			o.giveBack(ctx, item, nil)
+		case code == int32(codes.OK) && len(data) > 0:
+			if t, ok := res.GetHeaders()[executor.MetadataTaskType]; !ok || len(t.GetValues()) == 0 || t.GetValues()[0] == executor.TaskTypeActivity {
+				if taken, _, _ := o.deliver(item, data); !taken {
+					o.giveBack(ctx, item, data)
+				}
+			}
+		}
+		return true, nil
+	})
+}
+
+// nudged delivers the report a nudge stream brought, and removes it from its
+// row once taken. One the waiter does not take, or a nudge without one, has
+// the row read at once: it can hold another report for this dispatch.
+func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResponse) {
+	data := res.GetMessage().GetData().GetValue()
+	savedMs, err := strconv.ParseInt(firstHeader(res, executor.MetadataSavedMs), 10, 64)
+	if len(data) == 0 || err != nil {
+		o.checkSoon(item)
+		return
+	}
+	// A stream that attaches gets the last report of the owner's activation,
+	// which can be an earlier dispatch's: it is not given to this one, and the
+	// read that the stream's hello asked for prunes it and finds any report
+	// for this one.
+	r := report.Report{Response: data, SavedMs: savedMs}
+	if o.skipReport(item, r) {
+		return
+	}
+	rowOwner := o.ownerWritesRows(item)
+	taken, settled, rejected := o.deliver(item, data)
+	switch {
+	case taken:
+		log.Debugf("Activity '%s' took its result from a nudge", item.key)
+		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), executor.TaskTypeActivity, diag.CompletionRouteOrphanReport)
+		// The stream ends with the dispatch; the removal outlives it.
+		o.lock.Lock()
+		rctx := o.runCtx
+		o.lock.Unlock()
+		ctx, cancel := context.WithTimeout(rctx, orphanCheckTimeout)
+		defer cancel()
+		o.tookReport(ctx, item, r, rowOwner)
+	case !settled:
+		if rejected {
+			o.rejectedReport(item, r)
+		}
+		o.checkSoon(item)
+	}
+}
+
+// ownerWritesRows reports whether item's nudge stream is open, so the key's
+// owner writes report rows; asked before a delivery, which can end the
+// stream with the dispatch.
+func (o *orphans) ownerWritesRows(item *orphanItem) bool {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	return item.streamOpen
+}
+
+// tookReport removes a report that item's waiter took from its row. When the
+// key's owner writes report rows (rowOwner: item's nudge stream was open as
+// the report was delivered), it keeps a copy of each result for a waiter of
+// an older daprd: for a report with a completion token, it is told, so that it
+// drops the copies of this one (see executor.TakenRequest). An owner of an
+// older daprd is not told: it would serve the call on a fresh executor actor,
+// which nothing deactivates.
+func (o *orphans) tookReport(ctx context.Context, item *orphanItem, r report.Report, rowOwner bool) {
+	if err := o.reports.Remove(ctx, item.key, r); err != nil {
+		log.Debugf("Failed to remove a taken report from the row of activity '%s': %v", item.key, err)
+	}
+	req := executor.TakenRequest(o.executorActorType, item.key, r.Response)
+	o.lock.Lock()
+	rctx := o.runCtx
+	o.lock.Unlock()
+	if req == nil || !rowOwner || rctx == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(rctx, takenTimeout)
+		defer cancel()
+		router, err := o.actors.Router(ctx)
+		if err == nil {
+			_, err = router.Call(ctx, req)
+		}
+		if err != nil {
+			log.Debugf("Failed to tell the owner of activity '%s' that its result was taken from the row; it keeps its copy: %v", item.key, err)
+		}
+	}()
+}
+
+// maxRejected bounds the rejected reports remembered per dispatch; a row
+// holds at most four.
+const maxRejected = 16
+
+// reportID tells a report apart from the others a key's row holds, or held
+// before it was deleted and written again: its save time and a hash of its
+// response.
+type reportID struct {
+	savedMs int64
+	sum     uint64
+}
+
+func reportIDOf(r report.Report) reportID {
+	h := fnv.New64a()
+	h.Write(r.Response)
+	return reportID{savedMs: r.SavedMs, sum: h.Sum64()}
+}
+
+// skipReport reports whether r is not given to item's waiter: it was saved
+// before the dispatch, so it is another dispatch's, or the engine discarded
+// it for this dispatch already.
+func (o *orphans) skipReport(item *orphanItem, r report.Report) bool {
+	if r.SavedAt().Before(item.dispatched.Add(-o.skew)) {
+		return true
+	}
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	_, ok := item.rejected[reportIDOf(r)]
+	return ok
+}
+
+// rejectedReport remembers that the engine discarded r, as another
+// dispatch's.
+func (o *orphans) rejectedReport(item *orphanItem, r report.Report) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	if item.rejected == nil {
+		item.rejected = make(map[reportID]struct{})
+	}
+	if len(item.rejected) < maxRejected {
+		item.rejected[reportIDOf(r)] = struct{}{}
+	}
+}
+
+func firstHeader(res *internalsv1pb.InternalInvokeResponse, name string) string {
+	if v := res.GetHeaders()[name].GetValues(); len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+// rowPurges deletes the report rows of purged instances, needed only when
+// rows cannot expire (see reportRowTTL). Purges queue their rows, and one
+// worker of the daprd reads them at a steady pace, so that a bulk purge does
+// not load the store; rows are rare. A row whose reports all predate the
+// purge is deleted at once. One with a report saved near or after the purge,
+// by the clock of the daprd that saved it, can hold the report of an
+// instance created again under the same ID: it is read again once that
+// clock skew has passed, and deleted then unless the instance exists again,
+// whose own purge deletes it.
+type rowPurges struct {
+	reports *report.Store
+	queue   chan rowPurge
+	// exists reports whether a workflow instance has state.
+	exists func(ctx context.Context, instanceID string) (bool, error)
+	// recheckAfter is how long after its purge a row left as recent is read
+	// again.
+	recheckAfter time.Duration
+}
+
+// rowPurge is a purged instance's tasks whose report rows to delete.
+type rowPurge struct {
+	instanceID string
+	taskIDs    []int32
+	purgedAt   time.Time
+	// recheck marks the rows that a pass left to read again, at due; checks
+	// counts the passes that did.
+	recheck bool
+	due     time.Time
+	checks  int
+}
+
+// rowRechecks bounds the passes that read again the rows of a purge.
+const rowRechecks = 3
+
+// rowPurgeQueue bounds the purges waiting for their rows to be deleted, and
+// those waiting to read again the rows they left as recent. A purge beyond it
+// leaves its rows, if any, which are never read again; with ActorStateTTL
+// they expire.
+const rowPurgeQueue = 1024
+
+// newRowPurges returns nil when rows expire, or there are none.
+func newRowPurges(reports *report.Store, exists func(context.Context, string) (bool, error)) *rowPurges {
+	if reports == nil || reports.Expires() {
+		return nil
+	}
+	return &rowPurges{
+		reports: reports,
+		queue:   make(chan rowPurge, rowPurgeQueue),
+		exists:  exists,
+		// DAPR_WORKFLOW_TEST_REPORT_ROW_RECHECK is test only, not a supported
+		// production knob.
+		recheckAfter: common.EnvDurationOr("DAPR_WORKFLOW_TEST_REPORT_ROW_RECHECK", rowClockSkew+time.Second),
+	}
+}
+
+// instanceExists returns whether a workflow instance of workflowActorType has
+// state.
+func instanceExists(a actors.Interface, workflowActorType string) func(context.Context, string) (bool, error) {
+	return func(ctx context.Context, instanceID string) (bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, orphanCheckTimeout)
+		defer cancel()
+		st, err := a.State(ctx)
+		if err != nil {
+			return false, err
+		}
+		res, err := st.Get(ctx, &actorsapi.GetStateRequest{
+			ActorType: workflowActorType,
+			ActorID:   instanceID,
+			Key:       wfstate.MetadataKey,
+		}, false)
+		if err != nil {
+			return false, err
+		}
+		return res != nil && len(res.Data) > 0, nil
+	}
+}
+
+// add queues the rows of a purge, without blocking. A nil p has nothing to
+// delete.
+func (p *rowPurges) add(instanceID string, taskIDs []int32, purgedAt time.Time) {
+	if p == nil || len(taskIDs) == 0 {
+		return
+	}
+	select {
+	case p.queue <- rowPurge{instanceID: instanceID, taskIDs: taskIDs, purgedAt: purgedAt}:
+	default:
+		log.Debugf("Too many purges waiting: leaving any report rows of workflow '%s'", instanceID)
+	}
+}
+
+// purgeFunc returns add for the orchestrator, or nil when p is nil.
+func (p *rowPurges) purgeFunc() func(string, []int32, time.Time) {
+	if p == nil {
+		return nil
+	}
+	return p.add
+}
+
+// run deletes the queued rows until ctx ends.
+func (p *rowPurges) run(ctx context.Context) {
+	pace := time.NewTicker(purgeRowPace)
+	defer pace.Stop()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	// later holds the rows left to read again, in the order they are due.
+	var later []rowPurge
+	for {
+		var due <-chan time.Time
+		if len(later) > 0 {
+			timer.Reset(time.Until(later[0].due))
+			due = timer.C
+		}
+		var job rowPurge
+		select {
+		case <-ctx.Done():
+			return
+		case job = <-p.queue:
+		case <-due:
+			job, later = later[0], later[1:]
+		}
+		timer.Stop()
+		var left []int32
+		for _, id := range job.taskIDs {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pace.C:
+			}
+			if p.purge(ctx, common.ActivityActorID(job.instanceID, id), job) {
+				left = append(left, id)
+			}
+		}
+		if len(left) == 0 {
+			continue
+		}
+		if job.checks >= rowRechecks || len(later) >= rowPurgeQueue {
+			log.Debugf("Leaving report rows of purged workflow '%s' that could not be read again", job.instanceID)
+			continue
+		}
+		next := rowPurge{instanceID: job.instanceID, taskIDs: left, purgedAt: job.purgedAt, recheck: true, checks: job.checks + 1}
+		next.due = time.Now().Add(p.recheckAfter)
+		if !job.recheck {
+			next.due = job.purgedAt.Add(p.recheckAfter)
+		}
+		later = append(later, next)
+	}
+}
+
+// purge deletes the report row of key for job, and reports whether to read
+// it again later: a row left as recent, or one whose read or instance check
+// failed.
+func (p *rowPurges) purge(ctx context.Context, key string, job rowPurge) bool {
+	row, etag, err := p.reports.Load(ctx, key)
+	if err != nil {
+		return true
+	}
+	if row == nil {
+		return false
+	}
+	if !job.recheck {
+		// A recent report or refusal can be an instance's created again
+		// since the purge, which the recheck finds.
+		recent := job.purgedAt.Add(-rowClockSkew)
+		if slices.ContainsFunc(row.Reports, func(r report.Report) bool { return r.SavedAt().After(recent) }) ||
+			slices.ContainsFunc(row.Refusals, func(r report.Refusal) bool { return r.At.After(recent) }) {
+			return true
+		}
+	} else {
+		exists, err := p.exists(ctx, job.instanceID)
+		if err != nil {
+			return true
+		}
+		if exists {
+			return false
+		}
+	}
+	// Conditional on the row read: a report saved since is kept.
+	if err := p.reports.Delete(ctx, key, etag); err != nil {
+		log.Debugf("Failed to delete the report row of activity '%s' of a purged workflow: %v", key, err)
+	}
+	return false
+}
+
+// pacer spaces the calls of its users, together, by an interval.
+type pacer struct {
+	lock sync.Mutex
+	next time.Time
+}
+
+// wait returns once the caller's turn has come, false if ctx ended first.
+func (p *pacer) wait(ctx context.Context, every time.Duration) bool {
+	p.lock.Lock()
+	now := time.Now()
+	at := now
+	if p.next.After(now) {
+		at = p.next
+	}
+	p.next = at.Add(every)
+	p.lock.Unlock()
+	if !at.After(now) {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(at.Sub(now))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

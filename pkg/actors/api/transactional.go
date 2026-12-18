@@ -124,6 +124,9 @@ type TransactionalUpsert struct {
 	Value    any               `json:"value"`
 	ETag     *string           `json:"etag,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
+	// FirstWrite writes with first-write concurrency: without ETag, only a
+	// key that does not exist is written, on stores that support it.
+	FirstWrite bool `json:"-"`
 }
 
 // StateOperation returns the state.TransactionalStateOperation object.
@@ -145,13 +148,17 @@ func (t TransactionalUpsert) StateOperation(baseKey string, opts StateOperationO
 		}
 	}
 
-	return state.SetRequest{
+	req := state.SetRequest{
 		Key:         baseKey + t.Key,
 		Value:       t.Value,
 		Metadata:    t.Metadata,
 		ETag:        t.ETag,
 		ContentType: opts.ContentType,
-	}, nil
+	}
+	if t.FirstWrite {
+		req.Options.Concurrency = state.FirstWrite
+	}
+	return req, nil
 }
 
 // TransactionalDelete defined a delete operation.

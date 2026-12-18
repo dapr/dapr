@@ -19,12 +19,14 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/kit/logger"
@@ -37,6 +39,9 @@ const (
 	MethodCancel        = "Cancel"
 	MethodClaim         = "Claim"
 	MethodWatchComplete = "WatchComplete"
+	// MethodTaken tells the owner of a key that its dispatcher took a result
+	// from the key's report row; see TakenRequest.
+	MethodTaken = "Taken"
 )
 
 type executor struct {
@@ -68,8 +73,9 @@ type executor struct {
 	mu sync.Mutex
 
 	// slotFreed is closed and replaced, under mu, after every receive that
-	// frees the completeCh slot. A completer that found the channel full
-	// waits on it and then repeats its check and park under mu.
+	// frees the completeCh slot, and when Taken drops a copy that waits for
+	// it. A completer that found the channel full waits on it and then
+	// repeats its check and park under mu, as a waiting copy does.
 	slotFreed chan struct{}
 
 	closed       atomic.Bool
@@ -80,6 +86,27 @@ type executor struct {
 	cancelType     string
 	cancelHandoffs int
 	wg             sync.WaitGroup
+
+	// nudged is closed and replaced, under mu, after every report row
+	// written for this key; nudgeWatchers counts the nudge streams waiting
+	// on it. See watchNudge.
+	nudged        chan struct{}
+	nudgeGen      uint64
+	nudgeWatchers int
+	// lastReport is the report row write behind nudgeGen, which nudge
+	// streams carry. Guarded by mu.
+	lastReport report.Report
+	// taken holds the completion tokens of the results that the key's
+	// dispatcher took from its report row, whose copies are not kept; see
+	// dropTaken. Guarded by mu.
+	taken []string
+	// pendingWrites counts the report row writes in flight; the actor is
+	// not idle while one is. Guarded by mu.
+	pendingWrites int
+	// waiting holds the copies that wait for the completeCh slot (see
+	// parkWhenFree). The actor is not idle while one does, and a retirement
+	// hands them off with what is parked. Guarded by mu.
+	waiting []*internalsv1pb.InternalInvokeResponse
 }
 
 func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (res *internalsv1pb.InternalInvokeResponse, err error) {
@@ -92,7 +119,7 @@ func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.Internal
 		return nil, err
 	}
 
-	var run func()
+	var run func() bool
 	// A completion delivered here is answered once its result is saved.
 	var durably bool
 
@@ -101,6 +128,13 @@ func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.Internal
 		case run == nil:
 		case durably:
 			res, err = e.deliverDurably(ctx, req, run)
+			// Once the delivery, and any report row it led to, is done.
+			e.mu.Lock()
+			idle := !e.closedLocked() && e.idleLocked()
+			e.mu.Unlock()
+			if idle {
+				e.tryDeactivate()
+			}
 		default:
 			run()
 		}
@@ -109,12 +143,21 @@ func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.Internal
 
 	switch req.GetMessage().GetMethod() {
 	case MethodComplete:
-		run, err = e.complete(ctx, req)
+		run, res, err = e.complete(ctx, req)
 		durably = true
 	case MethodCancel:
-		run, err = e.cancel(req)
+		var cancelRun func()
+		cancelRun, err = e.cancel(req)
+		if cancelRun != nil {
+			run = func() bool {
+				cancelRun()
+				return true
+			}
+		}
 	case MethodClaim:
 		res = e.claim(req)
+	case MethodTaken:
+		e.dropTaken(req)
 	default:
 		err = errors.New("unknown method: " + req.GetMessage().GetMethod())
 	}
@@ -122,7 +165,7 @@ func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.Internal
 	return res, err
 }
 
-func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (func(), error) {
+func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
 	taskType := taskTypeOf(req, e.actorID)
 
 	// The task type header lets a watcher of the colliding other task type
@@ -147,6 +190,8 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	if n, ok := handoffsIn(req.GetMetadata()); ok {
 		d.Headers[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
 	}
+	received, _ := receivedOf(req.GetMetadata())
+	d.Headers[MetadataReceivedMs] = &internalsv1pb.ListStringValue{Values: []string{strconv.FormatInt(received.UnixMilli(), 10)}}
 	data := req.GetMessage().GetData().GetValue()
 
 	// The waiter for this task normally lives on this host (it shares this
@@ -159,12 +204,11 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// park are one critical section: a claim can never observe the channel
 	// empty after the map was checked but before the park lands.
 	e.mu.Lock()
-	if run, deactivate, ok := e.deliverLocked(taskType, d, data); ok {
+	if run, ok := e.deliverLocked(taskType, d, data, received); ok {
+		// The actor asks to deactivate only once run has returned, after
+		// any report row a rejected delivery writes; see InvokeMethod.
 		e.mu.Unlock()
-		if deactivate {
-			e.tryDeactivate()
-		}
-		return run, nil
+		return run, nil, nil
 	}
 
 	// A concurrent claim may have found nothing and requested deactivation;
@@ -173,7 +217,11 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// caller's closed-actor retry redeliver onto a fresh actor.
 	if e.closedLocked() {
 		e.mu.Unlock()
-		return nil, targeterrors.NewClosed("executor")
+		return nil, nil, targeterrors.NewClosed("executor")
+	}
+
+	if taskType == TaskTypeActivity && e.reports != nil {
+		return e.completeUnwaited(ctx, d, data, received)
 	}
 
 	parked := e.parkLocked(d)
@@ -193,7 +241,7 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	}
 
 	if parked {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// The channel already holds an earlier parked completion (a superseded
@@ -206,28 +254,25 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		select {
 		case <-freed:
 		case <-e.cancelCh:
-			return nil, errors.New("canceled before completion result was sent")
+			return nil, nil, errors.New("canceled before completion result was sent")
 		case <-e.closeCh:
-			return nil, targeterrors.NewClosed("executor")
+			return nil, nil, targeterrors.NewClosed("executor")
 		case <-ctx.Done():
-			return nil, errors.New("context cancelled before completion result was sent")
+			return nil, nil, errors.New("context cancelled before completion result was sent")
 		}
 
 		e.mu.Lock()
-		if run, deactivate, ok := e.deliverLocked(taskType, d, data); ok {
+		if run, ok := e.deliverLocked(taskType, d, data, received); ok {
 			e.mu.Unlock()
-			if deactivate {
-				e.tryDeactivate()
-			}
-			return run, nil
+			return run, nil, nil
 		}
 		if e.closedLocked() {
 			e.mu.Unlock()
-			return nil, targeterrors.NewClosed("executor")
+			return nil, nil, targeterrors.NewClosed("executor")
 		}
 		if e.parkLocked(d) {
 			e.mu.Unlock()
-			return nil, nil
+			return nil, nil, nil
 		}
 		freed = e.slotFreed
 		e.mu.Unlock()
@@ -240,20 +285,29 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 // delivery also parks a copy that it can take and end on; the workflow-side
 // dedup guards discard the duplicate. The copy carries the forwarded marker
 // without a handoff count, so a retiring actor never hands it to another
-// waiter. Must be called with mu held.
-func (e *executor) deliverLocked(taskType string, d *internalsv1pb.InternalInvokeResponse, data []byte) (func(), bool, bool) {
+// waiter. An activity result received at received before the dispatch whose
+// waiter would get it, by more than the clock skew allowed, is an earlier
+// dispatch's, as a copy handed off long after can be: it is not given to
+// the waiter, whose engine accepts a result with no completion token for
+// whichever dispatch waits, and is written as a row with its receive time
+// instead, which the dispatch skips. Must be called with mu held.
+func (e *executor) deliverLocked(taskType string, d *internalsv1pb.InternalInvokeResponse, data []byte, received time.Time) (func() bool, bool) {
 	if e.pending == nil {
-		return nil, false, false
+		return nil, false
 	}
-	run, delivered := e.pending.DeliverDeferred(PendingKey(taskType, e.actorID), data)
+	var current func(any) bool
+	if taskType == TaskTypeActivity && e.predatesDispatch != nil {
+		current = func(dispatch any) bool { return !e.predatesDispatch(dispatch, received) }
+	}
+	run, delivered := e.pending.DeliverDeferredCheckedIf(PendingKey(taskType, e.actorID), data, current)
 	if !delivered {
-		return nil, false, false
+		return nil, false
 	}
 
 	delete(d.GetHeaders(), MetadataHandoffs)
 	d.Headers[MetadataForwarded] = &internalsv1pb.ListStringValue{Values: []string{forwardedValue}}
 	e.parkLocked(d)
-	return run, e.displaced == nil, true
+	return run, true
 }
 
 // parkLocked parks d if the completeCh slot is free. Must be called with mu
@@ -267,8 +321,10 @@ func (e *executor) parkLocked(d *internalsv1pb.InternalInvokeResponse) bool {
 	}
 }
 
-// slotFreedLocked wakes the completers that wait for a free completeCh slot.
-// Must be called with mu held, after a receive from completeCh.
+// slotFreedLocked wakes the completers that wait for a free completeCh slot,
+// which check it again. Must be called with mu held: after a receive from
+// completeCh, or after dropTaken dropped a waiting copy, whose goroutine then
+// ends.
 func (e *executor) slotFreedLocked() {
 	close(e.slotFreed)
 	e.slotFreed = make(chan struct{})
@@ -296,6 +352,24 @@ func (e *executor) closedLocked() bool {
 // waiter. Non-blocking: no parked completion means the waiter goes back to
 // its pending-map channel, where any later completion is delivered directly.
 func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1pb.InternalInvokeResponse {
+	if metadataTrue(req.GetMetadata(), MetadataClaimResult) {
+		// A claim for a result from a dispatcher that reads report rows.
+		// What this daprd parks is in a report row or was delivered, so it
+		// has nothing that claimer needs, and it leaves what is parked for
+		// the waiters of daprds that predate report rows.
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.idleLocked() && len(e.completeCh) == 0 {
+			e.tryDeactivate()
+		}
+		return &internalsv1pb.InternalInvokeResponse{
+			Status: &internalsv1pb.Status{Code: int32(codes.NotFound)},
+		}
+	}
+	return e.claimCompletion(req)
+}
+
+func (e *executor) claimCompletion(req *internalsv1pb.InternalInvokeRequest) *internalsv1pb.InternalInvokeResponse {
 	claimType := taskTypeOf(req, e.actorID)
 
 	e.mu.Lock()
@@ -337,7 +411,7 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 		// Served: a retiring actor must not hand it to a later attempt's
 		// waiter. cancelCh stays closed for later claims on this actor.
 		e.cancelType = ""
-		if e.displaced == nil {
+		if e.idleLocked() {
 			e.tryDeactivate()
 		}
 		return &internalsv1pb.InternalInvokeResponse{
@@ -357,7 +431,7 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 	// caller's retry onto a fresh actor. A park can only slip in before the
 	// close after the waiter deregistered, where the durable reminder retry
 	// already owns redelivery.
-	if e.displaced == nil {
+	if e.idleLocked() {
 		e.tryDeactivate()
 	}
 	return &internalsv1pb.InternalInvokeResponse{
@@ -373,7 +447,7 @@ func (e *executor) claim(req *internalsv1pb.InternalInvokeRequest) *internalsv1p
 func (e *executor) claimed(d *internalsv1pb.InternalInvokeResponse) *internalsv1pb.InternalInvokeResponse {
 	if len(e.watchLock) > 0 {
 		e.parkLocked(d)
-	} else if e.displaced == nil {
+	} else if e.idleLocked() {
 		e.tryDeactivate()
 	}
 	return d
@@ -397,7 +471,7 @@ func (e *executor) cancel(req *internalsv1pb.InternalInvokeRequest) (func(), err
 		run, cancelled = e.pending.CancelDeferred(PendingKey(taskTypeOf(req, e.actorID), e.actorID))
 	}
 	if cancelled {
-		deactivate := e.displaced == nil
+		deactivate := e.idleLocked()
 		e.mu.Unlock()
 		if deactivate {
 			e.tryDeactivate()
@@ -466,7 +540,7 @@ func (e *executor) InvokeTimer(ctx context.Context, reminder *actorapi.Reminder)
 // Deactivate retires an idle actor. What it still holds goes to the key's
 // owner, which is this host, so it lands on a fresh actor.
 func (e *executor) Deactivate(ctx context.Context) error {
-	e.retire(ctx)
+	e.retire(ctx, true)
 	return nil
 }
 
@@ -476,14 +550,17 @@ func (e *executor) Deactivate(ctx context.Context) error {
 // stream the rebalance drain cancelled and that is retrying. That watcher
 // attaches on the key's new owner, so the parked result goes there.
 func (e *executor) halt(ctx context.Context) {
-	e.retire(ctx)
+	e.retire(ctx, false)
 }
 
 // retire closes the actor and hands off what was still parked on it. Every
 // retirement does: a completion that this actor accepted must not be dropped
 // with it.
-func (e *executor) retire(ctx context.Context) {
-	parked, canc := e.deactivate()
+//
+// idle is a deactivation the actor asked for: it does not close the actor
+// while a report row write is in flight, which a later request retires.
+func (e *executor) retire(ctx context.Context, idle bool) {
+	parked, canc := e.deactivate(idle)
 	if len(parked) > 0 || canc.taskType != "" {
 		e.handOff(ctx, parked, canc)
 	}
@@ -492,15 +569,21 @@ func (e *executor) retire(ctx context.Context) {
 // deactivate closes the actor and returns what was still parked on it: the
 // completions in the channel and the displaced slot, and the recorded
 // cancellation that nothing served.
-func (e *executor) deactivate() ([]*internalsv1pb.InternalInvokeResponse, parkedCancel) {
-	if !e.closed.CompareAndSwap(false, true) {
-		return nil, parkedCancel{}
-	}
-
+func (e *executor) deactivate(idle bool) ([]*internalsv1pb.InternalInvokeResponse, parkedCancel) {
 	// Close under mu, where every park happens, so nothing can park after
 	// the drain. wg.Wait stays outside: in-flight invocations hold wg and
 	// may be waiting on mu.
 	e.mu.Lock()
+	if idle && !e.idleLocked() {
+		// Something came to keep the actor since it asked: a report row
+		// write, a nudge stream or a displaced completion.
+		e.mu.Unlock()
+		return nil, parkedCancel{}
+	}
+	if !e.closed.CompareAndSwap(false, true) {
+		e.mu.Unlock()
+		return nil, parkedCancel{}
+	}
 	close(e.closeCh)
 	e.table.Delete(e.actorID)
 	var parked []*internalsv1pb.InternalInvokeResponse
@@ -509,6 +592,8 @@ func (e *executor) deactivate() ([]*internalsv1pb.InternalInvokeResponse, parked
 		e.displaced = nil
 	}
 	parked = e.drainParked(parked)
+	parked = append(parked, e.waiting...)
+	e.waiting = nil
 	canc := parkedCancel{taskType: e.cancelType, handoffs: e.cancelHandoffs}
 	e.mu.Unlock()
 	e.wg.Wait()
@@ -538,6 +623,9 @@ func (e *executor) InvokeStream(ctx context.Context,
 
 	switch req.GetMessage().GetMethod() {
 	case MethodWatchComplete:
+		if metadataTrue(req.GetMetadata(), MetadataNudge) {
+			return e.watchNudge(ctx, stream)
+		}
 		return e.watchComplete(ctx, req, stream)
 	default:
 		return errors.New("unknown method: " + req.GetMessage().GetMethod())
@@ -553,9 +641,9 @@ func (e *executor) watchComplete(ctx context.Context, req *internalsv1pb.Interna
 		// and its consumer is waiting on this actor's wait group, which this
 		// stream holds.
 		e.mu.Lock()
-		displaced := e.displaced != nil
+		idle := e.idleLocked()
 		e.mu.Unlock()
-		if !displaced {
+		if idle {
 			e.tryDeactivate()
 		}
 	}()

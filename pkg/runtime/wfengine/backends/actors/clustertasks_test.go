@@ -31,9 +31,12 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets"
 	targetserrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report/reporttest"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 )
@@ -52,6 +55,13 @@ func newClusterTasksTestBackend(t *testing.T) *ClusterTasksBackend {
 // exercises the watch-stream fallback. It also returns the executor actor
 // factory, so a test can observe executor actor deactivation.
 func newClusterTasksTestBackendPlaced(t *testing.T, local bool) (*ClusterTasksBackend, targets.Factory) {
+	t.Helper()
+	return newClusterTasksTestBackendWith(t, local, nil, nil)
+}
+
+// newClusterTasksTestBackendWith is newClusterTasksTestBackendPlaced with the
+// executor actor's report rows and the backend's durables.
+func newClusterTasksTestBackendWith(t *testing.T, local bool, reports *report.Store, durables *todo.Durables) (*ClusterTasksBackend, targets.Factory) {
 	t.Helper()
 
 	const executorType = "dapr.internal.default.test.executor"
@@ -91,6 +101,8 @@ func newClusterTasksTestBackendPlaced(t *testing.T, local bool) (*ClusterTasksBa
 		Actors:    actorsFake,
 		ActorType: executorType,
 		Pending:   p,
+		Durables:  durables,
+		Reports:   reports,
 	})
 	require.NoError(t, err)
 
@@ -98,6 +110,7 @@ func newClusterTasksTestBackendPlaced(t *testing.T, local bool) (*ClusterTasksBa
 		Actors:            actorsFake,
 		ExecutorActorType: executorType,
 		Pending:           p,
+		Durables:          durables,
 	})
 	require.NoError(t, err)
 	return be, execFactory
@@ -141,6 +154,30 @@ func Test_onCompletion(t *testing.T) {
 		assert.Equal(t, 1, be.pending.Len(), "the registration must stay armed until deregistered")
 	})
 
+	t.Run("an activity waiter registers for its dispatch", func(t *testing.T) {
+		t.Parallel()
+		be := newClusterTasksTestBackend(t)
+		be.dispatchOf = func(key string) any { return "dispatch of " + key }
+
+		t.Cleanup(be.OnActivityCompletion(&protos.ActivityRequest{
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a1"},
+			TaskId:           0,
+		}, func(*protos.ActivityResponse, error) {}))
+		t.Cleanup(be.OnWorkflowTaskCompletion(&protos.WorkflowRequest{InstanceId: "w1"}, func(*protos.WorkflowResponse, error) {}))
+
+		var activity, workflow any
+		be.pending.DeliverCheckedIf(executor.PendingKey(executor.TaskTypeActivity, common.ActivityActorID("a1", 0)), nil, func(d any) bool {
+			activity = d
+			return false
+		})
+		be.pending.DeliverCheckedIf(executor.PendingKey(executor.TaskTypeWorkflow, "w1"), nil, func(d any) bool {
+			workflow = d
+			return false
+		})
+		assert.Equal(t, "dispatch of "+common.ActivityActorID("a1", 0), activity)
+		assert.Nil(t, workflow)
+	})
+
 	t.Run("workflow completion runs the callback on the completing goroutine", func(t *testing.T) {
 		t.Parallel()
 		be := newClusterTasksTestBackend(t)
@@ -163,12 +200,14 @@ func Test_onCompletion(t *testing.T) {
 		assert.Equal(t, "w1", resp.GetInstanceId())
 	})
 
-	t.Run("stale parked completion is claimed at registration", func(t *testing.T) {
+	t.Run("a parked completion is not claimed at registration", func(t *testing.T) {
 		t.Parallel()
 		be := newClusterTasksTestBackend(t)
 
 		// No waiter registered: the completion parks on the co-located
 		// executor actor, as a stale completion of a superseded attempt does.
+		// The engine registers before it sends the work item, so it is
+		// another dispatch's: it stays for that dispatch's watch stream.
 		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
 			InstanceId: "a2",
 			TaskId:     0,
@@ -176,29 +215,22 @@ func Test_onCompletion(t *testing.T) {
 		}))
 
 		var resp *protos.ActivityResponse
-		var cbErr error
 		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
 			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a2"},
 			TaskId:           0,
-		}, func(r *protos.ActivityResponse, err error) {
-			resp, cbErr = r, err
+		}, func(r *protos.ActivityResponse, _ error) {
+			resp = r
 		})
 		t.Cleanup(dereg)
+		assert.Nil(t, resp, "registration claims nothing")
+		assert.Equal(t, 1, be.pending.Len())
 
-		require.NoError(t, cbErr)
-		require.NotNil(t, resp, "registration must drain the parked completion")
-		assert.Equal(t, "stale", resp.GetResult().GetValue())
-		// The drained payload may be a superseded attempt's that durabletask
-		// discards by token: the registration must stay armed for the
-		// genuine completion, and only deregistration removes it.
-		assert.Equal(t, 1, be.pending.Len(), "the registration must survive the parked-claim drain")
 		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
 			InstanceId: "a2",
 			TaskId:     0,
 			Result:     wrapperspb.String("genuine"),
 		}))
-		assert.Equal(t, "genuine", resp.GetResult().GetValue(),
-			"a delivery after the stale drain must still reach the callback")
+		assert.Equal(t, "genuine", resp.GetResult().GetValue())
 		dereg()
 		assert.Equal(t, 0, be.pending.Len())
 	})
@@ -222,24 +254,25 @@ func Test_onCompletion(t *testing.T) {
 		require.ErrorIs(t, cbErr, api.ErrTaskCancelled)
 	})
 
-	t.Run("parked cancellation is claimed at registration", func(t *testing.T) {
+	t.Run("a parked cancellation is not claimed at registration", func(t *testing.T) {
 		t.Parallel()
 		be := newClusterTasksTestBackend(t)
 
+		// A cancellation parked before the registration is another
+		// dispatch's: the dispatcher cancels its own dispatch in its
+		// pending map, which the engine registers before it sends the work
+		// item.
 		require.NoError(t, be.CancelActivityTask(ctx, "a4", 0))
 
-		var cbErr error
 		fired := false
 		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
 			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a4"},
 			TaskId:           0,
-		}, func(_ *protos.ActivityResponse, err error) {
-			fired, cbErr = true, err
+		}, func(*protos.ActivityResponse, error) {
+			fired = true
 		})
 		t.Cleanup(dereg)
-
-		require.True(t, fired)
-		require.ErrorIs(t, cbErr, api.ErrTaskCancelled)
+		assert.False(t, fired)
 	})
 
 	t.Run("deregister prevents delivery", func(t *testing.T) {
@@ -298,23 +331,22 @@ func Test_onCompletion(t *testing.T) {
 
 		// A superseded attempt's completion is parked on the executor actor
 		// before the new attempt registers, so the watch stream serves it
-		// first.
-		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
-			InstanceId: "a6",
-			TaskId:     0,
-			Result:     wrapperspb.String("stale"),
+		// first. Activity waiters no longer watch (see onActivityCompletion);
+		// a workflow waiter does.
+		require.NoError(t, be.CompleteWorkflowTask(ctx, &protos.WorkflowResponse{
+			InstanceId:   "a6",
+			CustomStatus: wrapperspb.String("stale"),
 		}))
 
-		respCh := make(chan *protos.ActivityResponse, 2)
+		respCh := make(chan *protos.WorkflowResponse, 2)
 		errCh := make(chan error, 2)
 		proceed := make(chan struct{})
 		// Release the callback even if an assertion below fails first.
 		closeProceed := sync.OnceFunc(func() { close(proceed) })
 		t.Cleanup(closeProceed)
-		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
-			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a6"},
-			TaskId:           0,
-		}, func(r *protos.ActivityResponse, err error) {
+		dereg := be.OnWorkflowTaskCompletion(&protos.WorkflowRequest{
+			InstanceId: "a6",
+		}, func(r *protos.WorkflowResponse, err error) {
 			respCh <- r
 			errCh <- err
 			<-proceed
@@ -327,24 +359,22 @@ func Test_onCompletion(t *testing.T) {
 		case <-ctx.Done():
 			require.Fail(t, "timed out waiting for the stale delivery")
 		}
-		assert.Equal(t, "stale", (<-respCh).GetResult().GetValue())
+		assert.Equal(t, "stale", (<-respCh).GetCustomStatus().GetValue())
 
 		// The stream that served the stale completion deactivates its
 		// executor actor. Let the deactivation finish before the callback
 		// returns, so the next watch lands on a fresh actor.
-		actorID := common.ActivityActorID("a6", 0)
 		assert.Eventually(t, func() bool {
-			return !execFactory.Exists(actorID)
+			return !execFactory.Exists("a6")
 		}, 5*time.Second, 10*time.Millisecond)
 
 		// durabletask discards the stale delivery by its completion token and
 		// keeps the registration armed: the genuine completion must still
 		// reach the callback.
 		closeProceed()
-		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
-			InstanceId: "a6",
-			TaskId:     0,
-			Result:     wrapperspb.String("genuine"),
+		require.NoError(t, be.CompleteWorkflowTask(ctx, &protos.WorkflowResponse{
+			InstanceId:   "a6",
+			CustomStatus: wrapperspb.String("genuine"),
 		}))
 
 		select {
@@ -353,7 +383,82 @@ func Test_onCompletion(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			require.Fail(t, "the genuine completion did not reach the callback after a stale delivery")
 		}
-		assert.Equal(t, "genuine", (<-respCh).GetResult().GetValue())
+		assert.Equal(t, "genuine", (<-respCh).GetCustomStatus().GetValue())
+	})
+
+	t.Run("an activity result with no waiter is written as a report row, with a report row outcome", func(t *testing.T) {
+		t.Parallel()
+		st := reporttest.New()
+		durables := todo.NewDurables()
+		be, _ := newClusterTasksTestBackendWith(t, true, report.New(st.Actors(), "dapr.internal.default.test.activity", 0), durables)
+
+		key := common.ActivityActorID("a10", 1)
+		receipt := durables.Expect(executor.TaskTypeActivity, key, "tok")
+		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
+			InstanceId:      "a10",
+			TaskId:          1,
+			Result:          wrapperspb.String("ok"),
+			CompletionToken: "tok",
+		}))
+		durable := receipt.Close()
+		require.NotNil(t, durable)
+		assert.True(t, durable.ReportRow(), "a report row is not a save in the workflow")
+		assert.NotNil(t, st.Raw("dapr.internal.default.test.activity", key, "report"))
+	})
+
+	t.Run("a result the local waiter discards is forwarded and written as a row", func(t *testing.T) {
+		t.Parallel()
+		st := reporttest.New()
+		be, _ := newClusterTasksTestBackendWith(t, true, report.New(st.Actors(), "dapr.internal.default.test.activity", 0), nil)
+		be.checkDelivery = func(_ string, deliver func()) bool {
+			deliver()
+			return false
+		}
+
+		var deliveries int
+		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a11"},
+			TaskId:           1,
+		}, func(*protos.ActivityResponse, error) { deliveries++ })
+		t.Cleanup(dereg)
+
+		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
+			InstanceId:      "a11",
+			TaskId:          1,
+			Result:          wrapperspb.String("newer dispatch"),
+			CompletionToken: "newer",
+		}))
+		assert.Equal(t, 2, deliveries, "tried locally, then at the key's owner")
+		assert.NotNil(t, st.Raw("dapr.internal.default.test.activity", common.ActivityActorID("a11", 1), "report"))
+	})
+
+	t.Run("activity waiter whose executor is elsewhere stays registered and is reported", func(t *testing.T) {
+		t.Parallel()
+		be, _ := newClusterTasksTestBackendPlaced(t, false)
+		var reported []string
+		be.onNonLocal = func(key string) { reported = append(reported, key) }
+
+		var resp *protos.ActivityResponse
+		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a9"},
+			TaskId:           2,
+		}, func(r *protos.ActivityResponse, err error) {
+			require.NoError(t, err)
+			resp = r
+		})
+		t.Cleanup(dereg)
+
+		assert.Equal(t, []string{common.ActivityActorID("a9", 2)}, reported)
+		assert.Equal(t, 1, be.pending.Len(), "no watch stream replaces the registration")
+
+		// A result reported to this daprd still reaches the waiter directly.
+		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
+			InstanceId: "a9",
+			TaskId:     2,
+			Result:     wrapperspb.String("ok"),
+		}))
+		require.NotNil(t, resp)
+		assert.Equal(t, "ok", resp.GetResult().GetValue())
 	})
 
 	t.Run("watch fallback skips a completion of the other task type", func(t *testing.T) {
