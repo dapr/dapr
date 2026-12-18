@@ -404,7 +404,7 @@ func (o *orchestrator) runWorkflowFromReminder(ctx context.Context, reminder *ac
 			// ack without a full load.
 			o.invalidateCachedState()
 		} else {
-			defer o.deactivate(o)
+			defer o.deactivate(o, deactivationReasonWorkflowDriven)
 		}
 	}
 

@@ -34,8 +34,8 @@ func (o *orchestrator) evict(ctx context.Context, req *internalsv1pb.InternalInv
 
 	log.Debugf("Workflow actor '%s': evicting for a force purge on another daprd", o.actorID)
 
-	// Deactivate is a no-op on an actor another call already retired.
-	if err := o.Deactivate(ctx); err != nil {
+	// DeactivateWorkflowDriven is a no-op on an actor another call already retired.
+	if err := o.DeactivateWorkflowDriven(ctx); err != nil {
 		return nil, err
 	}
 

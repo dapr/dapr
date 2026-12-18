@@ -135,14 +135,14 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 						},
 					},
 				}))
-				require.NoError(t, stream.Send(&rtv1.SetBinaryFileRequestAlpha1{
+				sendAfterReject(t, stream, &rtv1.SetBinaryFileRequestAlpha1{
 					SetBinaryFileRequestType: &rtv1.SetBinaryFileRequestAlpha1_Payload{
 						Payload: &commonv1pb.StreamPayload{
 							Data: []byte("payload"),
 							Seq:  0,
 						},
 					},
-				}))
+				})
 				_, err = stream.CloseAndRecv()
 				assert.Equal(t, test.code, status.Code(err))
 			})
@@ -330,14 +330,14 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 				},
 			},
 		}))
-		require.NoError(t, stream.Send(&rtv1.SetBinaryFileRequestAlpha1{
+		sendAfterReject(t, stream, &rtv1.SetBinaryFileRequestAlpha1{
 			SetBinaryFileRequestType: &rtv1.SetBinaryFileRequestAlpha1_Payload{
 				Payload: &commonv1pb.StreamPayload{
 					Data: []byte("first"),
 					Seq:  0,
 				},
 			},
-		}))
+		})
 
 		_, err = stream.CloseAndRecv()
 		require.Error(t, err)
@@ -357,11 +357,11 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 				},
 			},
 		}))
-		require.NoError(t, stream.Send(&rtv1.SetBinaryFileRequestAlpha1{
+		sendAfterReject(t, stream, &rtv1.SetBinaryFileRequestAlpha1{
 			SetBinaryFileRequestType: &rtv1.SetBinaryFileRequestAlpha1_Payload{
 				Payload: &commonv1pb.StreamPayload{Data: []byte("second"), Seq: 0},
 			},
-		}))
+		})
 		_, err = stream.CloseAndRecv()
 		require.Error(t, err)
 		st, ok := status.FromError(err)
@@ -430,4 +430,16 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		require.True(t, ok)
 		assert.Equal(t, codes.InvalidArgument, st.Code())
 	})
+}
+
+// sendAfterReject sends a message that daprd may already have answered: it
+// rejects an upload as soon as it has read enough to do so, without waiting
+// for the rest of the stream. Once that status has reached the client, grpc-go
+// fails Send with io.EOF and reports the status from CloseAndRecv, which is
+// where the caller asserts it.
+func sendAfterReject(t *testing.T, stream rtv1.Dapr_SetBinaryFileAlpha1Client, req *rtv1.SetBinaryFileRequestAlpha1) {
+	t.Helper()
+	if err := stream.Send(req); err != nil {
+		require.ErrorIs(t, err, io.EOF)
+	}
 }
