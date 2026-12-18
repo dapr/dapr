@@ -52,6 +52,7 @@ func (o *orchestrator) turnPriority(es *protos.ExecutionStartedEvent) todo.TurnP
 }
 
 // priorityOf is the durabletask form of a resolved level name, nil when unset.
+// The weight is not sent: each app takes it from its own Configuration.
 func priorityOf(level string) *protos.Priority {
 	if level == "" {
 		return nil

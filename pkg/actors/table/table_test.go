@@ -15,6 +15,7 @@ package table_test
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,14 +115,20 @@ func Test_HaltDeletesTimers(t *testing.T) {
 
 func Test_HaltActorTypes(t *testing.T) {
 	storage := &stubTimerStorage{}
+	// HaltActorTypes calls the factories of the given types concurrently.
+	var lock sync.Mutex
 	var halted, deactivated []string
 	factory := func(name string) *fake.FakeFactory {
 		return fake.NewFactory().
 			WithHaltAll(func(context.Context) error {
+				lock.Lock()
+				defer lock.Unlock()
 				halted = append(halted, name)
 				return nil
 			}).
 			WithDeactivateAll(func(context.Context) error {
+				lock.Lock()
+				defer lock.Unlock()
 				deactivated = append(deactivated, name)
 				return nil
 			})

@@ -32,15 +32,12 @@ type configurations struct {
 
 // The go linter does not yet understand that these functions are being used by
 // the generic operator.
-//
-//nolint:unused
 func (c *configurations) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	// Configuration doesn't have a List RPC, so we return empty list.
 	// The initial configuration is loaded at startup, and updates come via streaming.
 	return nil, nil
 }
 
-//nolint:unused
 func (c *configurations) close() error {
 	if c.Operator_ConfigurationUpdateClient != nil {
 		return c.CloseSend()
@@ -48,7 +45,6 @@ func (c *configurations) close() error {
 	return nil
 }
 
-//nolint:unused
 func (c *configurations) recv(ctx context.Context) (*loader.Event[configapi.Configuration], error) {
 	event, err := c.Recv()
 
@@ -76,7 +72,6 @@ func (c *configurations) recv(ctx context.Context) (*loader.Event[configapi.Conf
 	}, nil
 }
 
-//nolint:unused
 func (c *configurations) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	stream, err := opclient.ConfigurationUpdate(ctx, &operatorpb.ConfigurationUpdateRequest{
 		Namespace: ns,

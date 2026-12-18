@@ -51,6 +51,7 @@ func TestChildStartPriority(t *testing.T) {
 	got = o.childStartPriority(started)
 	require.NotNil(t, got)
 	assert.Equal(t, levelCritical, got.GetPriorityLevel(), "the parent's entry")
+	assert.NotSame(t, started.GetPriority(), got, "a new message, not the parent's")
 
 	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "the parent's default is not passed on")
 	got = o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other", Priority: &protos.Priority{PriorityLevel: levelLow.Enum()}})

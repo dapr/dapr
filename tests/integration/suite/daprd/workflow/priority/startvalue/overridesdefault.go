@@ -35,8 +35,8 @@ func init() {
 	suite.Register(new(overridesdefault))
 }
 
-// overridesdefault checks a workflow with no config entry uses the start value
-// instead of the default.
+// overridesdefault checks a workflow with no config entry uses the start level
+// instead of the default's, and the default's weight.
 type overridesdefault struct {
 	workflow *workflow.Workflow
 }

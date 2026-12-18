@@ -61,7 +61,7 @@ func TestOrdering(t *testing.T) {
 
 		s.Reset()
 		assert.Nil(t, s.Ordering, "a recreated instance starts unordered until its own create")
-		assert.Nil(t, savedMetadata(t, s).Ordering)
+		assert.Nil(t, savedMetadata(t, s).GetOrdering())
 	})
 }
 
