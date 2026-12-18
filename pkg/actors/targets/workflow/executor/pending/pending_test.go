@@ -207,3 +207,25 @@ func Test_concurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDeliverChecked(t *testing.T) {
+	p := New()
+	found, accepted := p.DeliverChecked("k", []byte("x"))
+	assert.False(t, found)
+	assert.False(t, accepted)
+
+	take := false
+	dereg := p.RegisterCheckedCallback("k", func(Result) bool { return take })
+	found, accepted = p.DeliverChecked("k", []byte("x"))
+	assert.True(t, found)
+	assert.False(t, accepted, "the waiter discarded it")
+	take = true
+	found, accepted = p.DeliverChecked("k", []byte("x"))
+	assert.True(t, found)
+	assert.True(t, accepted)
+	dereg()
+
+	defer p.RegisterCallback("u", func(Result) {})()
+	_, accepted = p.DeliverChecked("u", []byte("x"))
+	assert.True(t, accepted, "an unchecked waiter takes every delivery")
+}

@@ -30,6 +30,7 @@ import (
 	contribstate "github.com/dapr/components-contrib/state"
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wfengerrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
@@ -640,7 +641,23 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	s, ok := meta[todo.MetadataPurgeRetentionCall]
 	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 
-	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
+	if err = o.cleanupWorkflowStateInternal(ctx, state, !retentionCall); err != nil {
+		return err
+	}
+	o.purgeLocalReportRows(state)
+	return nil
+}
+
+// purgeLocalReportRows has the report rows a purged instance's activities on
+// this app may have left deleted, off the purge's path; see the report
+// package. Best effort: a row left behind is never read again.
+func (o *orchestrator) purgeLocalReportRows(state *wfenginestate.State) {
+	if o.purgeReportRows == nil {
+		return
+	}
+	if ids := report.LocalTaskIDs(state.History, o.appID); len(ids) > 0 {
+		o.purgeReportRows(o.actorID, ids, time.Now())
+	}
 }
 
 // retentionPurgeIsStale reports whether a retention purge names a different

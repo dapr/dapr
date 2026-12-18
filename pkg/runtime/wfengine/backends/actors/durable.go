@@ -54,6 +54,11 @@ func (abe *Actors) completeDurably(ctx context.Context, taskType, key, token str
 	if err != nil {
 		return ignoreUnknownTask(err)
 	}
+	if durable != nil && durable.ReportRow() {
+		// Written as a report row by the attempt that succeeded, whatever an
+		// earlier attempt did: durable, but not yet in the workflow.
+		return nil
+	}
 	if durable == nil {
 		if failed {
 			return status.Error(codes.Aborted, "result may not have been saved: an earlier attempt to deliver it failed")

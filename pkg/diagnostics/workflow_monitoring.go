@@ -151,11 +151,19 @@ const (
 	// disagreement). Complete side: the completion is either delivered
 	// straight into the local pending map of the receiving daprd
 	// (CompletionRouteCompleteLocal) or forwarded via the executor actor
-	// (CompletionRouteCompleteActor).
+	// (CompletionRouteCompleteActor). An activity result that the key's owner
+	// had no waiter for is then also counted when it is written as a report
+	// row (CompletionRouteReportRow).
+	// A waiter whose key's owner is, or was, another daprd
+	// (CompletionRouteWaitOrphan) takes its result from a report row
+	// (CompletionRouteOrphanReport).
 	CompletionRouteWaitLocal     = "wait_local"
 	CompletionRouteWaitWatch     = "wait_watch"
+	CompletionRouteWaitOrphan    = "wait_orphan"
 	CompletionRouteCompleteLocal = "complete_local"
 	CompletionRouteCompleteActor = "complete_actor"
+	CompletionRouteReportRow     = "report_row"
+	CompletionRouteOrphanReport  = "orphan_report"
 )
 
 type workflowMetrics struct {

@@ -36,7 +36,7 @@ type Result struct {
 // waiter is a single registration: a callback invoked with the result on the
 // delivering goroutine.
 type waiter struct {
-	cb func(Result)
+	cb func(Result) bool
 }
 
 type Pending struct {
@@ -61,6 +61,17 @@ func New() *Pending {
 // more than once; the consumer's arbiter settles exactly one delivery. A
 // superseded waiter's cancellation runs on the registering goroutine.
 func (p *Pending) RegisterCallback(key string, cb func(Result)) func() {
+	return p.RegisterCheckedCallback(key, func(r Result) bool {
+		cb(r)
+		return true
+	})
+}
+
+// RegisterCheckedCallback is RegisterCallback for a consumer that reports
+// whether it took a delivered completion: false when it discarded it, as
+// durabletask discards another dispatch's result by its completion token.
+// DeliverChecked returns the answer.
+func (p *Pending) RegisterCheckedCallback(key string, cb func(Result) bool) func() {
 	w := &waiter{cb: cb}
 	p.register(key, w)
 	return p.deregisterFunc(key, w)
@@ -92,11 +103,18 @@ func (p *Pending) deregisterFunc(key string, w *waiter) func() {
 // RegisterCallback) and its callback runs on the calling goroutine before
 // Deliver returns.
 func (p *Pending) Deliver(key string, data []byte) bool {
-	run, ok := p.DeliverDeferred(key, data)
-	if run != nil {
-		run()
+	found, _ := p.DeliverChecked(key, data)
+	return found
+}
+
+// DeliverChecked is Deliver that also reports whether the waiter took the
+// completion; see RegisterCheckedCallback.
+func (p *Pending) DeliverChecked(key string, data []byte) (found, accepted bool) {
+	run, ok := p.DeliverDeferredChecked(key, data)
+	if !ok {
+		return false, false
 	}
-	return ok
+	return true, run()
 }
 
 // Cancel cancels the waiter registered for key, reporting whether a waiter
@@ -113,26 +131,40 @@ func (p *Pending) Cancel(key string) bool {
 // waiter's invocation is returned as run for the caller to execute after
 // releasing them.
 func (p *Pending) DeliverDeferred(key string, data []byte) (run func(), ok bool) {
+	run2, ok := p.take(key, Result{Data: data})
+	if !ok {
+		return nil, false
+	}
+	return func() { run2() }, true
+}
+
+// DeliverDeferredChecked is DeliverDeferred whose run reports whether the
+// waiter took the completion; see RegisterCheckedCallback.
+func (p *Pending) DeliverDeferredChecked(key string, data []byte) (run func() bool, ok bool) {
 	return p.take(key, Result{Data: data})
 }
 
 // CancelDeferred is Cancel with the DeliverDeferred contract.
 func (p *Pending) CancelDeferred(key string) (run func(), ok bool) {
-	return p.take(key, Result{Cancelled: true})
+	run2, ok := p.take(key, Result{Cancelled: true})
+	if !ok {
+		return nil, false
+	}
+	return func() { run2() }, true
 }
 
 // take delivers res to the waiter for key. The waiter stays registered (see
 // RegisterCallback) and its invocation is handed back as a thunk so it never
 // runs under the registry lock (the continuation it carries can re-enter
 // this registry or the caller's locks).
-func (p *Pending) take(key string, res Result) (func(), bool) {
+func (p *Pending) take(key string, res Result) (func() bool, bool) {
 	p.mu.Lock()
 	w, ok := p.m[key]
 	p.mu.Unlock()
 	if !ok {
 		return nil, false
 	}
-	return func() { w.cb(res) }, true
+	return func() bool { return w.cb(res) }, true
 }
 
 func (p *Pending) Len() int {

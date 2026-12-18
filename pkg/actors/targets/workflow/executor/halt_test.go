@@ -521,7 +521,7 @@ func Test_cancelAfterRetirementIsRetried(t *testing.T) {
 	const key = "wf9"
 
 	e := f.GetOrCreate(key).(*executor)
-	parked, canc := e.deactivate()
+	parked, canc := e.deactivate(false)
 	require.Empty(t, parked)
 	require.Empty(t, canc.taskType)
 

@@ -33,7 +33,60 @@ const (
 	// "false" when it was not. A call that delivered nothing on this daprd,
 	// or whose result no work item took, does not set it.
 	MetadataSaved = "saved"
+
+	// MetadataDelivered is a response header of Complete: "true" when the
+	// result was handed to a waiter on this daprd. Daprds that predate it set
+	// no such header.
+	MetadataDelivered = "delivered"
+
+	// MetadataReportRow is a response header of Complete: "true" when an
+	// activity result with no waiter on this daprd was written as a report
+	// row (see the report package) for the daprd that dispatched it. The row
+	// is durable, but the workflow does not have the result yet.
+	MetadataReportRow = "reportrow"
+
+	// MetadataNudge marks a WatchComplete stream that wants to be told when
+	// a report row is written for its key: a response with MetadataReportRow
+	// "true", which carries the report written and its MetadataSavedMs. A
+	// stream that attaches after a write in the actor's activation gets the
+	// last one at once. Daprds that predate it serve the stream as a watch
+	// for the result itself.
+	MetadataNudge = "nudge"
+
+	// MetadataSavedMs is the save time, in Unix milliseconds, of the report
+	// a nudge carries, which tells it apart in its row.
+	MetadataSavedMs = "savedms"
+
+	// MetadataNudgeOpen marks every response on a nudge stream of an owner
+	// that writes report rows. Each attach of a stream first sends it alone,
+	// with no report, so the dispatcher knows its stream is open, after a
+	// reconnect too, and that its owner has nothing parked for it to claim.
+	MetadataNudgeOpen = "nudgeopen"
+
+	// MetadataClaimResult marks a Claim that takes only a parked result and
+	// leaves a parked cancellation for the waiter it is for. Daprds that
+	// predate it serve the claim as before.
+	MetadataClaimResult = "claimresult"
+
+	// headerTrue is the value of a set boolean metadata or header.
+	headerTrue = "true"
 )
+
+func metadataTrue(md map[string]*internalsv1pb.ListStringValue, key string) bool {
+	v, ok := md[key]
+	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == headerTrue
+}
+
+func headerResponse(headers map[string]string) *internalsv1pb.InternalInvokeResponse {
+	res := &internalsv1pb.InternalInvokeResponse{
+		Status:  &internalsv1pb.Status{Code: int32(codes.OK)},
+		Headers: make(map[string]*internalsv1pb.ListStringValue, len(headers)),
+	}
+	for k, v := range headers {
+		res.Headers[k] = &internalsv1pb.ListStringValue{Values: []string{v}}
+	}
+	return res
+}
 
 func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 	if v, ok := req.GetMetadata()[MetadataCompletionToken]; ok && len(v.GetValues()) > 0 {
@@ -49,17 +102,23 @@ func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 // activity work item hands over a Durable only when its worker advertised
 // WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, so other activity completions are
 // answered at once.
-func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func()) (*internalsv1pb.InternalInvokeResponse, error) {
+func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func() bool) (*internalsv1pb.InternalInvokeResponse, error) {
+	delivered := map[string]string{MetadataDelivered: headerTrue}
 	if e.durables == nil {
-		run()
-		return nil, nil
+		if !run() {
+			return e.rejected(ctx, req)
+		}
+		return headerResponse(delivered), nil
 	}
 
 	receipt := e.durables.Expect(taskTypeOf(req, e.actorID), e.actorID, completionTokenOf(req))
-	run()
+	accepted := run()
 	durable := receipt.Close()
+	if !accepted {
+		return e.rejected(ctx, req)
+	}
 	if durable == nil {
-		return nil, nil
+		return headerResponse(delivered), nil
 	}
 
 	// A save that settled as ctx ended is still reported.
@@ -73,10 +132,6 @@ func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.Intern
 		}
 	}
 
-	return &internalsv1pb.InternalInvokeResponse{
-		Status: &internalsv1pb.Status{Code: int32(codes.OK)},
-		Headers: map[string]*internalsv1pb.ListStringValue{
-			MetadataSaved: {Values: []string{strconv.FormatBool(durable.Err() == nil)}},
-		},
-	}, nil
+	delivered[MetadataSaved] = strconv.FormatBool(durable.Err() == nil)
+	return headerResponse(delivered), nil
 }
