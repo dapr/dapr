@@ -1841,3 +1841,19 @@ spec:
 	_, err = LoadStandaloneConfiguration(path)
 	require.ErrorContains(t, err, "invalid fairnessWeight 0")
 }
+
+func TestValidateTracingSpecOtelTimeout(t *testing.T) {
+	conf := func(timeout *time.Duration) *Configuration {
+		return &Configuration{Spec: ConfigurationSpec{
+			TracingSpec: &TracingSpec{Otel: &OtelSpec{Timeout: timeout}},
+		}}
+	}
+	negative := -5 * time.Second
+	require.ErrorContains(t, conf(&negative).validate(), "must not be negative")
+	zero := time.Duration(0)
+	require.NoError(t, conf(&zero).validate())
+	positive := 5 * time.Second
+	require.NoError(t, conf(&positive).validate())
+	require.NoError(t, conf(nil).validate())
+	require.NoError(t, (&Configuration{}).validate())
+}
