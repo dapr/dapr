@@ -62,12 +62,16 @@ func nameOf(req *loops.TriggerRequest) string {
 	return req.Job.GetMetadata().GetConcurrencyKey()
 }
 
-func TestQueue_InstanceKey(t *testing.T) {
+func TestQueue_GroupOf(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "wf-1", instanceKey("wf-1::3::0"))
-	assert.Equal(t, "a::b", instanceKey("a::b::3::0"), "instance IDs may contain the separator")
-	assert.Equal(t, "plain", instanceKey("plain"))
-	assert.Equal(t, "one::two", instanceKey("one::two"), "fewer than two separators is not an activity ID")
+	meta := &schedulerv1pb.JobMetadata{Target: &schedulerv1pb.JobTargetMetadata{Type: &schedulerv1pb.JobTargetMetadata_Actor{
+		Actor: &schedulerv1pb.TargetActorReminder{Type: testActorType, Id: "wf-1::3::0"},
+	}}}
+	assert.Equal(t, "wf-1::3::0", groupOf(meta), "unset is the actor ID, never parsed")
+	meta.GroupKey = new("wf-1")
+	assert.Equal(t, "wf-1", groupOf(meta))
+	meta.GroupKey = new("")
+	assert.Empty(t, groupOf(meta), "an empty group key is one group")
 }
 
 func TestQueue_LevelOfAndWeightOf(t *testing.T) {
@@ -102,6 +106,7 @@ func TestQueue_TryDispatchOneRotates(t *testing.T) {
 			Target: &schedulerv1pb.JobTargetMetadata{Type: &schedulerv1pb.JobTargetMetadata_Actor{
 				Actor: &schedulerv1pb.TargetActorReminder{Type: testActorType, Id: id},
 			}},
+			GroupKey: new(testGroupKey(id)),
 		}}}
 	}
 	a1, a2, a3, b1, c1 := mk("a::1::0"), mk("a::2::0"), mk("a::3::0"), mk("b::1::0"), mk("c::1::0")

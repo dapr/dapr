@@ -66,17 +66,17 @@ var (
 		"scheduler/concurrency_throttled_total",
 		"Total number of triggers that were throttled by global concurrency limits.",
 		stats.UnitDimensionless)
-	workflowActivityBacklogGauge = stats.Int64(
-		"scheduler/workflow_activity_backlog",
-		"Current number of pull-dispatched workflow activities waiting for a free sidecar slot on this scheduler instance, by namespace, app_id, activity_name and priority_level.",
+	pullBacklogGauge = stats.Int64(
+		"scheduler/pull_backlog",
+		"Current number of pull-dispatched triggers waiting for a free sidecar slot on this scheduler instance, by namespace, actor_type and priority_level.",
 		stats.UnitDimensionless)
-	workflowActivityInflightGauge = stats.Int64(
-		"scheduler/workflow_activity_inflight",
-		"Current number of pull-dispatched workflow activities this scheduler instance handed to a sidecar and that have not finished, by namespace, app_id, activity_name and priority_level.",
+	pullInflightGauge = stats.Int64(
+		"scheduler/pull_inflight",
+		"Current number of pull-dispatched triggers this scheduler instance handed to a sidecar and that have not finished, by namespace, actor_type and priority_level.",
 		stats.UnitDimensionless)
-	workflowActivityRefusedTotal = stats.Int64(
-		"scheduler/workflow_activity_refused_total",
-		"Total number of pull-dispatched workflow activities a sidecar refused with NO_CAPACITY, by namespace, app_id and activity_name.",
+	pullRefusedTotal = stats.Int64(
+		"scheduler/pull_refused_total",
+		"Total number of pull-dispatched triggers a sidecar refused with NO_CAPACITY, by namespace and actor_type.",
 		stats.UnitDimensionless)
 	jobsDeletedTotal = stats.Int64(
 		"scheduler/jobs_deleted_total",
@@ -124,8 +124,6 @@ var (
 	tagReason         = tag.MustNewKey("reason")
 	tagNamespace      = tag.MustNewKey("namespace")
 	tagActorType      = tag.MustNewKey("actor_type")
-	tagAppID          = tag.MustNewKey("app_id")
-	tagActivityName   = tag.MustNewKey("activity_name")
 	tagPriorityLevel  = tag.MustNewKey("priority_level")
 )
 
@@ -334,46 +332,35 @@ func RecordConcurrencyThrottled(key string) {
 	)
 }
 
-// RecordWorkflowActivityBacklog records the number of pull-dispatched
-// activities of one name waiting for a free sidecar slot on this scheduler
-// instance.
-func RecordWorkflowActivityBacklog(namespace, appID, activityName, priorityLevel string, count int64) {
-	recordWorkflowActivityLevel(workflowActivityBacklogGauge, namespace, appID, activityName, priorityLevel, count)
+// RecordPullBacklog records the pull triggers of one actor type waiting for a slot.
+func RecordPullBacklog(namespace, actorType, priorityLevel string, count int64) {
+	recordPullLevel(pullBacklogGauge, namespace, actorType, priorityLevel, count)
 }
 
-// RecordWorkflowActivityInflight records the number of pull-dispatched
-// activities of one name this scheduler instance handed to a sidecar and that
-// have not finished.
-func RecordWorkflowActivityInflight(namespace, appID, activityName, priorityLevel string, count int64) {
-	recordWorkflowActivityLevel(workflowActivityInflightGauge, namespace, appID, activityName, priorityLevel, count)
+// RecordPullInflight records the pull triggers of one actor type running on a sidecar.
+func RecordPullInflight(namespace, actorType, priorityLevel string, count int64) {
+	recordPullLevel(pullInflightGauge, namespace, actorType, priorityLevel, count)
 }
 
-func recordWorkflowActivityLevel(measure *stats.Int64Measure, namespace, appID, activityName, priorityLevel string, count int64) {
+func recordPullLevel(measure *stats.Int64Measure, namespace, actorType, priorityLevel string, count int64) {
 	stats.RecordWithTags(context.Background(),
 		utils.WithTags(measure.Name(),
 			tagNamespace, namespace,
-			tagAppID, appID,
-			tagActivityName, activityName,
+			tagActorType, actorType,
 			tagPriorityLevel, priorityLevel,
 		),
 		measure.M(count),
 	)
 }
 
-// RecordWorkflowActivityRefused counts a pull-dispatched activity a sidecar
-// refused with NO_CAPACITY because another scheduler took its last slot.
-func RecordWorkflowActivityRefused(namespace, appID, activityName string) {
-	recordWorkflowActivity(workflowActivityRefusedTotal, namespace, appID, activityName, 1)
-}
-
-func recordWorkflowActivity(measure *stats.Int64Measure, namespace, appID, activityName string, count int64) {
+// RecordPullRefused counts a pull trigger a sidecar refused with NO_CAPACITY.
+func RecordPullRefused(namespace, actorType string) {
 	stats.RecordWithTags(context.Background(),
-		utils.WithTags(measure.Name(),
+		utils.WithTags(pullRefusedTotal.Name(),
 			tagNamespace, namespace,
-			tagAppID, appID,
-			tagActivityName, activityName,
+			tagActorType, actorType,
 		),
-		measure.M(count),
+		pullRefusedTotal.M(1),
 	)
 }
 
@@ -459,9 +446,9 @@ func InitMetrics() error {
 		utils.NewMeasureView(concurrencyInflightGauge, []tag.Key{tagConcurrencyKey}, view.LastValue()),
 		utils.NewMeasureView(concurrencyPendingGauge, []tag.Key{tagConcurrencyKey}, view.LastValue()),
 		utils.NewMeasureView(concurrencyThrottledTotal, []tag.Key{tagConcurrencyKey}, view.Count()),
-		utils.NewMeasureView(workflowActivityBacklogGauge, []tag.Key{tagNamespace, tagAppID, tagActivityName, tagPriorityLevel}, view.LastValue()),
-		utils.NewMeasureView(workflowActivityInflightGauge, []tag.Key{tagNamespace, tagAppID, tagActivityName, tagPriorityLevel}, view.LastValue()),
-		utils.NewMeasureView(workflowActivityRefusedTotal, []tag.Key{tagNamespace, tagAppID, tagActivityName}, view.Count()),
+		utils.NewMeasureView(pullBacklogGauge, []tag.Key{tagNamespace, tagActorType, tagPriorityLevel}, view.LastValue()),
+		utils.NewMeasureView(pullInflightGauge, []tag.Key{tagNamespace, tagActorType, tagPriorityLevel}, view.LastValue()),
+		utils.NewMeasureView(pullRefusedTotal, []tag.Key{tagNamespace, tagActorType}, view.Count()),
 		utils.NewMeasureView(jobsDeletedTotal, []tag.Key{tagType}, view.Count()),
 		utils.NewMeasureView(jobsBulkDeletedTotal, []tag.Key{}, view.Count()),
 		utils.NewMeasureView(jobsCreatedFailedTotal, []tag.Key{tagType}, view.Count()),

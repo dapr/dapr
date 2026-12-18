@@ -67,7 +67,7 @@ func (p *priority) Run(t *testing.T, ctx context.Context) {
 	schedule("critical", schedulerv1.PriorityLevel_PRIORITY_LEVEL_CRITICAL)
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 5.0, p.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_backlog", "app_id:"+appID), 0)
+		assert.InDelta(c, 5.0, p.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType), 0)
 	}, time.Second*20, time.Millisecond*10)
 
 	for _, want := range []string{"critical", "high", "unset", "low", "background"} {

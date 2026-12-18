@@ -52,6 +52,9 @@ type CreateReminderRequest struct {
 	// workflows this is the workflow name.
 	ConcurrencyKey *string `json:"-"`
 
+	// GroupKey round robins waiting pull triggers, ex: the workflow instance ID.
+	GroupKey *string `json:"-"`
+
 	// Pull asks the scheduler to deliver the reminder to any sidecar hosting
 	// the actor type that has a free per-stream slot, to be executed there
 	// rather than on the placement owner. Used by pull-dispatched activities.

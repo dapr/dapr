@@ -99,7 +99,7 @@ func (h *hashed) Run(t *testing.T, ctx context.Context) {
 
 	// Hashed dispatch never parks work in the scheduler.
 	for key := range h.workflow.Scheduler().Metrics(t, ctx).All() {
-		assert.NotContains(t, key, "workflow_activity_backlog", "unexpected pull backlog metric")
+		assert.NotContains(t, key, "pull_backlog", "unexpected pull backlog metric")
 	}
 
 	close(releaseCh)
