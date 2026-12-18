@@ -68,7 +68,7 @@ spec:
 	c.proxy = proxy.New(t, c.sched, proxy.WithWatchHostsResponseFn(func(resp *schedulerv1pb.WatchHostsResponse) {
 		if c.off.Load() {
 			for _, host := range resp.GetHosts() {
-				host.SupportsPullSlots = false
+				host.SupportsPullGrants = false
 			}
 		}
 	}))
@@ -113,7 +113,7 @@ func (c *capabilityoff) Run(t *testing.T, ctx context.Context) {
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
 		assert.Equal(col, int64(1), started.Load())
 	}, time.Second*20, time.Millisecond*10)
-	c.sched.WaitUntilPullInflight(t, ctx, 1, "app_id:"+capabilityoffAppID)
+	c.sched.WaitUntilPullInflight(t, ctx, 1, "actor_type:dapr.internal.default."+capabilityoffAppID+".activity")
 	assert.False(t, c.logline.Contains("Pull activity dispatch is configured but not every scheduler"))
 
 	c.off.Store(true)

@@ -112,7 +112,7 @@ func (p *pername) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(c, int64(1), cheap.Load())
 	}, time.Second*20, time.Millisecond*10)
 
-	p.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "app_id:pull-pername", "activity_name:Transcode")
+	p.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "actor_type:dapr.internal.default.pull-pername.activity")
 
 	time.Sleep(time.Second)
 	assert.Equal(t, int64(1), transcoding.Load())

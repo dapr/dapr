@@ -15,26 +15,26 @@ package pull
 
 import "github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 
-// gauge counts pull triggers by app, activity name and priority level and
-// publishes each count as it changes.
+// gauge counts pull triggers by actor type and priority level and publishes
+// each count as it changes.
 type gauge struct {
-	record func(namespace, appID, activityName, priorityLevel string, count int64)
+	record func(namespace, actorType, priorityLevel string, count int64)
 	counts map[gaugeKey]int64
 }
 
 type gaugeKey struct {
-	appID, name, level string
+	namespace, actorType, level string
 }
 
-func newGauge(record func(namespace, appID, activityName, priorityLevel string, count int64)) *gauge {
+func newGauge(record func(namespace, actorType, priorityLevel string, count int64)) *gauge {
 	return &gauge{record: record, counts: make(map[gaugeKey]int64)}
 }
 
 func (g *gauge) add(req *loops.TriggerRequest, delta int64) {
 	meta := req.Job.GetMetadata()
-	key := gaugeKey{appID: meta.GetAppId(), name: meta.GetConcurrencyKey(), level: levelName(levelOf(req))}
+	key := gaugeKey{namespace: meta.GetNamespace(), actorType: meta.GetTarget().GetActor().GetType(), level: levelName(levelOf(req))}
 	g.counts[key] += delta
-	g.record(meta.GetNamespace(), key.appID, key.name, key.level, g.counts[key])
+	g.record(key.namespace, key.actorType, key.level, g.counts[key])
 	if g.counts[key] == 0 {
 		delete(g.counts, key)
 	}

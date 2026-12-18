@@ -34,9 +34,9 @@ type EventConn interface{ isEventConn() }
 type ReloadClients struct {
 	*hostbase
 	Addresses []string
-	// SupportsPullSlots is true when every scheduler host advertises
-	// Host.supports_pull_slots.
-	SupportsPullSlots bool
+	// SupportsPullGrants is true when every scheduler host advertises
+	// Host.supports_pull_grants.
+	SupportsPullGrants bool
 }
 
 type Connect struct {
@@ -44,8 +44,8 @@ type Connect struct {
 	Clients    []schedulerv1pb.SchedulerClient
 	CloseConns []context.CancelFunc
 	// Addresses holds the scheduler address of each client.
-	Addresses         []string
-	SupportsPullSlots bool
+	Addresses          []string
+	SupportsPullGrants bool
 }
 
 type Disconnect struct {

@@ -135,18 +135,18 @@ func TestHandleHostsPullSupport(t *testing.T) {
 		hosts := make([]*schedulerv1pb.Host, len(pull))
 		for i, p := range pull {
 			addr := "127.0.0.1:" + strconv.Itoa(i+1)
-			hosts[i] = &schedulerv1pb.Host{Address: addr, SupportsPullSlots: p, Leader: addr == leader}
+			hosts[i] = &schedulerv1pb.Host{Address: addr, SupportsPullGrants: p, Leader: addr == leader}
 		}
 		return &schedulerv1pb.WatchHostsResponse{Hosts: hosts}
 	}
 
 	require.NoError(t, w.handleHosts(t.Context(), resp("", true, false)))
 	require.Len(t, reloads, 1)
-	assert.False(t, reloads[0].SupportsPullSlots, "one older scheduler disables pull dispatch")
+	assert.False(t, reloads[0].SupportsPullGrants, "one older scheduler disables pull dispatch")
 
 	require.NoError(t, w.handleHosts(t.Context(), resp("", true, true)))
 	require.Len(t, reloads, 2, "the last scheduler upgrading in place reconnects")
-	assert.True(t, reloads[1].SupportsPullSlots)
+	assert.True(t, reloads[1].SupportsPullGrants)
 
 	require.NoError(t, w.handleHosts(t.Context(), resp("127.0.0.1:2", true, true)))
 	assert.Len(t, reloads, 2, "a leader change alone does not reconnect")

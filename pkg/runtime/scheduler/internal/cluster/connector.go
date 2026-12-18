@@ -33,10 +33,9 @@ type connector struct {
 	actors   router.Interface
 	wfengine wfengine.Interface
 
-	addr              string
-	pull              *Pull
-	pullActorType     string
-	supportsPullSlots bool
+	addr          string
+	pull          *Pull
+	pullActorType string
 }
 
 // run starts the scheduler connector, retrying on failures so that a single
@@ -96,10 +95,9 @@ func (c *connector) run(ctx context.Context) error {
 			actors:   c.actors,
 			wfengine: c.wfengine,
 
-			addr:              c.addr,
-			pull:              c.pull,
-			pullActorType:     c.pullActorType,
-			supportsPullSlots: c.supportsPullSlots,
+			addr:          c.addr,
+			pull:          c.pull,
+			pullActorType: c.pullActorType,
 		}).run(ctx)
 		if err == nil {
 			log.Infof("Scheduler stream disconnected")
@@ -120,15 +118,14 @@ func (c *connector) run(ctx context.Context) error {
 }
 
 // initial returns the request that opens a stream. With pull dispatch it
-// carries the current free slots and the pull reminders this sidecar still
-// holds from earlier streams to the same scheduler.
+// carries the actor type this sidecar grants slots for and the pull
+// reminders it still holds from earlier streams to the same scheduler.
 func (c *connector) initial() *schedulerv1pb.WatchJobsRequest {
 	if c.pull == nil {
 		return c.req
 	}
 	req := proto.Clone(c.req).(*schedulerv1pb.WatchJobsRequest)
-	free, _ := c.wfengine.ActivityFreeSlots()
-	req.GetInitial().PullSlots = []*schedulerv1pb.PullSlots{{ActorType: c.pullActorType, Free: free}}
+	req.GetInitial().PullActorTypes = []string{c.pullActorType}
 	req.GetInitial().InflightReminders = c.pull.refs(c.addr)
 	return req
 }

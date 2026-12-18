@@ -111,7 +111,7 @@ func (r *reattach) Run(t *testing.T, ctx context.Context) {
 	}, time.Second*20, time.Millisecond*10)
 
 	gauge := func(name string) float64 {
-		return r.sched.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_"+name, "app_id:"+reattachAppID)
+		return r.sched.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_"+name, "actor_type:dapr.internal.default."+reattachAppID+".activity")
 	}
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.InDelta(c, 1.0, gauge("inflight"), 0)

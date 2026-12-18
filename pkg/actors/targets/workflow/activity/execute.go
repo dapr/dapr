@@ -20,7 +20,6 @@ import (
 	"time"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
-	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/claim"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/inflight"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -89,7 +88,7 @@ func (a *activity) executeActivity(ctx context.Context, reminder *actorapi.Remin
 					return gerr
 				}
 			}
-			return a.runOwned(ctx, key, call, activityName, workflowID, taskEvent, invocation, reminder.ExecuteLocally)
+			return a.runOwned(ctx, key, call, activityName, workflowID, taskEvent, invocation, reminder.PullSlot)
 		}
 
 		// Another arrival owns this scheduling (in flight, or its outcome is
@@ -100,11 +99,7 @@ func (a *activity) executeActivity(ctx context.Context, reminder *actorapi.Remin
 			if errors.Is(ferr, errResultUndelivered) {
 				return nil
 			}
-			// A refused pull owner did not run the activity: contend again,
-			// under this delivery's own dispatch mode.
-			if !errors.Is(ferr, actorerrors.ErrNoCapacity) {
-				return ferr
-			}
+			return ferr
 		}
 		// claim() evicts the stale entry (unblocking parked followers into
 		// their retry chains) and re-contends for ownership.

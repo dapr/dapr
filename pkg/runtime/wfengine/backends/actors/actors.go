@@ -123,7 +123,7 @@ type Options struct {
 
 	// MaxConcurrentActivityInvocations is the per-sidecar activity cap, the
 	// same value the engine's activity worker is limited to. 0 means no cap.
-	// It bounds the free slots reported for pull dispatch.
+	// It bounds the slots granted for pull dispatch.
 	MaxConcurrentActivityInvocations int32
 
 	RetentionPolicy *config.WorkflowStateRetentionPolicy
@@ -411,17 +411,12 @@ func (abe *Actors) factoryOptions() workflow.Options {
 				wi.NewEvent.GetTaskScheduled().GetName(),
 				wi.NewEvent.GetEventId())
 
-			pull, _ := wi.Properties[todo.PullProperty].(bool)
 			if err := abe.requireLocalExecutor(); err != nil {
-				if pull {
-					// Nothing here can run it: the scheduler picks another
-					// sidecar instead of failing the trigger.
-					return actorerrors.ErrNoCapacity
-				}
 				return err
 			}
-			if !abe.reserveActivity(pull) {
-				return actorerrors.ErrNoCapacity
+			// A granted pull delivery already holds its slot.
+			if take, _ := wi.Properties[todo.PullSlotProperty].(func() bool); take == nil || !take() {
+				abe.reserveActivity()
 			}
 
 			select {

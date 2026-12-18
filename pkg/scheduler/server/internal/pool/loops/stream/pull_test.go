@@ -28,13 +28,14 @@ import (
 	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
 )
 
-func (s *suite) deliver(t *testing.T, req *loops.TriggerRequest) uint64 {
+func (s *suite) deliver(t *testing.T, req *loops.TriggerRequest) *schedulerv1pb.WatchJobsResponse {
 	t.Helper()
 	s.streamLoop.Enqueue(req)
 	resp, err := s.clientstream.Recv()
 	require.NoError(t, err)
-	assert.Equal(t, req.Repark != nil, resp.GetPull(), "only a pull dispatch is delivered as pull")
-	return resp.GetId()
+	assert.Equal(t, req.Orphan != nil, resp.GetPull(), "only a pull dispatch is delivered as pull")
+	assert.Equal(t, req.Granted, resp.GetGranted(), "only a delivery using a grant is marked granted")
+	return resp
 }
 
 func (s *suite) result(t *testing.T, res *schedulerv1pb.WatchJobsRequestResult) {
@@ -65,41 +66,84 @@ func (s *suite) shutdown(t *testing.T) {
 func Test_StreamPull(t *testing.T) {
 	t.Parallel()
 
-	t.Run("NO_CAPACITY calls Repark instead of resolving", func(t *testing.T) {
+	t.Run("a pull delivery is marked pull, and granted when it uses a grant", func(t *testing.T) {
 		t.Parallel()
 		suite := newSuite(t)
 
-		var reparked atomic.Bool
 		var resolved atomic.Pointer[api.TriggerResponseResult]
-		id := suite.deliver(t, &loops.TriggerRequest{
-			Job:      &internalsv1pb.JobEvent{Name: "pulled"},
-			ResultFn: func(r api.TriggerResponseResult) { resolved.Store(&r) },
-			Repark:   func() { reparked.Store(true) },
+		resultFn := func(r api.TriggerResponseResult) { resolved.Store(&r) }
+		granted := suite.deliver(t, &loops.TriggerRequest{
+			Job:      &internalsv1pb.JobEvent{Name: "granted"},
+			ResultFn: resultFn,
+			Orphan:   func() {},
+			Granted:  true,
 		})
-		suite.result(t, &schedulerv1pb.WatchJobsRequestResult{Id: id, Status: schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY})
+		assert.Equal(t, "granted", granted.GetName())
 
+		// A reminder handed back to the sidecar already running it takes no
+		// slot.
+		claimed := suite.deliver(t, &loops.TriggerRequest{
+			Job:      &internalsv1pb.JobEvent{Name: "claimed"},
+			ResultFn: resultFn,
+			Orphan:   func() {},
+		})
+		assert.Equal(t, "claimed", claimed.GetName())
+
+		suite.result(t, &schedulerv1pb.WatchJobsRequestResult{Id: granted.GetId(), Status: schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS})
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.True(c, reparked.Load())
+			if ptr := resolved.Load(); assert.NotNil(c, ptr) {
+				assert.Equal(c, api.TriggerResponseResult_SUCCESS, *ptr)
+			}
 		}, time.Second*5, time.Millisecond*10)
-		assert.Nil(t, resolved.Load())
 
-		// Without a repark hook the refusal is a failure.
-		suite.roundTrip(t, "plain", id+1, schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY, api.TriggerResponseResult_FAILED)
+		suite.roundTrip(t, "plain", claimed.GetId()+1, schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS, api.TriggerResponseResult_SUCCESS)
 		suite.shutdown(t)
 	})
 
-	t.Run("pull slots are forwarded with the stream's index", func(t *testing.T) {
+	t.Run("pull grants are forwarded with the stream's index", func(t *testing.T) {
 		t.Parallel()
 		suite := newSuite(t)
 
 		require.NoError(t, suite.clientstream.Send(&schedulerv1pb.WatchJobsRequest{
-			WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullSlots{
-				PullSlots: &schedulerv1pb.PullSlots{ActorType: "activity", Free: 3},
+			WatchJobRequestType: &schedulerv1pb.WatchJobsRequest_PullGrant{
+				PullGrant: &schedulerv1pb.PullGrant{ActorType: "activity", Count: 3},
 			},
 		}))
-		suite.expectEvent(t, &loops.PullSlotsUpdate{Namespace: "ns", StreamIDx: 123, AppID: "app-id", ActorType: "activity", Free: 3})
+		suite.expectEvent(t, &loops.PullGrant{Namespace: "ns", StreamIDx: 123, ActorType: "activity", Count: 3})
 
 		suite.roundTrip(t, "alive", 1, schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS, api.TriggerResponseResult_SUCCESS)
+		suite.shutdown(t)
+	})
+
+	t.Run("pull demand is sent in order with deliveries and carries no job", func(t *testing.T) {
+		t.Parallel()
+		suite := newSuite(t)
+
+		var resolved atomic.Pointer[api.TriggerResponseResult]
+		pulled := suite.deliver(t, &loops.TriggerRequest{
+			Job:      &internalsv1pb.JobEvent{Name: "pulled"},
+			ResultFn: func(r api.TriggerResponseResult) { resolved.Store(&r) },
+			Orphan:   func() {},
+			Granted:  true,
+		})
+
+		demand := &schedulerv1pb.PullDemand{
+			ActorType: "activity",
+			Waiting:   2,
+			Level:     schedulerv1pb.PriorityLevel_PRIORITY_LEVEL_HIGH,
+			Returned:  1,
+		}
+		suite.streamLoop.Enqueue(&loops.PullDemand{Demand: demand})
+		resp, err := suite.clientstream.Recv()
+		require.NoError(t, err)
+		assert.True(t, proto.Equal(&schedulerv1pb.WatchJobsResponse{PullDemand: demand}, resp), "unexpected demand: %v", resp)
+
+		// The demand took no trigger id.
+		suite.result(t, &schedulerv1pb.WatchJobsRequestResult{Id: pulled.GetId(), Status: schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS})
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.NotNil(c, resolved.Load())
+		}, time.Second*5, time.Millisecond*10)
+		suite.roundTrip(t, "alive", pulled.GetId()+1, schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS, api.TriggerResponseResult_SUCCESS)
 		suite.shutdown(t)
 	})
 

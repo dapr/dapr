@@ -101,7 +101,7 @@ func (r *redeliver) Run(t *testing.T, ctx context.Context) {
 		}
 	}, time.Second*20, time.Millisecond*10)
 	survivor := 1 - victim
-	r.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "app_id:pull-redeliver")
+	r.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "actor_type:dapr.internal.default.pull-redeliver.activity")
 
 	// The turn that scheduled the activity must be acknowledged first: a
 	// replacement replica would otherwise run it again and schedule the
@@ -113,7 +113,7 @@ func (r *redeliver) Run(t *testing.T, ctx context.Context) {
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int64(1), started[survivor].Load(), "the scheduler must redeliver the lost activity to the surviving sidecar")
 	}, time.Second*60, time.Millisecond*10)
-	r.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "app_id:pull-redeliver")
+	r.workflow.Scheduler().WaitUntilPullInflight(t, ctx, 1, "actor_type:dapr.internal.default.pull-redeliver.activity")
 
 	close(release[survivor])
 	_, err = clients[survivor].WaitForWorkflowCompletion(ctx, id)

@@ -53,12 +53,13 @@ func (s *gatedropped) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 	}
 
-	limited := sidecar("addr-1", free(3))
+	limited := sidecar("addr-1")
 	limited.ConcurrencyLimits = []*schedulerv1.ConcurrencyLimit{{
 		Target:        &schedulerv1.ConcurrencyLimit_Actor{Actor: &schedulerv1.ConcurrencyLimitActor{Type: actorType}},
 		MaxConcurrent: 1,
 	}}
 	stream := s.scheduler.WatchJobsStream(t, ctx, limited)
+	stream.Slots(actorType, 3)
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	schedule("first", "instance1::0")
 	require.Equal(t, "first", stream.Recv().GetName())
@@ -67,7 +68,8 @@ func (s *gatedropped) Run(t *testing.T, ctx context.Context) {
 	stream.Close()
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 0)
 	first := reminder("instance1::0", "first")
-	stream = s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(2), first))
+	stream = s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", first))
+	stream.Slots(actorType, 2)
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	schedule("second", "instance2::0")

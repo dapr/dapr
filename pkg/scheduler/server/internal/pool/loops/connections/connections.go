@@ -113,7 +113,7 @@ func (c *connections) newPull() *pull.Dispatcher {
 		AcquireGates: c.acquireTriggerGates,
 		ReleaseGates: func(keys []string) {
 			// A pull trigger without gates frees nothing on its way out:
-			// only a slot report does.
+			// only a grant does.
 			if len(keys) == 0 {
 				return
 			}
@@ -137,8 +137,8 @@ func (c *connections) Handle(ctx context.Context, event loops.EventConn) error {
 		c.handleConcurrencyRelease(e)
 	case *loops.SchedulerInfoUpdate:
 		c.handleSchedulerInfoUpdate(e)
-	case *loops.PullSlotsUpdate:
-		c.pull.HandleSlots(e)
+	case *loops.PullGrant:
+		c.pull.HandleGrant(e)
 	case *loops.PullResult:
 		c.pull.HandleResult(e)
 	case *loops.ConnRun:

@@ -36,6 +36,8 @@ type Fake struct {
 	clientFn             func() backend.TaskHubClient
 	runtimeMetadataFn    func() *runtimev1pb.MetadataWorkflows
 	activityFreeSlotsFn  func() (uint32, <-chan struct{})
+	reserveSlotFn        func() bool
+	releaseSlotFn        func()
 }
 
 func New() *Fake {
@@ -117,6 +119,29 @@ func (f *Fake) ActivityFreeSlots() (uint32, <-chan struct{}) {
 		return 0, nil
 	}
 	return f.activityFreeSlotsFn()
+}
+
+func (f *Fake) WithReserveActivitySlot(fn func() bool) *Fake {
+	f.reserveSlotFn = fn
+	return f
+}
+
+func (f *Fake) ReserveActivitySlot() bool {
+	if f.reserveSlotFn == nil {
+		return false
+	}
+	return f.reserveSlotFn()
+}
+
+func (f *Fake) WithReleaseActivitySlot(fn func()) *Fake {
+	f.releaseSlotFn = fn
+	return f
+}
+
+func (f *Fake) ReleaseActivitySlot() {
+	if f.releaseSlotFn != nil {
+		f.releaseSlotFn()
+	}
 }
 
 func (f *Fake) RuntimeMetadata() *runtimev1pb.MetadataWorkflows {

@@ -24,21 +24,18 @@ const (
 	actorType = "dapr.internal.default.myapp.activity"
 )
 
-// sidecar is the initial request of a pull sidecar at addr hosting actorType.
-func sidecar(addr string, slots []*schedulerv1.PullSlots, inflight ...*schedulerv1.ActorReminderRef) *schedulerv1.WatchJobsRequestInitial {
+// sidecar is the initial request of a sidecar at addr hosting actorType and
+// granting pull slots for it.
+func sidecar(addr string, inflight ...*schedulerv1.ActorReminderRef) *schedulerv1.WatchJobsRequestInitial {
 	return &schedulerv1.WatchJobsRequestInitial{
 		AppId:             appID,
 		Namespace:         namespace,
 		AcceptJobTypes:    []schedulerv1.JobTargetType{schedulerv1.JobTargetType_JOB_TARGET_TYPE_ACTOR_REMINDER},
 		ActorTypes:        []string{actorType},
 		ActorAddress:      ptr.Of(addr),
-		PullSlots:         slots,
+		PullActorTypes:    []string{actorType},
 		InflightReminders: inflight,
 	}
-}
-
-func free(n uint32) []*schedulerv1.PullSlots {
-	return []*schedulerv1.PullSlots{{ActorType: actorType, Free: n}}
 }
 
 func reminder(actorID, name string) *schedulerv1.ActorReminderRef {

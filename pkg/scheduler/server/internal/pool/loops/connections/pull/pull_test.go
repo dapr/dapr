@@ -15,6 +15,7 @@ package pull
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/diagridio/go-etcd-cron/api"
@@ -35,7 +36,7 @@ const (
 )
 
 // harness is a Dispatcher with n pull-eligible sidecars, one stream each,
-// recording what each stream was handed. Shared gates are a small map, as in
+// recording the triggers and demands each stream was handed. Shared gates are a small map, as in
 // connections. Events the Dispatcher queues to its loop are applied by pump
 // on the test goroutine.
 type harness struct {
@@ -44,6 +45,7 @@ type harness struct {
 	streams    map[uint64]loop.Interface[loops.EventStream]
 	nextIdx    uint64
 	dispatched [][]*loops.TriggerRequest
+	demands    map[uint64][]*schedulerv1pb.PullDemand
 	results    map[*loops.TriggerRequest]api.TriggerResponseResult
 	gates      map[string]*gate
 	// routed holds the triggers handed back for regular routing.
@@ -64,6 +66,7 @@ func newHarness(t *testing.T, streams int, slots uint32) *harness {
 		events:     make(chan loops.EventConn, 1024),
 		streams:    make(map[uint64]loop.Interface[loops.EventStream]),
 		dispatched: make([][]*loops.TriggerRequest, streams),
+		demands:    make(map[uint64][]*schedulerv1pb.PullDemand),
 		results:    make(map[*loops.TriggerRequest]api.TriggerResponseResult),
 		gates:      make(map[string]*gate),
 	}
@@ -175,12 +178,14 @@ func (h *harness) pool(i int) *pool {
 }
 
 // addStream connects a stream recording into dispatched[i] for its own
-// sidecar, offering slots.
+// sidecar, which then grants slots on it.
 func (h *harness) addStream(t *testing.T, i int, slots uint32) uint64 {
 	t.Helper()
-	return h.addStreamFor(t, i, addr(i), &schedulerv1pb.WatchJobsRequestInitial{
-		PullSlots: []*schedulerv1pb.PullSlots{{ActorType: testActorType, Free: slots}},
+	idx := h.addStreamFor(t, i, addr(i), &schedulerv1pb.WatchJobsRequestInitial{
+		PullActorTypes: []string{testActorType},
 	})
+	h.grantOn(idx, slots)
+	return idx
 }
 
 // addStreamFor connects a stream recording into dispatched[i] for the
@@ -196,7 +201,12 @@ func (h *harness) addStreamFor(t *testing.T, i int, actorAddress string, req *sc
 	req.ActorTypes = []string{testActorType}
 	req.ActorAddress = &actorAddress
 	h.streams[idx] = loopfake.New[loops.EventStream]().WithEnqueue(func(e loops.EventStream) {
-		h.dispatched[i] = append(h.dispatched[i], e.(*loops.TriggerRequest))
+		switch e := e.(type) {
+		case *loops.TriggerRequest:
+			h.dispatched[i] = append(h.dispatched[i], e)
+		case *loops.PullDemand:
+			h.demands[idx] = append(h.demands[idx], e.Demand)
+		}
 	})
 	h.d.AddStream(idx, req)
 	h.d.Drain()
@@ -217,6 +227,13 @@ func (h *harness) closeStream(t *testing.T, idx uint64, inflight ...*loops.Trigg
 	h.pump(t)
 }
 
+// testGroupKey is the workflow instance part of a test activity ID
+// "<instance>::<task>::<generation>", the group key daprd would send.
+func testGroupKey(actorID string) string {
+	group, _, _ := strings.Cut(actorID, "::")
+	return group
+}
+
 func (h *harness) trigger(actorID, name string) *loops.TriggerRequest {
 	req := &loops.TriggerRequest{Job: &internalsv1pb.JobEvent{
 		Key:  key(actorID),
@@ -225,6 +242,7 @@ func (h *harness) trigger(actorID, name string) *loops.TriggerRequest {
 			Namespace: "default",
 			AppId:     testAppID,
 			Pull:      new(true),
+			GroupKey:  new(testGroupKey(actorID)),
 			Target: &schedulerv1pb.JobTargetMetadata{Type: &schedulerv1pb.JobTargetMetadata_Actor{
 				Actor: &schedulerv1pb.TargetActorReminder{Type: testActorType, Id: actorID},
 			}},
@@ -238,25 +256,47 @@ func (h *harness) trigger(actorID, name string) *loops.TriggerRequest {
 }
 
 // ack completes a dispatched trigger the way the stream loop does when the
-// sidecar reports the result. It does not free a slot: only a report does.
+// sidecar reports the result. It grants no slot: only the sidecar does.
 func (h *harness) ack(t *testing.T, req *loops.TriggerRequest) {
 	t.Helper()
 	req.ResultFn(api.TriggerResponseResult_SUCCESS)
 	h.pump(t)
 }
 
-// report delivers a free slot count reported on sidecar i's newest stream.
-func (h *harness) report(i int, free uint32) {
-	var idx uint64
-	if p := h.pool(i); p != nil {
-		idx = p.streams[len(p.streams)-1]
-	}
-	h.reportOn(idx, i, free)
+// grant delivers n slots sidecar i granted on its newest stream.
+func (h *harness) grant(i int, n uint32) {
+	p := h.pool(i)
+	h.grantOn(p.streams[len(p.streams)-1].idx, n)
 }
 
-// reportOn delivers a free slot count reported by sidecar i on stream idx.
-func (h *harness) reportOn(idx uint64, i int, free uint32) {
-	h.d.HandleSlots(&loops.PullSlotsUpdate{StreamIDx: idx, AppID: testAppID, ActorAddress: addr(i), ActorType: testActorType, Free: free})
+func (h *harness) grantOn(idx uint64, n uint32) {
+	h.d.HandleGrant(&loops.PullGrant{StreamIDx: idx, ActorType: testActorType, Count: n})
+}
+
+// credit is the slots sidecar i granted that this scheduler holds.
+func (h *harness) credit(i int) uint32 {
+	var n uint32
+	if p := h.pool(i); p != nil {
+		for _, g := range p.streams {
+			n += g.credit
+		}
+	}
+	return n
+}
+
+func (h *harness) lastDemand(t *testing.T, idx uint64) *schedulerv1pb.PullDemand {
+	t.Helper()
+	require.NotEmpty(t, h.demands[idx], "no demand sent on stream %d", idx)
+	return h.demands[idx][len(h.demands[idx])-1]
+}
+
+// returned is the slots given back on stream idx.
+func (h *harness) returned(idx uint64) uint32 {
+	var n uint32
+	for _, d := range h.demands[idx] {
+		n += d.GetReturned()
+	}
+	return n
 }
 
 // result delivers a result by reference from sidecar i.

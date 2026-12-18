@@ -118,6 +118,7 @@ func (s *scheduler) Create(ctx context.Context, reminder *api.CreateReminderRequ
 			AppId:          s.appID,
 			Namespace:      s.namespace,
 			ConcurrencyKey: reminder.ConcurrencyKey,
+			GroupKey:       reminder.GroupKey,
 			Pull:           pull,
 			Priority:       priority,
 			Target: &schedulerv1pb.JobTargetMetadata{

@@ -49,7 +49,7 @@ func (w *weight) Run(t *testing.T, ctx context.Context) {
 	w.scheduler.WaitUntilRunning(t, ctx)
 	client := w.scheduler.Client(t, ctx)
 
-	stream := w.scheduler.WatchJobsStream(t, ctx, sidecar("127.0.0.1:1000", free(0)))
+	stream := w.scheduler.WatchJobsStream(t, ctx, sidecar("127.0.0.1:1000"))
 	w.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	const each = 8
@@ -65,12 +65,12 @@ func (w *weight) Run(t *testing.T, ctx context.Context) {
 	}
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, float64(2*each), w.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_backlog", "app_id:"+appID), 0)
+		assert.InDelta(c, float64(2*each), w.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType), 0)
 	}, time.Second*20, time.Millisecond*10)
 
 	counts := map[string]int{}
 	for range each {
-		stream.PullSlots(actorType, 1)
+		stream.Grant(actorType, 1)
 		resp := stream.Recv()
 		counts[resp.GetMetadata().GetConcurrencyKey()]++
 		stream.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
@@ -78,7 +78,7 @@ func (w *weight) Run(t *testing.T, ctx context.Context) {
 	assert.Equal(t, map[string]int{"heavy": 6, "light": 2}, counts)
 
 	for range each {
-		stream.PullSlots(actorType, 1)
+		stream.Grant(actorType, 1)
 		resp := stream.Recv()
 		counts[resp.GetMetadata().GetConcurrencyKey()]++
 		stream.Result(resp.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)

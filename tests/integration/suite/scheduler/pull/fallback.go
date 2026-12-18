@@ -31,9 +31,9 @@ func init() {
 	suite.Register(new(fallback))
 }
 
-// fallback asserts the scheduler advertises pull slot support, and that a
+// fallback asserts the scheduler advertises pull grant support, and that a
 // pull trigger takes regular routing, with its pull flag cleared, when no
-// connected stream reports slots.
+// connected stream grants slots.
 type fallback struct {
 	scheduler *scheduler.Scheduler
 }
@@ -55,7 +55,7 @@ func (f *fallback) Run(t *testing.T, ctx context.Context) {
 	resp, err := hosts.Recv()
 	require.NoError(t, err)
 	require.Len(t, resp.GetHosts(), 1)
-	assert.True(t, resp.GetHosts()[0].GetSupportsPullSlots())
+	assert.True(t, resp.GetHosts()[0].GetSupportsPullGrants())
 	require.NoError(t, hosts.CloseSend())
 
 	stream := f.scheduler.WatchJobsStream(t, ctx, &schedulerv1.WatchJobsRequestInitial{

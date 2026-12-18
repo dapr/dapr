@@ -55,19 +55,20 @@ func (s *claimgate) Run(t *testing.T, ctx context.Context) {
 	}
 
 	claimed := reminder("claimed::1::0", "claimed")
-	initial := sidecar("addr-1", free(3), claimed)
+	initial := sidecar("addr-1", claimed)
 	initial.ConcurrencyLimits = []*schedulerv1.ConcurrencyLimit{{
 		Target:        &schedulerv1.ConcurrencyLimit_Actor{Actor: &schedulerv1.ConcurrencyLimitActor{Type: actorType}},
 		MaxConcurrent: 1,
 	}}
 	stream := s.scheduler.WatchJobsStream(t, ctx, initial)
+	stream.Slots(actorType, 3)
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	schedule("running", "running::1::0")
 	require.Equal(t, "running", stream.Recv().GetName())
 	schedule("waiting", "waiting::1::0")
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 1.0, s.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_backlog", "app_id:"+appID), 0)
+		assert.InDelta(c, 1.0, s.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType), 0)
 	}, time.Second*10, time.Millisecond*10)
 
 	schedule("claimed", "claimed::1::0")

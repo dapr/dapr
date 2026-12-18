@@ -129,6 +129,8 @@ func (s *stream) Handle(ctx context.Context, event loops.EventStream) error {
 	switch e := event.(type) {
 	case *loops.TriggerRequest:
 		s.handleTriggerRequest(e)
+	case *loops.PullDemand:
+		s.handlePullDemand(e)
 	case *loops.StreamShutdown:
 		s.handleShutdown()
 	default:
@@ -150,10 +152,12 @@ func (s *stream) handleTriggerRequest(req *loops.TriggerRequest) {
 		Data:     req.Job.GetData(),
 		Metadata: req.Job.GetMetadata(),
 	}
-	// Only the pull dispatcher sets Repark, on a delivery it made against
-	// a free slot.
-	if req.Repark != nil {
+	// Only the pull dispatcher sets Orphan.
+	if req.Orphan != nil {
 		job.Pull = new(true)
+	}
+	if req.Granted {
+		job.Granted = new(true)
 	}
 
 	if err := s.channel.Send(job); err != nil {
@@ -165,6 +169,16 @@ func (s *stream) handleTriggerRequest(req *loops.TriggerRequest) {
 		if inf, ok := s.inflight.LoadAndDelete(s.triggerIDx); ok {
 			inf.(*loops.TriggerRequest).ResultFn(api.TriggerResponseResult_UNDELIVERABLE)
 		}
+		s.closeStream(err)
+	}
+}
+
+// handlePullDemand sends the pull demand on the stream, in order with the
+// deliveries before it, which the sidecar counts against its grants first.
+func (s *stream) handlePullDemand(e *loops.PullDemand) {
+	if err := s.channel.Send(&schedulerv1pb.WatchJobsResponse{PullDemand: e.Demand}); err != nil {
+		log.Warnf("Error sending pull demand to stream %s/%s: %s", s.ns, s.appID, err)
+		monitoring.RecordSidecarSendError()
 		s.closeStream(err)
 	}
 }

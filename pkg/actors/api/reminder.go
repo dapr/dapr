@@ -46,9 +46,13 @@ type Reminder struct {
 	SkipLock       bool           `json:"-"`
 	// ExecuteLocally invokes the reminder on this host's actor table without a
 	// placement lookup. Set for pull-dispatched deliveries, where the scheduler
-	// has already chosen this host by its free slots and the placement owner is
-	// irrelevant.
+	// has already chosen this host by its granted slots and the placement owner
+	// is irrelevant.
 	ExecuteLocally bool `json:"-"`
+	// PullSlot takes the activity slot this host holds for a granted pull
+	// delivery. It returns true once, to the work item that runs the
+	// activity. Nil when the delivery holds no slot.
+	PullSlot func() bool `json:"-"`
 	// SkipRetries opts this call out of the router's built-in
 	// actor-not-found retry wrapper (constant 1s backoff): a transient
 	// resolution failure surfaces to the caller immediately. For callers

@@ -73,7 +73,7 @@ func (h *hosts) Handle(ctx context.Context, event loops.EventHost) error {
 func (h *hosts) handleReloadClients(ctx context.Context, event *loops.ReloadClients) error {
 	addrs := slices.Clone(event.Addresses)
 	slices.Sort(addrs)
-	if slices.Equal(addrs, h.lastAddresses) && event.SupportsPullSlots == h.lastSupportsPull {
+	if slices.Equal(addrs, h.lastAddresses) && event.SupportsPullGrants == h.lastSupportsPull {
 		log.Debugf("Scheduler host addresses unchanged, keeping existing connections: %v", event.Addresses)
 		return nil
 	}
@@ -101,13 +101,13 @@ func (h *hosts) handleReloadClients(ctx context.Context, event *loops.ReloadClie
 	}
 
 	h.connector.Enqueue(&loops.Connect{
-		Clients:           clients,
-		CloseConns:        closeConns,
-		Addresses:         addresses,
-		SupportsPullSlots: event.SupportsPullSlots,
+		Clients:            clients,
+		CloseConns:         closeConns,
+		Addresses:          addresses,
+		SupportsPullGrants: event.SupportsPullGrants,
 	})
 	h.lastAddresses = addrs
-	h.lastSupportsPull = event.SupportsPullSlots
+	h.lastSupportsPull = event.SupportsPullGrants
 
 	return nil
 }

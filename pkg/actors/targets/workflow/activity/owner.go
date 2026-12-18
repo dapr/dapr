@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"time"
 
-	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/inflight"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
@@ -92,7 +91,7 @@ func (f *factory) settleExecution(ex *execution, err error) {
 // ctx cancellation it hands off to the factory's detached watcher so the
 // WorkItem already in the durabletask queue still has its result published,
 // and returns ctx.Err() so the caller can surface the cancellation.
-func (a *activity) runOwned(ctx context.Context, key string, call *inflight.Call, activityName, workflowID string, taskEvent *backend.HistoryEvent, invocation *protos.ActivityInvocation, pull bool) error {
+func (a *activity) runOwned(ctx context.Context, key string, call *inflight.Call, activityName, workflowID string, taskEvent *backend.HistoryEvent, invocation *protos.ActivityInvocation, pullSlot func() bool) error {
 	// The app reports completion through this callback channel; there is no
 	// execution timeout, activities may run for hours.
 	callback := make(chan bool, 1)
@@ -111,7 +110,7 @@ func (a *activity) runOwned(ctx context.Context, key string, call *inflight.Call
 			SequenceNumber:  int64(taskEvent.GetEventId()),
 			InstanceID:      api.InstanceID(workflowID),
 			NewEvent:        taskEvent,
-			Properties:      map[string]any{todo.CallbackChannelProperty: callback, todo.PullProperty: pull, todo.DurableProperty: durable},
+			Properties:      map[string]any{todo.CallbackChannelProperty: callback, todo.PullSlotProperty: pullSlot, todo.DurableProperty: durable},
 			IncomingHistory: invocation.GetPropagatedHistory(),
 		},
 	}
@@ -124,13 +123,6 @@ func (a *activity) runOwned(ctx context.Context, key string, call *inflight.Call
 	err := a.scheduler(ctx, ex.wi)
 	elapsed := diag.ElapsedSince(start)
 
-	if errors.Is(err, actorerrors.ErrNoCapacity) {
-		// Not executed: the scheduler queues the trigger again. Released, not
-		// cached, so followers unpark into their own retries.
-		ex.unregister()
-		a.settleExecution(ex, err)
-		return err
-	}
 	if err != nil {
 		diag.DefaultWorkflowMonitoring.ActivityOperationEvent(ctx, activityName, diag.StatusRecoverable, elapsed)
 		wfErr := wferrors.NewRecoverable(fmt.Errorf("failed to schedule an activity execution: %w", err))

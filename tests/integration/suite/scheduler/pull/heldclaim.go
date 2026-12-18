@@ -55,7 +55,8 @@ func (h *heldclaim) Setup(t *testing.T) []framework.Option {
 func (h *heldclaim) Run(t *testing.T, ctx context.Context) {
 	h.scheduler.WaitUntilRunning(t, ctx)
 
-	running := h.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(1)))
+	running := h.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1"))
+	running.Slots(actorType, 1)
 	h.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	_, err := h.scheduler.Client(t, ctx).ScheduleJob(ctx, h.scheduler.JobNowPull("pull-1", namespace, appID, actorType, "instance1::0"))
 	require.NoError(t, err)
@@ -65,7 +66,7 @@ func (h *heldclaim) Run(t *testing.T, ctx context.Context) {
 	h.scheduler.WaitUntilRunning(t, ctx)
 
 	// The sidecar reconnects before its activity actor type is registered.
-	claimant := sidecar("addr-1", free(1), reminder("instance1::0", "pull-1"))
+	claimant := sidecar("addr-1", reminder("instance1::0", "pull-1"))
 	claimant.ActorTypes = []string{"dapr.internal.default.myapp.workflow"}
 	h.scheduler.WatchJobsStream(t, ctx, claimant)
 	h.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)

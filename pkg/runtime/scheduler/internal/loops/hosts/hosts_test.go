@@ -72,11 +72,11 @@ func Test_ReloadClients_IdempotentForUnchangedAddresses(t *testing.T) {
 
 	// So does the same set once every scheduler supports pull dispatch.
 	require.NoError(t, h.handleReloadClients(t.Context(), &loops.ReloadClients{
-		Addresses:         []string{"127.0.0.1:3"},
-		SupportsPullSlots: true,
+		Addresses:          []string{"127.0.0.1:3"},
+		SupportsPullGrants: true,
 	}))
 	require.Len(t, conn.connects, 3)
-	assert.True(t, conn.connects[2].SupportsPullSlots)
+	assert.True(t, conn.connects[2].SupportsPullGrants)
 	assert.Equal(t, []string{"127.0.0.1:3"}, conn.connects[2].Addresses, "each client's scheduler address is passed on")
 }
 

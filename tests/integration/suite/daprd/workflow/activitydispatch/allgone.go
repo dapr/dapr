@@ -93,7 +93,7 @@ func (a *allgone) Run(t *testing.T, ctx context.Context) {
 
 	backlog := func() float64 {
 		return a.workflow.Scheduler().Metrics(t, ctx).SumWithLabels(
-			"dapr_scheduler_workflow_activity_backlog", "app_id:"+allgoneAppID)
+			"dapr_scheduler_pull_backlog", "actor_type:dapr.internal.default."+allgoneAppID+".activity")
 	}
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int64(1), startedOld.Load())

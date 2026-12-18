@@ -42,13 +42,24 @@ func (n *notifier) notify() {
 	}
 }
 
-// reserveActivity counts an activity work item handed to the engine. A pull
-// delivery is refused when the sidecar is at its activity cap; any other
-// delivery is counted and then queues for the engine as before.
-func (abe *Actors) reserveActivity(pull bool) bool {
+// reserveActivity counts an activity work item with no granted slot, even
+// past the activity cap.
+func (abe *Actors) reserveActivity() {
+	abe.activityCommitted.Add(1)
+	abe.activityFree.notify()
+}
+
+func (abe *Actors) releaseActivity() {
+	abe.activityCommitted.Add(-1)
+	abe.activityFree.notify()
+}
+
+// ReserveActivitySlot holds a free activity slot for a pull grant, or returns
+// false at the activity cap. The grant's activity takes the slot over.
+func (abe *Actors) ReserveActivitySlot() bool {
 	for {
 		c := abe.activityCommitted.Load()
-		if pull && abe.activityCap > 0 && c >= abe.activityCap {
+		if c >= abe.activityCap {
 			return false
 		}
 		if abe.activityCommitted.CompareAndSwap(c, c+1) {
@@ -58,15 +69,15 @@ func (abe *Actors) reserveActivity(pull bool) bool {
 	}
 }
 
-func (abe *Actors) releaseActivity() {
-	abe.activityCommitted.Add(-1)
-	abe.activityFree.notify()
+// ReleaseActivitySlot gives back a slot held for a pull grant.
+func (abe *Actors) ReleaseActivitySlot() {
+	abe.releaseActivity()
 }
 
 // ActivityFreeSlots returns the number of activity work items this sidecar can
-// take before reaching its activity cap, counting every activity it holds
-// whatever the dispatch mode, and a channel closed on the next change. The
-// channel is taken before the count so no change is missed.
+// take before reaching its activity cap, counting every activity and granted
+// slot it holds whatever the dispatch mode, and a channel closed on the next
+// change. The channel is taken before the count so no change is missed.
 func (abe *Actors) ActivityFreeSlots() (uint32, <-chan struct{}) {
 	changed := abe.activityFree.wait()
 	//nolint:gosec // bounded by activityCap, an int32

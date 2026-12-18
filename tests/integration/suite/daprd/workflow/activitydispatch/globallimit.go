@@ -100,7 +100,7 @@ func (g *globallimit) Run(t *testing.T, ctx context.Context) {
 
 	backlog := func() float64 {
 		return g.workflow.Scheduler().Metrics(t, ctx).SumWithLabels(
-			"dapr_scheduler_workflow_activity_backlog", "app_id:"+globallimitAppID)
+			"dapr_scheduler_pull_backlog", "actor_type:dapr.internal.default."+globallimitAppID+".activity")
 	}
 
 	// Six slots across the fleet, but the global cap admits two.

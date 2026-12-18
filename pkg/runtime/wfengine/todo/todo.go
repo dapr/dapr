@@ -25,10 +25,9 @@ import (
 const (
 	// TODO: @joshvanl: remove
 	CallbackChannelProperty = "dapr.callback"
-	// PullProperty marks an activity work item delivered by pull dispatch. The
-	// backend refuses it, instead of queueing it, when the sidecar has no free
-	// activity slot.
-	PullProperty = "dapr.pull"
+	// PullSlotProperty carries api.Reminder.PullSlot to the backend, which
+	// takes that slot instead of counting a new one.
+	PullSlotProperty = "dapr.pullslot"
 	// TurnPriorityProperty is the resolved TurnPriority of a workflow work
 	// item, which orders it among the turns waiting for a workflow slot.
 	TurnPriorityProperty = "dapr.turnpriority"

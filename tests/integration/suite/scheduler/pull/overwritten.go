@@ -50,7 +50,7 @@ func (o *overwritten) Run(t *testing.T, ctx context.Context) {
 	o.scheduler.WaitUntilRunning(t, ctx)
 
 	limited := func() *schedulerv1.WatchJobsRequestInitial {
-		initial := sidecar("addr-1", free(2))
+		initial := sidecar("addr-1")
 		initial.ConcurrencyLimits = []*schedulerv1.ConcurrencyLimit{{
 			Target:        &schedulerv1.ConcurrencyLimit_Actor{Actor: &schedulerv1.ConcurrencyLimitActor{Type: actorType}},
 			MaxConcurrent: 2,
@@ -67,6 +67,7 @@ func (o *overwritten) Run(t *testing.T, ctx context.Context) {
 	}
 
 	stream := o.scheduler.WatchJobsStream(t, ctx, limited())
+	stream.Slots(actorType, 2)
 	o.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	schedule("run", "instance1::0", false)
 	require.Equal(t, "run", stream.Recv().GetName())
@@ -75,6 +76,7 @@ func (o *overwritten) Run(t *testing.T, ctx context.Context) {
 	stream.Close()
 	o.scheduler.WaitUntilSidecarsConnected(t, ctx, 0)
 	stream = o.scheduler.WatchJobsStream(t, ctx, limited())
+	stream.Slots(actorType, 2)
 	o.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 
 	schedule("run", "instance1::0", true)
@@ -82,7 +84,7 @@ func (o *overwritten) Run(t *testing.T, ctx context.Context) {
 	require.Equal(t, "run", again.GetName())
 	stream.Result(again.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 0.0, o.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_inflight", "app_id:"+appID), 0)
+		assert.InDelta(c, 0.0, o.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_inflight", "actor_type:"+actorType), 0)
 		// The cron counts the first delivery's trigger as in flight until it
 		// is answered, even though it drops the answer for an old version.
 		inFlight, _ := o.scheduler.ScalingGauges(c, ctx, namespace, appID)
@@ -90,7 +92,7 @@ func (o *overwritten) Run(t *testing.T, ctx context.Context) {
 	}, time.Second*10, time.Millisecond*10)
 
 	// Both concurrency slots are free again.
-	stream.PullSlots(actorType, 2)
+	stream.Slots(actorType, 2)
 	schedule("second", "instance2::0", false)
 	schedule("third", "instance3::0", false)
 	assert.ElementsMatch(t, []string{"second", "third"}, []string{stream.Recv().GetName(), stream.Recv().GetName()}, "the replaced trigger's concurrency slot must be freed")
