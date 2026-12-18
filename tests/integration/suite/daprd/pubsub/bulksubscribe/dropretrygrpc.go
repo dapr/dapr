@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
@@ -108,12 +109,16 @@ func (d *dropRetryGRPC) Run(t *testing.T, ctx context.Context) {
 	ids := []string{"e0", "e1", "e2", "e3"}
 	d.broker.PublishCloudEvents(t, ctx, "dropretry", ids...)
 
-	assert.Equal(t, ids, d.sub.ReceiveBulkEventIDs(t, ctx))
-	assert.Equal(t, []string{"e2", "e3"}, d.sub.ReceiveBulkEventIDs(t, ctx))
+	// daprd dispatches the messages of a pluggable component concurrently, so
+	// the entries of the bulk message are in no particular order. Later
+	// attempts keep the order of the first.
+	first := d.sub.ReceiveBulkEventIDs(t, ctx)
+	require.ElementsMatch(t, ids, first)
+	assert.Equal(t, first[2:], d.sub.ReceiveBulkEventIDs(t, ctx))
 
 	topic, id := d.broker.NextPublishedCloudEvent(t, ctx)
 	assert.Equal(t, "deadletter", topic)
-	assert.Equal(t, "e3", id)
+	assert.Equal(t, first[3], id)
 
 	assert.Equal(t, map[string]string{"e0": "", "e1": "", "e2": "", "e3": ""}, d.broker.Acks(t, ctx, len(ids)))
 }

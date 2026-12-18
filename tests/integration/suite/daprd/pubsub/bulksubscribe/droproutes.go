@@ -15,9 +15,11 @@ package bulksubscribe
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
 	"github.com/dapr/dapr/tests/integration/framework"
@@ -88,11 +90,21 @@ func (d *dropRoutes) Run(t *testing.T, ctx context.Context) {
 	ids := []string{"e0", "e1", "e2", "e3"}
 	d.broker.PublishCloudEvents(t, ctx, "droproutes", ids...)
 
-	// Each route is delivered on its own, in no particular order.
-	assert.ElementsMatch(t, [][]string{{"e0", "e2"}, {"e1", "e3"}}, [][]string{
+	// Each route is delivered on its own, in no particular order. daprd
+	// dispatches the messages of a pluggable component concurrently, so the
+	// entries of a route are in no particular order either: the app drops
+	// whichever comes first.
+	deliveries := [][]string{
 		d.sub.ReceiveBulkEventIDs(t, ctx),
 		d.sub.ReceiveBulkEventIDs(t, ctx),
-	})
+	}
+	dropped := make([]string, 0, len(deliveries))
+	for _, delivery := range deliveries {
+		require.NotEmpty(t, delivery)
+		dropped = append(dropped, delivery[0])
+		slices.Sort(delivery)
+	}
+	assert.ElementsMatch(t, [][]string{{"e0", "e2"}, {"e1", "e3"}}, deliveries)
 
 	deadLettered := make([]string, 0, 2)
 	for range 2 {
@@ -100,7 +112,7 @@ func (d *dropRoutes) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(t, "deadletter", topic)
 		deadLettered = append(deadLettered, id)
 	}
-	assert.ElementsMatch(t, []string{"e0", "e1"}, deadLettered)
+	assert.ElementsMatch(t, dropped, deadLettered)
 
 	assert.Equal(t, map[string]string{"e0": "", "e1": "", "e2": "", "e3": ""}, d.broker.Acks(t, ctx, len(ids)))
 }
