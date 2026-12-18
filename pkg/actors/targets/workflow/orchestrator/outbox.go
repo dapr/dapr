@@ -116,15 +116,23 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 
 	var done []*backend.HistoryEvent
 	var owed error
+	// A target that failed gets none of its later events in this pass, so
+	// they reach it in the order they were sent.
+	failed := make(map[string]struct{})
 	for _, e := range sent {
 		// Deactivate waits for this loop; stop so it waits for one delivery
 		// at most. The rest stay owed and the event-notify reminder retries.
 		if o.isRetired() {
 			return targeterrors.NewClosed("outbox")
 		}
+		target := e.GetRouter().GetTargetAppID() + "/" + e.GetEventSent().GetInstanceId()
+		if _, ok := failed[target]; ok {
+			continue
+		}
 		if derr := o.deliverSent(ctx, e); derr != nil {
 			log.Warnf("Workflow actor '%s': failed to deliver event '%s' to workflow '%s', will retry: %v", o.actorID, e.GetEventSent().GetName(), e.GetEventSent().GetInstanceId(), derr)
 			owed = derr
+			failed[target] = struct{}{}
 			continue
 		}
 		done = append(done, e)

@@ -436,3 +436,75 @@ func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 		assert.Contains(t, *created, retentionReminderName)
 	})
 }
+
+// Test_drainOutbox_keepsOrderPerTarget pins that a target whose delivery
+// failed gets none of its later events in the same pass, while other targets
+// still get theirs.
+func Test_drainOutbox_keepsOrderPerTarget(t *testing.T) {
+	t.Parallel()
+
+	etag := "1"
+	sent := func(id int32, target, name string) *backend.HistoryEvent {
+		return &backend.HistoryEvent{EventId: id, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: target, Name: name}}}
+	}
+	st := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+	st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
+		{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+		sent(0, "b", "start"),
+		sent(1, "c", "other"),
+		sent(2, "b", "stop"),
+	}})
+	req, err := st.GetSaveRequest("wf-1")
+	require.NoError(t, err)
+	rows := map[string][]byte{}
+	for _, op := range req.Operations {
+		if u, ok := op.Request.(actorapi.TransactionalUpsert); ok {
+			rows[u.Key] = u.Value.([]byte)
+		}
+	}
+	store := statefake.New().
+		WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
+			return &actorapi.StateResponse{Data: rows[req.Key], ETag: &etag}, nil
+		}).
+		WithGetBulkFn(func(_ context.Context, req *actorapi.GetBulkStateRequest, _ bool) (actorapi.BulkStateResponse, error) {
+			res := actorapi.BulkStateResponse{}
+			for _, k := range req.Keys {
+				if v, ok := rows[k]; ok {
+					res[k] = actorapi.BulkStateEntry{Data: v, ETag: &etag}
+				}
+			}
+			return res, nil
+		}).
+		WithTransactionalStateOperationFn(func(context.Context, bool, *actorapi.TransactionalRequest, bool) error {
+			return nil
+		})
+	var calls []string
+	rt := routerfake.New().WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+		target := req.GetActor().GetActorId()
+		calls = append(calls, target)
+		if target == "b" {
+			return nil, errors.New("target b unavailable")
+		}
+		return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: http.StatusOK}}, nil
+	})
+	fact, err := New(t.Context(), Options{
+		AppID:             "testapp",
+		WorkflowActorType: "workflow",
+		ActivityActorType: "activity",
+		ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
+		Actors: fake.New().
+			WithReminders(func(context.Context) (actorreminders.Interface, error) { return remindersfake.New(), nil }).
+			WithRouter(func(context.Context) (router.Interface, error) { return rt, nil }).
+			WithState(func(context.Context) (actorstate.Interface, error) { return store, nil }),
+	})
+	require.NoError(t, err)
+	o := fact.GetOrCreate("wf-1").(*orchestrator)
+
+	require.Error(t, o.drainOutbox(t.Context(), true))
+	assert.Equal(t, []string{"b", "c"}, calls, "stop must not reach b before start")
+	require.NotNil(t, o.state)
+	owed := o.state.Outbox()
+	require.Len(t, owed, 2)
+	assert.Equal(t, "start", owed[0].GetEventSent().GetName())
+	assert.Equal(t, "stop", owed[1].GetEventSent().GetName())
+}
