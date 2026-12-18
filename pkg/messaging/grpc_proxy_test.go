@@ -547,6 +547,41 @@ func TestIntercept(t *testing.T) {
 		assert.NotNil(t, conn)
 	})
 
+	t.Run("local app call invokes telemetryFn", func(t *testing.T) {
+		p := NewProxy(ProxyOpts{
+			ConnectionFactory: connectionFn,
+			AppClientFn:       appClientFn,
+			AppID:             "a",
+			Resiliency:        resiliency.New(nil),
+		})
+		called := false
+		p.SetTelemetryFn(func(ctx context.Context) context.Context {
+			called = true
+			md, _ := metadata.FromOutgoingContext(ctx)
+			md = md.Copy()
+			md.Set("traceparent", "00-callee-span-01")
+			return metadata.NewOutgoingContext(ctx, md)
+		})
+		p.SetRemoteAppFn(func(_ context.Context, s string) (remoteApp, error) {
+			return remoteApp{id: "a"}, nil
+		})
+
+		ctx := metadata.NewIncomingContext(t.Context(), metadata.MD{
+			diagConsts.GRPCProxyAppIDKey: []string{"a"},
+			"traceparent":                []string{"00-caller-span-01"},
+		})
+		outCtx, conn, pt, teardown, err := p.(*proxy).intercept(ctx, "/pkg.Service/Ping", true)
+		defer teardown(true)
+
+		require.NoError(t, err)
+		assert.NotNil(t, conn)
+		assert.Nil(t, pt)
+		assert.True(t, called)
+		outMD, ok := metadata.FromOutgoingContext(outCtx)
+		require.True(t, ok)
+		assert.Equal(t, []string{"00-callee-span-01"}, outMD.Get("traceparent"))
+	})
+
 	t.Run("SetRemoteAppFn never called", func(t *testing.T) {
 		p := NewProxy(ProxyOpts{
 			ConnectionFactory: connectionFn,
