@@ -55,10 +55,9 @@ func (c *clustered) Setup(t *testing.T) []framework.Option {
 
 func (c *clustered) Run(t *testing.T, ctx context.Context) {
 	c.workflow.WaitUntilRunning(t, ctx)
-	workers := []*workflow.RawWorker{
-		c.workflow.ConnectRawWorkerN(t, ctx, 0),
-		c.workflow.ConnectRawWorkerN(t, ctx, 1),
-	}
+	// The turn is held for longer than a daprd waits for it when a new
+	// placement table arrives, so no table may still be on its way.
+	workers := c.workflow.ConnectRawWorkers(t, ctx)
 	cl := c.workflow.ManagementClient(t, ctx)
 	id := workflow.StartWorkflow(t, ctx, cl, "durable-clustered")
 
