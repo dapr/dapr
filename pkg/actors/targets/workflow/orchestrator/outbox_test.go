@@ -17,11 +17,16 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/fake"
@@ -33,8 +38,11 @@ import (
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/config"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -316,5 +324,115 @@ func Test_eventNotify_fenceAndDelete(t *testing.T) {
 		t.Parallel()
 		o, _, _ := newOrch(t, false, errors.New("etag mismatch"))
 		require.Error(t, o.InvokeReminder(t.Context(), &actorapi.Reminder{Name: reminderNameEventNotify}))
+	})
+}
+
+// Test_owedSends_holdPurgeAndRecreate pins that a completed workflow with
+// sent events still owed is not purged, retention included, nor recreated,
+// and that delivering the last one arms retention again.
+func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
+	t.Parallel()
+
+	etag := "1"
+	newOrch := func(t *testing.T, failRefresh bool) (*orchestrator, *[]string) {
+		t.Helper()
+		opts := wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"}
+		st := wfenginestate.NewState(opts)
+		st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
+			{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+			{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{Name: "sender"}}},
+			{EventId: 0, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}},
+			{EventId: 1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionCompleted{ExecutionCompleted: &protos.ExecutionCompletedEvent{WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED}}},
+		}})
+		req, err := st.GetSaveRequest("wf-1")
+		require.NoError(t, err)
+		rows := map[string][]byte{}
+		for _, op := range req.Operations {
+			if u, ok := op.Request.(actorapi.TransactionalUpsert); ok {
+				rows[u.Key] = u.Value.([]byte)
+			}
+		}
+
+		var created []string
+		var saved atomic.Bool
+		store := statefake.New().
+			WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
+				if failRefresh && saved.Load() {
+					return nil, errors.New("refresh failed")
+				}
+				return &actorapi.StateResponse{Data: rows[req.Key], ETag: &etag}, nil
+			}).
+			WithGetBulkFn(func(_ context.Context, req *actorapi.GetBulkStateRequest, _ bool) (actorapi.BulkStateResponse, error) {
+				res := actorapi.BulkStateResponse{}
+				for _, k := range req.Keys {
+					if v, ok := rows[k]; ok {
+						res[k] = actorapi.BulkStateEntry{Data: v, ETag: &etag}
+					}
+				}
+				return res, nil
+			}).
+			WithTransactionalStateOperationFn(func(context.Context, bool, *actorapi.TransactionalRequest, bool) error {
+				saved.Store(true)
+				return nil
+			})
+		rems := remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+			created = append(created, req.Name)
+			return nil
+		})
+		rt := routerfake.New().WithCallFn(func(context.Context, *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: http.StatusOK}}, nil
+		})
+		retention := time.Hour
+		fact, err := New(t.Context(), Options{
+			AppID:              "testapp",
+			WorkflowActorType:  "workflow",
+			ActivityActorType:  "activity",
+			RetentionActorType: "retentioner",
+			RetentionPolicy:    &config.WorkflowStateRetentionPolicy{AnyTerminal: &retention},
+			ActorTypeBuilder:   common.NewActorTypeBuilder("default"),
+			Actors: fake.New().
+				WithReminders(func(context.Context) (actorreminders.Interface, error) { return rems, nil }).
+				WithRouter(func(context.Context) (router.Interface, error) { return rt, nil }).
+				WithState(func(context.Context) (actorstate.Interface, error) { return store, nil }),
+		})
+		require.NoError(t, err)
+		return fact.GetOrCreate("wf-1").(*orchestrator), &created
+	}
+
+	t.Run("a retention purge waits and keeps the actor active", func(t *testing.T) {
+		t.Parallel()
+		o, _ := newOrch(t, false)
+		err := o.purgeWorkflowState(t.Context(), map[string]*internalsv1pb.ListStringValue{
+			todo.MetadataPurgeRetentionCall: {Values: []string{"true"}},
+		})
+		require.ErrorIs(t, err, api.ErrNotCompleted)
+		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
+	})
+
+	t.Run("a recreate is refused as retryable", func(t *testing.T) {
+		t.Parallel()
+		o, _ := newOrch(t, false)
+		state, _, err := o.loadInternalState(t.Context())
+		require.NoError(t, err)
+		start := &backend.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
+			Name:             "sender",
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "wf-1", ExecutionId: wrapperspb.String("exec-2")},
+		}}}
+		err = o.createIfCompleted(t.Context(), o.rstate, state, start, nil, false)
+		assert.Equal(t, codes.Aborted, status.Code(err), err)
+	})
+
+	t.Run("delivering the last owed send arms retention again", func(t *testing.T) {
+		t.Parallel()
+		o, created := newOrch(t, false)
+		require.NoError(t, o.drainOutbox(t.Context(), false))
+		assert.Contains(t, *created, retentionReminderName)
+	})
+
+	t.Run("retention is armed again when the refresh after the save fails", func(t *testing.T) {
+		t.Parallel()
+		o, created := newOrch(t, true)
+		require.NoError(t, o.drainOutbox(t.Context(), false))
+		assert.Contains(t, *created, retentionReminderName)
 	})
 }

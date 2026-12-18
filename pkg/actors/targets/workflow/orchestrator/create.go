@@ -201,6 +201,11 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 		// a remote actor inside the caller's turn, holding the caller's lock.
 		return status.Errorf(codes.Aborted, "a workflow with ID '%s' has completed but its parent has not acknowledged the completion yet", o.actorID)
 	}
+	// Reusing the ID resets the outbox: refuse until its sent events are
+	// delivered, for the same reason.
+	if state.HasOutbox() {
+		return status.Errorf(codes.Aborted, "a workflow with ID '%s' has completed but %d sent event(s) are not delivered yet", o.actorID, len(state.Outbox()))
+	}
 
 	// An ID is reusable only once the previous execution's entire child
 	// workflow tree is terminal: a still-running descendant could deliver

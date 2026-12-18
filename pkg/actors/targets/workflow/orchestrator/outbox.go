@@ -31,6 +31,7 @@ import (
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
 // outboxDeliveryTimeout bounds one SendEvent delivery to its target.
@@ -97,8 +98,9 @@ func (o *orchestrator) owesSends() bool {
 }
 
 // drainOutbox delivers every sent event in the outbox and removes those the
-// target acknowledged or permanently rejected. It fails when any event is
-// still owed. fromReminder says the event-notify reminder runs it. Otherwise
+// target acknowledged or permanently rejected. It fails when an event it
+// tried to deliver is still owed; events another turn added meanwhile are
+// left to the delivery that turn's save starts. fromReminder says the event-notify reminder runs it. Otherwise
 // it runs after a turn's save, and deletes that reminder once the outbox is
 // empty, so the reminder fires only when a delivery did not finish.
 func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error {
@@ -141,15 +143,23 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 	if err != nil || state == nil {
 		return err
 	}
+	// A save whose metadata refresh fails drops the cache, o.rstate included.
+	rstate := o.rstate
 	state.RemoveFromOutbox(done)
 	if state.OutboxDirty() {
 		if err = o.signAndSaveState(ctx, state); err != nil {
 			return err
 		}
 	}
+	if state.HasOutbox() {
+		return owed
+	}
+	if err = o.retainOnceDelivered(ctx, state, rstate); err != nil {
+		return err
+	}
 	// A turn that adds sends arms the reminder under this lock, so an empty
 	// outbox here owes nothing the reminder must drive.
-	if !fromReminder && !state.HasOutbox() {
+	if !fromReminder {
 		o.deleteReminderTolerant(ctx, &actorapi.DeleteReminderRequest{
 			Name:      reminderNameEventNotify,
 			ActorType: o.actorTypeBuilder.Workflow(o.appID),
@@ -180,11 +190,32 @@ func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backe
 		return nil, err
 	}
 	if fence && !state.HasOutbox() {
+		rstate := o.rstate
 		if err = o.signAndSaveState(ctx, state); err != nil {
 			return nil, fmt.Errorf("failed to save the empty outbox before acking the event-notify reminder: %w", err)
 		}
+		if err = o.retainOnceDelivered(ctx, state, rstate); err != nil {
+			return nil, err
+		}
 	}
 	return append([]*backend.HistoryEvent(nil), state.Outbox()...), nil
+}
+
+// retainOnceDelivered arms retention again for a completed workflow whose
+// outbox is now empty: a retention purge that fired while sent events were
+// owed was refused.
+func (o *orchestrator) retainOnceDelivered(ctx context.Context, state *wfenginestate.State, rstate *backend.WorkflowRuntimeState) error {
+	if !runtimestate.IsCompleted(rstate) {
+		return nil
+	}
+	completedAt, err := runtimestate.CompletedTime(rstate)
+	if err != nil || completedAt.IsZero() {
+		completedAt = time.Now()
+	}
+	if err = o.handleRetention(ctx, state, runtimestate.RuntimeStatus(rstate), completedAt); err != nil {
+		return fmt.Errorf("failed to (re)create the retention reminder after delivering sent events: %w", err)
+	}
+	return nil
 }
 
 // deliverSent raises the sent event on its target. It carries the EventSent
