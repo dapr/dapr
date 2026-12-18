@@ -1071,6 +1071,54 @@ func TestV1OutputBindingsEndpointsWithTracer(t *testing.T) {
 		}
 	})
 
+	t.Run("Invoke output bindings preserves caller trace context", func(t *testing.T) {
+		apiPath := apiVersionV1 + "/bindings/testbinding"
+		callerTraceparent := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+		callerTracestate := "vendor=caller"
+		var gotMetadata map[string]string
+		testAPI.sendToOutputBindingFn = func(ctx context.Context, name string, req *bindings.InvokeRequest) (*bindings.InvokeResponse, error) {
+			gotMetadata = make(map[string]string, len(req.Metadata))
+			for k, v := range req.Metadata {
+				gotMetadata[k] = v
+			}
+			return nil, nil
+		}
+
+		req := OutputBindingRequest{
+			Data: "fake output",
+			Metadata: map[string]string{
+				"traceparent": callerTraceparent,
+				"tracestate":  callerTracestate,
+			},
+		}
+		b, _ := json.Marshal(&req)
+
+		resp := fakeServer(t).DoRequest("POST", apiPath, b, nil)
+		assert.Equal(t, 204, resp.StatusCode)
+		assert.Equal(t, callerTraceparent, gotMetadata["traceparent"])
+		assert.Equal(t, callerTracestate, gotMetadata["tracestate"])
+	})
+
+	t.Run("Invoke output bindings adds trace context when omitted", func(t *testing.T) {
+		apiPath := apiVersionV1 + "/bindings/testbinding"
+		var gotMetadata map[string]string
+		testAPI.sendToOutputBindingFn = func(ctx context.Context, name string, req *bindings.InvokeRequest) (*bindings.InvokeResponse, error) {
+			gotMetadata = make(map[string]string, len(req.Metadata))
+			for k, v := range req.Metadata {
+				gotMetadata[k] = v
+			}
+			return nil, nil
+		}
+
+		req := OutputBindingRequest{Data: "fake output"}
+		b, _ := json.Marshal(&req)
+
+		resp := fakeServer(t).DoRequest("POST", apiPath, b, nil)
+		assert.Equal(t, 204, resp.StatusCode)
+		_, ok := diag.SpanContextFromW3CString(gotMetadata["traceparent"])
+		assert.True(t, ok, "expected a valid generated traceparent")
+	})
+
 	t.Run("Invoke output bindings - 500 InternalError", func(t *testing.T) {
 		apiPath := apiVersionV1 + "/bindings/notfound"
 		req := OutputBindingRequest{
