@@ -78,3 +78,46 @@ func TestMatchMetric(t *testing.T) {
 	results = metrics.MatchMetric("actor_type:non-existent")
 	require.Empty(t, results)
 }
+
+// A scrape of a process which is not listening must fail the test it is made
+// for, and leave Metrics which are safe to use: the result is used straight
+// away by callers polling in assert.Eventually.
+func TestNew_ScrapeFails(t *testing.T) {
+	ts := httptest.NewServer(http.NotFoundHandler())
+	url := ts.URL
+	ts.Close()
+
+	for name, newMetrics := range map[string]func(assert.TestingT) *Metrics{
+		"connection refused": func(c assert.TestingT) *Metrics {
+			return New(c, t.Context(), http.DefaultClient, url)
+		},
+		"invalid url": func(c assert.TestingT) *Metrics {
+			return New(c, t.Context(), http.DefaultClient, "http://127.0.0.1:port/metrics")
+		},
+		"nil": func(assert.TestingT) *Metrics {
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := new(recordT)
+			metrics := newMetrics(c)
+			if name != "nil" {
+				require.NotNil(t, metrics)
+				require.True(t, c.failed, "a failed scrape must fail the test")
+			}
+
+			require.Empty(t, metrics.All())
+			require.Empty(t, metrics.MatchMetric("dapr_placement_leader_status"))
+			require.Zero(t, metrics.SumWithLabels("dapr_placement_leader_status"))
+			require.False(t, metrics.MatchMetricAndSum(new(recordT), 1, "dapr_placement_leader_status"))
+		})
+	}
+}
+
+type recordT struct {
+	failed bool
+}
+
+func (r *recordT) Errorf(string, ...any) {
+	r.failed = true
+}
