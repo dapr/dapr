@@ -470,6 +470,17 @@ func Test_dropTaken(t *testing.T) {
 		}
 	})
 
+	t.Run("a dropped waiting copy's goroutine ends", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e, _ := newUnwaitedExecutor(t)
+			completeActivity(t, e, result("t1", "a"))
+			completeActivity(t, e, result("t2", "b"))
+			taken(t, e, result("t2", "b"))
+			synctest.Wait()
+			assert.Equal(t, []string{result("t1", "a")}, copies(e))
+		})
+	})
+
 	t.Run("another result", func(t *testing.T) {
 		e, _ := newUnwaitedExecutor(t)
 		completeActivity(t, e, result("t1", "a"))
@@ -872,11 +883,11 @@ func Test_complete_keepsReceiveTime(t *testing.T) {
 func Test_complete_predatesDispatch(t *testing.T) {
 	e, _ := newUnwaitedExecutor(t)
 	dispatched := time.Now()
-	e.predatesDispatch = func(key string, received time.Time) bool {
-		return key == unwaitedKey && received.Before(dispatched.Add(-time.Minute))
+	e.predatesDispatch = func(dispatch any, received time.Time) bool {
+		return dispatch == "this dispatch" && received.Before(dispatched.Add(-time.Minute))
 	}
 	got := make(chan string, 2)
-	t.Cleanup(e.pending.RegisterCheckedCallback(PendingKey(TaskTypeActivity, unwaitedKey), func(r pending.Result) bool {
+	t.Cleanup(e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), "this dispatch", func(r pending.Result) bool {
 		got <- string(r.Data)
 		return true
 	}))
@@ -902,4 +913,56 @@ func Test_complete_predatesDispatch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "a result received since the dispatch was not given to its waiter")
 	}
+}
+
+// The age of a result is checked against the dispatch of the waiter that
+// would get it: a later dispatch's waiter that registers while the check runs
+// waits for the delivery, so the result, checked against the earlier
+// dispatch, goes to the earlier one's waiter and not to the later one, whose
+// engine would take it without a token.
+func Test_complete_ageCheckedWithWaiter(t *testing.T) {
+	e, _ := newUnwaitedExecutor(t)
+	key := PendingKey(TaskTypeActivity, unwaitedKey)
+	var lock sync.Mutex
+	got := map[string][]string{}
+	record := func(who string) func(pending.Result) bool {
+		return func(r pending.Result) bool {
+			lock.Lock()
+			defer lock.Unlock()
+			if !r.Cancelled {
+				got[who] = append(got[who], string(r.Data))
+			}
+			return true
+		}
+	}
+	t.Cleanup(e.pending.RegisterDispatchCallback(key, "earlier", record("earlier")))
+
+	starting := make(chan struct{})
+	registered := make(chan struct{})
+	var once sync.Once
+	var asked []any
+	e.predatesDispatch = func(dispatch any, _ time.Time) bool {
+		asked = append(asked, dispatch)
+		once.Do(func() {
+			go func() {
+				close(starting)
+				t.Cleanup(e.pending.RegisterDispatchCallback(key, "later", record("later")))
+				close(registered)
+			}()
+			<-starting
+			select {
+			case <-registered:
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+		return dispatch == "later"
+	}
+
+	completeActivity(t, e, "the earlier dispatch's")
+	<-registered
+	assert.Equal(t, []any{"earlier"}, asked)
+	lock.Lock()
+	defer lock.Unlock()
+	assert.Equal(t, []string{"the earlier dispatch's"}, got["earlier"])
+	assert.Empty(t, got["later"])
 }

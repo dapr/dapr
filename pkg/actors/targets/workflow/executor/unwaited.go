@@ -168,15 +168,22 @@ func (e *executor) dropTaken(req *internalsv1pb.InternalInvokeRequest) {
 		e.taken = slices.Delete(e.taken, 0, 1)
 	}
 	e.taken = append(e.taken, v[0])
+	waiting := len(e.waiting)
 	e.waiting = slices.DeleteFunc(e.waiting, e.takenLocked)
+	// The goroutines of the copies dropped from waiting wake and end, rather
+	// than hold them until the slot frees.
+	wake := len(e.waiting) < waiting
 	select {
 	case d := <-e.completeCh:
 		if e.takenLocked(d) {
-			e.slotFreedLocked()
+			wake = true
 		} else {
 			e.parkLocked(d)
 		}
 	default:
+	}
+	if wake {
+		e.slotFreedLocked()
 	}
 	idle := !e.closedLocked() && e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
 	e.mu.Unlock()

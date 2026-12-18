@@ -115,6 +115,9 @@ type orphans struct {
 	pending           *pending.Pending
 	reports           *report.Store
 
+	// lock guards items and what they hold. Nothing calls into the pending
+	// map or an executor actor while holding it: a pending cond takes it
+	// (see waitsFor), under the pending map's lock.
 	lock  sync.Mutex
 	items map[string]*orphanItem
 	wake  chan struct{}
@@ -195,14 +198,38 @@ func (o *orphans) track(wi *backend.ActivityWorkItem) {
 	}
 }
 
-// predates reports whether an activity result of key received at received
-// predates the dispatch of key this daprd tracks, by more than the clock skew
-// allowed: it is an earlier dispatch's, as for a report in the row.
-func (o *orphans) predates(key string, received time.Time) bool {
+// dispatchOf returns the dispatch of key that this daprd tracks, for the
+// waiter registering now: a dispatch is tracked before its work item goes to
+// the engine, which registers the waiter. nil when none is.
+func (o *orphans) dispatchOf(key string) any {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	item := o.items[key]
-	return item != nil && received.Before(item.dispatched.Add(-o.skew))
+	if item := o.items[key]; item != nil {
+		return item
+	}
+	return nil
+}
+
+// predates reports whether an activity result received at received predates
+// dispatch, which a waiter was registered for (see dispatchOf), by more than
+// the clock skew allowed: it is an earlier dispatch's, as for a report in the
+// row. A waiter registered for no dispatch of this daprd's takes it. It runs
+// under the pending map's lock, and takes no lock: a dispatch's time is set
+// before it is tracked.
+func (o *orphans) predates(dispatch any, received time.Time) bool {
+	item, ok := dispatch.(*orphanItem)
+	return ok && received.Before(item.dispatched.Add(-o.skew))
+}
+
+// waitsFor returns the pending cond for a waiter of item: one registered for
+// item, or, registered for no dispatch, while item is the dispatch of its key.
+func (o *orphans) waitsFor(item *orphanItem) func(any) bool {
+	return func(dispatch any) bool {
+		if dispatch != nil {
+			return dispatch == item
+		}
+		return o.tracked(item)
+	}
 }
 
 // untrack forgets a dispatch once its work item has completed or been
@@ -367,11 +394,12 @@ func (o *orphans) check(ctx context.Context, item *orphanItem) {
 			if o.skipReport(item, r) {
 				continue
 			}
+			rowOwner := o.ownerWritesRows(item)
 			taken, settled, rejected := o.deliver(item, r.Response)
 			if taken {
 				log.Debugf("Activity '%s' took its result from a report row", item.key)
 				diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, executor.TaskTypeActivity, diag.CompletionRouteOrphanReport)
-				o.tookReport(ctx, item, r)
+				o.tookReport(ctx, item, r, rowOwner)
 				return
 			}
 			if settled {
@@ -423,8 +451,11 @@ func (o *orphans) failWait(ctx context.Context, item *orphanItem, refusal report
 	if !o.tracked(item) {
 		return
 	}
-	log.Warnf("A report of activity '%s' did not fit its report row: failing its wait so that it runs again", item.key)
-	o.pending.Cancel(executor.PendingKey(executor.TaskTypeActivity, item.key))
+	// Before its waiter registers, the refusal stays for a later check.
+	if !o.pending.CancelIf(executor.PendingKey(executor.TaskTypeActivity, item.key), o.waitsFor(item)) {
+		return
+	}
+	log.Warnf("A report of activity '%s' did not fit its report row: failed its wait so that it runs again", item.key)
 	if err := o.reports.RemoveRefusal(ctx, item.key, refusal); err != nil {
 		log.Debugf("Failed to remove a refusal from the report row of activity '%s': %v", item.key, err)
 	}
@@ -566,7 +597,9 @@ func (o *orphans) deliver(item *orphanItem, data []byte) (taken, settled, reject
 	if !o.tracked(item) {
 		return false, true, false
 	}
-	found, taken := o.pending.DeliverChecked(executor.PendingKey(executor.TaskTypeActivity, item.key), data)
+	// Only to item's own waiter: a later dispatch of the key is tracked
+	// before its waiter registers, while the earlier one's waits on.
+	found, taken := o.pending.DeliverCheckedIf(executor.PendingKey(executor.TaskTypeActivity, item.key), data, o.waitsFor(item))
 	settled = taken || !o.tracked(item)
 	return taken, settled, found && !settled
 }
@@ -748,6 +781,7 @@ func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResp
 	if o.skipReport(item, r) {
 		return
 	}
+	rowOwner := o.ownerWritesRows(item)
 	taken, settled, rejected := o.deliver(item, data)
 	switch {
 	case taken:
@@ -759,7 +793,7 @@ func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResp
 		o.lock.Unlock()
 		ctx, cancel := context.WithTimeout(rctx, orphanCheckTimeout)
 		defer cancel()
-		o.tookReport(ctx, item, r)
+		o.tookReport(ctx, item, r, rowOwner)
 	case !settled:
 		if rejected {
 			o.rejectedReport(item, r)
@@ -768,21 +802,31 @@ func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResp
 	}
 }
 
-// tookReport removes a report that item's waiter took from its row. While
-// item's nudge stream is open, the key's owner writes report rows, and keeps a
-// copy of each result for a waiter of an older daprd: for a report with a
-// completion token, it is told, so that it drops the copies of this one (see
-// executor.TakenRequest). An owner of an older daprd is not told: it would
-// serve the call on a fresh executor actor, which nothing deactivates.
-func (o *orphans) tookReport(ctx context.Context, item *orphanItem, r report.Report) {
+// ownerWritesRows reports whether item's nudge stream is open, so the key's
+// owner writes report rows; asked before a delivery, which can end the
+// stream with the dispatch.
+func (o *orphans) ownerWritesRows(item *orphanItem) bool {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	return item.streamOpen
+}
+
+// tookReport removes a report that item's waiter took from its row. When the
+// key's owner writes report rows (rowOwner: item's nudge stream was open as
+// the report was delivered), it keeps a copy of each result for a waiter of
+// an older daprd: for a report with a completion token, it is told, so that it
+// drops the copies of this one (see executor.TakenRequest). An owner of an
+// older daprd is not told: it would serve the call on a fresh executor actor,
+// which nothing deactivates.
+func (o *orphans) tookReport(ctx context.Context, item *orphanItem, r report.Report, rowOwner bool) {
 	if err := o.reports.Remove(ctx, item.key, r); err != nil {
 		log.Debugf("Failed to remove a taken report from the row of activity '%s': %v", item.key, err)
 	}
 	req := executor.TakenRequest(o.executorActorType, item.key, r.Response)
 	o.lock.Lock()
-	open, rctx := item.streamOpen, o.runCtx
+	rctx := o.runCtx
 	o.lock.Unlock()
-	if req == nil || !open || rctx == nil {
+	if req == nil || !rowOwner || rctx == nil {
 		return
 	}
 	go func() {
@@ -1010,7 +1054,11 @@ func (p *rowPurges) purge(ctx context.Context, key string, job rowPurge) bool {
 		return false
 	}
 	if !job.recheck {
-		if slices.ContainsFunc(row.Reports, func(r report.Report) bool { return r.SavedAt().After(job.purgedAt.Add(-rowClockSkew)) }) {
+		// A recent report or refusal can be an instance's created again
+		// since the purge, which the recheck finds.
+		recent := job.purgedAt.Add(-rowClockSkew)
+		if slices.ContainsFunc(row.Reports, func(r report.Report) bool { return r.SavedAt().After(recent) }) ||
+			slices.ContainsFunc(row.Refusals, func(r report.Refusal) bool { return r.At.After(recent) }) {
 			return true
 		}
 	} else {

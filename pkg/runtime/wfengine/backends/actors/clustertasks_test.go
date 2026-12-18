@@ -154,6 +154,30 @@ func Test_onCompletion(t *testing.T) {
 		assert.Equal(t, 1, be.pending.Len(), "the registration must stay armed until deregistered")
 	})
 
+	t.Run("an activity waiter registers for its dispatch", func(t *testing.T) {
+		t.Parallel()
+		be := newClusterTasksTestBackend(t)
+		be.dispatchOf = func(key string) any { return "dispatch of " + key }
+
+		t.Cleanup(be.OnActivityCompletion(&protos.ActivityRequest{
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a1"},
+			TaskId:           0,
+		}, func(*protos.ActivityResponse, error) {}))
+		t.Cleanup(be.OnWorkflowTaskCompletion(&protos.WorkflowRequest{InstanceId: "w1"}, func(*protos.WorkflowResponse, error) {}))
+
+		var activity, workflow any
+		be.pending.DeliverCheckedIf(executor.PendingKey(executor.TaskTypeActivity, common.ActivityActorID("a1", 0)), nil, func(d any) bool {
+			activity = d
+			return false
+		})
+		be.pending.DeliverCheckedIf(executor.PendingKey(executor.TaskTypeWorkflow, "w1"), nil, func(d any) bool {
+			workflow = d
+			return false
+		})
+		assert.Equal(t, "dispatch of "+common.ActivityActorID("a1", 0), activity)
+		assert.Nil(t, workflow)
+	})
+
 	t.Run("workflow completion runs the callback on the completing goroutine", func(t *testing.T) {
 		t.Parallel()
 		be := newClusterTasksTestBackend(t)

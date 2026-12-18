@@ -63,10 +63,11 @@ type Options struct {
 	// because this daprd lost its placement connection.
 	OnHaltAll func()
 
-	// PredatesDispatch, when set, reports whether an activity result of key
-	// received at the given time predates the dispatch of key waiting on
-	// this daprd, by more than the clock skew allowed.
-	PredatesDispatch func(key string, received time.Time) bool
+	// PredatesDispatch, when set, reports whether an activity result
+	// received at the given time predates dispatch, the dispatch a pending
+	// waiter was registered for, by more than the clock skew allowed. It
+	// runs under the pending map's lock.
+	PredatesDispatch func(dispatch any, received time.Time) bool
 }
 
 type factory struct {
@@ -81,7 +82,7 @@ type factory struct {
 	onHalt       func(func(*api.LookupActorRequest) bool)
 	onHaltAll    func()
 	// predatesDispatch is Options.PredatesDispatch.
-	predatesDispatch func(key string, received time.Time) bool
+	predatesDispatch func(dispatch any, received time.Time) bool
 
 	table sync.Map
 	lock  sync.Mutex

@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -599,6 +600,33 @@ func TestPurgeReportRows_recentRechecked(t *testing.T) {
 	assert.Equal(t, []string{"y"}, ot.rowOutputs(t, again), "the row of an instance created again stays")
 }
 
+// A row whose reports predate the purge but whose refusal is recent, as a full
+// row leaves for a report of an instance created again since, is read again
+// later, as a row with a recent report is, and kept while the instance
+// exists: deleting it would lose the refusal that fails that dispatch's wait.
+func TestPurgeReportRows_recentRefusalRechecked(t *testing.T) {
+	ot := newOrphanTest(t)
+	var checks atomic.Int32
+	purges := newRowPurges(ot.reports, func(context.Context, string) (bool, error) {
+		checks.Add(1)
+		return true, nil
+	})
+	purges.recheckAfter = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go purges.run(ctx)
+
+	wi := orphanWorkItem("wf1", 0)
+	purgedAt := time.Now()
+	ot.st.Put(orphanTestActivityType, orphanKey(wi), "report", report.Row{
+		Reports:  []report.Report{{Response: reportOf(wi, "earlier"), SavedMs: purgedAt.Add(-time.Hour).UnixMilli()}},
+		Refusals: []report.Refusal{{At: purgedAt.Add(time.Second), Token: "t1"}},
+	})
+	purges.add("wf1", []int32{0}, purgedAt)
+	require.Eventually(t, func() bool { return checks.Load() > 0 }, 5*time.Second, 10*time.Millisecond, "the row is not read again")
+	assert.NotNil(t, ot.st.Raw(orphanTestActivityType, orphanKey(wi), "report"), "the row with a recent refusal is kept")
+}
+
 // A recheck whose instance check fails reads the row again later, rather than
 // leave it for good.
 func TestPurgeReportRows_recheckAfterError(t *testing.T) {
@@ -931,9 +959,10 @@ func TestOrphans_paceWithStream(t *testing.T) {
 	}
 	require.Eventually(t, streamOpen, 5*time.Second, time.Millisecond)
 
-	// One read as the first stream opens, then one every
-	// streamCheckInterval; no claim.
-	assert.Equal(t, 1, ot.checkDue(t), "read as the stream first opens")
+	// One read as the first stream opens, which the hello schedules just
+	// after it marks the stream open, then one every streamCheckInterval;
+	// no claim.
+	require.Eventually(t, func() bool { return ot.checkDue(t) == 1 }, 5*time.Second, time.Millisecond, "read as the stream first opens")
 	for range 3 {
 		ot.advance(streamCheckInterval - time.Second)
 		assert.Zero(t, ot.checkDue(t))
@@ -1051,7 +1080,7 @@ func TestOrphans_everyHelloReads(t *testing.T) {
 		defer ot.o.lock.Unlock()
 		return item.streamOpen
 	}, 5*time.Second, time.Millisecond)
-	assert.Equal(t, 1, ot.checkDue(t), "a read on the first hello")
+	require.Eventually(t, func() bool { return ot.checkDue(t) == 1 }, 5*time.Second, time.Millisecond, "a read on the first hello")
 	assert.Zero(t, ot.checkDue(t))
 
 	close(again)
@@ -1185,22 +1214,27 @@ func TestOrphans_reportTakenBeforeRefusal(t *testing.T) {
 
 // A dispatch that took its report tells the key's owner, which drops the
 // copies it kept for a waiter of an older daprd, once the nudge stream said
-// that the owner writes report rows. Before that, the owner can be an older
-// daprd, which would serve the call on an actor that nothing deactivates: it
-// is not told. Nor is any owner of a report the waiter did not take, or of a
-// report with no completion token, whose copy may be another dispatch's.
+// that the owner writes report rows: from a push, or from the row read that
+// the hello asks for, even as taking the report ends the dispatch and its
+// stream. Before the hello, the owner can be an older daprd, which would serve
+// the call on an actor that nothing deactivates: it is not told. Nor is any
+// owner of a report the waiter did not take, or of a report with no
+// completion token, whose copy may be another dispatch's. The waiter takes
+// one delivery, as the engine's does.
 func TestOrphans_takenTellsOwner(t *testing.T) {
 	const own = "own"
 	for name, tc := range map[string]struct {
 		hello bool
+		push  bool
 		out   string
 		token string
 		told  bool
 	}{
-		"taken":                            {hello: true, out: own, token: "t1", told: true},
-		"before the stream said hello":     {out: own, token: "t1"},
-		"a report the waiter did not take": {hello: true, out: "another dispatch's", token: "t1"},
-		"a report with no token":           {hello: true, out: own},
+		"taken from a push":                     {hello: true, push: true, out: own, token: "t1", told: true},
+		"taken from the row as the stream ends": {hello: true, out: own, token: "t1", told: true},
+		"before the stream said hello":          {push: true, out: own, token: "t1"},
+		"a report the waiter did not take":      {hello: true, push: true, out: "another dispatch's", token: "t1"},
+		"a report with no token":                {hello: true, push: true, out: own},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ot := newOrphanTest(t)
@@ -1222,25 +1256,39 @@ func TestOrphans_takenTellsOwner(t *testing.T) {
 						return cerr
 					}
 				}
-				if _, cerr := cb(nudgeOf(r)); cerr != nil {
-					return cerr
+				if tc.push {
+					if _, cerr := cb(nudgeOf(r)); cerr != nil {
+						return cerr
+					}
 				}
 				<-ctx.Done()
 				return ctx.Err()
 			}
 			ot.lock.Unlock()
 
+			ot.o.track(wi)
+			item := ot.o.items[key]
+			streamOpen := func() bool {
+				ot.o.lock.Lock()
+				defer ot.o.lock.Unlock()
+				return item.streamOpen
+			}
 			delivered := make(chan struct{}, 8)
+			var took atomic.Bool
 			t.Cleanup(ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, key), func(res pending.Result) bool {
 				delivered <- struct{}{}
 				var resp protos.ActivityResponse
-				if proto.Unmarshal(res.Data, &resp) != nil || resp.GetResult().GetValue() != own {
+				if proto.Unmarshal(res.Data, &resp) != nil || resp.GetResult().GetValue() != own || !took.CompareAndSwap(false, true) {
 					return false
 				}
 				ot.o.untrack(wi)
+				if !tc.push {
+					// The row read's delivery returns once the dispatch's
+					// stream has ended with it.
+					assert.Eventually(t, func() bool { return !streamOpen() }, 5*time.Second, time.Millisecond)
+				}
 				return true
 			}))
-			ot.o.track(wi)
 			ot.startRun(t)
 			ot.o.markOrphaned(key)
 			select {
@@ -1265,16 +1313,91 @@ func TestOrphans_takenTellsOwner(t *testing.T) {
 	}
 }
 
-// predates tells a result received before this daprd's dispatch of its key,
-// by more than the clock skew allowed, from one received since, as the row's
-// age guard does; with no dispatch of the key here, nothing predates.
+// A waiter registers for the dispatch of its key this daprd tracks. predates
+// tells a result received before that dispatch, by more than the clock skew
+// allowed, from one received since; a waiter of no dispatch takes any.
 func TestOrphans_predates(t *testing.T) {
 	ot := newOrphanTest(t)
 	wi := orphanWorkItem("wf1", 3)
 	key := orphanKey(wi)
-	assert.False(t, ot.o.predates(key, time.Time{}), "no dispatch tracked")
+	assert.Nil(t, ot.o.dispatchOf(key), "no dispatch tracked")
+	assert.False(t, ot.o.predates(nil, time.Time{}))
 	ot.o.track(wi)
+	dispatch := ot.o.dispatchOf(key)
+	require.NotNil(t, dispatch)
 	now := ot.o.now()
-	assert.True(t, ot.o.predates(key, now.Add(-rowClockSkew-time.Second)))
-	assert.False(t, ot.o.predates(key, now.Add(-rowClockSkew+time.Second)))
+	assert.True(t, ot.o.predates(dispatch, now.Add(-rowClockSkew-time.Second)))
+	assert.False(t, ot.o.predates(dispatch, now.Add(-rowClockSkew+time.Second)))
+}
+
+// A dispatch's report, and the failure of its wait on a refusal, reach only
+// the waiter registered for it. A later dispatch of the key is tracked before
+// its waiter registers, and meanwhile the earlier dispatch's waiter, still
+// registered, gets neither; the later waiter gets the report once it is.
+func TestOrphans_deliveryToItsOwnWaiter(t *testing.T) {
+	ot := newOrphanTest(t)
+	first, rerun := orphanWorkItem("wf1", 3), orphanWorkItem("wf1", 3)
+	key := orphanKey(first)
+	pkey := executor.PendingKey(executor.TaskTypeActivity, key)
+	var lock sync.Mutex
+	got := map[string][]pending.Result{}
+	record := func(who string) func(pending.Result) bool {
+		return func(r pending.Result) bool {
+			lock.Lock()
+			defer lock.Unlock()
+			got[who] = append(got[who], r)
+			return true
+		}
+	}
+	ot.o.track(first)
+	t.Cleanup(ot.pending.RegisterDispatchCallback(pkey, ot.o.dispatchOf(key), record("first")))
+
+	ot.o.track(rerun)
+	item := ot.o.items[key]
+	taken, settled, _ := ot.o.deliver(item, reportOf(rerun, "the rerun's"))
+	assert.False(t, taken)
+	assert.False(t, settled, "the rerun still waits")
+	ot.o.failWait(t.Context(), item, report.Refusal{At: ot.o.now()})
+	lock.Lock()
+	assert.Empty(t, got["first"])
+	lock.Unlock()
+
+	t.Cleanup(ot.pending.RegisterDispatchCallback(pkey, ot.o.dispatchOf(key), record("rerun")))
+	taken, _, _ = ot.o.deliver(item, reportOf(rerun, "the rerun's"))
+	assert.True(t, taken)
+	lock.Lock()
+	defer lock.Unlock()
+	require.Len(t, got["rerun"], 1)
+	assert.Equal(t, reportOf(rerun, "the rerun's"), got["rerun"][0].Data)
+}
+
+// A dispatch whose own refusal is in its row before its waiter registered, as
+// when a placement change marked it orphaned first, keeps the refusal until a
+// check finds the waiter, whose wait it then fails. Removed before, the waiter
+// would wait for a report that the row never holds.
+func TestOrphans_refusalKeptUntilWaiterRegisters(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	key := orphanKey(wi)
+	ot.o.track(wi)
+	ot.o.dispatchedToken(key, "t1")
+	ot.st.Put(orphanTestActivityType, key, "report", report.Row{Refusals: []report.Refusal{{At: ot.o.now(), Token: "t1"}}})
+	item := ot.o.items[key]
+
+	ot.o.check(t.Context(), item)
+	row, _, err := ot.reports.Load(t.Context(), key)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	assert.Len(t, row.Refusals, 1, "the refusal stays while no waiter is registered")
+
+	var cancelled atomic.Bool
+	t.Cleanup(ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, key), ot.o.dispatchOf(key), func(r pending.Result) bool {
+		cancelled.Store(r.Cancelled)
+		return true
+	}))
+	ot.o.check(t.Context(), item)
+	assert.True(t, cancelled.Load(), "the waiter's wait failed")
+	row, _, err = ot.reports.Load(t.Context(), key)
+	require.NoError(t, err)
+	assert.Empty(t, row.Refusals)
 }

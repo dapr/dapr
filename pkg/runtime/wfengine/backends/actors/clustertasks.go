@@ -55,6 +55,11 @@ type ClusterTasksBackendOptions struct {
 	// engine, and reports whether the engine took it. Nil takes every
 	// delivery as taken.
 	CheckDelivery func(key string, deliver func()) bool
+
+	// DispatchOf, when set, returns the dispatch of an activity key that a
+	// waiter registering now waits for (see orphans.dispatchOf), which its
+	// pending registration carries.
+	DispatchOf func(key string) any
 }
 
 // ClusterTasksBackend rendezvouses pending work-item waiters with the
@@ -80,6 +85,7 @@ type ClusterTasksBackend struct {
 
 	onNonLocal    func(key string)
 	checkDelivery func(key string, deliver func()) bool
+	dispatchOf    func(key string) any
 
 	// forcedWatchFallbacks counts DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK
 	// injections.
@@ -112,6 +118,7 @@ func NewClusterTasksBackend(opts ClusterTasksBackendOptions) (*ClusterTasksBacke
 		durables:          opts.Durables,
 		onNonLocal:        opts.OnNonLocalActivity,
 		checkDelivery:     opts.CheckDelivery,
+		dispatchOf:        opts.DispatchOf,
 	}, nil
 }
 
@@ -311,7 +318,11 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 		return be.checkDelivery(key, func() { cb(m, nil) })
 	}
 
-	deregister := be.pending.RegisterCheckedCallback(executor.PendingKey(taskType, key), deliver)
+	var dispatch any
+	if taskType == executor.TaskTypeActivity && be.dispatchOf != nil {
+		dispatch = be.dispatchOf(key)
+	}
+	deregister := be.pending.RegisterDispatchCallback(executor.PendingKey(taskType, key), dispatch, deliver)
 
 	ctx, cancel := context.WithTimeout(context.Background(), onCompletionClaimTimeout)
 	defer cancel()

@@ -295,9 +295,11 @@ func New(opts Options) (*Actors, error) {
 		}
 		reports = report.New(opts.Actors, actorTypes.Activity, ttl)
 		var onNonLocal func(string)
+		var dispatchOf func(string) any
 		if !testLegacyActivityWaiters() {
 			orphanWaiters = newOrphans(opts.Actors, actorTypes.Executor, pendingCompletions, reports)
 			onNonLocal = orphanWaiters.markOrphaned
+			dispatchOf = orphanWaiters.dispatchOf
 		}
 		var err error
 		pendingTasksBackend, err = NewClusterTasksBackend(ClusterTasksBackendOptions{
@@ -307,6 +309,7 @@ func New(opts Options) (*Actors, error) {
 			Durables:           durables,
 			OnNonLocalActivity: onNonLocal,
 			CheckDelivery:      activityExecs.checkDelivery,
+			DispatchOf:         dispatchOf,
 		})
 		if err != nil {
 			return nil, err

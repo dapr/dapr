@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -72,8 +73,9 @@ type executor struct {
 	mu sync.Mutex
 
 	// slotFreed is closed and replaced, under mu, after every receive that
-	// frees the completeCh slot. A completer that found the channel full
-	// waits on it and then repeats its check and park under mu.
+	// frees the completeCh slot, and when Taken drops a copy that waits for
+	// it. A completer that found the channel full waits on it and then
+	// repeats its check and park under mu, as a waiting copy does.
 	slotFreed chan struct{}
 
 	closed       atomic.Bool
@@ -191,12 +193,6 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	received, _ := receivedOf(req.GetMetadata())
 	d.Headers[MetadataReceivedMs] = &internalsv1pb.ListStringValue{Values: []string{strconv.FormatInt(received.UnixMilli(), 10)}}
 	data := req.GetMessage().GetData().GetValue()
-	// A result received before the dispatch waiting here, by more than the
-	// clock skew allowed, is an earlier dispatch's, as a copy handed off
-	// long after can be: it is not given to the waiter, whose engine accepts
-	// a result with no completion token for whichever dispatch waits, but
-	// written as a row with its receive time, which the dispatch skips.
-	predates := taskType == TaskTypeActivity && e.predatesDispatch != nil && e.predatesDispatch(e.actorID, received)
 
 	// The waiter for this task normally lives on this host (it shares this
 	// actor's ID, so placement co-locates them) and is registered in the
@@ -208,14 +204,11 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// park are one critical section: a claim can never observe the channel
 	// empty after the map was checked but before the park lands.
 	e.mu.Lock()
-	if !predates {
-		if run, ok := e.deliverLocked(taskType, d, data); ok {
-			// The actor asks to deactivate only once run has returned,
-			// after any report row a rejected delivery writes; see
-			// InvokeMethod.
-			e.mu.Unlock()
-			return run, nil, nil
-		}
+	if run, ok := e.deliverLocked(taskType, d, data, received); ok {
+		// The actor asks to deactivate only once run has returned, after
+		// any report row a rejected delivery writes; see InvokeMethod.
+		e.mu.Unlock()
+		return run, nil, nil
 	}
 
 	// A concurrent claim may have found nothing and requested deactivation;
@@ -269,7 +262,7 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		}
 
 		e.mu.Lock()
-		if run, ok := e.deliverLocked(taskType, d, data); ok {
+		if run, ok := e.deliverLocked(taskType, d, data, received); ok {
 			e.mu.Unlock()
 			return run, nil, nil
 		}
@@ -292,12 +285,21 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 // delivery also parks a copy that it can take and end on; the workflow-side
 // dedup guards discard the duplicate. The copy carries the forwarded marker
 // without a handoff count, so a retiring actor never hands it to another
-// waiter. Must be called with mu held.
-func (e *executor) deliverLocked(taskType string, d *internalsv1pb.InternalInvokeResponse, data []byte) (func() bool, bool) {
+// waiter. An activity result received at received before the dispatch whose
+// waiter would get it, by more than the clock skew allowed, is an earlier
+// dispatch's, as a copy handed off long after can be: it is not given to
+// the waiter, whose engine accepts a result with no completion token for
+// whichever dispatch waits, and is written as a row with its receive time
+// instead, which the dispatch skips. Must be called with mu held.
+func (e *executor) deliverLocked(taskType string, d *internalsv1pb.InternalInvokeResponse, data []byte, received time.Time) (func() bool, bool) {
 	if e.pending == nil {
 		return nil, false
 	}
-	run, delivered := e.pending.DeliverDeferredChecked(PendingKey(taskType, e.actorID), data)
+	var current func(any) bool
+	if taskType == TaskTypeActivity && e.predatesDispatch != nil {
+		current = func(dispatch any) bool { return !e.predatesDispatch(dispatch, received) }
+	}
+	run, delivered := e.pending.DeliverDeferredCheckedIf(PendingKey(taskType, e.actorID), data, current)
 	if !delivered {
 		return nil, false
 	}
@@ -319,8 +321,10 @@ func (e *executor) parkLocked(d *internalsv1pb.InternalInvokeResponse) bool {
 	}
 }
 
-// slotFreedLocked wakes the completers that wait for a free completeCh slot.
-// Must be called with mu held, after a receive from completeCh.
+// slotFreedLocked wakes the completers that wait for a free completeCh slot,
+// which check it again. Must be called with mu held: after a receive from
+// completeCh, or after dropTaken dropped a waiting copy, whose goroutine then
+// ends.
 func (e *executor) slotFreedLocked() {
 	close(e.slotFreed)
 	e.slotFreed = make(chan struct{})
