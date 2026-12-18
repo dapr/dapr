@@ -38,6 +38,7 @@ const (
 	outboxPublishTopicKey            = "outboxPublishTopic"
 	outboxPubsubKey                  = "outboxPubsub"
 	outboxDiscardWhenMissingStateKey = "outboxDiscardWhenMissingState"
+	outboxStateScanDelayKey          = "outboxStateScanDelay"
 	outboxStatePrefix                = "outbox"
 	defaultStateScanDelay            = time.Second * 1
 )
@@ -49,6 +50,7 @@ type outboxConfig struct {
 	publishTopic                  string
 	outboxPubsub                  string
 	outboxDiscardWhenMissingState bool
+	stateScanDelay                time.Duration
 }
 
 type outboxImpl struct {
@@ -103,6 +105,7 @@ func (o *outboxImpl) AddOrUpdateOutbox(stateStore v1alpha1.Component) {
 	var (
 		publishPubSub, publishTopicKey, outboxPubsub string
 		outboxDiscardWhenMissingState                bool
+		stateScanDelay                               = defaultStateScanDelay
 	)
 
 	for _, v := range stateStore.Spec.Metadata {
@@ -115,6 +118,13 @@ func (o *outboxImpl) AddOrUpdateOutbox(stateStore v1alpha1.Component) {
 			outboxPubsub = v.Value.String()
 		case outboxDiscardWhenMissingStateKey:
 			outboxDiscardWhenMissingState = kitstrings.IsTruthy(v.Value.String())
+		case outboxStateScanDelayKey:
+			d, err := time.ParseDuration(v.Value.String())
+			if err != nil || d < 0 {
+				outboxLogger.Warnf("invalid %s %q on state store %s, using the default of %s", outboxStateScanDelayKey, v.Value.String(), stateStore.Name, defaultStateScanDelay)
+				continue
+			}
+			stateScanDelay = d
 		}
 	}
 
@@ -131,6 +141,7 @@ func (o *outboxImpl) AddOrUpdateOutbox(stateStore v1alpha1.Component) {
 			publishTopic:                  publishTopicKey,
 			outboxPubsub:                  outboxPubsub,
 			outboxDiscardWhenMissingState: outboxDiscardWhenMissingState,
+			stateScanDelay:                stateScanDelay,
 		}
 	}
 }
@@ -315,16 +326,22 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 				return fmt.Errorf("cannot get outbox state: state store %s not found", stateStore)
 			}
 
-			time.Sleep(defaultStateScanDelay)
+			select {
+			case <-time.After(c.stateScanDelay):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 
-			bo := &backoff.ExponentialBackOff{
+			// Bound to the handler's context, so a delivery cancelled by a
+			// shutdown stops retrying at once.
+			bo := backoff.WithContext(&backoff.ExponentialBackOff{
 				InitialInterval:     time.Millisecond * 500,
 				MaxInterval:         time.Second * 3,
 				MaxElapsedTime:      time.Second * 10,
 				Multiplier:          3,
 				Clock:               backoff.SystemClock,
 				RandomizationFactor: 0.1,
-			}
+			}, ctx)
 
 			err = backoff.Retry(func() error {
 				resp, sErr := store.Get(ctx, &state.GetRequest{
@@ -341,7 +358,8 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 				return fmt.Errorf("cannot publish outbox message to topic %s with pubsub %s: outbox state not found", c.publishTopic, c.publishPubSub)
 			}, bo)
 			if err != nil {
-				if c.outboxDiscardWhenMissingState {
+				// A cancelled delivery is redelivered, never discarded.
+				if c.outboxDiscardWhenMissingState && ctx.Err() == nil {
 					outboxLogger.Errorf("failed to publish outbox topic to pubsub %s: %s, discarding message", c.publishPubSub, err)
 					//lint:ignore nilerr dropping message
 					return nil
