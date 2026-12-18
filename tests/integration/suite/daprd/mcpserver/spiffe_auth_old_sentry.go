@@ -28,8 +28,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	jwx_jwt "github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	jwx_jwt "github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
@@ -122,7 +122,7 @@ func (s *spiffeAuthOldSentry) Setup(t *testing.T) []framework.Option {
 					Expiration(time.Now().Add(time.Hour)).
 					Build()
 				require.NoError(t, err)
-				jwt, err := jwx_jwt.Sign(tkn, jwx_jwt.WithKey(jwa.RS256, bundle.JWT.SigningKey))
+				jwt, err := jwx_jwt.Sign(tkn, jwx_jwt.WithKey(jwa.RS256(), bundle.JWT.SigningKey))
 				require.NoError(t, err)
 				perAudience[aud] = wrapperspb.String(string(jwt))
 				if aud == audience {

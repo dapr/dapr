@@ -1,6 +1,6 @@
 module github.com/dapr/dapr/tests/apps/pubsub-publisher-streaming
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/dapr/dapr v1.15.14

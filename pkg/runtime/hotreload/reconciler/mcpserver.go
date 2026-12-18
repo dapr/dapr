@@ -119,8 +119,6 @@ func (m *mcpservers) update(ctx context.Context, server mcpserverapi.MCPServer) 
 
 // The go linter does not understand that delete is used by the generic
 // reconciler via the manager interface.
-//
-//nolint:unused
 func (m *mcpservers) delete(ctx context.Context, server mcpserverapi.MCPServer) error {
 	log.Infof("MCPServer deleted via hot-reload: %s", server.LogName())
 	m.proc.DeleteMCPServer(ctx, server.Name)

@@ -129,7 +129,7 @@ func (c *continueasnew) Run(t *testing.T, ctx context.Context) {
 	client := c.workflow.BackendClient(t, ctx)
 
 	_, err := client.ScheduleNewWorkflow(ctx, "looper-critical",
-		api.WithInstanceID("entry"),
+		api.WithInstanceID("config"),
 		api.WithInput(3))
 	require.NoError(t, err)
 	_, err = client.ScheduleNewWorkflow(ctx, "parent",
@@ -139,7 +139,7 @@ func (c *continueasnew) Run(t *testing.T, ctx context.Context) {
 	_, err = client.ScheduleNewWorkflow(ctx, "looper",
 		api.WithInstanceID("start"),
 		api.WithInput(3),
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 4))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW))
 	require.NoError(t, err)
 	_, err = client.ScheduleNewWorkflow(ctx, "looper",
 		api.WithInstanceID("default"),
@@ -160,18 +160,18 @@ func (c *continueasnew) Run(t *testing.T, ctx context.Context) {
 		}
 		assert.Equal(col, map[string]string{
 			// looper-critical's config entry sets critical, and the default's weight 2 applies, through every generation.
-			"entry": "CRITICAL 2",
-			// parent continued as new before starting looper, and parent's critical 6 is still inherited through every generation.
-			"inherited": "CRITICAL 6",
-			// looper has no config entry, so the start value low 4 applies through every generation.
-			"start": "LOW 4",
+			"config": "CRITICAL 2",
+			// parent continued as new before starting looper, and parent's critical is still inherited through every generation. Weight is not inherited, so the default's 2 applies.
+			"inherited": "CRITICAL 2",
+			// looper has no config entry, so the start level low applies through every generation.
+			"start": "LOW 2",
 			// looper has no config entry and no start value, so the default applies.
 			"default": "HIGH 2",
 		}, got)
 	}, time.Second*10, time.Millisecond*10)
 
 	open()
-	for _, id := range []api.InstanceID{"entry", "inherited-parent", "inherited", "start", "default"} {
+	for _, id := range []api.InstanceID{"config", "inherited-parent", "inherited", "start", "default"} {
 		meta, err := client.WaitForWorkflowCompletion(ctx, id)
 		require.NoError(t, err)
 		assert.True(t, api.WorkflowMetadataIsComplete(meta), string(id))
