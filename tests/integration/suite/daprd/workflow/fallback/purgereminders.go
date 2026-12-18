@@ -113,6 +113,14 @@ func (p *purgereminders) Run(t *testing.T, ctx context.Context) {
 	worker.Disconnect(t)
 	p.workflow.WaitForNoConnectedWorkers(t, ctx)
 
+	// With the fast path the activity holds no reminder while it runs: its
+	// local drive, cut by the disconnect, creates one after a few retries.
+	// Created after the purge deleted the reminders, it would stay, as the
+	// scheduler delivers no reminder to a fallback host.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NotEmpty(c, jobs(c, string(parkedID)+"::"), "the parked workflow's activity should hold its reminder")
+	}, time.Second*10, time.Millisecond*10)
+
 	octx, cancel := context.WithTimeout(ctx, time.Second*10)
 	defer cancel()
 

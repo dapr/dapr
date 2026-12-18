@@ -114,24 +114,27 @@ func (r *reminders) Run(t *testing.T, ctx context.Context) {
 		ids = append(ids, id)
 	}
 
-	completed := func(c assert.TestingT) int {
+	started := func(c assert.TestingT) int {
 		var n int
 		for _, id := range ids {
 			fctx, cancel := context.WithTimeout(ctx, time.Second*3)
 			meta, err := mgmt.FetchWorkflowMetadata(fctx, id)
 			cancel()
-			if assert.NoError(c, err, id) && meta.GetRuntimeStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED {
+			if assert.NoError(c, err, id) && meta.GetRuntimeStatus() != protos.OrchestrationStatus_ORCHESTRATION_STATUS_PENDING {
 				n++
 			}
 		}
 		return n
 	}
 
-	// The instances the daprd with the worker owns run through their
-	// activity and timer reminders, while the fallback host keeps its share:
-	// their start reminders come due and are retried meanwhile.
+	// The instances the daprd with the worker owns are started by their
+	// start reminders, while the fallback host keeps its share pending:
+	// their start reminders come due and are retried meanwhile. Of the
+	// started ones, only those whose activity actor placement also puts on
+	// the daprd with the worker complete before the damping period ends,
+	// which may be none of them.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		n := completed(c)
+		n := started(c)
 		assert.Positive(c, n)
 		assert.Less(c, n, instances)
 		owned, hosted := r.workflow.DaprN(1).ActiveActorCount(c, ctx, r.workflow.WorkflowActorType(1))
