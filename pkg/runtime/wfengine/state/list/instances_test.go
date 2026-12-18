@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -812,6 +813,15 @@ func TestListInstances_SlowPageReturnsProgress(t *testing.T) {
 	}
 	assert.Len(t, slices.Compact(slices.Clone(tokens)), len(tokens), "each call makes progress")
 	assert.Equal(t, int64(1), s.maxKeysLikePage.Load(), "no store page has more keys than the page size")
+}
+
+func TestListInstances_MaxPageSize(t *testing.T) {
+	t.Parallel()
+
+	s, insts := newTestStore(t, 5, allKinds, 0)
+	res := walk(t, resolverFor(s), loadDerive(s), &protos.ListInstancesRequest{PageSize: ptr.Of(uint32(math.MaxUint32))})
+	assert.Equal(t, idsOf(insts, all), res.ids())
+	assert.Equal(t, int64(maxPageSize), s.maxKeysLikePage.Load(), "the page size is clamped to the maximum")
 }
 
 func TestListInstances_LongNames(t *testing.T) {

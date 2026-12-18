@@ -133,7 +133,9 @@ func ListInstances(ctx context.Context, opts ListInstancesOptions) (*protos.List
 
 	pageSize := defaultPageSize
 	if req.PageSize != nil && req.GetPageSize() > 0 {
-		pageSize = min(int(req.GetPageSize()), maxPageSize)
+		// Clamp before the conversion: on a 32-bit platform, int of a large
+		// uint32 is negative.
+		pageSize = int(min(req.GetPageSize(), maxPageSize))
 	}
 
 	// Stop reading new store pages at half of the caller's remaining time, so
