@@ -308,6 +308,7 @@ func (abe *Actors) executorFactory(ctx context.Context) (table.ActorTypeFactory,
 		if abe.orphans != nil {
 			opts.OnHaltNonHosted = abe.orphans.scan
 			opts.OnHaltAll = abe.orphans.markAllOrphaned
+			opts.PredatesDispatch = abe.orphans.predates
 		}
 		factory, err := executor.New(ctx, opts)
 		if err != nil {

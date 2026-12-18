@@ -237,6 +237,9 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		if taskType := parkedTaskType(d); taskType != "" {
 			md[MetadataTaskType] = []string{taskType}
 		}
+		if v := d.GetHeaders()[MetadataReceivedMs].GetValues(); len(v) > 0 {
+			md[MetadataReceivedMs] = v
+		}
 		calls = append(calls, handoff{
 			what: "completion",
 			req: internalsv1pb.

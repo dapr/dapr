@@ -31,8 +31,9 @@ type RouteComplete struct {
 	Other grpc.ClientConnInterface
 
 	// DropToken sends each report without its completion token, as the JS
-	// worker does.
-	DropToken bool
+	// worker does; DropTokenIf, when set, those it returns true for.
+	DropToken   bool
+	DropTokenIf func(*protos.ActivityResponse) bool
 	// Duplicate also sends each report to this connection, after Other.
 	Duplicate grpc.ClientConnInterface
 	// DropFailed answers the worker OK for a report that failed, as a worker
@@ -52,7 +53,7 @@ func (r *RouteComplete) Invoke(ctx context.Context, method string, args, reply a
 	}
 	r.Reports.Add(1)
 	resp := args.(*protos.ActivityResponse)
-	if r.DropToken {
+	if r.DropToken || (r.DropTokenIf != nil && r.DropTokenIf(resp)) {
 		resp = proto.Clone(resp).(*protos.ActivityResponse)
 		resp.CompletionToken = ""
 	}

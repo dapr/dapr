@@ -25,6 +25,7 @@ import (
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
+	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 )
@@ -35,18 +36,19 @@ import (
 // the result could wait for ever: nothing tells the dispatcher where it is. So
 // it is written as a report row, which the dispatcher reads from its own app's
 // state, and the answer says so. A nudge stream attached for the key is told at
-// once. Without one, a copy is also parked, as before, for the waiter of a
-// daprd that predates the report row, which takes it on a watch stream, or from
-// the handoff when the key moves back to it; when the slot holds an earlier
-// result, the copy waits for it to free, as before, but for at most
-// unwaitedParkWait. A parked copy is kept, as before, until something takes it
-// or a retirement hands it off, or until a nudge stream attaches, whose
-// dispatcher reads the row. There is no forward to the sibling-format key: its
-// "<instanceID>/<taskID>" form is older than release 1.19, whose waiters
-// register under the same key as this version's.
+// once. A copy is also parked, as before, for the waiter of a daprd that
+// predates the report row, which takes it on a watch stream, or from the
+// handoff when the key moves back to it. Such a waiter can be the one this
+// result is for while a nudge stream of another dispatch of the key is
+// attached, so the copy is parked whatever streams are. When the slot holds an
+// earlier result, the copy waits for it to free. A copy is kept, as before,
+// until something takes it or a retirement hands it off, unless the key's
+// dispatcher took its result from the row (see dropTaken). There is no forward
+// to the sibling-format key: its "<instanceID>/<taskID>" form is older than
+// release 1.19, whose waiters register under the same key as this version's.
 //
 // Must be called with mu held; it releases it.
-func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.InternalInvokeResponse, data []byte) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
+func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.InternalInvokeResponse, data []byte, received time.Time) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
 	e.pendingWrites++
 	e.mu.Unlock()
 
@@ -56,7 +58,7 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 	// actor closes. The call then fails as closed, as any call to a closed
 	// actor does, so that the sender forwards the result to the key's new
 	// owner rather than give it up.
-	if err := e.writeRow(ctx, data, true); err != nil {
+	if err := e.writeRow(ctx, data, received, true); err != nil {
 		e.mu.Lock()
 		closed := e.closedLocked()
 		idle := !closed && e.idleLocked() && len(e.completeCh) == 0
@@ -80,14 +82,13 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 		return nil, nil, targeterrors.NewClosed("executor")
 	}
 	switch {
-	case !e.copyWantedLocked():
+	case e.takenLocked(d):
 	case e.parkLocked(d):
 	default:
 		// The slot holds an earlier result. The row is written, so the
 		// answer does not wait for the slot.
 		e.waiting = append(e.waiting, d)
-		freed := e.slotFreed
-		go e.parkWhenFree(d, freed)
+		go e.parkWhenFree(d, e.slotFreed)
 	}
 	idle := !e.closedLocked() && e.idleLocked() && len(e.completeCh) == 0
 	e.mu.Unlock()
@@ -98,46 +99,19 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 	return nil, headerResponse(map[string]string{MetadataDelivered: "false", MetadataReportRow: headerTrue}), nil
 }
 
-// unwaitedParkWait bounds how long a copy for a watch stream of an older
-// daprd waits for the slot while it holds an earlier result. Such a stream
-// takes the earlier one within moments.
-const unwaitedParkWait = 10 * time.Second
-
-// legacyWatchWindow is how long after a watch stream of an older daprd last
-// attached or ended copies are still parked for it while nudge streams wait.
-// Such a stream attaches again within moments while its waiter waits.
-const legacyWatchWindow = 30 * time.Second
-
-func (f *factory) watchWindow() time.Duration {
-	if f.legacyWatchWindow > 0 {
-		return f.legacyWatchWindow
-	}
-	return legacyWatchWindow
-}
-
 // parkWhenFree parks d, which waits in e.waiting, once the completeCh slot
-// frees, for at most unwaitedParkWait. A retirement takes d from e.waiting
-// when it closes the actor, and hands it off.
+// frees. A retirement takes d from e.waiting when it closes the actor, and
+// hands it off; dropTaken drops it.
 func (e *executor) parkWhenFree(d *internalsv1pb.InternalInvokeResponse, freed chan struct{}) {
-	timer := time.NewTimer(unwaitedParkWait)
-	defer timer.Stop()
 	for {
 		select {
 		case <-freed:
 		case <-e.closeCh:
 			return
-		case <-timer.C:
-			e.stopWaiting(d)
-			return
 		}
 		e.mu.Lock()
-		if e.closedLocked() {
+		if e.closedLocked() || !slices.Contains(e.waiting, d) {
 			e.mu.Unlock()
-			return
-		}
-		if !e.copyWantedLocked() {
-			e.mu.Unlock()
-			e.stopWaiting(d)
 			return
 		}
 		if e.parkLocked(d) {
@@ -150,47 +124,76 @@ func (e *executor) parkWhenFree(d *internalsv1pb.InternalInvokeResponse, freed c
 	}
 }
 
-// stopWaiting drops d from e.waiting unparked, unless a retirement took it,
-// and lets the actor deactivate if nothing else keeps it.
-func (e *executor) stopWaiting(d *internalsv1pb.InternalInvokeResponse) {
+// maxTaken bounds the completion tokens of taken results an actor remembers.
+const maxTaken = 16
+
+// TakenRequest returns the request that tells the owner of key that its
+// dispatcher took result from the key's report row (MethodTaken), or nil for a
+// result with no completion token, whose copies Taken never drops.
+func TakenRequest(actorType, key string, result []byte) *internalsv1pb.InternalInvokeRequest {
+	token := report.TokenOf(result)
+	if token == "" {
+		return nil
+	}
+	return internalsv1pb.
+		NewInternalInvokeRequest(MethodTaken).
+		WithActor(actorType, key).
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{
+			MetadataTaskType:   {TaskTypeActivity},
+			MetadataTakenToken: {token},
+		})
+}
+
+// dropTaken drops the copies of a result that the key's dispatcher took from
+// its report row: those parked or waiting for the slot that carry its
+// completion token. A copy is kept for the waiter of a daprd that predates
+// report rows, and none waits for a result that its dispatch's own waiter
+// took: a token is its dispatch's, whose waiter is on one daprd. Taking a
+// report that does not fit its row takes a ResultTooLarge failure with the
+// copy's token. A copy with no token is never dropped: the engine accepts it
+// for whichever dispatch of the key waits, so the one that took the report
+// may not be the one it is for. It stays until something takes it or a
+// retirement hands it off. The token is remembered, so that a copy parked
+// after the call, as when the dispatcher read the row before the copy was
+// parked, is not kept either.
+func (e *executor) dropTaken(req *internalsv1pb.InternalInvokeRequest) {
+	v := req.GetMetadata()[MetadataTakenToken].GetValues()
+	if len(v) == 0 || v[0] == "" {
+		return
+	}
+
 	e.mu.Lock()
-	if e.closedLocked() {
-		e.mu.Unlock()
-		return
+	if len(e.taken) == maxTaken {
+		e.taken = slices.Delete(e.taken, 0, 1)
 	}
-	e.waiting = slices.DeleteFunc(e.waiting, func(w *internalsv1pb.InternalInvokeResponse) bool { return w == d })
-	idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
-	e.mu.Unlock()
-	if idle {
-		e.tryDeactivate()
-	}
-}
-
-// copyWantedLocked reports whether a result written as a row is also parked
-// as a copy, for the waiter of a daprd that predates report rows: unless
-// nudge streams wait, which have the report already, and no watch stream of
-// such a daprd attached within legacyWatchWindow. Must be called with mu held.
-func (e *executor) copyWantedLocked() bool {
-	return e.nudgeWatchers == 0 || len(e.watchLock) > 0 || time.Since(e.watchedAt) < e.watchWindow()
-}
-
-// dropCopyLocked drops an activity result parked as a copy once a copy is no
-// longer wanted: a nudge stream attached, whose dispatcher reads the row,
-// and no older daprd's waiter has watched. A parked completion of the other
-// task type stays. Must be called with mu held.
-func (e *executor) dropCopyLocked() {
-	if e.reports == nil || e.copyWantedLocked() {
-		return
-	}
+	e.taken = append(e.taken, v[0])
+	e.waiting = slices.DeleteFunc(e.waiting, e.takenLocked)
 	select {
 	case d := <-e.completeCh:
-		if parkedTaskType(d) == TaskTypeActivity {
+		if e.takenLocked(d) {
 			e.slotFreedLocked()
 		} else {
 			e.parkLocked(d)
 		}
 	default:
 	}
+	idle := !e.closedLocked() && e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
+	e.mu.Unlock()
+	if idle {
+		e.tryDeactivate()
+	}
+}
+
+// takenLocked reports whether d is a copy of an activity result, with a
+// completion token, that the key's dispatcher took from its report row. Must
+// be called with mu held.
+func (e *executor) takenLocked(d *internalsv1pb.InternalInvokeResponse) bool {
+	if len(e.taken) == 0 || parkedTaskType(d) != TaskTypeActivity {
+		return false
+	}
+	token := report.TokenOf(d.GetMessage().GetData().GetValue())
+	return token != "" && slices.Contains(e.taken, token)
 }
 
 // idleLocked reports whether nothing keeps the actor alive: no completion
@@ -208,7 +211,6 @@ func (e *executor) idleLocked() bool {
 func (e *executor) watchNudge(ctx context.Context, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 	e.mu.Lock()
 	e.nudgeWatchers++
-	e.dropCopyLocked()
 	e.mu.Unlock()
 
 	defer func() {
@@ -300,13 +302,15 @@ func (e *executor) rejected(ctx context.Context, req *internalsv1pb.InternalInvo
 	e.mu.Lock()
 	e.pendingWrites++
 	e.mu.Unlock()
-	if err := e.writeRow(ctx, req.GetMessage().GetData().GetValue(), false); err != nil {
+	received, _ := receivedOf(req.GetMetadata())
+	if err := e.writeRow(ctx, req.GetMessage().GetData().GetValue(), received, false); err != nil {
 		return nil, err
 	}
 	return headerResponse(map[string]string{MetadataDelivered: "false", MetadataReportRow: headerTrue}), nil
 }
 
-// writeRow writes data as a report row and nudges the key's nudge streams.
+// writeRow writes data as a report row, received when received says, and
+// nudges the key's nudge streams.
 // The caller counted it in pendingWrites, which writeRow releases: while it
 // runs, the actor neither asks to deactivate nor closes on such a request.
 // With endOnClose, the write ends when the actor closes all the same, as a
@@ -314,7 +318,7 @@ func (e *executor) rejected(ctx context.Context, req *internalsv1pb.InternalInvo
 // sender forwards the result to the key's new owner. A nudge is skipped once
 // the actor closed: its streams ended with it, and their dispatchers read
 // the row on their next check.
-func (e *executor) writeRow(ctx context.Context, data []byte, endOnClose bool) error {
+func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time, endOnClose bool) error {
 	defer func() {
 		e.mu.Lock()
 		e.pendingWrites--
@@ -330,7 +334,7 @@ func (e *executor) writeRow(ctx context.Context, data []byte, endOnClose bool) e
 		stop := e.onClose(cancel)
 		defer stop()
 	}
-	r, err := e.reports.SaveReport(sctx, e.actorID, data)
+	r, err := e.reports.SaveReport(sctx, e.actorID, data, received)
 	if errors.Is(err, report.ErrRefused) {
 		// Saved as a refusal, which fails the wait of the key's dispatch so
 		// that its activity runs again, whatever the worker does: an older

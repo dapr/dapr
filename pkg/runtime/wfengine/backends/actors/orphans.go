@@ -72,6 +72,9 @@ const (
 	reportRowTTL = 24 * time.Hour
 	// purgeRowPace paces a purge's reads of report rows.
 	purgeRowPace = 10 * time.Millisecond
+	// takenTimeout bounds the call that tells a key's owner that a result
+	// was taken from the row.
+	takenTimeout = 10 * time.Second
 	metadataTrue = "true"
 )
 
@@ -102,7 +105,10 @@ const (
 // from the row the report it took, the refusal it failed on, and what
 // predates it (see Prune); a report the engine discarded, or one saved since
 // the dispatch and not taken, stays for the dispatch it is for, until the
-// row expires or the workflow is purged.
+// row expires or the workflow is purged. The owner keeps a copy of each
+// result for a waiter of an older daprd; a dispatch that took its report, if
+// the report has a completion token, tells it, which drops the copy (see
+// tookReport).
 type orphans struct {
 	actors            actors.Interface
 	executorActorType string
@@ -120,6 +126,8 @@ type orphans struct {
 
 	// now is the clock; replaced in tests.
 	now func() time.Time
+	// skew is rowClockSkew, which a test can shorten.
+	skew time.Duration
 }
 
 type orphanItem struct {
@@ -159,6 +167,9 @@ func newOrphans(a actors.Interface, executorActorType string, p *pending.Pending
 		items:             make(map[string]*orphanItem),
 		wake:              make(chan struct{}, 1),
 		now:               time.Now,
+		// DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW is test only, not a supported
+		// setting.
+		skew: common.EnvDurationOr("DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW", rowClockSkew),
 	}
 }
 
@@ -182,6 +193,16 @@ func (o *orphans) track(wi *backend.ActivityWorkItem) {
 		dispatched: now,
 		next:       now.Add(sweepAge),
 	}
+}
+
+// predates reports whether an activity result of key received at received
+// predates the dispatch of key this daprd tracks, by more than the clock skew
+// allowed: it is an earlier dispatch's, as for a report in the row.
+func (o *orphans) predates(key string, received time.Time) bool {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	item := o.items[key]
+	return item != nil && received.Before(item.dispatched.Add(-o.skew))
 }
 
 // untrack forgets a dispatch once its work item has completed or been
@@ -333,7 +354,7 @@ func (o *orphans) check(ctx context.Context, item *orphanItem) {
 	if row != nil {
 		// What predates the dispatch is earlier dispatches': it goes, so
 		// that a row they filled makes room for this dispatch's report.
-		before := item.dispatched.Add(-rowClockSkew)
+		before := item.dispatched.Add(-o.skew)
 		if slices.ContainsFunc(row.Reports, func(r report.Report) bool { return r.SavedAt().Before(before) }) ||
 			slices.ContainsFunc(row.Refusals, func(r report.Refusal) bool { return r.At.Before(before) }) {
 			if err := o.reports.Prune(ctx, item.key, before); err != nil {
@@ -350,9 +371,7 @@ func (o *orphans) check(ctx context.Context, item *orphanItem) {
 			if taken {
 				log.Debugf("Activity '%s' took its result from a report row", item.key)
 				diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, executor.TaskTypeActivity, diag.CompletionRouteOrphanReport)
-				if err := o.reports.Remove(ctx, item.key, r); err != nil {
-					log.Debugf("Failed to remove a taken report from the row of activity '%s': %v", item.key, err)
-				}
+				o.tookReport(ctx, item, r)
 				return
 			}
 			if settled {
@@ -385,7 +404,7 @@ func (o *orphans) ownRefusal(item *orphanItem, refusals []report.Refusal) (repor
 	o.lock.Unlock()
 	for _, r := range slices.Backward(refusals) {
 		switch {
-		case r.At.Before(item.dispatched.Add(-rowClockSkew)):
+		case r.At.Before(item.dispatched.Add(-o.skew)):
 		case r.Token == "" || token == "":
 			return r, true
 		case r.Token == token:
@@ -740,15 +759,43 @@ func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResp
 		o.lock.Unlock()
 		ctx, cancel := context.WithTimeout(rctx, orphanCheckTimeout)
 		defer cancel()
-		if err := o.reports.Remove(ctx, item.key, r); err != nil {
-			log.Debugf("Failed to remove a taken report from the row of activity '%s': %v", item.key, err)
-		}
+		o.tookReport(ctx, item, r)
 	case !settled:
 		if rejected {
 			o.rejectedReport(item, r)
 		}
 		o.checkSoon(item)
 	}
+}
+
+// tookReport removes a report that item's waiter took from its row. While
+// item's nudge stream is open, the key's owner writes report rows, and keeps a
+// copy of each result for a waiter of an older daprd: for a report with a
+// completion token, it is told, so that it drops the copies of this one (see
+// executor.TakenRequest). An owner of an older daprd is not told: it would
+// serve the call on a fresh executor actor, which nothing deactivates.
+func (o *orphans) tookReport(ctx context.Context, item *orphanItem, r report.Report) {
+	if err := o.reports.Remove(ctx, item.key, r); err != nil {
+		log.Debugf("Failed to remove a taken report from the row of activity '%s': %v", item.key, err)
+	}
+	req := executor.TakenRequest(o.executorActorType, item.key, r.Response)
+	o.lock.Lock()
+	open, rctx := item.streamOpen, o.runCtx
+	o.lock.Unlock()
+	if req == nil || !open || rctx == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(rctx, takenTimeout)
+		defer cancel()
+		router, err := o.actors.Router(ctx)
+		if err == nil {
+			_, err = router.Call(ctx, req)
+		}
+		if err != nil {
+			log.Debugf("Failed to tell the owner of activity '%s' that its result was taken from the row; it keeps its copy: %v", item.key, err)
+		}
+	}()
 }
 
 // maxRejected bounds the rejected reports remembered per dispatch; a row
@@ -773,7 +820,7 @@ func reportIDOf(r report.Report) reportID {
 // before the dispatch, so it is another dispatch's, or the engine discarded
 // it for this dispatch already.
 func (o *orphans) skipReport(item *orphanItem, r report.Report) bool {
-	if r.SavedAt().Before(item.dispatched.Add(-rowClockSkew)) {
+	if r.SavedAt().Before(item.dispatched.Add(-o.skew)) {
 		return true
 	}
 	o.lock.Lock()

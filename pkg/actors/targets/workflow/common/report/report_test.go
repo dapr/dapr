@@ -182,7 +182,7 @@ func TestSaveTooLargeBecomesFailure(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	saved, err := s.SaveReport(t.Context(), "k", big)
+	saved, err := s.SaveReport(t.Context(), "k", big, time.Now())
 	require.NoError(t, err)
 	assert.Less(t, len(saved.Response), 1024)
 	var resp protos.ActivityResponse
@@ -402,28 +402,33 @@ func TestSaveBoundsRowTotal(t *testing.T) {
 	assert.Equal(t, first, row.Reports[0].Response)
 }
 
-// A report saved after one stamped by a daprd whose clock runs ahead is still
-// stamped as the newest in the row.
-func TestSaveKeepsSavedReportAheadClock(t *testing.T) {
+// A report is saved with the time it was first received, not the time of the
+// save: a copy saved again long after, as when an actor that kept it retired
+// and handed it off, is not newer than it is to the age guard of a later
+// dispatch of its key. The row stays in the order of those times.
+func TestSaveKeepsReceiveTime(t *testing.T) {
 	st := reporttest.New()
 	s := report.New(st.Actors(), actorType, 0)
-	ahead := time.Now().Add(time.Minute).UnixMilli()
+	now := time.Now()
 	st.Put(actorType, "k", "report", report.Row{Reports: []report.Report{
-		{Response: []byte("ahead"), SavedMs: ahead},
+		{Response: []byte("newer"), SavedMs: now.Add(-time.Minute).UnixMilli()},
 	}})
 
-	require.NoError(t, s.Save(t.Context(), "k", []byte("genuine")))
+	received := now.Add(-10 * time.Minute)
+	r, err := s.SaveReport(t.Context(), "k", []byte("old copy"), received)
+	require.NoError(t, err)
+	assert.Equal(t, received.UnixMilli(), r.SavedMs)
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
-	require.NotEmpty(t, row.Reports)
-	last := row.Reports[len(row.Reports)-1]
-	assert.Equal(t, []byte("genuine"), last.Response)
-	assert.Greater(t, last.SavedMs, ahead)
+	require.Len(t, row.Reports, 2)
+	assert.Equal(t, r, row.Reports[0])
+	assert.Equal(t, []byte("newer"), row.Reports[1].Response)
 }
 
-// A report saved again is saved anew, as the newest: a later dispatch of a
-// deterministic activity whose worker sends no token reports the same bytes,
-// and its dispatcher reads only reports saved since its dispatch.
+// A report received again is kept once, with the later of its receive times:
+// a later dispatch of a deterministic activity whose worker sends no token
+// reports the same bytes, and its dispatcher reads only reports received since
+// its dispatch; an old copy of them saved again does not make them older.
 func TestSaveRepeatSavedAnew(t *testing.T) {
 	st := reporttest.New()
 	s := report.New(st.Actors(), actorType, 0)
@@ -433,7 +438,7 @@ func TestSaveRepeatSavedAnew(t *testing.T) {
 		{Response: []byte("other"), SavedMs: old + 1},
 	}})
 
-	r, err := s.SaveReport(t.Context(), "k", []byte("same"))
+	r, err := s.SaveReport(t.Context(), "k", []byte("same"), time.Now())
 	require.NoError(t, err)
 	assert.Greater(t, r.SavedMs, old+1)
 	row, _, err := s.Load(t.Context(), "k")
@@ -441,6 +446,10 @@ func TestSaveRepeatSavedAnew(t *testing.T) {
 	require.Len(t, row.Reports, 2)
 	assert.Equal(t, []byte("other"), row.Reports[0].Response)
 	assert.Equal(t, r, row.Reports[1])
+
+	again, err := s.SaveReport(t.Context(), "k", []byte("same"), time.UnixMilli(old))
+	require.NoError(t, err)
+	assert.Equal(t, r.SavedMs, again.SavedMs, "the later receive time stays")
 }
 
 // A row written by a later version, with a field and a version this one does

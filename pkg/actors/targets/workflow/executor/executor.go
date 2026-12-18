@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -39,6 +38,9 @@ const (
 	MethodCancel        = "Cancel"
 	MethodClaim         = "Claim"
 	MethodWatchComplete = "WatchComplete"
+	// MethodTaken tells the owner of a key that its dispatcher took a result
+	// from the key's report row; see TakenRequest.
+	MethodTaken = "Taken"
 )
 
 type executor struct {
@@ -92,9 +94,10 @@ type executor struct {
 	// lastReport is the report row write behind nudgeGen, which nudge
 	// streams carry. Guarded by mu.
 	lastReport report.Report
-	// watchedAt is when a watch stream, as a daprd that predates report
-	// rows opens, last attached or ended. Guarded by mu.
-	watchedAt time.Time
+	// taken holds the completion tokens of the results that the key's
+	// dispatcher took from its report row, whose copies are not kept; see
+	// dropTaken. Guarded by mu.
+	taken []string
 	// pendingWrites counts the report row writes in flight; the actor is
 	// not idle while one is. Guarded by mu.
 	pendingWrites int
@@ -151,6 +154,8 @@ func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.Internal
 		}
 	case MethodClaim:
 		res = e.claim(req)
+	case MethodTaken:
+		e.dropTaken(req)
 	default:
 		err = errors.New("unknown method: " + req.GetMessage().GetMethod())
 	}
@@ -183,7 +188,15 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	if n, ok := handoffsIn(req.GetMetadata()); ok {
 		d.Headers[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
 	}
+	received, _ := receivedOf(req.GetMetadata())
+	d.Headers[MetadataReceivedMs] = &internalsv1pb.ListStringValue{Values: []string{strconv.FormatInt(received.UnixMilli(), 10)}}
 	data := req.GetMessage().GetData().GetValue()
+	// A result received before the dispatch waiting here, by more than the
+	// clock skew allowed, is an earlier dispatch's, as a copy handed off
+	// long after can be: it is not given to the waiter, whose engine accepts
+	// a result with no completion token for whichever dispatch waits, but
+	// written as a row with its receive time, which the dispatch skips.
+	predates := taskType == TaskTypeActivity && e.predatesDispatch != nil && e.predatesDispatch(e.actorID, received)
 
 	// The waiter for this task normally lives on this host (it shares this
 	// actor's ID, so placement co-locates them) and is registered in the
@@ -195,11 +208,14 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// park are one critical section: a claim can never observe the channel
 	// empty after the map was checked but before the park lands.
 	e.mu.Lock()
-	if run, ok := e.deliverLocked(taskType, d, data); ok {
-		// The actor asks to deactivate only once run has returned, after
-		// any report row a rejected delivery writes; see InvokeMethod.
-		e.mu.Unlock()
-		return run, nil, nil
+	if !predates {
+		if run, ok := e.deliverLocked(taskType, d, data); ok {
+			// The actor asks to deactivate only once run has returned,
+			// after any report row a rejected delivery writes; see
+			// InvokeMethod.
+			e.mu.Unlock()
+			return run, nil, nil
+		}
 	}
 
 	// A concurrent claim may have found nothing and requested deactivation;
@@ -212,7 +228,7 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	}
 
 	if taskType == TaskTypeActivity && e.reports != nil {
-		return e.completeUnwaited(ctx, d, data)
+		return e.completeUnwaited(ctx, d, data, received)
 	}
 
 	parked := e.parkLocked(d)
@@ -635,13 +651,7 @@ func (e *executor) watchComplete(ctx context.Context, req *internalsv1pb.Interna
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	e.mu.Lock()
-	e.watchedAt = time.Now()
-	e.mu.Unlock()
 	defer func() {
-		e.mu.Lock()
-		e.watchedAt = time.Now()
-		e.mu.Unlock()
 		<-e.watchLock
 	}()
 

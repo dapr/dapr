@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -165,6 +166,7 @@ func (be *ClusterTasksBackend) CancelWorkflowTask(ctx context.Context, id api.In
 // failed attempt and can tell that a retry may follow a delivery whose
 // answer was lost; see completeDurably.
 func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, token string, data []byte) error {
+	received := time.Now()
 	// A local waiter that discards the result, as another dispatch's of the
 	// same key, is not its waiter: the dispatch it is for waits on another
 	// daprd, so the result is forwarded as if no waiter were here.
@@ -186,6 +188,7 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 		WithMetadata(map[string][]string{
 			executor.MetadataTaskType:        {taskType},
 			executor.MetadataCompletionToken: {token},
+			executor.MetadataReceivedMs:      {strconv.FormatInt(received.UnixMilli(), 10)},
 		})
 
 	res, err := router.CallWithoutRetries(ctx, req)

@@ -62,6 +62,8 @@ type orphanTest struct {
 	claimAborted bool
 	claims       int
 	calls        []string
+	// taken holds the Taken calls made.
+	taken []*internalsv1pb.InternalInvokeRequest
 	// streams counts the nudge streams opened; stream, when set, serves
 	// them.
 	streams int
@@ -76,6 +78,9 @@ func newOrphanTest(t *testing.T) *orphanTest {
 			ot.lock.Lock()
 			defer ot.lock.Unlock()
 			ot.calls = append(ot.calls, req.GetMessage().GetMethod())
+			if req.GetMessage().GetMethod() == executor.MethodTaken {
+				ot.taken = append(ot.taken, req)
+			}
 			if req.GetMessage().GetMethod() != executor.MethodClaim {
 				return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: int32(codes.OK)}}, nil
 			}
@@ -441,7 +446,7 @@ func TestOrphans_nudgeDelivers(t *testing.T) {
 	wi := orphanWorkItem("wf1", 3)
 	key := orphanKey(wi)
 	require.NoError(t, ot.reports.Save(t.Context(), key, []byte("another dispatch's")))
-	r, err := ot.reports.SaveReport(t.Context(), key, reportOf(wi, "result"))
+	r, err := ot.reports.SaveReport(t.Context(), key, reportOf(wi, "result"), time.Now())
 	require.NoError(t, err)
 
 	ot.lock.Lock()
@@ -1176,4 +1181,100 @@ func TestOrphans_reportTakenBeforeRefusal(t *testing.T) {
 	taken, cancelled := state()
 	assert.Equal(t, []string{"genuine"}, taken)
 	assert.Zero(t, cancelled)
+}
+
+// A dispatch that took its report tells the key's owner, which drops the
+// copies it kept for a waiter of an older daprd, once the nudge stream said
+// that the owner writes report rows. Before that, the owner can be an older
+// daprd, which would serve the call on an actor that nothing deactivates: it
+// is not told. Nor is any owner of a report the waiter did not take, or of a
+// report with no completion token, whose copy may be another dispatch's.
+func TestOrphans_takenTellsOwner(t *testing.T) {
+	const own = "own"
+	for name, tc := range map[string]struct {
+		hello bool
+		out   string
+		token string
+		told  bool
+	}{
+		"taken":                            {hello: true, out: own, token: "t1", told: true},
+		"before the stream said hello":     {out: own, token: "t1"},
+		"a report the waiter did not take": {hello: true, out: "another dispatch's", token: "t1"},
+		"a report with no token":           {hello: true, out: own},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ot := newOrphanTest(t)
+			wi := orphanWorkItem("wf1", 3)
+			key := orphanKey(wi)
+			b, err := proto.Marshal(&protos.ActivityResponse{
+				InstanceId:      string(wi.InstanceID),
+				TaskId:          wi.NewEvent.GetEventId(),
+				CompletionToken: tc.token,
+				Result:          wrapperspb.String(tc.out),
+			})
+			require.NoError(t, err)
+			r, err := ot.reports.SaveReport(t.Context(), key, b, time.Now())
+			require.NoError(t, err)
+			ot.lock.Lock()
+			ot.stream = func(ctx context.Context, cb func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+				if tc.hello {
+					if _, cerr := cb(helloOf()); cerr != nil {
+						return cerr
+					}
+				}
+				if _, cerr := cb(nudgeOf(r)); cerr != nil {
+					return cerr
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			ot.lock.Unlock()
+
+			delivered := make(chan struct{}, 8)
+			t.Cleanup(ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, key), func(res pending.Result) bool {
+				delivered <- struct{}{}
+				var resp protos.ActivityResponse
+				if proto.Unmarshal(res.Data, &resp) != nil || resp.GetResult().GetValue() != own {
+					return false
+				}
+				ot.o.untrack(wi)
+				return true
+			}))
+			ot.o.track(wi)
+			ot.startRun(t)
+			ot.o.markOrphaned(key)
+			select {
+			case <-delivered:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the report was not delivered")
+			}
+
+			takenCalls := func() []*internalsv1pb.InternalInvokeRequest {
+				ot.lock.Lock()
+				defer ot.lock.Unlock()
+				return slices.Clone(ot.taken)
+			}
+			if !tc.told {
+				time.Sleep(200 * time.Millisecond)
+				assert.Empty(t, takenCalls())
+				return
+			}
+			require.Eventually(t, func() bool { return len(takenCalls()) == 1 }, 5*time.Second, 10*time.Millisecond)
+			assert.True(t, proto.Equal(executor.TakenRequest(orphanTestExecutorType, key, r.Response), takenCalls()[0]))
+		})
+	}
+}
+
+// predates tells a result received before this daprd's dispatch of its key,
+// by more than the clock skew allowed, from one received since, as the row's
+// age guard does; with no dispatch of the key here, nothing predates.
+func TestOrphans_predates(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	key := orphanKey(wi)
+	assert.False(t, ot.o.predates(key, time.Time{}), "no dispatch tracked")
+	ot.o.track(wi)
+	now := ot.o.now()
+	assert.True(t, ot.o.predates(key, now.Add(-rowClockSkew-time.Second)))
+	assert.False(t, ot.o.predates(key, now.Add(-rowClockSkew+time.Second)))
 }

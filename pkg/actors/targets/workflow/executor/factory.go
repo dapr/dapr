@@ -62,6 +62,11 @@ type Options struct {
 	// OnHaltAll, when set, is called when every actor of the type halts
 	// because this daprd lost its placement connection.
 	OnHaltAll func()
+
+	// PredatesDispatch, when set, reports whether an activity result of key
+	// received at the given time predates the dispatch of key waiting on
+	// this daprd, by more than the clock skew allowed.
+	PredatesDispatch func(key string, received time.Time) bool
 }
 
 type factory struct {
@@ -75,8 +80,8 @@ type factory struct {
 	reports      *report.Store
 	onHalt       func(func(*api.LookupActorRequest) bool)
 	onHaltAll    func()
-	// legacyWatchWindow replaces legacyWatchWindow in tests when set.
-	legacyWatchWindow time.Duration
+	// predatesDispatch is Options.PredatesDispatch.
+	predatesDispatch func(key string, received time.Time) bool
 
 	table sync.Map
 	lock  sync.Mutex
@@ -113,6 +118,8 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		reports:      opts.Reports,
 		onHalt:       opts.OnHaltNonHosted,
 		onHaltAll:    opts.OnHaltAll,
+
+		predatesDispatch: opts.PredatesDispatch,
 	}, nil
 }
 
@@ -143,6 +150,7 @@ func (f *factory) initExecutor(a any, actorID string) *executor {
 	act.nudgeGen = 0
 	act.nudgeWatchers = 0
 	act.waiting = nil
+	act.taken = nil
 
 	return act
 }

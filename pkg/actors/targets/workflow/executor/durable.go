@@ -16,6 +16,7 @@ package executor
 import (
 	"context"
 	"strconv"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -69,12 +70,36 @@ const (
 	// predate it serve the claim as before.
 	MetadataClaimResult = "claimresult"
 
+	// MetadataTakenToken is the metadata of Taken: the completion token of
+	// the result taken.
+	MetadataTakenToken = "takentoken"
+
+	// MetadataReceivedMs is the time, in Unix milliseconds, a daprd first
+	// received an activity result from its worker. Complete carries it, and
+	// so does every forward and handoff of the result, and a report row
+	// saves the result with it: a re-save, as of a copy handed off when its
+	// actor retired, never makes a result look newer than it is to the age
+	// guard of a later dispatch of its key. A completion without it, from a
+	// daprd that predates it, counts as received when it arrives.
+	MetadataReceivedMs = "receivedms"
+
 	headerTrue = "true"
 )
 
 func metadataTrue(md map[string]*internalsv1pb.ListStringValue, key string) bool {
 	v, ok := md[key]
 	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == headerTrue
+}
+
+// receivedOf returns the time md says its result was first received, and
+// whether it says so; the present time when it does not.
+func receivedOf(md map[string]*internalsv1pb.ListStringValue) (time.Time, bool) {
+	if v := md[MetadataReceivedMs].GetValues(); len(v) > 0 {
+		if ms, err := strconv.ParseInt(v[0], 10, 64); err == nil {
+			return time.UnixMilli(ms), true
+		}
+	}
+	return time.Now(), false
 }
 
 func headerResponse(headers map[string]string) *internalsv1pb.InternalInvokeResponse {

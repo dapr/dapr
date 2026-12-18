@@ -16,21 +16,30 @@ package executor
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
 	placementfake "github.com/dapr/dapr/pkg/actors/internal/placement/fake"
+	"github.com/dapr/dapr/pkg/actors/router"
+	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report/reporttest"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	"github.com/dapr/durabletask-go/api/protos"
 )
 
 const (
@@ -121,7 +130,8 @@ func Test_completeUnwaited_writeFails(t *testing.T) {
 }
 
 // A nudge stream gets every report written as a row for its key, with its
-// save time, and holds no watch lock: the result is not parked for it.
+// save time, and holds no watch lock: it takes no copy parked for a waiter of
+// an older daprd.
 func Test_watchNudge(t *testing.T) {
 	e, _ := newUnwaitedExecutor(t)
 
@@ -169,7 +179,10 @@ func Test_watchNudge(t *testing.T) {
 			require.FailNow(t, "no nudge")
 		}
 	}
-	assert.Empty(t, e.completeCh, "nothing is parked while a nudge stream is attached")
+	e.mu.Lock()
+	assert.Equal(t, []string{"two"}, parkedData(e.waiting), "copies are parked whatever nudge streams are attached")
+	assert.Len(t, e.completeCh, 1)
+	e.mu.Unlock()
 	reports := rowOf(t, e).Reports
 	require.Len(t, reports, 2)
 	assert.Equal(t, []byte("two"), reports[1].Response)
@@ -306,37 +319,163 @@ func Test_completeUnwaited_closedDuringWrite(t *testing.T) {
 	assert.NotNil(t, rowOf(t, e), "the row stays written")
 }
 
-// A copy parked with no nudge stream stays, however long, for the waiter of
-// a daprd that predates report rows, which takes it on a watch stream or from
-// the handoff when the key moves back to it. It goes when a nudge stream
-// attaches, whose dispatcher reads the row, and no such daprd watched within
-// legacyWatchWindow.
-func Test_completeUnwaited_copyKeptUntilNudge(t *testing.T) {
-	e, _ := newUnwaitedExecutor(t)
-	e.legacyWatchWindow = 50 * time.Millisecond
-	completeActivity(t, e, "result")
-	require.Len(t, e.completeCh, 1)
-
-	time.Sleep(200 * time.Millisecond)
-	e.mu.Lock()
-	kept := len(e.completeCh)
-	e.mu.Unlock()
-	require.Equal(t, 1, kept, "the copy stays with no nudge stream")
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() {
-		_ = e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
-			MetadataTaskType: {TaskTypeActivity},
-			MetadataNudge:    {headerTrue},
-		}), func(*internalsv1pb.InternalInvokeResponse) (bool, error) { return false, nil })
-	}()
-	require.Eventually(t, func() bool {
+// A copy is parked, and stays, for the waiter of a daprd that predates report
+// rows, which takes it on a watch stream or from the handoff when the key
+// moves back to it, whatever nudge streams are attached: a nudge stream's
+// dispatch may not be the one the result is for. That holds for a copy parked
+// before a nudge stream attached, and for a result that comes while one is.
+func Test_completeUnwaited_copyKeptWithNudgeStream(t *testing.T) {
+	nudge := func(t *testing.T, e *executor) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		go func() {
+			_ = e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
+				MetadataTaskType: {TaskTypeActivity},
+				MetadataNudge:    {headerTrue},
+			}), func(*internalsv1pb.InternalInvokeResponse) (bool, error) { return false, nil })
+		}()
+		require.Eventually(t, func() bool {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			return e.nudgeWatchers == 1
+		}, 5*time.Second, time.Millisecond)
+	}
+	parked := func(e *executor) []string {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		return e.nudgeWatchers == 1 && len(e.completeCh) == 0
-	}, 5*time.Second, time.Millisecond, "dropped as a nudge stream attaches")
-	assert.Len(t, rowOf(t, e).Reports, 1)
+		select {
+		case d := <-e.completeCh:
+			e.parkLocked(d)
+			return []string{string(d.GetMessage().GetData().GetValue())}
+		default:
+			return nil
+		}
+	}
+
+	t.Run("parked before the stream attached", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		completeActivity(t, e, "result")
+		nudge(t, e)
+		time.Sleep(100 * time.Millisecond)
+		assert.Equal(t, []string{"result"}, parked(e))
+	})
+
+	t.Run("a result while the stream is attached", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		nudge(t, e)
+		completeActivity(t, e, "result")
+		assert.Equal(t, []string{"result"}, parked(e))
+		assert.Len(t, rowOf(t, e).Reports, 1)
+	})
+}
+
+// A copy that waits for the slot is not dropped, however long the slot stays
+// full: it is parked once the slot frees.
+func Test_completeUnwaited_waitingCopyKept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		completeActivity(t, e, "first")
+		completeActivity(t, e, "second")
+
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		e.mu.Lock()
+		require.Equal(t, []string{"second"}, parkedData(e.waiting), "the copy still waits for the slot")
+		<-e.completeCh
+		e.slotFreedLocked()
+		e.mu.Unlock()
+
+		synctest.Wait()
+		e.mu.Lock()
+		assert.Empty(t, e.waiting)
+		assert.Equal(t, []byte("second"), (<-e.completeCh).GetMessage().GetData().GetValue())
+		e.mu.Unlock()
+		e.deactivate(false)
+	})
+}
+
+// Taken drops the copies of the result the key's dispatcher took from its
+// row, parked or waiting for the slot, by its completion token, which a
+// ResultTooLarge failure saved in place of the result shares. Other copies
+// stay, and a copy of the taken result that comes after the call is not
+// parked. A copy with no token is never dropped, whatever bytes were taken:
+// the dispatch that took them may not be the one it is for. The actor
+// deactivates once nothing keeps it.
+func Test_dropTaken(t *testing.T) {
+	result := func(token, out string) string {
+		b, err := proto.Marshal(&protos.ActivityResponse{
+			InstanceId:      "wf",
+			TaskId:          3,
+			CompletionToken: token,
+			Result:          wrapperspb.String(out),
+		})
+		require.NoError(t, err)
+		return string(b)
+	}
+	taken := func(t *testing.T, e *executor, data string) {
+		t.Helper()
+		_, err := e.InvokeMethod(t.Context(), TakenRequest(haltTestActorType, unwaitedKey, []byte(data)))
+		require.NoError(t, err)
+	}
+	copies := func(e *executor) []string {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		var out []string
+		select {
+		case d := <-e.completeCh:
+			e.parkLocked(d)
+			out = append(out, string(d.GetMessage().GetData().GetValue()))
+		default:
+		}
+		return append(out, parkedData(e.waiting)...)
+	}
+
+	t.Run("the parked copy, by token", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		completeActivity(t, e, result("t1", "a"))
+		completeActivity(t, e, result("t2", "b"))
+		taken(t, e, result("t1", "too large"))
+		require.Eventually(t, func() bool { return slices.Equal(copies(e), []string{result("t2", "b")}) }, 5*time.Second, time.Millisecond,
+			"the other copy is parked in the freed slot")
+		assert.False(t, e.closed.Load())
+	})
+
+	t.Run("a copy with no token", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		completeActivity(t, e, result("t1", "a"))
+		completeActivity(t, e, result("", "b"))
+		require.Nil(t, TakenRequest(haltTestActorType, unwaitedKey, []byte(result("", "b"))), "no Taken for a result with no token")
+		taken(t, e, result("t2", "b"))
+		assert.Equal(t, []string{result("t1", "a"), result("", "b")}, copies(e))
+	})
+
+	t.Run("a copy after the call", func(t *testing.T) {
+		e, st := newUnwaitedExecutor(t)
+		taken(t, e, result("t1", "a"))
+		completeActivity(t, e, result("t1", "a"))
+		assert.Empty(t, copies(e))
+		assert.NotNil(t, st.Raw(unwaitedActivityType, unwaitedKey, "report"), "the row is written")
+	})
+
+	t.Run("the last copy", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		completeActivity(t, e, result("t1", "a"))
+		taken(t, e, result("t1", "a"))
+		select {
+		case got := <-e.deactivateCh:
+			assert.Same(t, e, got)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the actor did not ask to deactivate")
+		}
+	})
+
+	t.Run("another result", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		completeActivity(t, e, result("t1", "a"))
+		taken(t, e, result("t2", "b"))
+		assert.Equal(t, []string{result("t1", "a")}, copies(e))
+	})
 }
 
 // A claim for a result only leaves a parked cancellation for its waiter.
@@ -654,46 +793,6 @@ func Test_haltAllMarksOnPlacementLoss(t *testing.T) {
 	}
 }
 
-// With only a nudge stream attached, a copy is still parked when the watch
-// stream of a daprd that predates report rows attached within the copy's
-// lifetime: such a stream attaches again every moment while it waits. With
-// none seen, no copy is parked.
-func Test_completeUnwaited_copyForRecentOlderWatcher(t *testing.T) {
-	for name, tc := range map[string]struct {
-		watched time.Time
-		parked  bool
-	}{
-		"older watcher between watches": {watched: time.Now().Add(-100 * time.Millisecond), parked: true},
-		"no older watcher":              {parked: false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			e, _ := newUnwaitedExecutor(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			go func() {
-				_ = e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
-					MetadataTaskType: {TaskTypeActivity},
-					MetadataNudge:    {headerTrue},
-				}), func(*internalsv1pb.InternalInvokeResponse) (bool, error) { return false, nil })
-			}()
-			require.Eventually(t, func() bool {
-				e.mu.Lock()
-				defer e.mu.Unlock()
-				return e.nudgeWatchers == 1
-			}, 5*time.Second, time.Millisecond)
-			e.mu.Lock()
-			e.watchedAt = tc.watched
-			e.mu.Unlock()
-
-			_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("result")))
-			require.NoError(t, err)
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			assert.Equal(t, tc.parked, len(e.completeCh) == 1)
-		})
-	}
-}
-
 // A result its row has no room for is not saved in place of what the row
 // holds: the row records the refusal instead, the call is answered as a
 // report row, so the worker drops nothing, and nudge streams are told to read
@@ -715,4 +814,92 @@ func Test_completeUnwaited_rowFull(t *testing.T) {
 	assert.Equal(t, uint64(1), e.nudgeGen, "nudge streams are told")
 	assert.Empty(t, e.lastReport.Response, "with no report: they read the row")
 	assert.Len(t, e.completeCh, 1)
+}
+
+// A completion keeps the time its result was first received: a copy handed
+// off with its retiring actor is written as a row with that time, not the
+// present one, is parked with it, and a handoff carries it on.
+func Test_complete_keepsReceiveTime(t *testing.T) {
+	st := reporttest.New()
+	var lock sync.Mutex
+	var handedOff []*internalsv1pb.InternalInvokeRequest
+	rf := routerfake.New().WithCallWithoutRetriesFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+		lock.Lock()
+		defer lock.Unlock()
+		handedOff = append(handedOff, req)
+		return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: int32(codes.OK)}}, nil
+	})
+	f := &factory{
+		actorType:    haltTestActorType,
+		actors:       actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) { return rf, nil }),
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+		reports:      report.New(st.Actors(), unwaitedActivityType, 0),
+	}
+	e, ok := f.GetOrCreate(unwaitedKey).(*executor)
+	require.True(t, ok)
+
+	received := time.Now().Add(-10 * time.Minute)
+	ms := strconv.FormatInt(received.UnixMilli(), 10)
+	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{
+		MetadataTaskType:   {TaskTypeActivity},
+		MetadataForwarded:  {forwardedValue},
+		MetadataHandoffs:   {"1"},
+		MetadataReceivedMs: {ms},
+	}).WithData([]byte("old copy")))
+	require.NoError(t, err)
+	reports := rowOf(t, e).Reports
+	require.Len(t, reports, 1)
+	assert.Equal(t, received.UnixMilli(), reports[0].SavedMs)
+
+	e.halt(t.Context())
+	require.Eventually(t, func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return len(handedOff) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	lock.Lock()
+	defer lock.Unlock()
+	assert.Equal(t, []string{ms}, handedOff[0].GetMetadata()[MetadataReceivedMs].GetValues())
+	assert.Equal(t, []byte("old copy"), handedOff[0].GetMessage().GetData().GetValue())
+}
+
+// A result received before the dispatch waiting here, by more than the clock
+// skew allowed, as a copy handed off long after can be, is not given to its
+// waiter, whose engine would take a result with no completion token for any
+// dispatch: it is written as a row with its receive time, which the dispatch
+// skips, and a copy is parked. A result received since goes to the waiter.
+func Test_complete_predatesDispatch(t *testing.T) {
+	e, _ := newUnwaitedExecutor(t)
+	dispatched := time.Now()
+	e.predatesDispatch = func(key string, received time.Time) bool {
+		return key == unwaitedKey && received.Before(dispatched.Add(-time.Minute))
+	}
+	got := make(chan string, 2)
+	t.Cleanup(e.pending.RegisterCheckedCallback(PendingKey(TaskTypeActivity, unwaitedKey), func(r pending.Result) bool {
+		got <- string(r.Data)
+		return true
+	}))
+
+	received := dispatched.Add(-10 * time.Minute)
+	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{
+		MetadataTaskType:   {TaskTypeActivity},
+		MetadataForwarded:  {forwardedValue},
+		MetadataHandoffs:   {"1"},
+		MetadataReceivedMs: {strconv.FormatInt(received.UnixMilli(), 10)},
+	}).WithData([]byte("earlier dispatch's")))
+	require.NoError(t, err)
+	assert.Empty(t, got, "not given to the waiter")
+	reports := rowOf(t, e).Reports
+	require.Len(t, reports, 1)
+	assert.Equal(t, received.UnixMilli(), reports[0].SavedMs)
+	assert.Len(t, e.completeCh, 1)
+
+	completeActivity(t, e, "this dispatch's")
+	select {
+	case data := <-got:
+		assert.Equal(t, "this dispatch's", data)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "a result received since the dispatch was not given to its waiter")
+	}
 }

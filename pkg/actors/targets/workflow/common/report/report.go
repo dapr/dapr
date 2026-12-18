@@ -211,12 +211,13 @@ const writeAttempts = 3
 // the key's former and new owner can during a move, cannot overwrite each
 // other's reports.
 func (s *Store) Save(ctx context.Context, actorID string, response []byte) error {
-	_, err := s.SaveReport(ctx, actorID, response)
+	_, err := s.SaveReport(ctx, actorID, response, time.Now())
 	return err
 }
 
-// SaveReport is Save, and returns the report as the row holds it.
-func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte) (Report, error) {
+// SaveReport is Save for a response first received at received, the time
+// the row keeps for it, and returns the report as the row holds it.
+func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte, received time.Time) (Report, error) {
 	if len(response) > rowBytes {
 		response = tooLargeResponse(response)
 	}
@@ -232,25 +233,31 @@ func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte)
 		if cur != nil {
 			row = *cur
 		}
-		// The same report again, as a retried call or a later dispatch of a
-		// deterministic tokenless activity sends it, is kept once, so that
-		// repeats cannot push other reports out of the row, and saved anew:
-		// a dispatcher reads only reports saved since its dispatch.
-		others := slices.DeleteFunc(slices.Clone(row.Reports), func(r Report) bool { return bytes.Equal(r.Response, response) })
+		// The same report again, as a retried call, a handoff or a later
+		// dispatch of a deterministic tokenless activity sends it, is kept
+		// once, so that repeats cannot push other reports out of the row,
+		// with the later of its receive times: a dispatcher reads only
+		// reports received since its dispatch, and a re-save of an old copy
+		// does not make it look new.
+		report := Report{Response: response, SavedMs: received.UnixMilli()}
+		others := slices.DeleteFunc(slices.Clone(row.Reports), func(r Report) bool {
+			if !bytes.Equal(r.Response, response) {
+				return false
+			}
+			report.SavedMs = max(report.SavedMs, r.SavedMs)
+			return true
+		})
 		slices.SortStableFunc(others, func(a, b Report) int { return cmp.Compare(a.SavedMs, b.SavedMs) })
 		now := time.Now()
-		report := Report{Response: response, SavedMs: now.UnixMilli()}
-		if n := len(others); n > 0 && others[n-1].SavedMs >= report.SavedMs {
-			report.SavedMs = others[n-1].SavedMs + 1
-		}
 		kept, ok := makeRoom(others, len(response), now)
 		if !ok {
-			row.Refusals = addRefusal(row.Refusals, Refusal{At: time.UnixMilli(now.UnixMilli()), Token: tokenOf(response)})
+			row.Refusals = addRefusal(row.Refusals, Refusal{At: time.UnixMilli(report.SavedMs), Token: TokenOf(response)})
 			if err = s.upsert(ctx, actorID, row, etag); err == nil {
 				return Report{}, ErrRefused
 			}
 		} else {
 			kept = append(kept, report)
+			slices.SortStableFunc(kept, func(a, b Report) int { return cmp.Compare(a.SavedMs, b.SavedMs) })
 			row.Reports = kept
 			if err = s.upsert(ctx, actorID, row, etag); err == nil {
 				return report, nil
@@ -408,9 +415,9 @@ func addRefusal(refusals []Refusal, refusal Refusal) []Refusal {
 	return refusals
 }
 
-// tokenOf returns the completion token of the ActivityResponse response,
+// TokenOf returns the completion token of the ActivityResponse response,
 // or "" when it has none or is not one.
-func tokenOf(response []byte) string {
+func TokenOf(response []byte) string {
 	var resp protos.ActivityResponse
 	if proto.Unmarshal(response, &resp) != nil {
 		return ""
