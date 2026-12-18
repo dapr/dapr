@@ -605,7 +605,14 @@ func (o *orchestrator) ometaFromState(rstate *backend.WorkflowRuntimeState, star
 
 // This method purges all the completed activity data from a workflow associated with the given actorID
 func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*internalsv1pb.ListStringValue) error {
-	defer o.deactivate(o, deactivationReasonWorkflowDriven)
+	// A purge refused for owed sent events keeps the actor active, so a
+	// delivery in flight can still record what it delivered.
+	keep := false
+	defer func() {
+		if !keep {
+			o.deactivate(o, deactivationReasonWorkflowDriven)
+		}
+	}()
 
 	log.Debugf("Workflow actor '%s': purging workflow state", o.actorID)
 
@@ -628,6 +635,15 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
 		return api.ErrNotCompleted
 	}
+	// Sent events still owed would be lost with the outbox row, so every
+	// purge waits for them, a retention purge too: the delivery that empties
+	// the outbox arms retention again.
+	if state.HasOutbox() {
+		keep = true
+		return api.ErrNotCompleted
+	}
+	s, ok := meta[todo.MetadataPurgeRetentionCall]
+	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 	// A reminder that fired for a previous run of this instance ID is not
 	// this run's to act on, however it got past that run's reminder delete.
 	if o.retentionPurgeIsStale(meta, state) {
@@ -636,9 +652,6 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if err = o.ordering.Purged(ctx, state); err != nil {
 		return err
 	}
-
-	s, ok := meta[todo.MetadataPurgeRetentionCall]
-	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 
 	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
 }

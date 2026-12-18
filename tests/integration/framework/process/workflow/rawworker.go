@@ -34,6 +34,7 @@ import (
 type RawWorker struct {
 	client protos.TaskHubSidecarServiceClient
 	items  chan *protos.WorkItem
+	held   []*protos.WorkItem
 }
 
 // OpenRawWorker opens a GetWorkItems stream on conn that advertises caps.

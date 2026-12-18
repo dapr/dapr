@@ -37,6 +37,7 @@ var log = logger.NewLogger("dapr.runtime.actors.targets.orchestrator.messages")
 // workflow actors.
 type Messages struct {
 	AppID            string
+	Namespace        string
 	ActorID          string
 	ActorType        string
 	Router           router.Interface
@@ -147,7 +148,15 @@ func (m *Messages) callStateMessage(ctx context.Context, msg proto.Message, hist
 			}
 		case *backend.HistoryEvent:
 			var routeAppID string
-			if msg.GetChildWorkflowInstanceCompleted() != nil || msg.GetChildWorkflowInstanceFailed() != nil {
+			if msg.GetEventRaised() != nil {
+				// A SendEvent delivery goes to the target's app, which must be
+				// in this namespace: the actor types only name the local one.
+				if ns := router.TargetAppNamespace; ns != nil && *ns != m.Namespace {
+					log.Warnf("Workflow actor '%s': dropping event '%s' sent to workflow '%s': target namespace '%s' is not this app's namespace '%s'", m.ActorID, msg.GetEventRaised().GetName(), target, *ns, m.Namespace)
+					return nil
+				}
+				routeAppID = router.GetTargetAppID()
+			} else if msg.GetChildWorkflowInstanceCompleted() != nil || msg.GetChildWorkflowInstanceFailed() != nil {
 				if router.TargetAppID == nil {
 					return errors.New("child workflow completion events should have a target appID")
 				}
@@ -174,6 +183,15 @@ func (m *Messages) callStateMessage(ctx context.Context, msg proto.Message, hist
 	}
 
 	if _, err = m.Router.Call(ctx, req); err != nil {
+		// A SendEvent delivery is fire-and-forget: a target that does not
+		// exist drops the event rather than being retried. As for a child's
+		// completion, a PermissionDenied stays owed, since an access policy
+		// can be reloaded, and so does a stalled target, which can recover.
+		if historyEvent != nil && historyEvent.GetEventRaised() != nil && IsInstanceNotFound(err) {
+			log.Warnf("Workflow actor '%s': dropping event '%s' sent to workflow '%s': %v", m.ActorID, historyEvent.GetEventRaised().GetName(), target, err)
+			return nil
+		}
+
 		// ErrInstanceNotFound means the parent deliberately dropped the
 		// completion (purged, tombstoned, or an unmatched straggler after
 		// ContinueAsNew): terminal, since retrying redelivers forever and a

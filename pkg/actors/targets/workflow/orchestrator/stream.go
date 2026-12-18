@@ -102,7 +102,9 @@ func (o *orchestrator) handleStream(ctx context.Context,
 		})
 		// Short-circuit when the workflow is already in a terminal state.
 		if err != nil || ok || api.WorkflowMetadataIsComplete(ometa) {
-			if api.WorkflowMetadataIsComplete(ometa) {
+			// An actor still delivering sent events stays active so the
+			// delivery can record what it delivered.
+			if api.WorkflowMetadataIsComplete(ometa) && !o.owesSends() {
 				o.deactivate(o, deactivationReasonWorkflowDriven)
 			}
 			return false, err

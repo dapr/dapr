@@ -403,7 +403,7 @@ func (o *orchestrator) runWorkflowFromReminder(ctx context.Context, reminder *ac
 			// resident, holding only its record instead of the history, so they
 			// ack without a full load.
 			o.invalidateCachedState()
-		} else {
+		} else if !o.owesSends() {
 			defer o.deactivate(o, deactivationReasonWorkflowDriven)
 		}
 	}

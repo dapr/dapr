@@ -46,7 +46,14 @@ import (
 // subtree using local actor invocations, with a single cross-app hop at each
 // app boundary.
 func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map[string]*internalsv1pb.ListStringValue) ([]byte, error) {
-	defer o.deactivate(o, deactivationReasonWorkflowDriven)
+	// A purge refused for owed sent events keeps the actor active, so a
+	// delivery in flight can still record what it delivered.
+	keep := false
+	defer func() {
+		if !keep {
+			o.deactivate(o, deactivationReasonWorkflowDriven)
+		}
+	}()
 
 	v, ok := meta[todo.MetadataPurgeForce]
 	force := ok && len(v.GetValues()) > 0 && v.GetValues()[0] == "true"
@@ -75,6 +82,10 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 			return nil, api.ErrStalled
 		}
 		if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
+			return nil, api.ErrNotCompleted
+		}
+		if state.HasOutbox() {
+			keep = true
 			return nil, api.ErrNotCompleted
 		}
 	}
