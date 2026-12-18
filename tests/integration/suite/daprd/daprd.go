@@ -30,6 +30,7 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/middleware"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/mtls"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/multipleconfigs"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/nameresolution"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/outbox"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/placement"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/pluggable"

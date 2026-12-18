@@ -14,6 +14,7 @@ limitations under the License.
 package fork
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,7 +39,7 @@ func TestBuildTimers(t *testing.T) {
 			// Its creation moves to just before the firing, as an activity's
 			// scheduling moves to its result.
 			assert.Equal(t, []*backend.HistoryEvent{raised, created, fired}, forked.History[1:])
-			assert.Equal(t, []*backend.HistoryEvent{target}, forked.Inbox)
+			assert.Equal(t, []int32{target.GetEventId()}, eventIDs(forked.Inbox))
 		})
 
 	t.Run("a timer still running at the target is rerun",
@@ -49,7 +50,8 @@ func TestBuildTimers(t *testing.T) {
 			forked := build(t, 1, startedEvent(), created, target)
 
 			assert.Len(t, forked.History, 1)
-			assert.Equal(t, []*backend.HistoryEvent{created, target}, forked.Inbox)
+			assert.Equal(t, []int32{created.GetEventId(), target.GetEventId()}, eventIDs(forked.Inbox))
+			assert.Same(t, created, forked.Inbox[0])
 		})
 
 	t.Run("a firing with no timer before it stays where it is",
@@ -60,7 +62,8 @@ func TestBuildTimers(t *testing.T) {
 			forked := build(t, 1, startedEvent(), fired, created, target)
 
 			assert.Equal(t, []*backend.HistoryEvent{fired}, forked.History[1:])
-			assert.Equal(t, []*backend.HistoryEvent{created, target}, forked.Inbox)
+			assert.Equal(t, []int32{created.GetEventId(), target.GetEventId()}, eventIDs(forked.Inbox))
+			assert.Same(t, created, forked.Inbox[0])
 		})
 }
 
@@ -110,6 +113,56 @@ func TestBuildNewExecutionID(t *testing.T) {
 		})
 }
 
+// Each activity a rerun dispatches again, the target and those the source left
+// unfinished, gets a TaskExecutionId of its own. daprd recognises a repeated
+// dispatch by it, so two reruns into the same instance ID that copied the
+// source's would have the second follow the first's finished call.
+func TestBuildNewTaskExecutionIDs(t *testing.T) {
+	t.Parallel()
+
+	scheduled := func(id int32) *backend.HistoryEvent {
+		e := taskScheduledEvent(id)
+		e.GetTaskScheduled().TaskExecutionId = fmt.Sprintf("source-%d", id)
+		return e
+	}
+	completed := &protos.HistoryEvent{EventId: -1, EventType: &protos.HistoryEvent_TaskCompleted{
+		TaskCompleted: &protos.TaskCompletedEvent{TaskScheduledId: 0, TaskExecutionId: "source-0"},
+	}}
+	done, unfinished, target := scheduled(0), scheduled(1), scheduled(2)
+	history := []*backend.HistoryEvent{startedEvent(), done, completed, unfinished, target}
+
+	inboxIDs := func(s *state.State) map[int32]string {
+		t.Helper()
+		ids := make(map[int32]string)
+		for _, e := range s.Inbox {
+			require.NotNil(t, e.GetTaskScheduled())
+			ids[e.GetEventId()] = e.GetTaskScheduled().GetTaskExecutionId()
+		}
+		require.Len(t, ids, 2)
+		return ids
+	}
+
+	first := build(t, 2, history...)
+	second := build(t, 2, history...)
+	firstIDs, secondIDs := inboxIDs(first), inboxIDs(second)
+
+	for _, id := range []int32{1, 2} {
+		assert.NotEmpty(t, firstIDs[id])
+		assert.NotEqual(t, fmt.Sprintf("source-%d", id), firstIDs[id], "a rerun dispatches task %d under its source's TaskExecutionId", id)
+		assert.NotEqual(t, firstIDs[id], secondIDs[id], "two reruns dispatch task %d under the same TaskExecutionId", id)
+	}
+	assert.Equal(t, "abc", first.Inbox[len(first.Inbox)-1].GetTaskScheduled().GetRerunParentInstanceInfo().GetInstanceID())
+
+	// A completed activity is not dispatched again, so it keeps its ID and
+	// still matches its completion.
+	assert.Equal(t, []*backend.HistoryEvent{done, completed}, first.History[1:])
+
+	for id, e := range map[int32]*backend.HistoryEvent{1: unfinished, 2: target} {
+		assert.Equal(t, fmt.Sprintf("source-%d", id), e.GetTaskScheduled().GetTaskExecutionId(), "the fork changed its source's history")
+	}
+	assert.Nil(t, target.GetTaskScheduled().GetRerunParentInstanceInfo(), "the fork changed its source's history")
+}
+
 func startedEvent() *backend.HistoryEvent {
 	return &protos.HistoryEvent{EventId: -1, EventType: &protos.HistoryEvent_ExecutionStarted{
 		ExecutionStarted: &protos.ExecutionStartedEvent{Name: "wf"},
@@ -138,6 +191,14 @@ func taskScheduledEvent(id int32) *backend.HistoryEvent {
 	return &protos.HistoryEvent{EventId: id, EventType: &protos.HistoryEvent_TaskScheduled{
 		TaskScheduled: &protos.TaskScheduledEvent{Name: "act"},
 	}}
+}
+
+func eventIDs(events []*backend.HistoryEvent) []int32 {
+	ids := make([]int32, 0, len(events))
+	for _, e := range events {
+		ids = append(ids, e.GetEventId())
+	}
+	return ids
 }
 
 // build forks history at the target event.
