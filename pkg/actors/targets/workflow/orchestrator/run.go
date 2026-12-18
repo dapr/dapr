@@ -221,6 +221,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	// deep-cloning the entire history on every turn for a rollback that
 	// almost never happens.
 
+	// The work item ends with this turn: if the turn returns first, as when a
+	// placement round drains it because the workflow's key moved, the engine
+	// stops waiting for the worker's result and frees the work item's slot,
+	// rather than holding it until the worker's stream closes.
+	wi.Context = ctx
+
 	// TODO: @joshvanl remove.
 	err = o.scheduler(ctx, wi)
 	if err != nil {
@@ -248,6 +254,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		o.invalidateCachedState()
 		return todo.RunCompletedFalse, ctx.Err()
 	case completed := <-callback:
+		if !completed && ctx.Err() != nil {
+			// The turn ended, so the engine abandoned its work item (see
+			// wi.Context): the turn's end, not an engine abort.
+			o.invalidateCachedState()
+			return todo.RunCompletedFalse, ctx.Err()
+		}
 		if !completed {
 			// The engine abandoned this work item (e.g. MaxContinueAsNewCount
 			// exceeded, or the execution result was lost). The engine's
