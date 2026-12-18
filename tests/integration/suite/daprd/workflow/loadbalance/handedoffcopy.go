@@ -72,7 +72,9 @@ func (h *handedoffcopy) Setup(t *testing.T) []framework.Option {
 func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 	h.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 36
+	// Enough that a joining daprd takes some of daprd 1's keys: it takes about
+	// a third of them, with no guarantee for any one key.
+	const instances = 72
 	releaseFirst := make(chan struct{})
 	releaseSecond := make(chan struct{})
 	var releaseFirstOnce, releaseSecondOnce sync.Once
