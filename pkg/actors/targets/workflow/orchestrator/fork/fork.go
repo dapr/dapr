@@ -120,7 +120,7 @@ func (f *Fork) Build() (*state.State, error) {
 	// Ensure incomplete child workflows are also rerun.
 	for _, unfin := range f.unfinishedChildWorkflows {
 		sub := unfin.GetChildWorkflowInstanceCreated()
-		sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, unfin.EventId)
+		sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, unfin.GetEventId())
 		f.newState.AddToInbox(unfin)
 	}
 
@@ -254,7 +254,7 @@ func (f *Fork) handleFound(i int, his *backend.HistoryEvent) (*protos.HistoryEve
 		if f.newChildWorkflowInstanceID != nil {
 			sub.InstanceId = *f.newChildWorkflowInstanceID
 		} else {
-			sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, his.EventId)
+			sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, his.GetEventId())
 		}
 
 		if f.overwriteInput {
