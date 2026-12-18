@@ -17,7 +17,6 @@ package acl
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/dapr/kit/logger"
@@ -241,13 +240,13 @@ func isOperationAllowedByAccessControlPolicy(spiffeID *spiffe.Parsed, inputOpera
 
 	operations := []string{inputOperation}
 	if isHTTP {
-		decoded, stripped, ok := canonicalHTTPOperation(inputOperation)
+		literal, stripped, ok := canonicalHTTPOperation(inputOperation)
 		if !ok {
 			return false, actionPolicy
 		}
 		// An app may or may not drop ";" path parameters before routing, so
 		// the operation must be allowed both without and with them.
-		operations = []string{stripped, decoded}
+		operations = []string{stripped, literal}
 	}
 
 	for _, operation := range operations {
@@ -302,27 +301,15 @@ func mergeAction(current, next string) string {
 }
 
 // canonicalHTTPOperation returns an HTTP operation as an app may route it,
-// lowercased: decoded has percent-escapes decoded once, and stripped is
-// decoded with ";" path parameters dropped from each segment. An escaped "*"
-// stays escaped, so it cannot become a wildcard. ok is false, and op is not
-// decoded, if op has an invalid escape or an escaped "/", or if dropping
-// parameters leaves an empty, "." or ".." segment. The app would not route
-// such an operation as checked, so requests with it are denied.
-func canonicalHTTPOperation(op string) (decoded, stripped string, ok bool) {
-	parts := strings.Split(strings.ReplaceAll(op, "%2A", "%2a"), "%2a")
+// lowercased: literal retains percent sequences as path text, matching the
+// HTTP channel's escaping, and stripped drops ";" path parameters from each
+// segment. ok is false if dropping parameters leaves an empty, "." or ".."
+// segment, since the app could route such an operation differently.
+func canonicalHTTPOperation(op string) (literal, stripped string, ok bool) {
+	literal = strings.ToLower(op)
 	ok = true
-	for i, part := range parts {
-		var err error
-		if parts[i], err = url.PathUnescape(part); err != nil {
-			ok = false
-		}
-	}
-	decoded = strings.Join(parts, "%2a")
-	if !ok || strings.Count(decoded, "/") != strings.Count(op, "/") {
-		decoded, ok = op, false
-	}
 
-	segs := strings.Split(decoded, "/")
+	segs := strings.Split(literal, "/")
 	for i, seg := range segs {
 		var cut bool
 		segs[i], _, cut = strings.Cut(seg, ";")
@@ -330,7 +317,7 @@ func canonicalHTTPOperation(op string) (decoded, stripped string, ok bool) {
 			ok = false
 		}
 	}
-	return strings.ToLower(decoded), strings.ToLower(strings.Join(segs, "/")), ok
+	return literal, strings.Join(segs, "/"), ok
 }
 
 func isActionAllowed(action string) bool {
