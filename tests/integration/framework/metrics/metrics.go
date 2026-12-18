@@ -32,13 +32,19 @@ type Metrics struct {
 	metrics map[string]float64
 }
 
+// New scrapes the metrics endpoint at url. A failed scrape fails t and
+// returns empty Metrics, never nil: callers poll from the goroutine of
+// assert.Eventually, where a nil dereference takes the whole test binary
+// down.
 func New(t assert.TestingT, ctx context.Context, httpclient *http.Client, url string) *Metrics {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	assert.NoError(t, err) //nolint:testifylint
+	if !assert.NoError(t, err) { //nolint:testifylint
+		return &Metrics{metrics: make(map[string]float64)}
+	}
 
 	resp, err := httpclient.Do(req)
 	if !assert.NoError(t, err) { //nolint:testifylint
-		return nil
+		return &Metrics{metrics: make(map[string]float64)}
 	}
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -125,7 +131,7 @@ func (m *Metrics) MatchMetric(substrings ...string) []Metric {
 	result := make([]Metric, 0)
 
 	// Iterate over all key-value pairs in the map
-	for key, value := range m.metrics {
+	for key, value := range m.All() {
 		matchesAll := true
 
 		// Check if all substrings are present in the key
