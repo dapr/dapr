@@ -33,8 +33,6 @@ type subscriptions struct {
 
 // The go linter does not yet understand that these functions are being used by
 // the generic operator.
-//
-//nolint:unused
 func (s *subscriptions) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	resp, err := opclient.ListSubscriptionsV2(ctx, &operatorpb.ListSubscriptionsRequest{
 		Namespace: ns,
@@ -53,7 +51,6 @@ func (s *subscriptions) list(ctx context.Context, opclient operatorpb.OperatorCl
 	return resp.GetSubscriptions(), nil
 }
 
-//nolint:unused
 func (s *subscriptions) close() error {
 	if s.Operator_SubscriptionUpdateClient != nil {
 		return s.CloseSend()
@@ -62,7 +59,6 @@ func (s *subscriptions) close() error {
 	return nil
 }
 
-//nolint:unused
 func (s *subscriptions) recv(ctx context.Context) (*loader.Event[subapi.Subscription], error) {
 	event, err := s.Recv()
 
@@ -90,7 +86,6 @@ func (s *subscriptions) recv(ctx context.Context) (*loader.Event[subapi.Subscrip
 	}, nil
 }
 
-//nolint:unused
 func (s *subscriptions) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	stream, err := opclient.SubscriptionUpdate(ctx, &operatorpb.SubscriptionUpdateRequest{
 		Namespace: ns,

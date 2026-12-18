@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	jwx_jwt "github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	jwx_jwt "github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid"
 	"github.com/stretchr/testify/require"
@@ -254,22 +254,27 @@ func (j *jwt) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err, "JWT token should be valid and verifiable with JWKS")
 
 		// Validate expected claims
-		issuer, _ := tkn.Get("iss")
+		var issuer any
+		_ = tkn.Get("iss", &issuer)
 		require.Equal(t, discovery.Issuer, issuer, "Expected issuer %s, but got %s", discovery.Issuer, issuer)
 
-		sub, _ := tkn.Get("sub")
+		var sub any
+		_ = tkn.Get("sub", &sub)
 		require.Equal(t, myAppID.String(), sub.(string), "Expected subject %s, but got %s", myAppID, sub)
 
 		// Verify token expiration
-		expTime, _ := tkn.Get("exp")
+		var expTime any
+		_ = tkn.Get("exp", &expTime)
 		require.NotNil(t, expTime, "Expiration claim should exist")
 
 		// Verify token issuance time
-		iatTime, _ := tkn.Get("iat")
+		var iatTime any
+		_ = tkn.Get("iat", &iatTime)
 		require.NotNil(t, iatTime, "Issued at claim should exist")
 
 		// Verify token audience
-		aud, ok := tkn.Get("aud")
+		var aud any
+		ok = tkn.Get("aud", &aud) == nil
 		require.True(t, ok, "Audience claim should exist")
 		require.NotEmpty(t, aud, "Audience claim should not be empty")
 		audList, ok := aud.([]string)

@@ -69,7 +69,7 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte, 
 		return false, status.Errorf(codes.FailedPrecondition, "'%s': cannot rerun a workflow that failed history tamper detection", o.actorID)
 	}
 
-	if len(ometa.ParentInstanceId) > 0 {
+	if len(ometa.GetParentInstanceId()) > 0 {
 		return false, status.Errorf(codes.InvalidArgument, "'%s': cannot rerun from child-workflows", o.actorID)
 	}
 
@@ -94,7 +94,7 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte, 
 		TargetEventID: int32(rerunReq.GetEventID()),
 
 		OverwriteInput: rerunReq.GetOverwriteInput(),
-		Input:          rerunReq.Input,
+		Input:          rerunReq.GetInput(),
 		OldState:       state,
 	})
 

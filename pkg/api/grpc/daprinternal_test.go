@@ -72,7 +72,7 @@ func TestCallLocal(t *testing.T) {
 			Universal: universal.New(universal.Options{
 				AppID: "fakeAPI",
 			}),
-			channels: (new(channels.Channels)).WithAppChannel(mockAppChannel),
+			channels: new(channels.Channels).WithAppChannel(mockAppChannel),
 		}
 		server, lis := startInternalServer(fakeAPI)
 		defer server.Stop()
@@ -98,7 +98,7 @@ func TestCallLocal(t *testing.T) {
 			Universal: universal.New(universal.Options{
 				AppID: "fakeAPI",
 			}),
-			channels: (new(channels.Channels)).WithAppChannel(mockAppChannel),
+			channels: new(channels.Channels).WithAppChannel(mockAppChannel),
 		}
 		server, lis := startInternalServer(fakeAPI)
 		defer server.Stop()
@@ -128,7 +128,7 @@ func TestCallLocal(t *testing.T) {
 			Universal: universal.New(universal.Options{
 				AppID: "fakeAPI",
 			}),
-			channels: (new(channels.Channels)).WithAppChannel(mockAppChannel),
+			channels: new(channels.Channels).WithAppChannel(mockAppChannel),
 		}
 		server, lis := startInternalServer(fakeAPI)
 		defer server.Stop()
@@ -356,7 +356,7 @@ func TestCallLocalStream(t *testing.T) {
 			Universal: universal.New(universal.Options{
 				AppID: "fakeAPI",
 			}),
-			channels: (new(channels.Channels)).WithAppChannel(mockAppChannel),
+			channels: new(channels.Channels).WithAppChannel(mockAppChannel),
 		}
 		server, lis := startInternalServer(fakeAPI)
 		defer server.Stop()
@@ -393,7 +393,7 @@ func TestCallLocalStream(t *testing.T) {
 			Universal: universal.New(universal.Options{
 				AppID: "fakeAPI",
 			}),
-			channels: (new(channels.Channels)).WithAppChannel(mockAppChannel),
+			channels: new(channels.Channels).WithAppChannel(mockAppChannel),
 		}
 		server, lis := startInternalServer(fakeAPI)
 		defer server.Stop()

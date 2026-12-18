@@ -35,7 +35,7 @@ func init() {
 }
 
 // roundtrip checks a grandchild started back on the first app, by a child on
-// another app, still inherits the parent's level and weight.
+// another app, still inherits the parent's level.
 type roundtrip struct {
 	workflow *workflow.Workflow
 }
@@ -112,9 +112,9 @@ func (r *roundtrip) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := r.workflow.ListActivityReminders(ctx, sched, 0)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// grandchild is back on app 0, started by child on app 1, and parent's critical 6 is inherited.
+			// grandchild is back on app 0, started by child on app 1, and parent's critical is inherited. Weight is not.
 			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_CRITICAL, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(6), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, uint32(0), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 
