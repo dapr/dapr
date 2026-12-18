@@ -104,7 +104,6 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 	if err = o.cleanupWorkflowStateInternal(ctx, state, true); err != nil {
 		return nil, err
 	}
-	o.purgeLocalReportRows(state)
 	deleted++
 
 	resp, err := proto.Marshal(&protos.PurgeInstancesResponse{DeletedInstanceCount: deleted})

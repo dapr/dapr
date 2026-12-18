@@ -98,6 +98,10 @@ type executor struct {
 	// pendingWrites counts the report row writes in flight; the actor is
 	// not idle while one is. Guarded by mu.
 	pendingWrites int
+	// waiting holds the copies that wait for the completeCh slot (see
+	// parkWhenFree). The actor is not idle while one does, and a retirement
+	// hands them off with what is parked. Guarded by mu.
+	waiting []*internalsv1pb.InternalInvokeResponse
 }
 
 func (e *executor) InvokeMethod(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (res *internalsv1pb.InternalInvokeResponse, err error) {
@@ -568,6 +572,8 @@ func (e *executor) deactivate(idle bool) ([]*internalsv1pb.InternalInvokeRespons
 		e.displaced = nil
 	}
 	parked = e.drainParked(parked)
+	parked = append(parked, e.waiting...)
+	e.waiting = nil
 	canc := parkedCancel{taskType: e.cancelType, handoffs: e.cancelHandoffs}
 	e.mu.Unlock()
 	e.wg.Wait()

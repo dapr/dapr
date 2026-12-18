@@ -16,7 +16,6 @@ package workflow
 import (
 	"context"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -36,9 +35,9 @@ type RouteComplete struct {
 	DropToken bool
 	// Duplicate also sends each report to this connection, after Other.
 	Duplicate grpc.ClientConnInterface
-	// Retry sends a failed report again until it succeeds, as workers with
-	// the report-retry fix do.
-	Retry bool
+	// DropFailed answers the worker OK for a report that failed, as a worker
+	// without the report-retry fix drops a report it failed to send.
+	DropFailed bool
 
 	// Reports counts the reports the worker sent, Answered those answered
 	// OK, and Failed each call to Other or Duplicate that failed.
@@ -57,23 +56,19 @@ func (r *RouteComplete) Invoke(ctx context.Context, method string, args, reply a
 		resp = proto.Clone(resp).(*protos.ActivityResponse)
 		resp.CompletionToken = ""
 	}
-	for {
-		err := r.Other.Invoke(ctx, method, resp, reply, opts...)
-		if err != nil {
+	if err := r.Other.Invoke(ctx, method, resp, reply, opts...); err != nil {
+		r.Failed.Add(1)
+		if r.DropFailed {
+			return nil
+		}
+		return err
+	}
+	if r.Duplicate != nil {
+		if err := r.Duplicate.Invoke(ctx, method, resp, reply, opts...); err != nil {
 			r.Failed.Add(1)
-			if r.Retry && ctx.Err() == nil {
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
 			return err
 		}
-		if r.Duplicate != nil {
-			if err := r.Duplicate.Invoke(ctx, method, resp, reply, opts...); err != nil {
-				r.Failed.Add(1)
-				return err
-			}
-		}
-		r.Answered.Add(1)
-		return nil
 	}
+	r.Answered.Add(1)
+	return nil
 }

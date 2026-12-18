@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
@@ -28,6 +29,8 @@ import (
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/kit/concurrency"
 )
 
 // A force purge runs on the daprd that received it. When placement hosts the
@@ -104,4 +107,28 @@ func TestHaltPurgedActors_evictsRemoteOwner(t *testing.T) {
 		abe := &Actors{appID: appID, workflowActorType: actorType, actors: actorsfake.New()}
 		abe.haltPurgedActors(t.Context(), api.InstanceID(instanceID))
 	})
+}
+
+// A force purge whose reminder deletes fail after the instance's state rows
+// were deleted still queues the report rows: a retry of the purge finds no
+// instance.
+func TestDeletePurged_reminderFailsQueuesRows(t *testing.T) {
+	ot := newOrphanTest(t)
+	abe := &Actors{appID: "app", rowPurges: newRowPurges(ot.reports, nil)}
+	history := []*protos.HistoryEvent{{
+		EventId:   0,
+		EventType: &protos.HistoryEvent_TaskScheduled{TaskScheduled: &protos.TaskScheduledEvent{Name: "act"}},
+	}}
+	err := abe.deletePurged(t.Context(), api.InstanceID("wf1"), history,
+		func(context.Context) error { return nil },
+		[]concurrency.Runner{func(context.Context) error { return errors.New("reminder delete refused") }},
+	)
+	require.Error(t, err)
+	assert.Len(t, abe.rowPurges.queue, 1)
+
+	abe.rowPurges = newRowPurges(ot.reports, nil)
+	err = abe.deletePurged(t.Context(), api.InstanceID("wf1"), history,
+		func(context.Context) error { return errors.New("state delete failed") }, nil)
+	require.Error(t, err)
+	assert.Empty(t, abe.rowPurges.queue, "nothing queued while the state rows stay")
 }

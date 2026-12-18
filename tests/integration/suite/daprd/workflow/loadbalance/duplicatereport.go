@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
@@ -53,6 +54,10 @@ func (d *duplicatereport) Run(t *testing.T, ctx context.Context) {
 	m.Release()
 
 	m.WaitAllCompleted(t, ctx, 15*time.Second)
+	// A workflow completes on the first of its two reports: wait for both.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, int32(instances), route.Answered.Load()+route.Failed.Load())
+	}, 10*time.Second, 50*time.Millisecond)
 	assert.Equal(t, int32(instances), m.Ran(), "no activity may run again")
 	assert.Zero(t, route.Failed.Load(), "every report is answered")
 	for _, id := range m.IDs() {

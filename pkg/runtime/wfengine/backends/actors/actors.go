@@ -339,7 +339,7 @@ func New(opts Options) (*Actors, error) {
 		durables:               durables,
 		orphans:                orphanWaiters,
 		reports:                reports,
-		rowPurges:              newRowPurges(reports),
+		rowPurges:              newRowPurges(reports, instanceExists(opts.Actors, actorTypes.Workflow)),
 		compStore:              opts.ComponentStore,
 		turns:                  newTurnQueue(),
 		activityWorkItemChan:   make(chan *backend.ActivityWorkItem, 1),
@@ -1034,6 +1034,16 @@ func (abe *Actors) uniqueEventTimestamp() *timestamppb.Timestamp {
 		if abe.lastEventNano.CompareAndSwap(prev, next) {
 			return timestamppb.New(time.Unix(0, next))
 		}
+	}
+}
+
+// ActivityDispatched records the completion token of an activity work item as
+// it goes to a worker of this daprd, which the engine mints and does not
+// tell the backend otherwise. A refused report that carries another token
+// is then not this dispatch's; see orphans.ownRefusal.
+func (abe *Actors) ActivityDispatched(instanceID string, taskID int32, token string) {
+	if abe.orphans != nil {
+		abe.orphans.dispatchedToken(common.ActivityActorID(instanceID, taskID), token)
 	}
 }
 
@@ -1741,12 +1751,11 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 		return err
 	}
 
-	if err = concurrency.Join(ctx, append(deleteReminders, func(ctx context.Context) error {
+	if err = abe.deletePurged(ctx, id, s.History, func(ctx context.Context) error {
 		return astate.TransactionalStateOperation(ctx, true, req, false)
-	})...); err != nil {
+	}, deleteReminders); err != nil {
 		return err
 	}
-	abe.rowPurges.add(id.String(), report.LocalTaskIDs(s.History, abe.appID), time.Now())
 
 	// Evict again now the rows are gone: a call that reached the actor
 	// between the first eviction and the delete loaded the instance back into
@@ -1754,6 +1763,24 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 	abe.haltPurgedActors(ctx, id)
 
 	return nil
+}
+
+// deletePurged runs the deletes of a force purge, and queues the report rows
+// of the instance's tasks once its state rows are deleted, whatever the
+// reminder deletes did: a retry of the purge finds no instance.
+func (abe *Actors) deletePurged(ctx context.Context, id api.InstanceID, history []*protos.HistoryEvent, deleteState concurrency.Runner, deleteReminders []concurrency.Runner) error {
+	var rowsDeleted atomic.Bool
+	err := concurrency.Join(ctx, append(deleteReminders, func(ctx context.Context) error {
+		if err := deleteState(ctx); err != nil {
+			return err
+		}
+		rowsDeleted.Store(true)
+		return nil
+	})...)
+	if rowsDeleted.Load() {
+		abe.rowPurges.add(id.String(), report.LocalTaskIDs(history, abe.appID), time.Now())
+	}
+	return err
 }
 
 // haltPurgedActors evicts this instance's workflow actor from this host and,

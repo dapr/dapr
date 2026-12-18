@@ -67,16 +67,20 @@ func (k *keptreports) Run(t *testing.T, ctx context.Context) {
 	m.WaitAllCompleted(t, ctx, 15*time.Second)
 	k.workflow.AssertReportRows(t, ctx, 1)
 
-	for _, id := range m.IDs() {
-		row := k.workflow.ReadReportRow(t, ctx, id)
-		if assert.NotNil(t, row, id) {
+	// A dispatch removes the report it took after the workflow has it.
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		for _, id := range m.IDs() {
+			row := k.workflow.ReadReportRow(t, ctx, id)
+			if !assert.NotNil(c, row, id) {
+				continue
+			}
 			kept := make([]string, 0, len(row.Reports))
 			for _, r := range row.Reports {
 				var resp protos.ActivityResponse
 				require.NoError(t, proto.Unmarshal(r.Response, &resp))
 				kept = append(kept, resp.GetCompletionToken())
 			}
-			assert.Equal(t, []string{"another-dispatch"}, kept, id)
+			assert.Equal(c, []string{"another-dispatch"}, kept, id)
 		}
-	}
+	}, 10*time.Second, 100*time.Millisecond)
 }

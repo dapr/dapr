@@ -75,8 +75,8 @@ type factory struct {
 	reports      *report.Store
 	onHalt       func(func(*api.LookupActorRequest) bool)
 	onHaltAll    func()
-	// unwaitedCopyTTL replaces unwaitedCopyTTL in tests when set.
-	unwaitedCopyTTL time.Duration
+	// legacyWatchWindow replaces legacyWatchWindow in tests when set.
+	legacyWatchWindow time.Duration
 
 	table sync.Map
 	lock  sync.Mutex
@@ -142,6 +142,7 @@ func (f *factory) initExecutor(a any, actorID string) *executor {
 	act.nudged = make(chan struct{})
 	act.nudgeGen = 0
 	act.nudgeWatchers = 0
+	act.waiting = nil
 
 	return act
 }

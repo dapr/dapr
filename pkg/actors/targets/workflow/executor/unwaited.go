@@ -16,6 +16,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -28,18 +29,21 @@ import (
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 )
 
-// completeUnwaited handles an activity result for which no waiter is
-// registered on this daprd: the daprd that dispatched the activity is
-// another one, as when placement moved the key after the dispatch. Kept only
-// in this daprd's memory, the result could wait for ever: nothing tells the
-// dispatcher where it is. So it is written as a report row, which the
-// dispatcher reads from its own app's state, and the answer says so. A nudge
-// stream attached for the key is told at once. Without one, a copy is also
-// parked, as before, for the watch stream of a daprd that predates the report
-// row; when the slot holds an earlier result, the copy waits for it to free,
-// as before, but for at most unwaitedParkWait. There is no forward to the
-// sibling-format key: its "<instanceID>/<taskID>" form is older than release
-// 1.19, whose waiters register under the same key as this version's.
+// completeUnwaited handles an activity result for which no waiter is registered
+// on this daprd: the daprd that dispatched the activity is another one, as when
+// placement moved the key after the dispatch. Kept only in this daprd's memory,
+// the result could wait for ever: nothing tells the dispatcher where it is. So
+// it is written as a report row, which the dispatcher reads from its own app's
+// state, and the answer says so. A nudge stream attached for the key is told at
+// once. Without one, a copy is also parked, as before, for the waiter of a
+// daprd that predates the report row, which takes it on a watch stream, or from
+// the handoff when the key moves back to it; when the slot holds an earlier
+// result, the copy waits for it to free, as before, but for at most
+// unwaitedParkWait. A parked copy is kept, as before, until something takes it
+// or a retirement hands it off, or until a nudge stream attaches, whose
+// dispatcher reads the row. There is no forward to the sibling-format key: its
+// "<instanceID>/<taskID>" form is older than release 1.19, whose waiters
+// register under the same key as this version's.
 //
 // Must be called with mu held; it releases it.
 func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.InternalInvokeResponse, data []byte) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
@@ -49,25 +53,39 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 	// The row first: a result that is not written fails the call, which the
 	// sender retries, and leaves no copy behind. This runs inside the
 	// actor's invocation, which a halt waits for, so the write ends when the
-	// actor closes; the sender then forwards to the key's new owner.
+	// actor closes. The call then fails as closed, as any call to a closed
+	// actor does, so that the sender forwards the result to the key's new
+	// owner rather than give it up.
 	if err := e.writeRow(ctx, data, true); err != nil {
 		e.mu.Lock()
-		idle := !e.closedLocked() && e.idleLocked() && len(e.completeCh) == 0
+		closed := e.closedLocked()
+		idle := !closed && e.idleLocked() && len(e.completeCh) == 0
 		e.mu.Unlock()
 		if idle {
 			e.tryDeactivate()
+		}
+		if closed {
+			return nil, nil, targeterrors.NewClosed("executor")
 		}
 		return nil, nil, err
 	}
 
 	e.mu.Lock()
+	if e.closedLocked() {
+		// A halt closed the actor while the row was written, and handed off
+		// what was parked without this copy. As for any completion that
+		// reaches a closed actor, the sender delivers it again, to the key's
+		// current actor.
+		e.mu.Unlock()
+		return nil, nil, targeterrors.NewClosed("executor")
+	}
 	switch {
-	case e.closedLocked(), !e.copyWantedLocked():
+	case !e.copyWantedLocked():
 	case e.parkLocked(d):
-		e.expireCopyLocked(d)
 	default:
 		// The slot holds an earlier result. The row is written, so the
 		// answer does not wait for the slot.
+		e.waiting = append(e.waiting, d)
 		freed := e.slotFreed
 		go e.parkWhenFree(d, freed)
 	}
@@ -85,20 +103,21 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 // takes the earlier one within moments.
 const unwaitedParkWait = 10 * time.Second
 
-// unwaitedCopyTTL is how long a copy parked for a watch stream of an older
-// daprd stays when no such stream takes it. That stream comes back within
-// moments of a placement change; the result itself is in a report row.
-const unwaitedCopyTTL = 30 * time.Second
+// legacyWatchWindow is how long after a watch stream of an older daprd last
+// attached or ended copies are still parked for it while nudge streams wait.
+// Such a stream attaches again within moments while its waiter waits.
+const legacyWatchWindow = 30 * time.Second
 
-func (f *factory) copyTTL() time.Duration {
-	if f.unwaitedCopyTTL > 0 {
-		return f.unwaitedCopyTTL
+func (f *factory) watchWindow() time.Duration {
+	if f.legacyWatchWindow > 0 {
+		return f.legacyWatchWindow
 	}
-	return unwaitedCopyTTL
+	return legacyWatchWindow
 }
 
-// parkWhenFree parks d once the completeCh slot frees, for at most
-// unwaitedParkWait.
+// parkWhenFree parks d, which waits in e.waiting, once the completeCh slot
+// frees, for at most unwaitedParkWait. A retirement takes d from e.waiting
+// when it closes the actor, and hands it off.
 func (e *executor) parkWhenFree(d *internalsv1pb.InternalInvokeResponse, freed chan struct{}) {
 	timer := time.NewTimer(unwaitedParkWait)
 	defer timer.Stop()
@@ -108,15 +127,21 @@ func (e *executor) parkWhenFree(d *internalsv1pb.InternalInvokeResponse, freed c
 		case <-e.closeCh:
 			return
 		case <-timer.C:
+			e.stopWaiting(d)
 			return
 		}
 		e.mu.Lock()
-		if e.closedLocked() || !e.copyWantedLocked() {
+		if e.closedLocked() {
 			e.mu.Unlock()
 			return
 		}
+		if !e.copyWantedLocked() {
+			e.mu.Unlock()
+			e.stopWaiting(d)
+			return
+		}
 		if e.parkLocked(d) {
-			e.expireCopyLocked(d)
+			e.waiting = slices.DeleteFunc(e.waiting, func(w *internalsv1pb.InternalInvokeResponse) bool { return w == d })
 			e.mu.Unlock()
 			return
 		}
@@ -125,49 +150,55 @@ func (e *executor) parkWhenFree(d *internalsv1pb.InternalInvokeResponse, freed c
 	}
 }
 
-// expireCopyLocked drops d from the slot after unwaitedCopyTTL if nothing
-// took it, so that a copy no waiter wants does not keep the actor alive. Must
-// be called with mu held, after parking d.
-func (e *executor) expireCopyLocked(d *internalsv1pb.InternalInvokeResponse) {
-	time.AfterFunc(e.copyTTL(), func() {
-		e.mu.Lock()
-		if e.closedLocked() {
-			e.mu.Unlock()
-			return
-		}
-		var dropped bool
-		select {
-		case parked := <-e.completeCh:
-			if parked == d {
-				dropped = true
-				e.slotFreedLocked()
-			} else {
-				e.parkLocked(parked)
-			}
-		default:
-		}
-		idle := dropped && e.idleLocked() && len(e.watchLock) == 0
+// stopWaiting drops d from e.waiting unparked, unless a retirement took it,
+// and lets the actor deactivate if nothing else keeps it.
+func (e *executor) stopWaiting(d *internalsv1pb.InternalInvokeResponse) {
+	e.mu.Lock()
+	if e.closedLocked() {
 		e.mu.Unlock()
-		if idle {
-			e.tryDeactivate()
-		}
-	})
+		return
+	}
+	e.waiting = slices.DeleteFunc(e.waiting, func(w *internalsv1pb.InternalInvokeResponse) bool { return w == d })
+	idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
+	e.mu.Unlock()
+	if idle {
+		e.tryDeactivate()
+	}
 }
 
 // copyWantedLocked reports whether a result written as a row is also parked
-// as a copy, for the watch stream of a daprd that predates report rows: unless
-// nudge streams wait, which have the report already, and no such watch stream
-// attached within the copy's lifetime. Those streams attach again every
-// moment while they wait. Must be called with mu held.
+// as a copy, for the waiter of a daprd that predates report rows: unless
+// nudge streams wait, which have the report already, and no watch stream of
+// such a daprd attached within legacyWatchWindow. Must be called with mu held.
 func (e *executor) copyWantedLocked() bool {
-	return e.nudgeWatchers == 0 || len(e.watchLock) > 0 || time.Since(e.watchedAt) < e.copyTTL()
+	return e.nudgeWatchers == 0 || len(e.watchLock) > 0 || time.Since(e.watchedAt) < e.watchWindow()
+}
+
+// dropCopyLocked drops an activity result parked as a copy once a copy is no
+// longer wanted: a nudge stream attached, whose dispatcher reads the row,
+// and no older daprd's waiter has watched. A parked completion of the other
+// task type stays. Must be called with mu held.
+func (e *executor) dropCopyLocked() {
+	if e.reports == nil || e.copyWantedLocked() {
+		return
+	}
+	select {
+	case d := <-e.completeCh:
+		if parkedTaskType(d) == TaskTypeActivity {
+			e.slotFreedLocked()
+		} else {
+			e.parkLocked(d)
+		}
+	default:
+	}
 }
 
 // idleLocked reports whether nothing keeps the actor alive: no completion
-// displaced for the colliding other task type, no nudge stream, and no
-// report row write in flight. Must be called with mu held.
+// displaced for the colliding other task type, no nudge stream, no report
+// row write in flight, and no copy waiting for the slot. Must be called with
+// mu held.
 func (e *executor) idleLocked() bool {
-	return e.displaced == nil && e.nudgeWatchers == 0 && e.pendingWrites == 0
+	return e.displaced == nil && e.nudgeWatchers == 0 && e.pendingWrites == 0 && len(e.waiting) == 0
 }
 
 // watchNudge serves a nudge stream (MetadataNudge): each report row written
@@ -177,6 +208,7 @@ func (e *executor) idleLocked() bool {
 func (e *executor) watchNudge(ctx context.Context, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 	e.mu.Lock()
 	e.nudgeWatchers++
+	e.dropCopyLocked()
 	e.mu.Unlock()
 
 	defer func() {
@@ -299,6 +331,14 @@ func (e *executor) writeRow(ctx context.Context, data []byte, endOnClose bool) e
 		defer stop()
 	}
 	r, err := e.reports.SaveReport(sctx, e.actorID, data)
+	if errors.Is(err, report.ErrRefused) {
+		// Saved as a refusal, which fails the wait of the key's dispatch so
+		// that its activity runs again, whatever the worker does: an older
+		// worker drops a report whose call failed. Nudge streams are told,
+		// with no report, to read the row.
+		log.Warnf("A result of activity '%s', which has no waiter for it on this daprd, did not fit its report row: the dispatch waiting for it runs the activity again", e.actorID)
+		r, err = report.Report{}, nil
+	}
 	if err != nil {
 		log.Warnf("Failed to write the report row of activity '%s', which has no waiter for it on this daprd: %v", e.actorID, err)
 		return err

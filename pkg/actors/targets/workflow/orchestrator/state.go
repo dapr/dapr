@@ -497,11 +497,14 @@ func (o *orchestrator) cleanupWorkflowStateInternal(ctx context.Context, state *
 	// still owed: clear it only once the rows are actually gone, or a purge
 	// that failed to delete anything would let a create through while the
 	// instance and its outstanding activity are both still live.
+	// The report rows go with the instance's rows, whatever else failed: a
+	// retry of the purge finds no instance.
 	var rowsDeleted atomic.Bool
 	defer func() {
 		o.invalidateCachedState()
 		if rowsDeleted.Load() {
 			o.activityResultAwaited.Store(false)
+			o.purgeLocalReportRows(state)
 		}
 	}()
 
@@ -641,11 +644,7 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	s, ok := meta[todo.MetadataPurgeRetentionCall]
 	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 
-	if err = o.cleanupWorkflowStateInternal(ctx, state, !retentionCall); err != nil {
-		return err
-	}
-	o.purgeLocalReportRows(state)
-	return nil
+	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
 }
 
 // purgeLocalReportRows has the report rows a purged instance's activities on

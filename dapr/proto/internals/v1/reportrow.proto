@@ -1,0 +1,58 @@
+/*
+Copyright 2026 The Dapr Authors
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+syntax = "proto3";
+
+package dapr.proto.internals.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/dapr/dapr/pkg/proto/internals/v1;internals";
+
+// ActivityReportRow is the report row of an activity key, stored in the state
+// of the key's activity actor: the activity results that reached a daprd with
+// no waiter for them, kept for the daprd that dispatched the activity.
+message ActivityReportRow {
+  // reports are the saved reports, oldest first.
+  repeated ActivityReport reports = 1;
+
+  // version is always set, so that a row with no reports is not stored as an
+  // empty value, which a state store can take for no value at all.
+  uint32 version = 2;
+
+  // refusals are the reports of the key that did not fit beside the reports
+  // the row holds, and were not saved. Each fails the wait of the dispatch it
+  // belongs to, so that its activity runs again.
+  repeated ActivityReportRefusal refusals = 3;
+}
+
+// ActivityReport is one saved report.
+message ActivityReport {
+  // response is the ActivityResponse as the worker sent it.
+  bytes response = 1;
+
+  // saved is when the report was saved, to the millisecond, on the clock of
+  // the daprd that saved it.
+  google.protobuf.Timestamp saved = 2;
+}
+
+// ActivityReportRefusal is a report that was refused.
+message ActivityReportRefusal {
+  // refused is when it was refused, to the millisecond, on the clock of the
+  // daprd that refused it.
+  google.protobuf.Timestamp refused = 1;
+
+  // completion_token is the completion token the report carried, which
+  // names the dispatch it belongs to; empty when it carried none.
+  string completion_token = 2;
+}

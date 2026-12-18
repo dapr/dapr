@@ -26,19 +26,23 @@ import (
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
 	"github.com/dapr/dapr/pkg/actors/state"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 )
 
-// State is an in-memory actor state with ETags. Values are stored as JSON.
+// State is an in-memory actor state with ETags. Byte values are stored as
+// they are, others as JSON.
 type State struct {
 	lock  sync.Mutex
 	rows  map[string]row
 	etag  int
 	Fail  error
 	Metas []map[string]string
-	Ops   int
 	// BeforeWrite, when set, runs once before the next write, as a
 	// concurrent writer would.
 	BeforeWrite func()
+	// PerKeyETags numbers each key's versions from one, and from one again
+	// after the key is deleted, as Redis does.
+	PerKeyETags bool
 }
 
 type row struct {
@@ -63,13 +67,38 @@ func (s *State) Actors() *actorsfake.Fake {
 	})
 }
 
-// Put stores a raw value, as a peer would.
+// Put stores a value, as a peer would: a report.Row in its stored form.
 func (s *State) Put(actorType, actorID, k string, v any) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	if r, ok := v.(report.Row); ok {
+		v, _ = report.Encode(r)
+	}
+	b := encode(v)
+	kk := key(actorType, actorID, k)
+	s.rows[kk] = row{data: b, etag: s.nextETag(kk)}
+}
+
+func encode(v any) []byte {
+	if b, ok := v.([]byte); ok {
+		return b
+	}
 	b, _ := json.Marshal(v)
-	s.etag++
-	s.rows[key(actorType, actorID, k)] = row{data: b, etag: strconv.Itoa(s.etag)}
+	return b
+}
+
+// nextETag returns the ETag of the next version of the key k. Must be called
+// with lock held.
+func (s *State) nextETag(k string) string {
+	if !s.PerKeyETags {
+		s.etag++
+		return strconv.Itoa(s.etag)
+	}
+	if cur, ok := s.rows[k]; ok {
+		n, _ := strconv.Atoi(cur.etag)
+		return strconv.Itoa(n + 1)
+	}
+	return "1"
 }
 
 // Raw returns the stored value, or nil.
@@ -82,7 +111,6 @@ func (s *State) Raw(actorType, actorID, k string) []byte {
 func (s *State) get(_ context.Context, req *actorsapi.GetStateRequest, _ bool) (*actorsapi.StateResponse, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.Ops++
 	if s.Fail != nil {
 		return nil, s.Fail
 	}
@@ -100,7 +128,6 @@ func (s *State) transact(_ context.Context, _ bool, req *actorsapi.Transactional
 	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.Ops++
 	if s.Fail != nil {
 		return s.Fail
 	}
@@ -115,13 +142,8 @@ func (s *State) transact(_ context.Context, _ bool, req *actorsapi.Transactional
 			if r.ETag == nil && r.FirstWrite && ok {
 				return contribstate.NewETagError(contribstate.ETagMismatch, nil)
 			}
-			b, err := json.Marshal(r.Value)
-			if err != nil {
-				return err
-			}
 			s.Metas = append(s.Metas, r.Metadata)
-			s.etag++
-			s.rows[k] = row{data: b, etag: strconv.Itoa(s.etag)}
+			s.rows[k] = row{data: encode(r.Value), etag: s.nextETag(k)}
 		case actorsapi.TransactionalDelete:
 			k := key(req.ActorType, req.ActorID, r.Key)
 			if cur, ok := s.rows[k]; r.ETag != nil && ok && cur.etag != *r.ETag {
@@ -153,6 +175,23 @@ func BlockingActors(s *State, blocked chan struct{}) *actorsfake.Fake {
 				return nil, ctx.Err()
 			}).
 			WithTransactionalStateOperationFn(s.transact), nil
+	})
+}
+
+// HeldActors returns a fake actors.Interface whose state writes apply at
+// once, signal written, and then hold their answer until release closes,
+// whatever their context, as a store answers a write after its caller
+// stopped waiting.
+func HeldActors(s *State, written chan<- struct{}, release <-chan struct{}) *actorsfake.Fake {
+	return actorsfake.New().WithState(func(context.Context) (state.Interface, error) {
+		return statefake.New().
+			WithGetFn(s.get).
+			WithTransactionalStateOperationFn(func(ctx context.Context, ignoreHosted bool, req *actorsapi.TransactionalRequest, lock bool) error {
+				err := s.transact(ctx, ignoreHosted, req, lock)
+				written <- struct{}{}
+				<-release
+				return err
+			}), nil
 	})
 }
 

@@ -33,6 +33,7 @@ import (
 // MovedActivities runs workflows named "moved" of one blocking activity
 // whose worker streams from daprd 0 and reports through a RouteComplete.
 type MovedActivities struct {
+	output      string
 	ran         atomic.Int32
 	release     chan struct{}
 	releaseOnce sync.Once
@@ -46,7 +47,14 @@ type MovedActivities struct {
 // so it dispatches every activity and owns every key.
 func (w *Workflow) StartMovedActivities(t *testing.T, ctx context.Context, route *RouteComplete, instances int32) *MovedActivities {
 	t.Helper()
-	m := &MovedActivities{release: make(chan struct{})}
+	return w.StartMovedActivitiesOutput(t, ctx, route, instances, "done")
+}
+
+// StartMovedActivitiesOutput is StartMovedActivities with activities that
+// return output.
+func (w *Workflow) StartMovedActivitiesOutput(t *testing.T, ctx context.Context, route *RouteComplete, instances int32, output string) *MovedActivities {
+	t.Helper()
+	m := &MovedActivities{output: output, release: make(chan struct{})}
 	t.Cleanup(m.Release)
 	for i := range w.daprds {
 		reg := w.RegistryN(i)
@@ -58,7 +66,7 @@ func (w *Workflow) StartMovedActivities(t *testing.T, ctx context.Context, route
 		require.NoError(t, reg.AddActivityN("act", func(task.ActivityContext) (any, error) {
 			m.ran.Add(1)
 			<-m.release
-			return "done", nil
+			return m.output, nil
 		}))
 	}
 
@@ -107,20 +115,28 @@ func (m *MovedActivities) WaitAllCompleted(t *testing.T, ctx context.Context, wi
 			meta, err := m.client.FetchWorkflowMetadata(ctx, id)
 			if assert.NoError(c, err) {
 				assert.Equal(c, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus(), id)
-				assert.Equal(c, `"done"`, meta.GetOutput().GetValue(), id)
+				assert.Equal(c, `"`+m.output+`"`, meta.GetOutput().GetValue(), id)
 			}
 		}
 	}, within, 200*time.Millisecond)
 }
 
 // MoveKeys connects a worker to daprd index, so that placement moves about
-// half of the keys to it, and waits until it hosts the executor actor type.
-func (w *Workflow) MoveKeys(t *testing.T, ctx context.Context, index int) {
+// half of the keys to it, and waits until daprd 0 has applied the move: it
+// halted the activity actors, running there, of the keys that moved. The
+// worker's Disconnect moves them back.
+func (w *Workflow) MoveKeys(t *testing.T, ctx context.Context, index int) *ConnectedWorker {
 	t.Helper()
-	w.BackendClientN(t, ctx, index)
+	activityType := w.ActivityActorType(0)
+	before, _ := w.DaprN(0).ActiveActorCount(t, ctx, activityType)
+	require.Positive(t, before, "no activity actor runs on daprd 0")
+	worker := w.ConnectWorkerN(t, ctx, index, w.RegistryN(index))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.True(c, w.HostsActorType(c, ctx, index, w.ExecutorActorType(index)))
+		n, _ := w.DaprN(0).ActiveActorCount(c, ctx, activityType)
+		assert.Less(c, n, before, "no key has moved from daprd 0 yet")
 	}, 20*time.Second, 50*time.Millisecond)
+	return worker
 }
 
 // AssertReportRows asserts that daprd reporter wrote report rows and that

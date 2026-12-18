@@ -174,12 +174,14 @@ var testDropActivityCompletions = envBudget("DAPR_WORKFLOW_TEST_DROP_ACTIVITY_CO
 var testForceWatchFallback = envBudget("DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK")
 
 // testLegacyActivityWaiters reports whether
-// DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK is set. Activity waiters then
-// behave as a release-1.19 daprd's do: on the watch stream, and with every
-// completion forwarded as before. That keeps the executor actor's service to
-// such waiters, during a rolling upgrade, under test. Any value turns it on
-// for every activity waiter of the daprd, for its life: the knob's count of
-// waits applies to workflow waiters only.
+// DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK is set to a count. Activity waiters then
+// behave as a release-1.19 daprd's do, which keeps the executor actor's
+// service to such waiters, during a rolling upgrade, under test. Any positive
+// count turns it on for every activity waiter of the daprd, for its life. The
+// knob's count of forced watch streams is shared by workflow and activity
+// waiters, as on release 1.19: a waiter past it watches only when its key's
+// executor actor is on another daprd, and otherwise claims what is parked
+// and waits in the pending map.
 func testLegacyActivityWaiters() bool {
 	return testForceWatchFallback() != 0
 }

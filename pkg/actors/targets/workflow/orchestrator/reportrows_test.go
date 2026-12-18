@@ -14,11 +14,17 @@ limitations under the License.
 package orchestrator
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	remindersfake "github.com/dapr/dapr/pkg/actors/reminders/fake"
 
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -88,5 +94,29 @@ func Test_recursivePurge_purgesReportRows(t *testing.T) {
 	})
 	unlock()
 	require.NoError(t, err)
+	assert.Equal(t, []int32{4}, got)
+}
+
+// A purge whose reminder deletes fail after the instance's rows were deleted
+// still has the report rows deleted: a retry of the purge finds no instance.
+func Test_purge_reminderDeleteFailsPurgesReportRows(t *testing.T) {
+	h := newWakeHarness(t, "wf-remfail", true)
+	h.primeRunning(t, "wf-remfail", 4)
+	h.persist(t)
+	h.fact.reminders = remindersfake.New().WithDeleteByActorID(func(context.Context, *actorapi.DeleteRemindersByActorIDRequest) error {
+		return status.Error(codes.InvalidArgument, "reminder delete refused")
+	})
+
+	var got []int32
+	h.orch.purgeReportRows = func(_ string, taskIDs []int32, _ time.Time) {
+		got = taskIDs
+	}
+	unlock, err := h.orch.lock.ContextLock(t.Context())
+	require.NoError(t, err)
+	_, err = h.orch.recursivePurgeWorkflowState(t.Context(), map[string]*internalsv1pb.ListStringValue{
+		todo.MetadataPurgeForce: {Values: []string{"true"}},
+	})
+	unlock()
+	require.Error(t, err)
 	assert.Equal(t, []int32{4}, got)
 }

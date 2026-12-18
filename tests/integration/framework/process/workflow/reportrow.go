@@ -17,7 +17,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -40,7 +39,7 @@ func (w *Workflow) reportRowKey(id api.InstanceID) string {
 // WriteReportRow writes row as the report row of task 0 of instance id.
 func (w *Workflow) WriteReportRow(t *testing.T, ctx context.Context, id api.InstanceID, row report.Row) {
 	t.Helper()
-	b, err := json.Marshal(row)
+	b, err := report.Encode(row)
 	require.NoError(t, err)
 	w.db.WriteStateValue(t, ctx, w.reportRowKey(id), b)
 }
@@ -63,8 +62,8 @@ func (w *Workflow) ReadReportRow(t *testing.T, ctx context.Context, id api.Insta
 		raw, err = base64.StdEncoding.DecodeString(value)
 		require.NoError(t, err)
 	}
-	var row report.Row
-	require.NoError(t, json.Unmarshal(raw, &row))
+	row, err := report.Decode(raw)
+	require.NoError(t, err)
 	return &row
 }
 

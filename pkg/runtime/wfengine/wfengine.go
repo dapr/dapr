@@ -273,7 +273,7 @@ func New(opts Options) (Interface, error) {
 	// Installed whatever this app's flag: the target app's flag decides
 	// whether an operation is staged, and a cross-app one may be staged on
 	// another app's fallback host.
-	registerGrpcServerFn = registerFallbackAware(registerGrpcServerFn)
+	registerGrpcServerFn = registerDispatchTokens(registerFallbackAware(registerGrpcServerFn), abackend.ActivityDispatched)
 
 	var topts []backend.NewTaskWorkerOptions
 	if opts.Spec.GetMaxConcurrentWorkflowInvocations() != nil {

@@ -47,10 +47,11 @@ const (
 
 	// MetadataNudge marks a WatchComplete stream that wants to be told when
 	// a report row is written for its key: a response with MetadataReportRow
-	// "true", which carries the report written and its MetadataSavedMs. A
-	// stream that attaches after a write in the actor's activation gets the
-	// last one at once. Daprds that predate it serve the stream as a watch
-	// for the result itself.
+	// "true", which carries the report written and its MetadataSavedMs, or
+	// no report when the row refused one, which has the dispatcher read the
+	// row. A stream that attaches after a write in the actor's activation
+	// gets the last one at once. Daprds that predate it serve the stream as
+	// a watch for the result itself.
 	MetadataNudge = "nudge"
 
 	// MetadataSavedMs is the save time, in Unix milliseconds, of the report
@@ -68,7 +69,6 @@ const (
 	// predate it serve the claim as before.
 	MetadataClaimResult = "claimresult"
 
-	// headerTrue is the value of a set boolean metadata or header.
 	headerTrue = "true"
 )
 

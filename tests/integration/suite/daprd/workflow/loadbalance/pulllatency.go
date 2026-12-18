@@ -41,8 +41,8 @@ func init() {
 // with a worker whose reports go to the other daprd, as through a load
 // balancer. The daprd that dispatched an activity is often not the owner of
 // its key, so the result reaches the waiter through the owner. Each workflow
-// must complete within a moment of its activity returning, as on master:
-// not after the waiter's first read of its report row, a second later.
+// must complete within a moment of its activity returning, as before report
+// rows: not after the waiter's first read of its report row, a second later.
 type pulllatency struct {
 	workflow *workflow.Workflow
 }

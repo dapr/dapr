@@ -55,7 +55,8 @@ func (o *ownergone) Run(t *testing.T, ctx context.Context) {
 	m.Release()
 
 	// Every result was answered, so the ones whose key moved to daprd 2 are
-	// with it: written as rows, or on master kept in its memory.
+	// with it: written as rows, where before report rows they were kept in
+	// its memory.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int32(instances), route.Answered.Load())
 	}, 10*time.Second, 10*time.Millisecond)
