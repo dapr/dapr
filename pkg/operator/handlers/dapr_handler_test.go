@@ -330,6 +330,12 @@ func TestEnsureDaprServiceAbsent(t *testing.T) {
 	otherOwnerService.Name = "other-dapr"
 	otherOwnerService.OwnerReferences[0].Name = "other-app"
 	otherOwnerService.OwnerReferences[0].UID = types.UID("other-owner-uid")
+	otherGroupService := companionService.DeepCopy()
+	otherGroupService.Name = "other-group-dapr"
+	otherGroupService.OwnerReferences[0].APIVersion = "example.com/v1"
+	staleUIDService := companionService.DeepCopy()
+	staleUIDService.Name = "stale-uid-dapr"
+	staleUIDService.OwnerReferences[0].UID = types.UID("old-owner-uid")
 
 	userService := &corev1.Service{
 		ObjectMeta: metaV1.ObjectMeta{
@@ -338,15 +344,14 @@ func TestEnsureDaprServiceAbsent(t *testing.T) {
 		},
 	}
 
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(companionService, otherOwnerService, userService).Build()
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(companionService, otherOwnerService, otherGroupService, staleUIDService, userService).Build()
 	testDaprHandler := getTestDaprHandler()
 	testDaprHandler.Client = cli
 
 	err := testDaprHandler.ensureDaprServiceAbsent(
 		t.Context(),
 		namespace,
-		ownerName,
-		"Deployment",
+		&appsv1.Deployment{ObjectMeta: metaV1.ObjectMeta{Name: ownerName, Namespace: namespace, UID: ownerUID}},
 		appID,
 	)
 	require.NoError(t, err)
@@ -355,6 +360,8 @@ func TestEnsureDaprServiceAbsent(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(err))
 
 	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: otherOwnerService.Name}, &corev1.Service{}))
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: otherGroupService.Name}, &corev1.Service{}))
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: staleUIDService.Name}, &corev1.Service{}))
 	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: userService.Name}, &corev1.Service{}))
 }
 
@@ -412,7 +419,7 @@ func TestReconcileDeletesServiceWhenDaprDisabled(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(err))
 }
 
-func TestReconcileDeletesServiceWhenDeploymentDeleting(t *testing.T) {
+func TestReconcileLeavesServiceForGarbageCollectorWhenDeploymentDeleting(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, scheme.AddToScheme(s))
 
@@ -447,10 +454,10 @@ func TestReconcileDeletesServiceWhenDeploymentDeleting(t *testing.T) {
 	require.NoError(t, err)
 
 	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
-	require.True(t, apierrors.IsNotFound(err))
+	require.NoError(t, err)
 }
 
-func TestReconcileDeletesServiceWhenDeploymentAlreadyDeleted(t *testing.T) {
+func TestReconcileLeavesServiceForGarbageCollectorWhenDeploymentAlreadyDeleted(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, scheme.AddToScheme(s))
 
@@ -481,7 +488,7 @@ func TestReconcileDeletesServiceWhenDeploymentAlreadyDeleted(t *testing.T) {
 	require.NoError(t, err)
 
 	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
-	require.True(t, apierrors.IsNotFound(err))
+	require.NoError(t, err)
 }
 
 func TestReconcileSkipsCompanionServiceAlreadyDeleting(t *testing.T) {
@@ -554,6 +561,42 @@ func TestReconcileCreatesServiceWhenManuallyDeletedFromDaprEnabledDeployment(t *
 	require.Len(t, recreated.OwnerReferences, 1)
 	require.Equal(t, deployment.Name, recreated.OwnerReferences[0].Name)
 	require.Equal(t, deployment.UID, recreated.OwnerReferences[0].UID)
+}
+
+func TestEnsureDaprServicePresentRejectsOtherOwners(t *testing.T) {
+	controller := true
+	for _, tc := range []struct {
+		name  string
+		owner *metaV1.OwnerReference
+	}{
+		{name: "no owner"},
+		{name: "different workload", owner: &metaV1.OwnerReference{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "Deployment", Name: "other", UID: types.UID("other-uid"), Controller: &controller}},
+		{name: "same name different UID", owner: &metaV1.OwnerReference{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "Deployment", Name: "app", UID: types.UID("old-uid"), Controller: &controller}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := runtime.NewScheme()
+			require.NoError(t, scheme.AddToScheme(s))
+			deployment := getDeployment("test", "true")
+			workload := deployment.GetObject().(*appsv1.Deployment)
+			workload.Name = "app"
+			workload.Namespace = "test"
+			workload.UID = types.UID("current-uid")
+			service := &corev1.Service{ObjectMeta: metaV1.ObjectMeta{Name: "test-dapr", Namespace: "test", Labels: map[string]string{"user": "keep"}}}
+			if tc.owner != nil {
+				service.OwnerReferences = []metaV1.OwnerReference{*tc.owner}
+			}
+			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(service).Build()
+			handler := getTestDaprHandler()
+			handler.Client = cli
+			handler.Scheme = s
+			err := handler.ensureDaprServicePresent(t.Context(), "test", deployment)
+			require.ErrorContains(t, err, "not owned by workload")
+			var unchanged corev1.Service
+			require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: "test", Name: service.Name}, &unchanged))
+			require.Equal(t, "keep", unchanged.Labels["user"])
+			require.Equal(t, service.OwnerReferences, unchanged.OwnerReferences)
+		})
+	}
 }
 
 func TestReconcileDisabledDeploymentWithManuallyDeletedServiceIsNoOp(t *testing.T) {
