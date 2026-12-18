@@ -58,10 +58,9 @@ type departure struct {
 // departureWatchDelay holds each activity watch stream back. It is longer
 // than the test takes from the activities' completions to the reconnect, so
 // no watch stream opens while the executor actor type has no host, which
-// would call the router itself, and short enough that every handoff reaches
-// the new owner within its 10s timeout: the new owner takes a handed-off
-// completion only once the watch stream of the key has taken the one parked
-// on it after the reconnect.
+// would call the router itself, and short enough that the test does not wait
+// long: the new owner takes a handed-off completion only once the watch
+// stream of the key has taken the one parked on it after the reconnect.
 const departureWatchDelay = 4 * time.Second
 
 // notFoundRetry starts the debug line the router's actor-not-found retries log

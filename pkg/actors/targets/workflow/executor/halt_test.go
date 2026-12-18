@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
@@ -365,26 +367,289 @@ func Test_haltHandsOffAcrossConsecutiveRebalances(t *testing.T) {
 	assert.Equal(t, []byte("genuine"), watchOnce(t, f, key, TaskTypeWorkflow))
 }
 
-// Test_handoffBudget covers a completion that nothing consumes. It moves at
-// most maxHandoffs times, then a retirement drops it.
-func Test_handoffBudget(t *testing.T) {
+// Test_handedOffCompletionMovesWhileItsWaiterMayCome: a completion's key moves
+// many more times than a cancellation may, quickly, before its waiter
+// watches. It moves each time, and the waiter's watch takes it.
+func Test_handedOffCompletionMovesWhileItsWaiterMayCome(t *testing.T) {
 	t.Parallel()
 
 	f := newQueuedDeactivationHaltFactory(pending.New())
 	const key = "wf6"
 
-	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("orphan")))
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("genuine")))
 	require.NoError(t, err)
 
-	for round := range maxHandoffs {
+	for round := range maxHandoffs + 3 {
 		require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 		require.Eventually(t, func() bool { return parkedOn(f, key) }, 5*time.Second, 10*time.Millisecond,
 			"handoff %d did not arrive", round+1)
 	}
 
+	assert.Equal(t, []byte("genuine"), watchOnce(t, f, key, TaskTypeWorkflow))
+}
+
+// Test_handedOffCompletionExpiresUnwatched: a completion that nothing
+// consumes is handed off late in its park timeout. The time it had gone
+// unwatched moves with it, so it is dropped when that reaches the park
+// timeout, not a whole park timeout after the move.
+func Test_handedOffCompletionExpiresUnwatched(t *testing.T) {
+	t.Parallel()
+
+	f := newQueuedDeactivationHaltFactory(pending.New())
+	f.parkTimeout = time.Second
+	const key = "wf6b"
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("orphan")))
+	require.NoError(t, err)
+	time.Sleep(800 * time.Millisecond)
+
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
-	assert.Never(t, func() bool { return parkedOn(f, key) }, time.Second, 50*time.Millisecond,
-		"a completion moved more than maxHandoffs times")
+	require.Eventually(t, func() bool { return parkedOn(f, key) }, 5*time.Second, 10*time.Millisecond,
+		"the handoff did not arrive")
+	moved := time.Now()
+	require.Eventually(t, func() bool { return !parkedOn(f, key) }, 5*time.Second, 10*time.Millisecond)
+	assert.Less(t, time.Since(moved), 600*time.Millisecond, "the handoff started the park timeout again")
+}
+
+// Test_handOffCarriesTimeSpentRetrying: the owner of the key cannot take a
+// handed-off completion for a while. The handoff keeps trying, and the
+// completion arrives with the time spent trying counted as unwatched.
+func Test_handOffCarriesTimeSpentRetrying(t *testing.T) {
+	t.Parallel()
+
+	const key = "wf6c"
+	const unreachable = 600 * time.Millisecond
+	var f *factory
+	var lock sync.Mutex
+	var start time.Time
+	var unwatched time.Duration
+	routerFake := routerfake.New().
+		WithCallWithoutRetriesFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			lock.Lock()
+			if start.IsZero() {
+				start = time.Now()
+			}
+			early := time.Since(start) < unreachable
+			lock.Unlock()
+			if early {
+				return nil, actorerrors.ErrCreatingActor
+			}
+			lock.Lock()
+			unwatched = unwatchedIn(req.GetMetadata())
+			lock.Unlock()
+			return f.GetOrCreate(req.GetActor().GetActorId()).InvokeMethod(ctx, req)
+		})
+	f = &factory{
+		actorType: haltTestActorType,
+		actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			return routerFake, nil
+		}),
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+		parkTimeout:  10 * time.Second,
+	}
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("r")))
+	require.NoError(t, err)
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	require.Eventually(t, func() bool { return parkedOn(f, key) }, 5*time.Second, 10*time.Millisecond,
+		"the handoff did not arrive")
+	lock.Lock()
+	defer lock.Unlock()
+	assert.GreaterOrEqual(t, unwatched, unreachable, "the time spent handing it off was not counted")
+}
+
+// Test_handOffRetriesCancelledAttempt: attempts to hand off a parked
+// completion end cancelled, as when a placement round's drain cancels the
+// call to the local actor, or the remote daprd's drain cancels it there. The
+// handoff tries again, and the completion reaches the key's owner.
+func Test_handOffRetriesCancelledAttempt(t *testing.T) {
+	t.Parallel()
+
+	const key = "wf6d"
+	var f *factory
+	var attempts atomic.Int32
+	routerFake := routerfake.New().
+		WithCallWithoutRetriesFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			switch attempts.Add(1) {
+			case 1:
+				return nil, context.Canceled
+			case 2:
+				return nil, status.Error(codes.Canceled, "context canceled")
+			case 3:
+				return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+			}
+			return f.GetOrCreate(req.GetActor().GetActorId()).InvokeMethod(ctx, req)
+		})
+	f = &factory{
+		actorType: haltTestActorType,
+		actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			return routerFake, nil
+		}),
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+	}
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("r")))
+	require.NoError(t, err)
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	require.Eventually(t, func() bool { return parkedOn(f, key) }, 5*time.Second, 10*time.Millisecond,
+		"a cancelled handoff attempt was not tried again")
+	assert.Equal(t, []byte("r"), watchOnce(t, f, key, TaskTypeWorkflow))
+}
+
+// newHandOffPair builds the retiring owner of a key and its new owner. The
+// retiring owner's router calls the new owner's executor actors, as the real
+// router does for a key that resolves to another daprd or, after a move, to
+// a fresh actor here: through drain, a function that may cancel an attempt's
+// context, as a placement round's drain cancels a call to a local actor.
+func newHandOffPair(t *testing.T, drain func(attempt int32, ctx context.Context) context.Context) (from, to *factory, attempts *atomic.Int32) {
+	t.Helper()
+	attempts = new(atomic.Int32)
+	to = newQueuedDeactivationHaltFactory(pending.New())
+	routerFake := routerfake.New().
+		WithCallWithoutRetriesFn(func(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			ctx = drain(attempts.Add(1), ctx)
+			return to.GetOrCreate(req.GetActor().GetActorId()).InvokeMethod(ctx, req)
+		})
+	from = &factory{
+		actorType: haltTestActorType,
+		actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			return routerFake, nil
+		}),
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+	}
+	return from, to, attempts
+}
+
+// Test_handOffRetriesAttemptDrainedWhileWaitingForSlot: the key's new owner
+// already holds a parked completion, so the handed-off one waits for its slot
+// there, and a placement round's drain cancels that wait. The handoff tries
+// again, and once a waiter takes the first completion, the handed-off one
+// takes the slot.
+func Test_handOffRetriesAttemptDrainedWhileWaitingForSlot(t *testing.T) {
+	t.Parallel()
+
+	const key = "wf6g"
+	from, to, attempts := newHandOffPair(t, func(attempt int32, ctx context.Context) context.Context {
+		if attempt > 1 {
+			return ctx
+		}
+		dctx, cancel := context.WithCancel(ctx)
+		time.AfterFunc(200*time.Millisecond, cancel)
+		return dctx
+	})
+
+	_, err := to.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("first")))
+	require.NoError(t, err)
+	_, err = from.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("handed")))
+	require.NoError(t, err)
+	require.NoError(t, from.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	require.Eventually(t, func() bool { return attempts.Load() >= 2 }, 5*time.Second, 10*time.Millisecond,
+		"an attempt that a drain cancelled while it waited for the slot was not tried again")
+	assert.Equal(t, []byte("first"), watchOnce(t, to, key, TaskTypeWorkflow))
+	assert.Equal(t, []byte("handed"), watchOnce(t, to, key, TaskTypeWorkflow))
+}
+
+// Test_handOffRetriesAttemptThatTimedOut: the key's new owner holds a parked
+// completion that nothing takes for longer than one handoff attempt lasts,
+// so attempts time out while they wait for its slot. The handoff tries again,
+// and the handed-off completion takes the slot once a waiter takes the first.
+func Test_handOffRetriesAttemptThatTimedOut(t *testing.T) {
+	t.Parallel()
+
+	const key = "wf6h"
+	from, to, attempts := newHandOffPair(t, func(_ int32, ctx context.Context) context.Context { return ctx })
+	from.handOffAttemptTimeout = 200 * time.Millisecond
+
+	_, err := to.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("first")))
+	require.NoError(t, err)
+	_, err = from.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("handed")))
+	require.NoError(t, err)
+	require.NoError(t, from.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	require.Eventually(t, func() bool { return attempts.Load() >= 2 }, 5*time.Second, 10*time.Millisecond,
+		"an attempt that timed out while it waited for the slot was not tried again")
+	assert.Equal(t, []byte("first"), watchOnce(t, to, key, TaskTypeWorkflow))
+	assert.Equal(t, []byte("handed"), watchOnce(t, to, key, TaskTypeWorkflow))
+}
+
+// Test_handOffStopsWhenRuntimeCloses: every attempt to hand off a parked
+// completion ends cancelled, until the actor runtime closes. The handoff then
+// stops trying.
+func Test_handOffStopsWhenRuntimeCloses(t *testing.T) {
+	t.Parallel()
+
+	const key = "wf6e"
+	var attempts atomic.Int32
+	var closed atomic.Bool
+	routerFake := routerfake.New().
+		WithCallWithoutRetriesFn(func(context.Context, *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			attempts.Add(1)
+			return nil, context.Canceled
+		})
+	f := &factory{
+		actorType: haltTestActorType,
+		actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			if closed.Load() {
+				return nil, messages.ErrActorRuntimeClosed
+			}
+			return routerFake, nil
+		}),
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+	}
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("r")))
+	require.NoError(t, err)
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	require.Eventually(t, func() bool { return attempts.Load() >= 3 }, 5*time.Second, 10*time.Millisecond,
+		"a cancelled handoff attempt was not tried again")
+	closed.Store(true)
+	time.Sleep(1500 * time.Millisecond)
+	n := attempts.Load()
+	assert.Never(t, func() bool { return attempts.Load() > n }, 3*time.Second, 50*time.Millisecond,
+		"the handoff kept trying after the runtime closed")
+}
+
+// Test_handOffStopsWhenNoDaprdHostsType: no daprd of the app hosts the
+// executor actor type, so every handoff attempt finds no address. No waiter
+// can watch for the completion meanwhile, so the handoff stops once nobody
+// watched it for the park timeout.
+func Test_handOffStopsWhenNoDaprdHostsType(t *testing.T) {
+	t.Parallel()
+
+	const key = "wf6f"
+	var attempts atomic.Int32
+	routerFake := routerfake.New().
+		WithCallWithoutRetriesFn(func(context.Context, *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			attempts.Add(1)
+			return nil, messages.ErrActorNoAddress
+		})
+	f := &factory{
+		actorType: haltTestActorType,
+		actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			return routerFake, nil
+		}),
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+		parkTimeout:  300 * time.Millisecond,
+	}
+
+	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("r")))
+	require.NoError(t, err)
+	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
+
+	time.Sleep(1500 * time.Millisecond)
+	n := attempts.Load()
+	require.Positive(t, n)
+	assert.Never(t, func() bool { return attempts.Load() > n }, 2*time.Second, 50*time.Millisecond,
+		"the handoff kept trying while no daprd hosts the type, past the park timeout")
 }
 
 // Test_idleRetirementHandsOffParkedCompletion covers a completion that parks
@@ -521,9 +786,9 @@ func Test_cancelAfterRetirementIsRetried(t *testing.T) {
 	const key = "wf9"
 
 	e := f.GetOrCreate(key).(*executor)
-	parked, canc := e.deactivate()
+	parked, _, canc := e.deactivate()
 	require.Empty(t, parked)
-	require.Empty(t, canc.taskType)
+	require.Empty(t, canc)
 
 	_, err := e.InvokeMethod(t.Context(), cancelReq(TaskTypeWorkflow))
 	require.True(t, targeterrors.IsClosed(err), "err: %v", err)

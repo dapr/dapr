@@ -384,3 +384,29 @@ func Test_watchKeepsOtherTaskTypeDisplaced(t *testing.T) {
 	assert.Equal(t, int32(codes.OK), res.GetStatus().GetCode())
 	assert.Equal(t, []byte("wf"), res.GetMessage().GetData().GetValue())
 }
+
+// Test_displacedCompletionNotOverwritten: on an actor whose ID is both a
+// workflow instance's and an activity's, workflow claims drain two activity
+// completions in turn. Both stay for the activity's claims: the second does
+// not overwrite the first in the displaced slot.
+func Test_displacedCompletionNotOverwritten(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newClaimTestExecutor(t)
+	for _, data := range []string{"a1", "a2"} {
+		_, err := e.InvokeMethod(t.Context(), completeReq(TaskTypeActivity, []byte(data)))
+		require.NoError(t, err)
+		_, err = e.InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
+		require.NoError(t, err)
+	}
+
+	var got []string
+	for range 2 {
+		res, err := e.InvokeMethod(t.Context(), claimReq(TaskTypeActivity))
+		require.NoError(t, err)
+		if res.GetStatus().GetCode() == int32(codes.OK) {
+			got = append(got, string(res.GetMessage().GetData().GetValue()))
+		}
+	}
+	assert.ElementsMatch(t, []string{"a1", "a2"}, got, "a displaced completion was overwritten")
+}

@@ -78,8 +78,8 @@ func Test_Deactivate_claimDoesNotServeHandedOffCancel(t *testing.T) {
 	_, err := e.InvokeMethod(t.Context(), cancelReq(TaskTypeWorkflow))
 	require.NoError(t, err)
 
-	_, canc := e.deactivate()
-	require.Equal(t, TaskTypeWorkflow, canc.taskType)
+	_, _, canc := e.deactivate()
+	require.Equal(t, []string{TaskTypeWorkflow}, cancelTypes(canc))
 
 	res, err := e.InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
 	require.NoError(t, err)

@@ -34,9 +34,10 @@ type Result struct {
 }
 
 // waiter is a single registration: a callback invoked with the result on the
-// delivering goroutine.
+// delivering goroutine, and optionally a hook told when its key moves.
 type waiter struct {
-	cb func(Result)
+	cb    func(Result)
+	moved func()
 }
 
 type Pending struct {
@@ -61,9 +62,43 @@ func New() *Pending {
 // more than once; the consumer's arbiter settles exactly one delivery. A
 // superseded waiter's cancellation runs on the registering goroutine.
 func (p *Pending) RegisterCallback(key string, cb func(Result)) func() {
-	w := &waiter{cb: cb}
+	return p.RegisterMovable(key, cb, nil)
+}
+
+// RegisterMovable is RegisterCallback for a waiter that must hear when
+// placement moves its key's executor actor off this host: Moved calls moved
+// each time it finds the key hosted elsewhere while the registration is
+// armed. The registration stays armed, so completions that reach this host
+// are still delivered here. moved may also run shortly after deregistration,
+// and runs on the placement dissemination path, so it must not block.
+func (p *Pending) RegisterMovable(key string, cb func(Result), moved func()) func() {
+	w := &waiter{cb: cb, moved: moved}
 	p.register(key, w)
 	return p.deregisterFunc(key, w)
+}
+
+// Moved calls the moved hook of every armed registration whose key hosted
+// reports as no longer on this host. Neither hosted nor the hooks run under
+// the registry lock.
+func (p *Pending) Moved(hosted func(key string) bool) {
+	type movable struct {
+		key   string
+		moved func()
+	}
+	p.mu.Lock()
+	var ws []movable
+	for key, w := range p.m {
+		if w.moved != nil {
+			ws = append(ws, movable{key: key, moved: w.moved})
+		}
+	}
+	p.mu.Unlock()
+
+	for _, w := range ws {
+		if !hosted(w.key) {
+			w.moved()
+		}
+	}
 }
 
 func (p *Pending) register(key string, w *waiter) {

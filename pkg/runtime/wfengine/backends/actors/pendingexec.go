@@ -14,8 +14,10 @@ limitations under the License.
 package actors
 
 import (
+	"errors"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,6 +119,56 @@ var testDropActivityCompletions = envBudget("DAPR_WORKFLOW_TEST_DROP_ACTIVITY_CO
 // actor resolve to different hosts, as during a rebalance. Not a supported
 // production knob.
 var testForceWatchFallback = envBudget("DAPR_WORKFLOW_TEST_FORCE_WATCH_FALLBACK")
+
+// testCutWatchResults is a test-only fault injection: the first N activity
+// completions that a watch stream receives are dropped, and the stream ends
+// with an error, as when a placement round or the network cuts the stream
+// after the executor actor sent the completion and before the watcher read
+// it. Not a supported production knob.
+var testCutWatchResults = envBudget("DAPR_WORKFLOW_TEST_CUT_WATCH_RESULTS")
+
+// testRemoteAtDispatch is a test-only fault injection: the first N activity
+// waits find their executor key on another daprd when they register, as when
+// the registration's placement lookup is answered from a table that moved
+// the key after the dispatch. Not a supported production knob.
+var testRemoteAtDispatch = envBudget("DAPR_WORKFLOW_TEST_REMOTE_AT_DISPATCH")
+
+// testActivityWatchGate is a test-only fault injection: an activity watch
+// stream opens only once the file at this path exists, so a test can keep
+// completions parked on executor actors for as long as it needs. Not a
+// supported production knob.
+var testActivityWatchGate = sync.OnceValue(func() string {
+	return os.Getenv("DAPR_WORKFLOW_TEST_ACTIVITY_WATCH_GATE")
+})
+
+// testActivityWatchUnreachable is a test-only fault injection: while the
+// file at the path DAPR_WORKFLOW_TEST_ACTIVITY_WATCH_UNREACHABLE_FILE names
+// exists, every activity watch stream fails before it reaches the executor
+// actor, as when the key's owner cannot be reached from this daprd. When the
+// file holds "hang", each stream hangs instead, as on a network that drops
+// its packets, until the file is removed or the stream's context ends. Not a
+// supported production knob.
+func testActivityWatchUnreachable() (unreachable, hang bool) {
+	path := testActivityWatchUnreachableFile()
+	if path == "" {
+		return false, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	return true, strings.TrimSpace(string(b)) == "hang"
+}
+
+var testActivityWatchUnreachableFile = sync.OnceValue(func() string {
+	return os.Getenv("DAPR_WORKFLOW_TEST_ACTIVITY_WATCH_UNREACHABLE_FILE")
+})
+
+var errTestWatchUnreachable = errors.New("TEST INJECTION: the owner of the executor key is unreachable for the watch stream")
+
+var errTestOwnerUnreachable = errors.New("TEST INJECTION: the owner of the executor key is unreachable")
+
+var errTestCutWatchResult = errors.New("TEST INJECTION: watch stream cut after the executor actor sent its completion")
 
 // testActivityWatchDelay is a test-only fault injection: on the watch-stream
 // fallback, an activity completion wait holds each stream back for the given

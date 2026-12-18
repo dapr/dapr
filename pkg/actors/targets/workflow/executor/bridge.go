@@ -16,15 +16,14 @@ package executor
 import (
 	"context"
 	"errors"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
 
-	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
-	"github.com/dapr/dapr/pkg/actors/router"
-	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/messages"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
@@ -44,11 +43,67 @@ const forwardedValue = "true"
 // request that carries it also carries the forwarded marker.
 const MetadataHandoffs = "handoffs"
 
-// maxHandoffs is the handoff budget of a parked result. During worker churn,
-// several placement rounds can move a key before its watcher attaches. The
-// budget still stops a result that nothing consumes from following every
-// retirement.
+// MetadataDelivery carries the ID of a parked completion. The executor actor
+// that parks a completion stamps it, every handoff keeps it, and a watcher
+// that acknowledges deliveries sends it back with MethodAck.
+const MetadataDelivery = "delivery"
+
+// MetadataWatchAcks marks a WatchComplete request whose watcher acknowledges
+// every completion it receives. The executor actor then keeps a completion it
+// sent until the acknowledgement arrives, so a stream that breaks after the
+// send does not lose it.
+const MetadataWatchAcks = "watchacks"
+
+// MetadataWatchConfirm marks a WatchComplete request whose watcher wants the
+// executor actor to confirm the watch, and that confirmation: the actor's
+// first message on the stream, which carries nothing else. Until it arrives,
+// the watcher cannot tell a stream that reached the key's owner from one that
+// hangs on the way.
+const MetadataWatchConfirm = "watchconfirm"
+
+// MetadataKeep marks a Complete call whose caller still holds the result and
+// sends it again if this call fails. The executor actor answers it only once
+// a waiter took the result, or ParkTimeout passed without one; the result
+// then stays parked for its waiter. If the actor retires first, it answers
+// with an error, so the caller sends it to the key's new owner, and hands the
+// result off there too: the copies meet by delivery ID.
+const MetadataKeep = "keep"
+
+// MetadataKeepFor carries, on a kept Complete call, how long its caller may
+// still wait for an answer, in milliseconds: what is left of one ParkTimeout
+// for the report, whose earlier calls may have waited already. The executor
+// actor answers within that, or within ParkTimeout when it is absent.
+const MetadataKeepFor = "keepfor"
+
+// ParkTimeout is how long an executor actor holds the call of a kept
+// completion that no waiter took, and how long it keeps a parked completion
+// once no watcher has been on it. A waiter that is alive is registered on the
+// key's owner, or watches it, or gives up once no watch stream reached it for
+// the follower's timeout, which is shorter. So a completion that no watcher
+// came for in that time has no waiter left, and is dropped; one that a
+// watcher was on, as one whose send to it failed, stays while it may return.
+//
+// The worker's report waits for that answer when nothing takes its result, as
+// for a result of a superseded attempt. Workers give a report 30s (the
+// JavaScript and Python SDKs), and one that times out tears its work-item
+// stream down, which runs all its work again, so the answer must come well
+// within that.
+var ParkTimeout = sync.OnceValue(func() time.Duration {
+	return common.EnvDurationOr("DAPR_WORKFLOW_TEST_PARK_TIMEOUT", 20*time.Second)
+})
+
+// maxHandoffs is the handoff budget of a parked cancellation. During worker
+// churn, several placement rounds can move a key before its watcher attaches.
+// The budget still stops a cancellation that nothing consumes from following
+// every retirement. A parked completion has no budget: it carries how long it
+// has gone unwatched (MetadataUnwatched), and is dropped once that reaches
+// ParkTimeout, however often it moved.
 const maxHandoffs = 3
+
+// MetadataUnwatched carries, on a handed-off completion, how long it had gone
+// unwatched on the actor that handed it off, in milliseconds: no handoff
+// starts its ParkTimeout again.
+const MetadataUnwatched = "unwatched"
 
 const (
 	// MetadataTaskType carries the task type of a Complete/Cancel call so
@@ -71,6 +126,13 @@ const (
 // instance is harmless as it only ferries typed deliveries.
 func PendingKey(taskType, key string) string {
 	return taskType + "|" + key
+}
+
+// pendingActorID returns the executor actor ID of a key made by PendingKey.
+// Task types contain no "|", so the first one ends the type.
+func pendingActorID(pendingKey string) (string, bool) {
+	_, actorID, ok := strings.Cut(pendingKey, "|")
+	return actorID, ok
 }
 
 // taskTypeOf resolves the task type of a Complete/Cancel call: from request
@@ -208,22 +270,20 @@ type parkedCancel struct {
 }
 
 // handOff sends what a retiring actor still held to the actor that now owns
-// its key: each parked completion, then the recorded cancellation. After a
+// its key: each parked completion, then the recorded cancellations. After a
 // rebalance the owner is another host. After an idle deactivation it is this
 // host, where the call creates a fresh actor, which is where the next watch
 // stream attaches. Each request carries the forwarded marker, so the receiver
-// does not forward it to the sibling-format key, and the next handoff count,
-// so a result that nothing consumes stops after maxHandoffs moves. A copy of
-// a completion that the pending map already delivered, and a sibling copy,
-// carry the marker without a count and never move. Best effort, in a
+// does not forward it to the sibling-format key, and the next handoff count.
+// A completion carries how long it had gone unwatched, so one that nothing
+// consumes is dropped once that reaches ParkTimeout, and a cancellation stops
+// after maxHandoffs moves. A copy of a completion that the pending map
+// already delivered, and a sibling copy, carry the marker without a count and
+// never move. Best effort, in a
 // background goroutine like forwardSibling, with its own forwardTimeout per
 // call.
-func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.InternalInvokeResponse, canc parkedCancel) {
-	type handoff struct {
-		req  *internalsv1pb.InternalInvokeRequest
-		what string
-	}
-
+func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.InternalInvokeResponse, unwatchedFor map[*internalsv1pb.InternalInvokeResponse]time.Duration, cancels []parkedCancel) {
+	now := time.Now()
 	var calls []handoff
 	for _, d := range parked {
 		n, ok := nextHandoff(d.GetHeaders())
@@ -237,8 +297,12 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		if taskType := parkedTaskType(d); taskType != "" {
 			md[MetadataTaskType] = []string{taskType}
 		}
+		if id := deliveryOf(d.GetHeaders()); id != "" {
+			md[MetadataDelivery] = []string{id}
+		}
 		calls = append(calls, handoff{
-			what: "completion",
+			what:        "completion",
+			unwatchedAt: now.Add(-unwatchedFor[d]),
 			req: internalsv1pb.
 				NewInternalInvokeRequest(MethodComplete).
 				WithActor(e.actorType, e.actorID).
@@ -247,7 +311,10 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 				WithMetadata(md),
 		})
 	}
-	if canc.taskType != "" && canc.handoffs < maxHandoffs {
+	for _, canc := range cancels {
+		if canc.taskType == "" || canc.handoffs >= maxHandoffs {
+			continue
+		}
 		calls = append(calls, handoff{
 			what: "cancellation",
 			req: internalsv1pb.
@@ -271,55 +338,127 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		// One after another: they go to the same key, and the receiver
 		// parks one completion at a time.
 		for _, c := range calls {
-			e.handOffOne(hctx, c.req, c.what)
+			e.handOffOne(hctx, c)
 		}
 	}()
 }
 
-// handOffOne makes one handoff call within its own forwardTimeout. HaltAll
-// runs after the type left this host's table, but placement resolves the key
-// here until the type change is disseminated, which happens only after every
-// HaltAll returns. The call then fails with ErrCreatingActor, or with a closed
-// target, so it is retried until the key resolves elsewhere.
+// handoff is one call of a retiring actor to the owner of its key.
+type handoff struct {
+	req  *internalsv1pb.InternalInvokeRequest
+	what string
+	// unwatchedAt is when a completion started to go unwatched. Each
+	// attempt sends how long ago that was (MetadataUnwatched), so the time
+	// spent handing it off counts too. Zero for a cancellation.
+	unwatchedAt time.Time
+}
+
+// handOffOne makes one handoff call, retried until the owner of the key takes
+// it. HaltAll runs after the type left this host's table, but
+// placement resolves the key here until the type change is disseminated,
+// which happens only after every HaltAll returns. The call then fails with
+// ErrCreatingActor, or with a closed target, so it is retried until the key
+// resolves elsewhere.
 //
 // Each attempt is one router call without the router's own actor-not-found
 // retries, so the decision to wait is made from the lookup that call makes.
 // While no daprd of the app hosts the type, as when the last executor of the
 // app left, that lookup has no address, and the handoff backs off until a host
 // shows up: the router would retry its own lookups for seconds per attempt,
-// logging each one. A result still unhanded when forwardTimeout ends is lost;
-// for a completion, the durable reminder retry runs its task again.
-func (e *executor) handOffOne(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, what string) {
-	hctx, cancel := context.WithTimeout(ctx, forwardTimeout)
-	defer cancel()
+// logging each one.
+//
+// An attempt that fails for any reason is tried again, whether the owner
+// refused it, a placement round's drain cancelled it (here, or on the daprd
+// that served it), or it timed out waiting for the owner's slot. Only these
+// end a handoff: the owner takes the completion, the actor runtime closes (so
+// Router fails), or the rule below.
+//
+// While no daprd of the app hosts the type, no waiter can watch for the
+// result, since a daprd without the type has no worker and cancels its
+// waits. A completion's handoff then stops once nobody watched it for
+// ParkTimeout: the owner would drop it on arrival.
+//
+// A completion's handoff keeps trying until the owner answers: its waiter may
+// watch the owner already, as when only this daprd cannot reach it, and
+// nothing else would bring the result there. The owner drops it on arrival if
+// nobody watched it for ParkTimeout, counted from before the handoff. After
+// forwardTimeout it tries every handOffSlowRetryInterval only. A
+// cancellation's handoff gives up after forwardTimeout.
+func (e *executor) handOffOne(ctx context.Context, c handoff) {
+	hctx := ctx
+	if c.unwatchedAt.IsZero() {
+		var cancel context.CancelFunc
+		hctx, cancel = context.WithTimeout(ctx, forwardTimeout)
+		defer cancel()
+	}
 
 	bo := backoff.NewExponentialBackOff()
 	bo.InitialInterval = handOffRetryInterval
 	bo.MaxInterval = handOffMaxRetryInterval
 	bo.MaxElapsedTime = 0 // hctx bounds the attempts
 
+	start := time.Now()
+	var warned bool
 	err := backoff.Retry(func() error {
+		if !warned && time.Since(start) > forwardTimeout {
+			warned = true
+			bo.MaxInterval = handOffSlowRetryInterval
+			log.Warnf("Executor actor '%s': the owner of its key has not taken a parked %s for %s; still trying", e.actorID, c.what, forwardTimeout)
+		}
+		if OwnerUnreachableForTest() {
+			return errTestOwnerUnreachable
+		}
 		r, err := e.actors.Router(hctx)
 		if err != nil {
 			return backoff.Permanent(err)
 		}
-		if _, err = r.CallWithoutRetries(hctx, req); err != nil {
-			if errors.Is(err, actorerrors.ErrCreatingActor) ||
-				errors.Is(err, messages.ErrActorNoAddress) ||
-				targeterrors.IsClosed(err) ||
-				router.IsRetryableRemoteError(err) {
-				return err
+		if !c.unwatchedAt.IsZero() {
+			c.req.Metadata[MetadataUnwatched] = &internalsv1pb.ListStringValue{
+				Values: []string{strconv.FormatInt(time.Since(c.unwatchedAt).Milliseconds(), 10)},
 			}
-			return backoff.Permanent(err)
 		}
-		return nil
+		actx, acancel := context.WithTimeout(hctx, e.handOffAttemptFor())
+		defer acancel()
+		_, err = r.CallWithoutRetries(actx, c.req)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, messages.ErrActorRuntimeClosed):
+			return backoff.Permanent(err)
+		case errors.Is(err, messages.ErrActorNoAddress) && !c.unwatchedAt.IsZero() && time.Since(c.unwatchedAt) >= e.parkFor():
+			// No daprd of the app hosts the type, so no waiter can watch
+			// for it there, and the owner would drop it on arrival.
+			return backoff.Permanent(err)
+		default:
+			return err
+		}
 	}, backoff.WithContext(bo, hctx))
 	if err != nil {
-		log.Debugf("Executor actor '%s': failed to hand off a parked %s: %s", e.actorID, what, err)
+		log.Debugf("Executor actor '%s': failed to hand off a parked %s: %s", e.actorID, c.what, err)
 		return
 	}
-	log.Debugf("Executor actor '%s': handed off a parked %s to the owner of its key", e.actorID, what)
+	log.Debugf("Executor actor '%s': handed off a parked %s to the owner of its key", e.actorID, c.what)
 }
+
+// OwnerUnreachableForTest reports whether, under the test-only fault
+// injection DAPR_WORKFLOW_TEST_OWNER_UNREACHABLE_FILE, every call to the
+// owner of an executor key that hands off or reports a result fails as if the
+// owner could not be reached: while the file at that path exists. Not a
+// supported production knob.
+func OwnerUnreachableForTest() bool {
+	path := testOwnerUnreachableFile()
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+var testOwnerUnreachableFile = sync.OnceValue(func() string {
+	return os.Getenv("DAPR_WORKFLOW_TEST_OWNER_UNREACHABLE_FILE")
+})
+
+var errTestOwnerUnreachable = errors.New("TEST INJECTION: the owner of the executor key is unreachable")
 
 // handOffRetryInterval and handOffMaxRetryInterval bound the pause between
 // handoff attempts while the key still resolves to a host that no longer
@@ -327,18 +466,35 @@ func (e *executor) handOffOne(ctx context.Context, req *internalsv1pb.InternalIn
 const (
 	handOffRetryInterval    = 100 * time.Millisecond
 	handOffMaxRetryInterval = time.Second
+	// handOffSlowRetryInterval is the pause between the attempts of a
+	// completion's handoff that has failed for forwardTimeout.
+	handOffSlowRetryInterval = 10 * time.Second
 )
 
 // nextHandoff returns the handoff count for the next move of a parked result
 // with the given headers, and whether it may move at all.
 func nextHandoff(headers map[string]*internalsv1pb.ListStringValue) (int, bool) {
 	if n, ok := handoffsIn(headers); ok {
-		return n + 1, n < maxHandoffs
+		return n + 1, true
 	}
 	if forwardedIn(headers) {
 		return 0, false
 	}
 	return 1, true
+}
+
+// unwatchedIn reads how long a handed-off completion had gone unwatched from
+// a request's metadata; zero when it carries none.
+func unwatchedIn(m map[string]*internalsv1pb.ListStringValue) time.Duration {
+	v, ok := m[MetadataUnwatched]
+	if !ok || len(v.GetValues()) == 0 {
+		return 0
+	}
+	ms, err := strconv.ParseInt(v.GetValues()[0], 10, 64)
+	if err != nil || ms < 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // handoffsIn reads the handoff count of a request's metadata or a parked
@@ -360,6 +516,34 @@ func handoffsIn(m map[string]*internalsv1pb.ListStringValue) (int, bool) {
 func forwardedIn(m map[string]*internalsv1pb.ListStringValue) bool {
 	v, ok := m[MetadataForwarded]
 	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == forwardedValue
+}
+
+// deliveryOf reads the delivery ID of a request's metadata or a parked
+// result's headers.
+func deliveryOf(m map[string]*internalsv1pb.ListStringValue) string {
+	if v, ok := m[MetadataDelivery]; ok && len(v.GetValues()) > 0 {
+		return v.GetValues()[0]
+	}
+	return ""
+}
+
+// keepFor returns how long a kept call may wait for its answer: what its
+// caller sent in MetadataKeepFor, at most parkFor.
+func keepFor(req *internalsv1pb.InternalInvokeRequest, parkFor time.Duration) time.Duration {
+	v, ok := req.GetMetadata()[MetadataKeepFor]
+	if !ok || len(v.GetValues()) == 0 {
+		return parkFor
+	}
+	ms, err := strconv.ParseInt(v.GetValues()[0], 10, 64)
+	if err != nil || ms < 0 {
+		return parkFor
+	}
+	return min(parkFor, time.Duration(ms)*time.Millisecond)
+}
+
+func isKept(req *internalsv1pb.InternalInvokeRequest) bool {
+	v, ok := req.GetMetadata()[MetadataKeep]
+	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == "true"
 }
 
 func isForwarded(req *internalsv1pb.InternalInvokeRequest) bool {

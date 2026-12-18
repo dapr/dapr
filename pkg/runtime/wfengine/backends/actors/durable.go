@@ -15,12 +15,14 @@ package actors
 
 import (
 	"context"
+	"errors"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 )
 
@@ -40,12 +42,18 @@ import (
 // the task, which took the result before its answer was lost. A retry then
 // finds no work item waiting for it and cannot learn whether that result was
 // saved, so it is answered Aborted rather than as a result no work item took.
+// An attempt whose error shows that it delivered nothing does not count:
+// errNotDelivered marks it. Neither does an attempt of an activity result: it
+// is kept until a waiter takes it (see completeTask), so an attempt whose
+// answer was lost either gave it to its waiter, whose activity actor saves it
+// or runs the activity again, or left nothing behind. Answering Aborted would
+// only make the worker report it again, to wait for a taker that is gone.
 func (abe *Actors) completeDurably(ctx context.Context, taskType, key, token string, deliver func() error) error {
 	receipt := abe.durables.Expect(taskType, key, token)
 	var failed bool
 	err := abe.callWithBackoff(ctx, func() error {
 		derr := deliver()
-		if derr != nil {
+		if derr != nil && taskType != executor.TaskTypeActivity && !errors.Is(derr, errNotDelivered) {
 			failed = true
 		}
 		return derr

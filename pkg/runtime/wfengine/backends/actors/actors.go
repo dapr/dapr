@@ -1347,6 +1347,7 @@ func (abe *Actors) CancelWorkflowTask(ctx context.Context, instanceID api.Instan
 // fulfilActivityDurable.
 func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.ActivityResponse) error {
 	key := common.ActivityActorID(response.GetInstanceId(), response.GetTaskId())
+	ctx = withKeepUntil(ctx, time.Now().Add(executor.ParkTimeout()))
 	return abe.completeDurably(ctx, executor.TaskTypeActivity, key, response.GetCompletionToken(), func() error {
 		return abe.pendingTasksBackend.CompleteActivityTask(ctx, response)
 	})

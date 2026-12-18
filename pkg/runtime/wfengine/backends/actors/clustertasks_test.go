@@ -91,6 +91,8 @@ func newClusterTasksTestBackendPlaced(t *testing.T, local bool) (*ClusterTasksBa
 		Actors:    actorsFake,
 		ActorType: executorType,
 		Pending:   p,
+		// A report that no waiter takes is answered after this.
+		ParkTimeout: time.Second,
 	})
 	require.NoError(t, err)
 
@@ -165,15 +167,18 @@ func Test_onCompletion(t *testing.T) {
 
 	t.Run("stale parked completion is claimed at registration", func(t *testing.T) {
 		t.Parallel()
-		be := newClusterTasksTestBackend(t)
+		be, execFactory := newClusterTasksTestBackendPlaced(t, true)
 
 		// No waiter registered: the completion parks on the co-located
 		// executor actor, as a stale completion of a superseded attempt does.
-		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
+		// Its report is answered once a waiter takes it.
+		staleDone := reportAsync(ctx, be, &protos.ActivityResponse{
 			InstanceId: "a2",
 			TaskId:     0,
 			Result:     wrapperspb.String("stale"),
-		}))
+		})
+		require.Eventually(t, func() bool { return execFactory.Exists(common.ActivityActorID("a2", 0)) },
+			5*time.Second, 10*time.Millisecond)
 
 		var resp *protos.ActivityResponse
 		var cbErr error
@@ -185,6 +190,7 @@ func Test_onCompletion(t *testing.T) {
 		})
 		t.Cleanup(dereg)
 
+		require.NoError(t, <-staleDone)
 		require.NoError(t, cbErr)
 		require.NotNil(t, resp, "registration must drain the parked completion")
 		assert.Equal(t, "stale", resp.GetResult().GetValue())
@@ -222,16 +228,39 @@ func Test_onCompletion(t *testing.T) {
 		require.ErrorIs(t, cbErr, api.ErrTaskCancelled)
 	})
 
-	t.Run("parked cancellation is claimed at registration", func(t *testing.T) {
+	// The cancellation of a wait that has ended, such as one the disconnect
+	// sweep took before the wait settled, must not be recorded on the
+	// executor actor, where a later attempt of the task would get it.
+	t.Run("a cancellation that finds no wait does not reach a later one", func(t *testing.T) {
 		t.Parallel()
 		be := newClusterTasksTestBackend(t)
 
 		require.NoError(t, be.CancelActivityTask(ctx, "a4", 0))
 
-		var cbErr error
 		fired := false
 		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
 			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a4"},
+			TaskId:           0,
+		}, func(*protos.ActivityResponse, error) {
+			fired = true
+		})
+		t.Cleanup(dereg)
+
+		assert.False(t, fired, "a later wait got the cancellation of one that had ended")
+	})
+
+	t.Run("a wait on the watch stream alone is cancelled at the executor actor", func(t *testing.T) {
+		t.Parallel()
+		be := newClusterTasksTestBackend(t)
+
+		untrack := be.trackWatchOnly(executor.PendingKey(executor.TaskTypeActivity, common.ActivityActorID("a5", 0)))
+		require.NoError(t, be.CancelActivityTask(ctx, "a5", 0))
+		untrack()
+
+		var cbErr error
+		fired := false
+		dereg := be.OnActivityCompletion(&protos.ActivityRequest{
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: "a5"},
 			TaskId:           0,
 		}, func(_ *protos.ActivityResponse, err error) {
 			fired, cbErr = true, err
@@ -263,7 +292,7 @@ func Test_onCompletion(t *testing.T) {
 		dereg()
 	})
 
-	t.Run("non-local placement falls back to the watch stream", func(t *testing.T) {
+	t.Run("non-local placement keeps the registration and watches", func(t *testing.T) {
 		t.Parallel()
 		be, _ := newClusterTasksTestBackendPlaced(t, false)
 
@@ -277,7 +306,7 @@ func Test_onCompletion(t *testing.T) {
 		})
 		t.Cleanup(dereg)
 
-		assert.Equal(t, 0, be.pending.Len(), "watch fallback must not hold a pending-map registration")
+		assert.Equal(t, 1, be.pending.Len(), "a result reported to this daprd must be delivered here")
 
 		require.NoError(t, be.CompleteWorkflowTask(ctx, &protos.WorkflowResponse{
 			InstanceId: "w2",
@@ -287,7 +316,7 @@ func Test_onCompletion(t *testing.T) {
 		case err := <-errCh:
 			require.NoError(t, err)
 		case <-ctx.Done():
-			require.Fail(t, "timed out waiting for the watch-stream delivery")
+			require.Fail(t, "timed out waiting for the delivery")
 		}
 		assert.Equal(t, "w2", (<-respCh).GetInstanceId())
 	})
@@ -298,12 +327,14 @@ func Test_onCompletion(t *testing.T) {
 
 		// A superseded attempt's completion is parked on the executor actor
 		// before the new attempt registers, so the watch stream serves it
-		// first.
-		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
+		// first. Its report is answered once the watcher took it.
+		staleDone := reportAsync(ctx, be, &protos.ActivityResponse{
 			InstanceId: "a6",
 			TaskId:     0,
 			Result:     wrapperspb.String("stale"),
-		}))
+		})
+		require.Eventually(t, func() bool { return execFactory.Exists(common.ActivityActorID("a6", 0)) },
+			5*time.Second, 10*time.Millisecond)
 
 		respCh := make(chan *protos.ActivityResponse, 2)
 		errCh := make(chan error, 2)
@@ -328,6 +359,7 @@ func Test_onCompletion(t *testing.T) {
 			require.Fail(t, "timed out waiting for the stale delivery")
 		}
 		assert.Equal(t, "stale", (<-respCh).GetResult().GetValue())
+		require.NoError(t, <-staleDone)
 
 		// The stream that served the stale completion deactivates its
 		// executor actor. Let the deactivation finish before the callback
@@ -399,4 +431,13 @@ func Test_onCompletion(t *testing.T) {
 		}
 		assert.Equal(t, "genuine", (<-respCh).GetResult().GetValue())
 	})
+}
+
+// reportAsync reports an activity result in the background. A report is
+// answered only once a waiter took its result, or no waiter did within the
+// executor's park timeout.
+func reportAsync(ctx context.Context, be *ClusterTasksBackend, res *protos.ActivityResponse) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- be.CompleteActivityTask(ctx, res) }()
+	return done
 }
