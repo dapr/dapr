@@ -120,8 +120,9 @@ const (
 	// deadLetterErrorDetails=true. Structured CloudEvents receive an
 	// errordetails extension; binary CloudEvents use ce_errordetails
 	// metadata; raw / non-CloudEvent payloads use an errordetails
-	// metadata/header value (printable ASCII via strconv.QuoteToASCII;
-	// decode with strconv.Unquote). Subscription max length is capped
+	// metadata/header value (printable ASCII via strconv.QuoteToASCII,
+	// without the outer quotes, so decode with
+	// strconv.Unquote("\"" + v + "\"")). Subscription max length is capped
 	// at 64 KiB (default 1024); metadata/header paths are further capped
 	// at 8 KiB. Preview feature; disabled by default.
 	PubsubDeadLetterErrorDetails Feature = "PubsubDeadLetterErrorDetails"

@@ -414,7 +414,8 @@ type TopicEventResponse struct {
 	// The list of output bindings.
 	Status TopicEventResponse_TopicEventResponseStatus `protobuf:"varint,1,opt,name=status,proto3,enum=dapr.proto.runtime.v1.TopicEventResponse_TopicEventResponseStatus" json:"status,omitempty"`
 	// Optional error/detail message from the app, forwarded to dead-letter
-	// publishes when configured (CloudEvent extension or raw metadata).
+	// publishes when configured: as the errordetails CloudEvent extension, or
+	// as ce_errordetails or errordetails metadata.
 	Message string `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
 }
 

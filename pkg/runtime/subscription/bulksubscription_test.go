@@ -1885,18 +1885,17 @@ func TestRetryBulkDeadLetterWithoutDetails(t *testing.T) {
 		assert.Equal(t, []string{"a", "c"}, ids)
 	})
 
-	t.Run("retries every entry when no failed IDs are reported", func(t *testing.T) {
-		var got []contribpubsub.BulkPublishRequest
-		adapter := publisherfake.New().WithBulkPublishFn(func(_ context.Context, req *contribpubsub.BulkPublishRequest) (contribpubsub.BulkPublishResponse, error) {
-			got = append(got, *req)
+	t.Run("reports an error and does not publish when no failed IDs are reported", func(t *testing.T) {
+		calls := 0
+		adapter := publisherfake.New().WithBulkPublishFn(func(_ context.Context, _ *contribpubsub.BulkPublishRequest) (contribpubsub.BulkPublishResponse, error) {
+			calls++
 			return contribpubsub.BulkPublishResponse{}, nil
 		})
 		s := &Subscription{adapter: adapter}
 
 		err := s.retryBulkDeadLetterWithoutDetails(t.Context(), snapshot, entries, nil)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-		assert.Len(t, got[0].Entries, 3)
+		require.Error(t, err)
+		assert.Equal(t, 0, calls)
 	})
 
 	t.Run("reports an error when the retry itself has failed entries", func(t *testing.T) {
@@ -1926,21 +1925,5 @@ func TestRetryBulkDeadLetterWithoutDetails(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Equal(t, 0, calls)
-	})
-}
-
-func TestCanRetryBulkDeadLetter(t *testing.T) {
-	t.Run("retries a plain rejection while the context is live", func(t *testing.T) {
-		assert.True(t, canRetryBulkDeadLetter(t.Context(), errors.New("rejected")))
-	})
-
-	t.Run("does not retry once the publish context has ended", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		assert.False(t, canRetryBulkDeadLetter(ctx, errors.New("rejected")))
-	})
-
-	t.Run("does not retry a resiliency timeout", func(t *testing.T) {
-		assert.False(t, canRetryBulkDeadLetter(t.Context(), context.DeadlineExceeded))
 	})
 }

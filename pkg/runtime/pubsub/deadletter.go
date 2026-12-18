@@ -21,12 +21,13 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
-	"github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
 	"github.com/dapr/dapr/pkg/config"
+	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/kit/logger"
 )
 
@@ -57,10 +58,6 @@ const (
 	// proxies that drop underscore headers (nginx, gunicorn defaults) still
 	// deliver it to the app.
 	RawErrorMetadataKey = "errordetails"
-
-	// ContentTypeMetadataKey is the message metadata key Kafka and similar
-	// brokers use when ContentType is unset on the NewMessage.
-	ContentTypeMetadataKey = "content-type"
 
 	truncatedSuffix = "...[truncated]"
 )
@@ -171,9 +168,10 @@ func EnrichDeadLetterRequest(req *contribpubsub.PublishRequest, details string, 
 
 // PublishDeadLetter enriches req with details and publishes it through
 // publish. If enrichment changed the request and the enriched publish fails,
-// the original request is published once more without details. A failure
-// caused by the details (for example a size or encoding limit on the broker)
-// must not drop a message that would otherwise reach the dead-letter topic.
+// the original request may be published once more without details (see
+// ShouldRetryWithoutDetails). A failure caused by the details, for example a
+// size or encoding limit on the broker, must not drop a message that would
+// otherwise reach the dead-letter topic.
 func PublishDeadLetter(ctx context.Context, req *contribpubsub.PublishRequest, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool,
 	publish func(context.Context, *contribpubsub.PublishRequest) error,
 ) error {
@@ -182,12 +180,59 @@ func PublishDeadLetter(ctx context.Context, req *contribpubsub.PublishRequest, d
 		return publish(ctx, req)
 	}
 
-	err := publish(ctx, req)
+	enrichedCtx, cancel := EnrichedPublishContext(ctx)
+	err := publish(enrichedCtx, req)
+	retry := err != nil && ShouldRetryWithoutDetails(ctx, enrichedCtx, err)
+	cancel()
 	if err == nil {
 		return nil
 	}
+	if !retry {
+		return err
+	}
 	deadLetterLog.Warnf("failed to publish dead-letter message with error details, retrying without details: %v", err)
 	return publish(ctx, &orig)
+}
+
+// EnrichedPublishContext returns the context for a dead-letter publish that
+// carries error details. When ctx has a deadline, the enriched publish may use
+// half of the time left, so the publish without details keeps the other half.
+// The caller must call the returned cancel function.
+func EnrichedPublishContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, time.Now().Add(time.Until(deadline)/2))
+}
+
+// ShouldRetryWithoutDetails reports whether a dead-letter publish with error
+// details that failed with err should be sent again without them. parent is
+// the publish context and enrichedCtx the context the enriched publish used.
+//
+// The retry is sent when the enriched publish used up its share of the
+// deadline, which covers an outbound retry policy still retrying a rejected
+// message. That publish may still have landed when its context ended, so a
+// duplicate without details is possible in that case. Otherwise the retry is
+// sent only when the error is not a timeout, an open circuit breaker, an
+// unknown topic, or a forbidden publish.
+func ShouldRetryWithoutDetails(parent, enrichedCtx context.Context, err error) bool {
+	if parent.Err() != nil {
+		return false
+	}
+	if enrichedCtx.Err() != nil {
+		return true
+	}
+	return canPublishWithoutDetails(err)
+}
+
+func canPublishWithoutDetails(err error) bool {
+	if resiliency.IsTimeoutExeceeded(err) || resiliency.IsCircuitBreakerError(err) {
+		return false
+	}
+	var notFound NotFoundError
+	var notAllowed NotAllowedError
+	return !errors.As(err, &notFound) && !errors.As(err, &notAllowed)
 }
 
 // EnrichDeadLetterBulkEntry attaches error details to a single bulk-publish
@@ -203,27 +248,6 @@ func EnrichDeadLetterBulkEntry(entry *contribpubsub.BulkMessageEntry, details st
 		deadLetterLog.Warnf("failed to attach errordetails to dead-letter CloudEvent entry %s: %v", entry.EntryId, err)
 	}
 	return applied
-}
-
-// IsBinaryCloudEventContentType reports whether contentType (from ContentType
-// or metadata["content-type"]) is a binary CloudEvent content type.
-func IsBinaryCloudEventContentType(contentType string) bool {
-	if contentType == "" {
-		return false
-	}
-	return contenttype.IsBinaryContentType(contentType)
-}
-
-// ResolveMessageContentType returns ContentType, falling back to
-// metadata["content-type"] when unset (Kafka and similar brokers).
-func ResolveMessageContentType(contentType *string, meta map[string]string) string {
-	if contentType != nil && *contentType != "" {
-		return *contentType
-	}
-	if meta != nil {
-		return meta[ContentTypeMetadataKey]
-	}
-	return ""
 }
 
 func enrichDeadLetter(meta *map[string]string, data *[]byte, details string, cfg DeadLetterErrorDetailsConfig, binaryCloudEvent bool) (bool, error) {

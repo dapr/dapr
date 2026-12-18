@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
@@ -269,14 +270,6 @@ func TestMessageError(t *testing.T) {
 	assert.Empty(t, ErrorDetails(assert.AnError))
 }
 
-func TestResolveMessageContentType(t *testing.T) {
-	assert.Equal(t, "application/json", ResolveMessageContentType(ptr.Of("application/json"), nil))
-	assert.Equal(t, "application/octet-stream", ResolveMessageContentType(nil, map[string]string{
-		ContentTypeMetadataKey: "application/octet-stream",
-	}))
-	assert.Empty(t, ResolveMessageContentType(nil, nil))
-}
-
 func TestPublishDeadLetterFallsBackWithoutDetails(t *testing.T) {
 	t.Run("retries the original request when the enriched publish fails", func(t *testing.T) {
 		var calls []*contribpubsub.PublishRequest
@@ -318,6 +311,49 @@ func TestPublishDeadLetterFallsBackWithoutDetails(t *testing.T) {
 		assert.Equal(t, 2, calls)
 	})
 
+	t.Run("does not retry when the broker does not know the topic", func(t *testing.T) {
+		calls := 0
+		publish := func(_ context.Context, _ *contribpubsub.PublishRequest) error {
+			calls++
+			return NotFoundError{PubsubName: "ps"}
+		}
+		req := &contribpubsub.PublishRequest{Data: []byte("raw")}
+
+		err := PublishDeadLetter(t.Context(), req, "boom", DeadLetterErrorDetailsConfig{
+			Enabled:    true,
+			MaxLen:     DefaultDeadLetterErrorDetailsMaxLen,
+			RawPayload: true,
+		}, false, publish)
+		require.ErrorAs(t, err, new(NotFoundError))
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("retries without details when the enriched publish used its share of the deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+		defer cancel()
+
+		var calls []*contribpubsub.PublishRequest
+		publish := func(c context.Context, r *contribpubsub.PublishRequest) error {
+			calls = append(calls, r)
+			if len(calls) == 1 {
+				<-c.Done()
+				return errors.New("outbound retry still running")
+			}
+			return nil
+		}
+		req := &contribpubsub.PublishRequest{Data: []byte("raw")}
+
+		err := PublishDeadLetter(ctx, req, "boom", DeadLetterErrorDetailsConfig{
+			Enabled:    true,
+			MaxLen:     DefaultDeadLetterErrorDetailsMaxLen,
+			RawPayload: true,
+		}, false, publish)
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		assert.Equal(t, "boom", calls[0].Metadata[RawErrorMetadataKey])
+		assert.NotContains(t, calls[1].Metadata, RawErrorMetadataKey)
+	})
+
 	t.Run("does not retry when enrichment changed nothing", func(t *testing.T) {
 		calls := 0
 		publish := func(_ context.Context, _ *contribpubsub.PublishRequest) error {
@@ -329,5 +365,25 @@ func TestPublishDeadLetterFallsBackWithoutDetails(t *testing.T) {
 		err := PublishDeadLetter(t.Context(), req, "", DeadLetterErrorDetailsConfig{Enabled: true}, false, publish)
 		require.Error(t, err)
 		assert.Equal(t, 1, calls)
+	})
+}
+
+func TestEnrichedPublishContext(t *testing.T) {
+	t.Run("without a deadline the context has none", func(t *testing.T) {
+		ctx, cancel := EnrichedPublishContext(t.Context())
+		defer cancel()
+		_, ok := ctx.Deadline()
+		assert.False(t, ok)
+	})
+
+	t.Run("with a deadline the enriched publish gets about half of the time left", func(t *testing.T) {
+		parent, cancelParent := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancelParent()
+		ctx, cancel := EnrichedPublishContext(parent)
+		defer cancel()
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		left := time.Until(deadline)
+		assert.InDelta(t, float64(5*time.Second), float64(left), float64(500*time.Millisecond))
 	})
 }

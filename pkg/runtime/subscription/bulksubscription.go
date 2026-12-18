@@ -28,6 +28,7 @@ import (
 	"github.com/dapr/dapr/pkg/resiliency"
 	rtpubsub "github.com/dapr/dapr/pkg/runtime/pubsub"
 	"github.com/dapr/dapr/pkg/runtime/subscription/todo"
+	"github.com/dapr/dapr/utils"
 )
 
 // Major steps inside a bulk handler:
@@ -337,22 +338,11 @@ func (s *Subscription) createEnvelopeAndInvokeSubscriber(ctx context.Context, bu
 	return e
 }
 
-// canRetryBulkDeadLetter reports whether a failed enriched bulk dead-letter
-// publish is safe to retry without error details. It is not when the publish
-// context has ended, when the resiliency policy timed out, or when the circuit
-// breaker refused the call.
-func canRetryBulkDeadLetter(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	return !resiliency.IsTimeoutExeceeded(err) && !resiliency.IsCircuitBreakerError(err)
-}
-
 // retryBulkDeadLetterWithoutDetails republishes, without error details, only
-// the entries the first attempt failed. Entries that were published are not
-// sent again. When the first attempt reported no failed IDs, every entry is
-// retried. The request is built from the pre-publish snapshot so the topic is
-// the logical dead-letter topic, not one the adapter already rewrote.
+// the entries the broker rejected in the first attempt. Entries that were
+// published are not sent again. The request is built from the pre-publish
+// snapshot so the topic is the logical dead-letter topic, not one the adapter
+// already rewrote.
 //
 // It returns an error when no entry can be retried, and when the retry itself
 // reports failed entries, so a partial batch is never treated as delivered.
@@ -365,12 +355,10 @@ func (s *Subscription) retryBulkDeadLetterWithoutDetails(ctx context.Context, sn
 	}
 
 	retry := snapshot
-	retry.Entries = make([]contribpubsub.BulkMessageEntry, 0, len(entries))
-	for _, e := range entries {
-		if _, ok := failedIDs[e.EntryId]; ok || len(failedIDs) == 0 {
-			retry.Entries = append(retry.Entries, e)
-		}
-	}
+	retry.Entries = utils.Filter(entries, func(e contribpubsub.BulkMessageEntry) bool {
+		_, ok := failedIDs[e.EntryId]
+		return ok
+	})
 	if len(retry.Entries) == 0 {
 		// The first attempt failed but reported no entry we can retry. Keep that
 		// failure visible rather than report the dead-letter publish as done.
@@ -419,18 +407,22 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, -int64(len(data)))
 	}
 
-	// Snapshot the request and entries before enrichment and before the first
-	// publish. Enrichment assigns new slices and maps to the copies, and the
-	// adapter can rewrite req.Topic in place for namespaced components, so the
-	// retry is built from this snapshot rather than from req.
-	origReq := contribpubsub.BulkPublishRequest{
-		PubsubName: bscData.PsName,
-		Topic:      deadLetterTopic,
-		Metadata:   msg.Metadata,
-	}
-	origEntries := append([]contribpubsub.BulkMessageEntry(nil), data...)
+	// When enrichment is on, snapshot the request and entries before enrichment
+	// and before the first publish. Enrichment assigns new slices and maps to
+	// the copies, and the adapter can rewrite req.Topic in place for namespaced
+	// components, so the retry is built from this snapshot rather than from req.
+	var (
+		origReq     contribpubsub.BulkPublishRequest
+		origEntries []contribpubsub.BulkMessageEntry
+	)
 	enriched := false
 	if s.deadLetterErrorDetails.Enabled && !sendAllEntries {
+		origReq = contribpubsub.BulkPublishRequest{
+			PubsubName: bscData.PsName,
+			Topic:      deadLetterTopic,
+			Metadata:   msg.Metadata,
+		}
+		origEntries = append([]contribpubsub.BulkMessageEntry(nil), data...)
 		for i := range data {
 			entryID := (*bscData.EntryIdIndexMap)[data[i].EntryId]
 			details := rtpubsub.ErrorDetails((*bscData.BulkResponses)[entryID].Error)
@@ -458,12 +450,13 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterPublishTimeout)
 	defer cancel()
 
-	resp, err := s.adapter.BulkPublish(pubCtx, req, rtpubsub.TransportModeGRPC)
-	// A timeout, an open circuit breaker, or an expired publish context means
-	// the outcome of the enriched publish is unknown or the component is not
-	// accepting work. Retrying those could duplicate entries that were already
-	// stored or fail again, so only entries the broker rejected are retried.
-	if err != nil && enriched && canRetryBulkDeadLetter(pubCtx, err) {
+	// The enriched publish gets half of the publish deadline so that the retry
+	// without details keeps the other half. See rtpubsub.ShouldRetryWithoutDetails.
+	enrichedCtx, cancelEnriched := rtpubsub.EnrichedPublishContext(pubCtx)
+	resp, err := s.adapter.BulkPublish(enrichedCtx, req, rtpubsub.TransportModeGRPC)
+	retry := enriched && err != nil && rtpubsub.ShouldRetryWithoutDetails(pubCtx, enrichedCtx, err)
+	cancelEnriched()
+	if retry {
 		log.Warnf("failed to publish bulk dead-letter entries with error details, retrying the failed entries without details: %v", err)
 		err = s.retryBulkDeadLetterWithoutDetails(pubCtx, origReq, origEntries, resp.FailedEntries)
 	}

@@ -196,9 +196,9 @@ func (h *http) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 			pubsub.NewMessageError(rterrors.NewRetriable(nil), appMessage(response.Message)))
 	}
 
-	// The raw callback body is only logged here. It is not used as dead-letter
-	// error details: it can carry unrelated or sensitive text. Details come only
-	// from the app's explicit message field.
+	// The raw callback body goes only into the log and the returned error text.
+	// It is not used as dead-letter error details: it can carry unrelated or
+	// sensitive text. Details come only from the app's explicit message field.
 	body, _ := resp.RawDataFull()
 	if statusCode == nethttp.StatusNotFound {
 		// These are errors that are not retriable, for now it is just 404 but more status codes can be added.

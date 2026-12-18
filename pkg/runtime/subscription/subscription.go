@@ -402,10 +402,13 @@ func New(opts Options) (*Subscription, error) {
 		policyRunner := resiliency.NewRunner[any](ctx, policyDef)
 		_, err = policyRunner(func(ctx context.Context) (any, error) {
 			pErr := s.postman.Deliver(ctx, sm)
-			if d := rtpubsub.ErrorDetails(pErr); d != "" {
-				lastErrorDetailsMu.Lock()
-				lastErrorDetails = d
-				lastErrorDetailsMu.Unlock()
+			// Details are only read when a dead-letter publish can use them.
+			if s.deadLetterErrorDetails.Enabled && route.DeadLetterTopic != "" {
+				if d := rtpubsub.ErrorDetails(pErr); d != "" {
+					lastErrorDetailsMu.Lock()
+					lastErrorDetails = d
+					lastErrorDetailsMu.Unlock()
+				}
 			}
 
 			var rErr *rterrors.RetriableError
@@ -624,11 +627,10 @@ func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *c
 		ContentType: msg.ContentType,
 	}
 
-	binaryCE := false
-	if !s.deadLetterErrorDetails.RawPayload {
-		ct := rtpubsub.ResolveMessageContentType(msg.ContentType, msg.Metadata)
-		binaryCE = rtpubsub.IsBinaryCloudEventContentType(ct)
-	}
+	// The content type is copied into metadata when the message arrives, so
+	// it is also set when the broker reported it only as a header.
+	binaryCE := !s.deadLetterErrorDetails.RawPayload &&
+		contribContenttype.IsBinaryContentType(msg.Metadata[ContentTypeMetadataKey])
 
 	// If the parent context was explicitly canceled (e.g. shutdown), skip
 	// the DLQ publish: detaching the deadline below would otherwise let this
