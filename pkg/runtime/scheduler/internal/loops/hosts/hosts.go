@@ -80,6 +80,7 @@ func (h *hosts) handleReloadClients(ctx context.Context, event *loops.ReloadClie
 	var (
 		clients    []schedulerv1pb.SchedulerClient
 		closeConns []context.CancelFunc
+		addresses  []string
 	)
 
 	for range h.streamN {
@@ -94,10 +95,15 @@ func (h *hosts) handleReloadClients(ctx context.Context, event *loops.ReloadClie
 
 			clients = append(clients, client)
 			closeConns = append(closeConns, closeCon)
+			addresses = append(addresses, addr)
 		}
 	}
 
-	h.connector.Enqueue(&loops.Connect{Clients: clients, CloseConns: closeConns})
+	h.connector.Enqueue(&loops.Connect{
+		Clients:    clients,
+		CloseConns: closeConns,
+		Addresses:  addresses,
+	})
 	h.lastAddresses = addrs
 
 	return nil

@@ -40,6 +40,8 @@ type Connect struct {
 	*connbase
 	Clients    []schedulerv1pb.SchedulerClient
 	CloseConns []context.CancelFunc
+	// Addresses holds the scheduler address of each client.
+	Addresses []string
 }
 
 type Disconnect struct {
