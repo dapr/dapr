@@ -37,9 +37,12 @@ func init() {
 
 const (
 	injection = "TEST INJECTION: holding the stream of workflow"
-	// The built-in retry policy logs this line each time it waits 1s for its
+	closedErr = "failed to invoke stream for workflow 'deactivate-stream': actor is closed"
+	// The router logs this line when it calls the new actor at once.
+	retriedAtOnce = "calling the current actor: " + closedErr
+	// The built-in retry policy logs this line before it waits 1s for its
 	// next call.
-	policyRetry = "Error processing operation DaprBuiltInActorNotFoundRetries"
+	policyRetry = "Error for operation DaprBuiltInActorNotFoundRetries was: " + closedErr
 )
 
 // stream checks that a wait on a workflow does not stall when it gets the
@@ -100,7 +103,6 @@ func (s *stream) Run(t *testing.T, ctx context.Context) {
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// The actor refuses the start wait after this call starts.
-	retries := s.logline.Count(policyRetry)
 	_, err := worker.Client().CompleteWorkflowTask(ctx, workflow.CompletedResponse(item))
 	require.NoError(t, err)
 
@@ -111,8 +113,12 @@ func (s *stream) Run(t *testing.T, ctx context.Context) {
 		require.Fail(t, "the workflow start was not answered")
 	}
 
-	// The start returned, so a policy retry would be logged by now.
-	assert.Equal(t, retries, s.logline.Count(policyRetry),
+	// The router logged the immediate call before the start returned. A
+	// policy retry would be logged by now too.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, 1, s.logline.Count(retriedAtOnce))
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Zero(t, s.logline.Count(policyRetry),
 		"the start wait must call the new actor at once, not after the 1s interval of the retry policy")
 
 	meta, err := cl.WaitForWorkflowCompletion(ctx, id)

@@ -152,7 +152,9 @@ func TestClosedLocalActorWhoseTypeLeftWaitsForThePolicy(t *testing.T) {
 				time.AfterFunc(policyInterval/4, c.register)
 			})
 
+			start := time.Now()
 			require.NoError(t, call(t.Context(), c.router))
+			assert.GreaterOrEqual(t, time.Since(start), policyInterval)
 			assert.Equal(t, int32(2), c.calls.Load())
 		})
 	}
