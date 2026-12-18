@@ -81,6 +81,10 @@ type Proxy struct {
 	failures atomic.Int32
 
 	partitioned atomic.Bool
+
+	// scheduledFn, when set, sees every ScheduleJob request the scheduler
+	// accepted, before the response is forwarded to the sidecar.
+	scheduledFn func(context.Context, *schedulerv1pb.ScheduleJobRequest)
 }
 
 // armConfig captures the per-method failure injection state.
@@ -115,6 +119,14 @@ func New(t *testing.T, sched *scheduler.Scheduler, fopts ...Option) *Proxy {
 		fopt(p)
 	}
 	return p
+}
+
+// WithScheduledJobFn calls fn on every ScheduleJob request the scheduler
+// accepted, before the response is forwarded to the sidecar. The response
+// waits for fn to return, so a test can hold a job that the scheduler has
+// already stored while its caller still waits. ctx is the sidecar's call.
+func WithScheduledJobFn(fn func(ctx context.Context, req *schedulerv1pb.ScheduleJobRequest)) Option {
+	return func(p *Proxy) { p.scheduledFn = fn }
 }
 
 // waitReady blocks until conn is Ready, returning false if the connection is
@@ -269,7 +281,11 @@ func (p *Proxy) ScheduleJob(ctx context.Context, req *schedulerv1pb.ScheduleJobR
 	if code, ok := p.takeFailure(MethodScheduleJob, req.GetName()); ok {
 		return nil, injected(MethodScheduleJob, code)
 	}
-	return p.client.ScheduleJob(ctx, req)
+	resp, err := p.client.ScheduleJob(ctx, req)
+	if err == nil && p.scheduledFn != nil {
+		p.scheduledFn(ctx, req)
+	}
+	return resp, err
 }
 
 func (p *Proxy) DeleteJob(ctx context.Context, req *schedulerv1pb.DeleteJobRequest) (*schedulerv1pb.DeleteJobResponse, error) {
