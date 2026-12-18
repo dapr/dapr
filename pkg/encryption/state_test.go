@@ -260,6 +260,53 @@ func TestTryDecryptValue(t *testing.T) {
 	})
 }
 
+func TestRemoveEncryptedStateStore(t *testing.T) {
+	t.Run("removed store is no longer encrypted", func(t *testing.T) {
+		encryptedStateStores = map[string]ComponentEncryptionKeys{}
+		AddEncryptedStateStore("test", ComponentEncryptionKeys{
+			Primary: Key{
+				Name: "primary",
+				Key:  "1234",
+			},
+		})
+
+		RemoveEncryptedStateStore("test")
+
+		assert.False(t, EncryptedStateStore("test"))
+	})
+
+	t.Run("store can be added again with new keys", func(t *testing.T) {
+		encryptedStateStores = map[string]ComponentEncryptionKeys{}
+		AddEncryptedStateStore("test", ComponentEncryptionKeys{
+			Primary: Key{
+				Name: "old",
+				Key:  "1234",
+			},
+		})
+
+		RemoveEncryptedStateStore("test")
+		r := AddEncryptedStateStore("test", ComponentEncryptionKeys{
+			Primary: Key{
+				Name: "new",
+				Key:  "5678",
+			},
+		})
+
+		assert.True(t, r)
+		assert.Equal(t, "new", encryptedStateStores["test"].Primary.Name)
+	})
+
+	t.Run("removing an unknown store is a no-op", func(t *testing.T) {
+		encryptedStateStores = map[string]ComponentEncryptionKeys{}
+		AddEncryptedStateStore("other", ComponentEncryptionKeys{})
+
+		RemoveEncryptedStateStore("test")
+
+		assert.False(t, EncryptedStateStore("test"))
+		assert.True(t, EncryptedStateStore("other"))
+	})
+}
+
 func TestEncryptedStateStore(t *testing.T) {
 	t.Run("store supports encryption", func(t *testing.T) {
 		encryptedStateStores = map[string]ComponentEncryptionKeys{}
