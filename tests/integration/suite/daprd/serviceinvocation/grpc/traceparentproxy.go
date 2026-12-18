@@ -15,6 +15,7 @@ package grpc
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,20 +85,52 @@ func (p *traceparentproxy) Run(t *testing.T, ctx context.Context) {
 	p.daprd1.WaitUntilRunning(t, ctx)
 	p.daprd2.WaitUntilRunning(t, ctx)
 
+	const callerTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const callerSpanID = "00f067aa0ba902b7"
+	callerTraceparent := "00-" + callerTraceID + "-" + callerSpanID + "-01"
+
+	assertTraceparent := func(t *testing.T, md metadata.MD) {
+		t.Helper()
+		tps := md.Get("traceparent")
+		require.Len(t, tps, 1,
+			"callee should receive exactly one traceparent, not the forwarded value plus Dapr's appended one (#10563)")
+		parts := strings.Split(tps[0], "-")
+		require.Len(t, parts, 4)
+		assert.Equal(t, callerTraceID, parts[1], "callee should preserve the caller trace ID")
+		assert.NotEqual(t, callerSpanID, parts[2], "callee should receive a new span ID from the callee sidecar")
+	}
+
+	// Remote proxy -> local app path (daprd1 -> daprd2 -> app2).
 	client := testpb.NewTestServiceClient(p.daprd1.GRPCConn(t, ctx))
-	ctx = metadata.AppendToOutgoingContext(ctx,
+	remoteCtx := metadata.AppendToOutgoingContext(ctx,
 		"dapr-app-id", p.daprd2.AppID(),
-		"traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"traceparent", callerTraceparent,
 	)
-	_, err := client.Ping(ctx, new(testpb.PingRequest))
+	_, err := client.Ping(remoteCtx, new(testpb.PingRequest))
 	require.NoError(t, err)
 
 	select {
 	case md := <-p.ch:
-		t.Logf("callee received %d traceparent header(s): %v", len(md.Get("traceparent")), md.Get("traceparent"))
-		assert.Len(t, md.Get("traceparent"), 1,
-			"callee should receive exactly one traceparent, not the forwarded value plus Dapr's appended one (#10563)")
+		t.Logf("remote->local callee received %d traceparent header(s): %v", len(md.Get("traceparent")), md.Get("traceparent"))
+		assertTraceparent(t, md)
 	case <-time.After(10 * time.Second):
-		assert.Fail(t, "timed out waiting for metadata")
+		require.Fail(t, "timed out waiting for remote->local metadata")
+	}
+
+	// Direct local proxy path (app2 -> daprd2 -> app2, isLocal == true).
+	localClient := testpb.NewTestServiceClient(p.daprd2.GRPCConn(t, ctx))
+	localCtx := metadata.AppendToOutgoingContext(ctx,
+		"dapr-app-id", p.daprd2.AppID(),
+		"traceparent", callerTraceparent,
+	)
+	_, err = localClient.Ping(localCtx, new(testpb.PingRequest))
+	require.NoError(t, err)
+
+	select {
+	case md := <-p.ch:
+		t.Logf("local callee received %d traceparent header(s): %v", len(md.Get("traceparent")), md.Get("traceparent"))
+		assertTraceparent(t, md)
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "timed out waiting for local metadata")
 	}
 }
