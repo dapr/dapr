@@ -201,12 +201,9 @@ func (s *scheduler) Get(ctx context.Context, req *api.GetReminderRequest) (*api.
 		return nil, apierrors.SchedulerGetJob(errMetadata, err)
 	}
 
-	var expirationTime time.Time
-	if job.Job.Ttl != nil {
-		expirationTime, err = time.Parse(time.RFC3339Nano, job.GetJob().GetTtl())
-		if err != nil {
-			log.Errorf("Error parsing expiration time for reminder job %s due to: %s", req.Name, err)
-		}
+	expirationTime, err := parseExpirationTime(job.GetJob())
+	if err != nil {
+		log.Errorf("Error parsing expiration time for reminder job %s due to: %s", req.Name, err)
 	}
 
 	reminder := &api.Reminder{
@@ -309,12 +306,9 @@ func (s *scheduler) List(ctx context.Context, req *api.ListRemindersRequest) ([]
 
 		job := named.GetJob()
 
-		var expirationTime time.Time
-		if job.Ttl != nil {
-			expirationTime, err = time.Parse(time.RFC3339Nano, job.GetTtl())
-			if err != nil {
-				log.Debugf("Error parsing expiration time for reminder job %s due to: %s", named.GetName(), err)
-			}
+		expirationTime, err := parseExpirationTime(job)
+		if err != nil {
+			log.Debugf("Error parsing expiration time for reminder job %s due to: %s", named.GetName(), err)
 		}
 
 		reminders[i] = &api.Reminder{
@@ -328,4 +322,17 @@ func (s *scheduler) List(ctx context.Context, req *api.ListRemindersRequest) ([]
 		}
 	}
 	return reminders, nil
+}
+
+func parseExpirationTime(job *schedulerv1pb.Job) (time.Time, error) {
+	if job.GetTtl() == "" {
+		return time.Time{}, nil
+	}
+	var offset *time.Time
+	if job.GetDueTime() != "" {
+		if dueTime, err := kittime.ParseTime(job.GetDueTime(), nil); err == nil {
+			offset = &dueTime
+		}
+	}
+	return kittime.ParseTime(job.GetTtl(), offset)
 }
