@@ -58,6 +58,18 @@ func TestAppToken(t *testing.T) {
 	})
 }
 
+func TestAppTokenHeader(t *testing.T) {
+	t.Run("custom header name", func(t *testing.T) {
+		t.Setenv(consts.AppAPITokenHeaderEnvVar, "x-api-key")
+		assert.Equal(t, "x-api-key", GetAppTokenHeader())
+	})
+
+	t.Run("unset header name", func(t *testing.T) {
+		t.Setenv(consts.AppAPITokenHeaderEnvVar, "")
+		assert.Empty(t, GetAppTokenHeader())
+	})
+}
+
 func TestGetKubernetesIdentityToken(t *testing.T) {
 	tests := map[string]struct {
 		kubeToken  *string

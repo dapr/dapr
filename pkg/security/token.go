@@ -37,6 +37,12 @@ func GetAppToken() string {
 	return os.Getenv(consts.AppAPITokenEnvVar)
 }
 
+// GetAppTokenHeader returns the name of the header used to send the app API token
+// to the application. An empty string means the default header should be used.
+func GetAppTokenHeader() string {
+	return os.Getenv(consts.AppAPITokenHeaderEnvVar)
+}
+
 // getKubernetesIdentityToken returns the value of the Kubernetes identity
 // token.
 func getKubernetesIdentityToken() (string, error) {
