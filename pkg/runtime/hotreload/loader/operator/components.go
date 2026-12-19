@@ -29,8 +29,6 @@ type components struct {
 
 // The go linter does not yet understand that these functions are being used by
 // the generic operator.
-//
-//nolint:unused
 func (c *components) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	resp, err := opclient.ListComponents(ctx, &operatorpb.ListComponentsRequest{
 		Namespace: ns,
@@ -42,7 +40,6 @@ func (c *components) list(ctx context.Context, opclient operatorpb.OperatorClien
 	return resp.GetComponents(), nil
 }
 
-//nolint:unused
 func (c *components) close() error {
 	if c.Operator_ComponentUpdateClient != nil {
 		return c.CloseSend()
@@ -51,7 +48,6 @@ func (c *components) close() error {
 	return nil
 }
 
-//nolint:unused
 func (c *components) recv(context.Context) (*loader.Event[componentsapi.Component], error) {
 	event, err := c.Recv()
 	if err != nil {
@@ -69,7 +65,6 @@ func (c *components) recv(context.Context) (*loader.Event[componentsapi.Componen
 	}, nil
 }
 
-//nolint:unused
 func (c *components) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	stream, err := opclient.ComponentUpdate(ctx, &operatorpb.ComponentUpdateRequest{
 		Namespace: ns,

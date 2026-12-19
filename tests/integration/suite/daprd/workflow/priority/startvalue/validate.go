@@ -39,8 +39,8 @@ func init() {
 	suite.Register(new(validate))
 }
 
-// validate checks that a level the enum lacks or a weight above 1000 fails
-// the start, and that a start value's level and weight each apply on their own.
+// validate checks that a level the enum lacks fails the start, and that a
+// start level applies with the default's weight.
 type validate struct {
 	workflow *workflow.Workflow
 }
@@ -101,29 +101,33 @@ func (s *validate) Run(t *testing.T, ctx context.Context) {
 	}))
 
 	client := s.workflow.BackendClient(t, ctx)
-	// A level the enum does not have or a weight above 1000 fails the start.
+	// api.WithPriority rejects a level the enum does not have before sending.
 	_, err := client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("bad"),
-		api.WithPriority(protos.PriorityLevel(42), 0))
-	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
+		api.WithPriority(protos.PriorityLevel(42)))
+	require.ErrorContains(t, err, "unknown priority level 42")
 
+	// The runtime rejects one sent anyway.
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
 		api.WithInstanceID("bad"),
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW, 1001))
+		func(req *protos.CreateInstanceRequest) error {
+			req.Priority = &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}
+			return nil
+		})
 	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 	_, err = client.FetchWorkflowMetadata(ctx, "bad")
 	require.Error(t, err, "a rejected start stores nothing")
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
-		api.WithInstanceID("both"),
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL, 3))
+		api.WithInstanceID("critical"),
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL))
 	require.NoError(t, err)
 
 	_, err = client.ScheduleNewWorkflow(ctx, "plain",
-		api.WithInstanceID("levelonly"),
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND, 0))
+		api.WithInstanceID("background"),
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND))
 	require.NoError(t, err)
-	ids := []api.InstanceID{"both", "levelonly"}
+	ids := []api.InstanceID{"critical", "background"}
 
 	sched0 := s.workflow.SchedulerClientN(t, ctx, 0)
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
@@ -138,10 +142,9 @@ func (s *validate) Run(t *testing.T, ctx context.Context) {
 			got[id] = fmt.Sprintf("%s %d", strings.TrimPrefix(meta.GetPriority().GetLevel().String(), "PRIORITY_LEVEL_"), meta.GetPriority().GetFairnessWeight())
 		}
 		assert.Equal(col, map[string]string{
-			// The start value's level and weight both apply.
-			"both": "CRITICAL 3",
-			// The start value's level applies, and the default's weight 2 fills in.
-			"levelonly": "BACKGROUND 2",
+			// The start level applies, and the default's weight 2 fills in.
+			"critical":   "CRITICAL 2",
+			"background": "BACKGROUND 2",
 		}, got)
 	}, time.Second*10, time.Millisecond*10)
 
