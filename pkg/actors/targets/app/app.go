@@ -25,6 +25,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/api"
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	"github.com/dapr/dapr/pkg/actors/internal/key"
+	"github.com/dapr/dapr/pkg/actors/targets"
 	"github.com/dapr/dapr/pkg/actors/targets/app/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/app/transport"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -48,6 +49,10 @@ type app struct {
 
 	lock  *lock.Lock
 	clock clock.Clock
+
+	// etags tracks the state ETags this activation has seen (see
+	// targets.StateETags). Discarded with the activation.
+	etags targets.StateETags
 
 	closed atomic.Bool
 }

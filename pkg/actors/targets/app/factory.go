@@ -204,6 +204,15 @@ func (f *factory) haltActors(ctx context.Context, rebalanced bool, fn func(strin
 	return errors.Join(errs.Slice()...)
 }
 
+// StateETags implements targets.ETagLookup.
+func (f *factory) StateETags(actorID string) *targets.StateETags {
+	a, ok := f.table.Load(actorID)
+	if !ok {
+		return nil
+	}
+	return &a.(*app).etags
+}
+
 func (f *factory) Exists(actorID string) bool {
 	_, ok := f.table.Load(actorID)
 	return ok

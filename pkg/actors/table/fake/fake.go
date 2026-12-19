@@ -22,6 +22,7 @@ import (
 )
 
 type Fake struct {
+	stateETagsFn             func(string, string) *targets.StateETags
 	closeFn                  func() error
 	typesFn                  func() []string
 	registeredFn             func() []string
@@ -155,6 +156,18 @@ func (f *Fake) GetOrCreate(ctx context.Context, actorType, actorID string) (targ
 
 func (f *Fake) ActorExists(actorType, actorKey string) bool {
 	return f.actorExistsFn(actorType, actorKey)
+}
+
+func (f *Fake) StateETags(actorType, actorID string) *targets.StateETags {
+	if f.stateETagsFn == nil {
+		return nil
+	}
+	return f.stateETagsFn(actorType, actorID)
+}
+
+func (f *Fake) WithStateETags(fn func(string, string) *targets.StateETags) *Fake {
+	f.stateETagsFn = fn
+	return f
 }
 
 func (f *Fake) RegisterActorTypes(opts table.RegisterActorTypeOptions) { f.registerActorTypesFn(opts) }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	tablefake "github.com/dapr/dapr/pkg/actors/table/fake"
+	"github.com/dapr/dapr/pkg/actors/targets"
 	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/resiliency"
 	daprt "github.com/dapr/dapr/pkg/testing"
@@ -144,4 +145,56 @@ func TestState_Transactional_ResolvesByActorType(t *testing.T) {
 		require.ErrorIs(t, err, messages.ErrActorInstanceMissing)
 		assert.Empty(t, resolver.seen)
 	})
+}
+
+// TestState_WritesConditionedOnActivationETags pins the fix for lost actor
+// state updates: a write from an activation that has not seen the latest
+// state (a stale activation on another host, or a write applied late after its
+// turn was abandoned) must fail instead of rolling the state back.
+func TestState_WritesConditionedOnActivationETags(t *testing.T) {
+	store := daprt.NewFakeStateStore()
+	var hostA, hostB targets.StateETags
+	current := &hostA
+	s := New(Options{
+		AppID:         "app",
+		StoreResolver: &stubResolver{name: "store", store: store},
+		Resiliency:    resiliency.New(logger.NewLogger(t.Name())),
+		Table: tablefake.New().
+			WithActorExists(func(string, string) bool { return true }).
+			WithStateETags(func(string, string) *targets.StateETags { return current }),
+	})
+	get := func() string {
+		resp, err := s.Get(t.Context(), &api.GetStateRequest{ActorType: "Counter", ActorID: "1", Key: "count"}, false)
+		require.NoError(t, err)
+		return string(resp.Data)
+	}
+	put := func(v string) error {
+		return s.TransactionalStateOperation(t.Context(), false, &api.TransactionalRequest{
+			ActorType: "Counter", ActorID: "1",
+			Operations: []api.TransactionalOperation{{Operation: api.Upsert, Request: api.TransactionalUpsert{Key: "count", Value: []byte(v)}}},
+		}, false)
+	}
+
+	// Host A reads and writes, then writes again without reading (an app that
+	// caches its state): its own writes keep succeeding.
+	current = &hostA
+	assert.Empty(t, get())
+	require.NoError(t, put("1"))
+	require.NoError(t, put("2"))
+
+	// Host B activates the same actor (placement moved it), reads 2, writes 3.
+	current = &hostB
+	assert.Equal(t, "2", get())
+	require.NoError(t, put("3"))
+
+	// Host A's stale activation writes again: it must not roll 3 back.
+	current = &hostA
+	require.Error(t, put("2"), "a write from an activation that missed a newer write must fail")
+	current = &hostB
+	assert.Equal(t, "3", get())
+
+	// After reading the current state, host A may write again.
+	current = &hostA
+	assert.Equal(t, "3", get())
+	require.NoError(t, put("4"))
 }
