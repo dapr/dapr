@@ -15,10 +15,14 @@ limitations under the License.
 package http
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1069,6 +1073,110 @@ func TestV1DirectMessagingEndpointsWithResiliency(t *testing.T) {
 	})
 
 	fakeServer.Shutdown()
+}
+
+func TestDirectMessageResponseLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+		sse     bool
+	}{
+		{name: "client cancellation"},
+		{name: "policy timeout", timeout: true},
+		{name: "server-sent events", sse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Run the invocation on the timeout runner's goroutine without retries.
+				cfg := testResiliency.DeepCopy()
+				app := cfg.Spec.Targets.Apps["failingApp"]
+				app.Retry = ""
+				cfg.Spec.Targets.Apps["failingApp"] = app
+				policy := resiliency.FromConfigurations(logger.NewLogger("test"), cfg)
+
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				dm := new(daprt.MockDirectMessaging)
+				dm.On("Invoke", mock.Anything, "failingApp", mock.Anything).
+					Return(getFakeDirectMessageResponse().WithRawData(reader), nil).Once()
+				a := &api{
+					directMessaging: dm,
+					universal: universal.New(universal.Options{
+						CompStore:  compstore.New(),
+						Resiliency: policy,
+					}),
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1.0/invoke/failingApp/method/test", nil)
+				if tc.sse {
+					req.Header.Set("Accept", "text/event-stream")
+				}
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					a.onDirectMessage(rec, req)
+				}()
+
+				_, err := writer.Write([]byte("first"))
+				require.NoError(t, err)
+				synctest.Wait()
+				require.True(t, rec.Flushed)
+				require.Equal(t, "first", rec.Body.String())
+
+				// The handler must return even while the next read is blocked.
+				if !tc.timeout {
+					cancel()
+				}
+				<-done
+				rec.Flushed = false
+				_, err = writer.Write([]byte("late"))
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				synctest.Wait()
+				assert.Equal(t, "first", rec.Body.String())
+				assert.False(t, rec.Flushed)
+			})
+		})
+	}
+}
+
+type blockingFlushWriter struct {
+	*httptest.ResponseRecorder
+	deadline chan struct{}
+}
+
+func (w *blockingFlushWriter) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.After(time.Now()) {
+		close(w.deadline)
+	}
+	return nil
+}
+
+func (w *blockingFlushWriter) Flush() {
+	<-w.deadline
+	w.ResponseRecorder.Flush()
+}
+
+func TestInvocationResponseWriterCloseDuringFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &blockingFlushWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			deadline:         make(chan struct{}),
+		}
+		stream := &invocationResponseWriter{ResponseWriter: rec}
+		go stream.Flush()
+		synctest.Wait()
+
+		// Closing the writer must unblock the in-flight flush and wait for it.
+		stream.close()
+		require.True(t, rec.Flushed)
+		rec.Flushed = false
+		stream.Flush()
+		assert.False(t, rec.Flushed)
+	})
 }
 
 func TestPathHasPrefix(t *testing.T) {
