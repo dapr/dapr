@@ -19,4 +19,5 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/conversation/anthropic"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/conversation/federation"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/conversation/headers"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/conversation/reasoning"
 )
