@@ -58,7 +58,7 @@ func PerformBulkStoreOperation[T stateRequestConstraint](
 				newReqs := make([]T, len(retry))
 				var n int
 				for _, retryKey := range retry {
-					i := requestWithKey(reqs, retryKey)
+					i := requestWithKey(rReqs, retryKey)
 					if i >= 0 {
 						newReqs[n] = rReqs[i]
 						n++
