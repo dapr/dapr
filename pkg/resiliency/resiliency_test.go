@@ -819,3 +819,34 @@ func TestCircuitBreakerCachesConcurrentTargetAndDefault(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDecodeConfigurationRejectsNegativeDurations(t *testing.T) {
+	tests := map[string]resiliencyV1alpha.Policies{
+		"negative timeout": {
+			Timeouts: map[string]string{"general": "-5s"},
+		},
+		"negative timeout in milliseconds": {
+			Timeouts: map[string]string{"general": "-100"},
+		},
+		"negative circuit breaker interval": {
+			CircuitBreakers: map[string]resiliencyV1alpha.CircuitBreaker{
+				"cb": {Interval: "-8s", Timeout: "45s", Trip: "consecutiveFailures > 8", MaxRequests: 1},
+			},
+		},
+		"negative circuit breaker timeout": {
+			CircuitBreakers: map[string]resiliencyV1alpha.CircuitBreaker{
+				"cb": {Interval: "8s", Timeout: "-45s", Trip: "consecutiveFailures > 8", MaxRequests: 1},
+			},
+		},
+	}
+	for name, policies := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := New(log)
+			err := r.DecodeConfiguration(&resiliencyV1alpha.Resiliency{
+				Spec: resiliencyV1alpha.ResiliencySpec{Policies: policies},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "must not be negative")
+		})
+	}
+}
