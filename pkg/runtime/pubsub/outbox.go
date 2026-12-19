@@ -317,14 +317,16 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 
 			time.Sleep(defaultStateScanDelay)
 
-			bo := &backoff.ExponentialBackOff{
-				InitialInterval:     time.Millisecond * 500,
-				MaxInterval:         time.Second * 3,
-				MaxElapsedTime:      time.Second * 10,
-				Multiplier:          3,
-				Clock:               backoff.SystemClock,
-				RandomizationFactor: 0.1,
-			}
+			// NewExponentialBackOff sets Stop, which ends the retries once
+			// MaxElapsedTime has passed. A struct literal leaves it at zero, and
+			// backoff.Retry then retries without delay and never returns.
+			bo := backoff.NewExponentialBackOff(
+				backoff.WithInitialInterval(time.Millisecond*500),
+				backoff.WithMaxInterval(time.Second*3),
+				backoff.WithMaxElapsedTime(time.Second*10),
+				backoff.WithMultiplier(3),
+				backoff.WithRandomizationFactor(0.1),
+			)
 
 			err = backoff.Retry(func() error {
 				resp, sErr := store.Get(ctx, &state.GetRequest{
