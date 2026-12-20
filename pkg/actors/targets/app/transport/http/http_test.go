@@ -27,6 +27,7 @@ import (
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
+	"github.com/dapr/dapr/pkg/actors/targets/app/transport"
 	"github.com/dapr/dapr/pkg/channel/fake"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -231,5 +232,38 @@ func TestValidActorIDReachesAppUnchanged(t *testing.T) {
 			"PUT actors/myactortype/" + id + "/method/timer/t",
 			"DELETE actors/myactortype/" + id,
 		}, seen)
+	}
+}
+
+func TestInvoke_NonOKStatusPreservesResponse(t *testing.T) {
+	for name, statusCode := range map[string]int{
+		"conflict":       http.StatusConflict,
+		"internal error": http.StatusInternalServerError,
+		"not found":      http.StatusNotFound,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tp := newHTTPTransport(func(context.Context, *invokev1.InvokeMethodRequest, string) (*invokev1.InvokeMethodResponse, error) {
+				return invokev1.NewInvokeMethodResponse(int32(statusCode), "", nil).
+					WithRawDataString("actor response body").
+					WithContentType("text/plain").
+					WithHTTPHeaders(map[string][]string{"X-Actor-Header": {"value"}}), nil
+			})
+
+			req := internalv1pb.NewInternalInvokeRequest("m").WithActor("myactortype", "a")
+			res, err := tp.Invoke(t.Context(), req)
+			require.Error(t, err)
+
+			actorErr, ok := actorerrors.As(err)
+			require.True(t, ok, "expected *actorerrors.ActorError, got %T: %v", err, err)
+			assert.Equal(t, statusCode, actorErr.StatusCode())
+			assert.Equal(t, "actor response body", string(actorErr.Body()))
+			assert.Equal(t, "text/plain", actorErr.ContentType())
+			assert.Contains(t, actorErr.Headers(), "X-Actor-Header")
+
+			require.NotNil(t, res)
+			assert.Equal(t, int32(statusCode), res.GetStatus().GetCode())
+			assert.Equal(t, "actor response body", string(res.GetMessage().GetData().GetValue()))
+			assert.NotEmpty(t, res.GetHeaders()[transport.ErrorResponseHeader].GetValues())
+		})
 	}
 }

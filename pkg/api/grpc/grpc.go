@@ -1303,10 +1303,15 @@ func (a *api) InvokeActor(ctx context.Context, in *runtimev1pb.InvokeActorReques
 			apiServerLogger.Debug(err)
 			return nil, err
 		}
-		if !actorerrors.Is(err) {
+		actorErr, isActorErr := actorerrors.As(err)
+		if !isActorErr {
 			err = messages.ErrActorInvoke.WithFormat(err)
 			apiServerLogger.Debug(err)
 			return response, err
+		}
+		if actorErr.StatusCode() != http.StatusOK {
+			apiServerLogger.Debug(err)
+			return nil, invokev1.ErrorFromHTTPResponseCode(actorErr.StatusCode(), string(actorErr.Body()))
 		}
 	}
 

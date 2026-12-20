@@ -47,9 +47,10 @@ const (
 // Error semantics:
 //   - Invoke returns the raw InternalInvokeResponse so callers can forward
 //     response headers verbatim. When the app signals an application-level
-//     error, the returned error is an *actorerrors.ActorError and the
-//     response carries the ErrorResponseHeader header (synthesized when
-//     necessary so cross-daprd paths can detect the error from headers).
+//     error via a non-200 status or the ErrorResponseHeader header, the
+//     returned error is an *actorerrors.ActorError and the response carries
+//     the ErrorResponseHeader header (synthesized when necessary so
+//     cross-daprd paths can detect the error from headers).
 //   - InvokeReminder and InvokeTimer return actorerrors.ErrReminderCanceled
 //     when the app asks to cancel the recurring callback.
 //   - Method-not-found is wrapped in backoff.Permanent so resiliency treats

@@ -55,6 +55,7 @@ import (
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	actorsstate "github.com/dapr/dapr/pkg/actors/state"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
+	httptransport "github.com/dapr/dapr/pkg/actors/targets/app/transport/http"
 	wfcommon "github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/timers"
 	timersfake "github.com/dapr/dapr/pkg/actors/timers/fake"
@@ -65,6 +66,7 @@ import (
 	componentsV1alpha1 "github.com/dapr/dapr/pkg/apis/components/v1alpha1"
 	httpEndpointsV1alpha1 "github.com/dapr/dapr/pkg/apis/httpEndpoint/v1alpha1"
 	"github.com/dapr/dapr/pkg/apis/resiliency/v1alpha1"
+	channelfake "github.com/dapr/dapr/pkg/channel/fake"
 	"github.com/dapr/dapr/pkg/channel/http"
 	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -2014,6 +2016,28 @@ func TestV1ActorEndpoints(t *testing.T) {
 		// assert
 		assert.Equal(t, 500, resp.StatusCode)
 		assert.Equal(t, "ERR_ACTOR_INVOKE_METHOD", resp.ErrorBody["errorCode"])
+	})
+
+	t.Run("Direct Message - preserves app non-200 status and body", func(t *testing.T) {
+		apiPath := "v1.0/actors/fakeActorType/fakeActorID/method/method1"
+		appChannel := channelfake.New().WithInvokeMethod(func(context.Context, *invokev1.InvokeMethodRequest, string) (*invokev1.InvokeMethodResponse, error) {
+			return invokev1.NewInvokeMethodResponse(nethttp.StatusConflict, "", nil).
+				WithRawDataString("actor conflict body").
+				WithContentType("text/plain"), nil
+		})
+		tp := httptransport.New(appChannel, resiliency.New(logger.NewLogger("test.api.http.actors")), "fakeActorType")
+
+		actors.WithRouter(func(context.Context) (router.Interface, error) {
+			return routerfake.New().WithCallFn(tp.Invoke), nil
+		})
+
+		// act
+		resp := fakeServer(t).DoRequest("POST", apiPath, []byte("fakeData"), nil)
+
+		// assert
+		assert.Equal(t, nethttp.StatusConflict, resp.StatusCode)
+		assert.Equal(t, "actor conflict body", string(resp.RawBody))
+		assert.Equal(t, "text/plain", resp.RawHeader.Get("Content-Type"))
 	})
 
 	t.Run("Direct Message - 403 on reserved internal actor type", func(t *testing.T) {

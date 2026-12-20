@@ -21,11 +21,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
+	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
 	"github.com/dapr/dapr/pkg/actors/router"
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
@@ -270,4 +272,122 @@ func TestActorCallContextError(t *testing.T) {
 			assert.Equal(t, tc.code, status.Code(err), "CallActor: %v", err)
 		})
 	}
+}
+
+func TestInvokeActorPreservesActorErrorStatus(t *testing.T) {
+	res := &internalv1pb.InternalInvokeResponse{
+		Status: &internalv1pb.Status{Code: 409},
+		Headers: map[string]*internalv1pb.ListStringValue{
+			"X-Daprerrorresponseheader": {Values: []string{"true"}},
+		},
+		Message: &commonv1pb.InvokeResponse{
+			Data:        &anypb.Any{Value: []byte("actor conflict body")},
+			ContentType: "text/plain",
+		},
+	}
+	actorErr := actorerrors.NewActorError(res)
+
+	api := &api{
+		Universal: universal.New(universal.Options{
+			AppID:      "fakeAPI",
+			Resiliency: resiliency.New(nil),
+			Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+				return routerfake.New().WithCallFn(func(context.Context, *internalv1pb.InternalInvokeRequest) (*internalv1pb.InternalInvokeResponse, error) {
+					return res, actorErr
+				}), nil
+			}),
+		}),
+	}
+
+	lis := startDaprAPIServer(t, api, "")
+	conn := createTestClient(lis)
+	defer conn.Close()
+	_, err := runtimev1pb.NewDaprClient(conn).InvokeActor(t.Context(), &runtimev1pb.InvokeActorRequest{
+		ActorType: "mytype", ActorId: "1", Method: "foo",
+	})
+	require.Error(t, err)
+	st, ok := status.FromError(err)
+	require.True(t, ok, "expected gRPC status error, got %T: %v", err, err)
+	assert.Equal(t, codes.AlreadyExists, st.Code())
+	details := st.Details()
+	require.Len(t, details, 1)
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	require.True(t, ok)
+	assert.Equal(t, "409", info.GetMetadata()["http.code"])
+	assert.Equal(t, "actor conflict body", info.GetMetadata()["http.error_message"])
+}
+
+func TestInvokeActorErrorHeaderReturnsResponseData(t *testing.T) {
+	res := &internalv1pb.InternalInvokeResponse{
+		Status: &internalv1pb.Status{Code: 200},
+		Headers: map[string]*internalv1pb.ListStringValue{
+			"X-Daprerrorresponseheader": {Values: []string{"true"}},
+		},
+		Message: &commonv1pb.InvokeResponse{
+			Data:        &anypb.Any{Value: []byte("header error body")},
+			ContentType: "text/plain",
+		},
+	}
+	actorErr := actorerrors.NewActorError(res)
+
+	api := &api{
+		Universal: universal.New(universal.Options{
+			AppID:      "fakeAPI",
+			Resiliency: resiliency.New(nil),
+			Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+				return routerfake.New().WithCallFn(func(context.Context, *internalv1pb.InternalInvokeRequest) (*internalv1pb.InternalInvokeResponse, error) {
+					return res, actorErr
+				}), nil
+			}),
+		}),
+	}
+
+	lis := startDaprAPIServer(t, api, "")
+	conn := createTestClient(lis)
+	defer conn.Close()
+	resp, err := runtimev1pb.NewDaprClient(conn).InvokeActor(t.Context(), &runtimev1pb.InvokeActorRequest{
+		ActorType: "mytype", ActorId: "1", Method: "foo",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "header error body", string(resp.GetData()))
+}
+
+func TestCallActorPropagatesActorErrorResponse(t *testing.T) {
+	res := &internalv1pb.InternalInvokeResponse{
+		Status: &internalv1pb.Status{Code: 409},
+		Headers: map[string]*internalv1pb.ListStringValue{
+			"X-Daprerrorresponseheader": {Values: []string{"true"}},
+		},
+		Message: &commonv1pb.InvokeResponse{
+			Data:        &anypb.Any{Value: []byte("actor conflict body")},
+			ContentType: "text/plain",
+		},
+	}
+	actorErr := actorerrors.NewActorError(res)
+
+	api := &api{
+		Universal: universal.New(universal.Options{
+			AppID:      "fakeAPI",
+			Resiliency: resiliency.New(nil),
+			Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+				return routerfake.New().WithCallFn(func(context.Context, *internalv1pb.InternalInvokeRequest) (*internalv1pb.InternalInvokeResponse, error) {
+					return res, actorErr
+				}), nil
+			}),
+		}),
+	}
+
+	server, lis := startInternalServer(api)
+	defer server.Stop()
+	conn := createTestClient(lis)
+	defer conn.Close()
+	got, err := internalv1pb.NewServiceInvocationClient(conn).CallActor(t.Context(), &internalv1pb.InternalInvokeRequest{
+		Ver:     internalv1pb.APIVersion_V1,
+		Actor:   &internalv1pb.Actor{ActorType: "mytype", ActorId: "1"},
+		Message: &commonv1pb.InvokeRequest{Method: "foo"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(409), got.GetStatus().GetCode())
+	assert.Equal(t, "actor conflict body", string(got.GetMessage().GetData().GetValue()))
+	assert.NotEmpty(t, got.GetHeaders()["X-Daprerrorresponseheader"].GetValues())
 }

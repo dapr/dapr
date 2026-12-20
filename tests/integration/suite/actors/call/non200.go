@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -49,7 +50,7 @@ func (n *non200) Setup(t *testing.T) []framework.Option {
 		actors.WithActorTypes("abc"),
 		actors.WithActorTypeHandler("abc", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 			n.called.Add(1)
-			w.WriteHeader(nethttp.StatusInternalServerError)
+			w.WriteHeader(nethttp.StatusConflict)
 			w.Write([]byte("custom error"))
 		}),
 	)
@@ -73,10 +74,14 @@ func (n *non200) Run(t *testing.T, ctx context.Context) {
 			Method:    "foo",
 		})
 		require.Error(t, err)
-		status, ok := status.FromError(err)
+		st, ok := status.FromError(err)
 		require.True(t, ok)
-		assert.Equal(t, "error invoke actor method: error from actor service: (500) custom error", status.Message())
-		assert.Equal(t, codes.Internal, status.Code())
+		assert.Equal(t, codes.AlreadyExists, st.Code())
+		assert.Len(t, st.Details(), 1)
+		errInfo, ok := st.Details()[0].(*errdetails.ErrorInfo)
+		require.True(t, ok)
+		assert.Equal(t, "409", errInfo.GetMetadata()["http.code"])
+		assert.Equal(t, "custom error", errInfo.GetMetadata()["http.error_message"])
 		assert.Equal(t, int64(i+1), n.called.Load())
 	}
 
@@ -91,15 +96,11 @@ func (n *non200) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 		resp, err := client.HTTP(t).Do(req)
 		require.NoError(t, err)
-		assert.Equal(t, 500, resp.StatusCode)
+		assert.Equal(t, nethttp.StatusConflict, resp.StatusCode)
 
 		body, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
-		if i == 0 {
-			assert.JSONEq(t, `{"errorCode":"ERR_ACTOR_INVOKE_METHOD","message":"error invoke actor method: error from actor service: (500) custom error"}`, string(body))
-		} else {
-			assert.JSONEq(t, `{"errorCode":"ERR_ACTOR_INVOKE_METHOD","message":"error invoke actor method: rpc error: code = Internal desc = error invoke actor method: error from actor service: (500) custom error"}`, string(body))
-		}
+		assert.Equal(t, "custom error", string(body))
 		require.NoError(t, resp.Body.Close())
 		assert.Equal(t, int64(i+3), n.called.Load())
 	}
