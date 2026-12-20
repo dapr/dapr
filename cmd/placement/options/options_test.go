@@ -129,10 +129,30 @@ func TestValidateFlags(t *testing.T) {
 			"keepalive-timeout",
 			"11s",
 		},
+		{
+			"replicationFactor zero",
+			"replicationFactor",
+			"0",
+		},
+		{
+			"replicationFactor negative",
+			"replicationFactor",
+			"-1",
+		},
+		{
+			"disseminate-timeout zero",
+			"disseminate-timeout",
+			"0s",
+		},
+		{
+			"disseminate-timeout negative",
+			"disseminate-timeout",
+			"-1s",
+		},
 	}
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := New([]string{"--" + tt.arg, tt.value})
+			_, err := New([]string{"--" + tt.arg + "=" + tt.value})
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "invalid value for "+tt.arg)
 		})
