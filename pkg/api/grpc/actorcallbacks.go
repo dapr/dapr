@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/actors/callbackstream"
 	"github.com/dapr/dapr/pkg/actors/hostconfig"
 	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
@@ -69,6 +70,9 @@ func (a *api) SubscribeActorEventsAlpha1(stream runtimev1pb.Dapr_SubscribeActorE
 		AppChannel:              a.channels.AppChannel(),
 		CallbackStream:          mgr,
 	}); err != nil {
+		if errors.Is(err, actors.ErrCallbackStreamWithHTTPActors) {
+			return status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return status.Errorf(codes.Internal, "failed to register hosted actors: %v", err)
 	}
 	conn := mgr.Register(stream.Context(), cfg)
@@ -184,24 +188,20 @@ func sendLoop(
 	}
 }
 
-// actorCallbackStream returns the stream manager serving the actor
-// callback stream, or nil if the app channel is HTTP-backed. When no app
-// channel exists at all (daprd was started without an app-port) the
-// runtime-owned manager is used directly: the callback stream is the
-// app's only connection to daprd and no app port is required.
+// actorCallbackStream returns the stream manager serving the actor callback
+// stream. For a gRPC app channel it returns the channel's manager; otherwise
+// (no app channel, or an HTTP app channel) it returns the runtime-owned
+// manager. For HTTP app channels, RegisterHosted enforces that callback
+// streaming is rejected when HTTP actors are already hosted.
 func (a *api) actorCallbackStream() *callbackstream.Manager {
 	if a.channels == nil {
 		return nil
 	}
 	ch := a.channels.AppChannel()
-	if ch == nil {
-		return a.channels.ActorCallbackStream()
+	if gc, ok := ch.(*grpcchannel.Channel); ok {
+		return gc.ActorCallbackStream()
 	}
-	gc, ok := ch.(*grpcchannel.Channel)
-	if !ok {
-		return nil
-	}
-	return gc.ActorCallbackStream()
+	return a.channels.ActorCallbackStream()
 }
 
 // initialToAppConfig translates the wire-level registration message into

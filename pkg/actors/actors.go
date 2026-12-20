@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/app"
 	"github.com/dapr/dapr/pkg/actors/timers"
 	"github.com/dapr/dapr/pkg/api/grpc/manager"
+	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
 	"github.com/dapr/dapr/pkg/healthz"
 	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/modes"
@@ -58,6 +59,11 @@ import (
 )
 
 var log = logger.NewLogger("dapr.runtime.actor")
+
+// ErrCallbackStreamWithHTTPActors is returned when an app attempts to register
+// actors over the callback stream while actor types are already hosted over a
+// non-gRPC (HTTP) app channel.
+var ErrCallbackStreamWithHTTPActors = errors.New("actor callback streaming cannot be used when actors are hosted over an HTTP app channel")
 
 type Options struct {
 	AppID              string
@@ -183,6 +189,12 @@ type actors struct {
 	// unhostedLogged holds the bound actor types already logged as not
 	// hosted by this app, so each is logged once per process.
 	unhostedLogged sync.Map
+
+	// channelHostedTypes tracks actor types registered over a non-gRPC (HTTP)
+	// app channel so callback-stream registrations are rejected only when HTTP
+	// actors are actually hosted.
+	channelHostedLock  sync.RWMutex
+	channelHostedTypes map[string]struct{}
 
 	clock clock.Clock
 	mode  modes.DaprMode
@@ -552,6 +564,17 @@ func (a *actors) RegisterHosted(ctx context.Context, cfg hostconfig.Config) erro
 		return nil
 	}
 
+	if cfg.CallbackStream != nil && cfg.AppChannel != nil {
+		if _, isGRPC := cfg.AppChannel.(*grpcchannel.Channel); !isGRPC {
+			a.channelHostedLock.RLock()
+			hasChannelHosted := len(a.channelHostedTypes) > 0
+			a.channelHostedLock.RUnlock()
+			if hasChannelHosted {
+				return ErrCallbackStreamWithHTTPActors
+			}
+		}
+	}
+
 	if len(cfg.HostedActorTypes) == 0 {
 		return nil
 	}
@@ -627,6 +650,18 @@ func (a *actors) RegisterHosted(ctx context.Context, cfg hostconfig.Config) erro
 			EntityConfigs: entityConfigs,
 		},
 	})
+	if cfg.CallbackStream == nil && cfg.AppChannel != nil {
+		if _, isGRPC := cfg.AppChannel.(*grpcchannel.Channel); !isGRPC {
+			a.channelHostedLock.Lock()
+			if a.channelHostedTypes == nil {
+				a.channelHostedTypes = make(map[string]struct{}, len(cfg.HostedActorTypes))
+			}
+			for _, actorType := range cfg.HostedActorTypes {
+				a.channelHostedTypes[actorType] = struct{}{}
+			}
+			a.channelHostedLock.Unlock()
+		}
+	}
 	// Registered, not Types: Types is empty while hosting is suspended, for
 	// example until a default actor state store is loaded.
 	logUnhostedBindings(log, &a.unhostedLogged, a.stateResolver.Bindings(), a.table.Registered())
@@ -669,6 +704,12 @@ func (a *actors) UnRegisterHosted(ctx context.Context, actorTypes ...string) err
 	}
 
 	a.table.UnRegisterActorTypes(actorTypes...)
+
+	a.channelHostedLock.Lock()
+	for _, actorType := range actorTypes {
+		delete(a.channelHostedTypes, actorType)
+	}
+	a.channelHostedLock.Unlock()
 
 	a.registerDoneLock.Lock()
 	a.registerDoneCh = make(chan struct{})
