@@ -143,8 +143,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		WithRawData(r.Body).
 		WithContentType(r.Header.Get("content-type")).
 		// Save headers to internal metadata
-		WithHTTPHeaders(r.Header).
-		WithHTTPResponseWriter(w)
+		WithHTTPHeaders(r.Header)
 	// For streaming requests (chunked transfer / unknown content length),
 	// disable replay to prevent buffering the entire body in memory.
 	// ContentLength is -1 when Transfer-Encoding is chunked or Content-Length is absent.
@@ -163,6 +162,10 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		},
 	)
 	stream := &invocationResponseWriter{ResponseWriter: w}
+	// The HTTP channel can stream SSE directly to the caller.
+	if _, ok := w.(http.Flusher); ok {
+		req.WithHTTPResponseWriter(stream)
+	}
 	// Since we don't want to return the actual error, we have to extract several things in order to construct our response.
 	resp, err := policyRunner(func(ctx context.Context) (*invokev1.InvokeMethodResponse, error) {
 		rResp, rErr := a.directMessaging.Invoke(ctx, targetID, req)
@@ -179,10 +182,9 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 				invokeErr.statusCode = invokev1.HTTPStatusFromCode(codes.PermissionDenied)
 			}
 
-			// If this is a streaming request, wrap transport errors as
-			// permanent to prevent the resiliency policy from retrying
-			// with a consumed (empty) request body.
-			if req.IsStreamingRequest() {
+			// A streamed request cannot be replayed, and a direct SSE response
+			// cannot be restarted once the channel has claimed the writer.
+			if req.IsStreamingRequest() || stream.state.Load() == invocationStarted {
 				return rResp, backoff.Permanent(invokeErr)
 			}
 
@@ -539,6 +541,17 @@ type invocationResponseWriter struct {
 	http.ResponseWriter
 	mu    sync.Mutex
 	state atomic.Uint32
+}
+
+// StartSSE claims the response before the HTTP channel touches its headers.
+func (w *invocationResponseWriter) StartSSE(ctx context.Context, setHeaders func(http.Header)) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() != nil || !w.state.CompareAndSwap(invocationPending, invocationStarted) {
+		return false
+	}
+	setHeaders(w.Header())
+	return true
 }
 
 // close revokes the invocation's access to the writer and reports whether it

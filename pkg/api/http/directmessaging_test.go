@@ -35,6 +35,8 @@ import (
 
 	"github.com/dapr/dapr/pkg/api/http/consts"
 	"github.com/dapr/dapr/pkg/api/universal"
+	"github.com/dapr/dapr/pkg/channel"
+	httpchannel "github.com/dapr/dapr/pkg/channel/http"
 	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
@@ -1073,6 +1075,94 @@ func TestV1DirectMessagingEndpointsWithResiliency(t *testing.T) {
 	})
 
 	fakeServer.Shutdown()
+}
+
+type sseTransport struct {
+	body io.ReadCloser
+}
+
+func (s sseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Stream": {"events"}},
+		Body:       s.body,
+	}, nil
+}
+
+type localSSEChannel struct {
+	channel.AppChannel
+}
+
+func (c localSSEChannel) Invoke(ctx context.Context, _ string, req *invokev1.InvokeMethodRequest) (*invokev1.InvokeMethodResponse, error) {
+	return c.InvokeMethod(ctx, req, "")
+}
+
+func TestDirectMessageHTTPChannelSSE(t *testing.T) {
+	for _, mode := range []string{"complete", "cancel", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testResiliency.DeepCopy()
+				app := cfg.Spec.Targets.Apps["failingApp"]
+				app.Retry = ""
+				cfg.Spec.Targets.Apps["failingApp"] = app
+				store := compstore.New()
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				ch, err := httpchannel.CreateHTTPChannel(httpchannel.ChannelConfiguration{
+					Client:     &http.Client{Transport: sseTransport{body: reader}},
+					Endpoint:   "http://app",
+					CompStore:  store,
+					Middleware: func(next http.Handler) http.Handler { return next },
+				})
+				require.NoError(t, err)
+				a := &api{
+					directMessaging: localSSEChannel{ch},
+					universal: universal.New(universal.Options{
+						CompStore:  store,
+						Resiliency: resiliency.FromConfigurations(logger.NewLogger("test"), cfg),
+					}),
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1.0/invoke/failingApp/method/events", nil)
+				req.Header.Set("Accept", "text/event-stream")
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					a.onDirectMessage(rec, req)
+				}()
+
+				const first = "data: first\n\n"
+				_, err = io.WriteString(writer, first)
+				require.NoError(t, err)
+				synctest.Wait()
+				require.True(t, rec.Flushed)
+				require.Equal(t, first, rec.Body.String())
+				require.Equal(t, "events", rec.Header().Get("X-Stream"))
+				if mode == "complete" {
+					require.NoError(t, writer.Close())
+					<-done
+					assert.Equal(t, first, rec.Body.String())
+					return
+				}
+
+				// The channel is blocked reading the next event when the handler returns.
+				if mode == "cancel" {
+					cancel()
+				}
+				<-done
+				synctest.Wait()
+				rec.Flushed = false
+				_, err = io.WriteString(writer, "data: late\n\n")
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				synctest.Wait()
+				assert.Equal(t, first, rec.Body.String())
+				assert.False(t, rec.Flushed)
+			})
+		})
+	}
 }
 
 func TestDirectMessageResponseLifetime(t *testing.T) {
