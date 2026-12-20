@@ -168,6 +168,10 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	// Since we don't want to return the actual error, we have to extract several things in order to construct our response.
 	resp, err := policyRunner(func(ctx context.Context) (*invokev1.InvokeMethodResponse, error) {
+		// A policy timeout can trigger a retry while the first attempt is still streaming.
+		if stream.state.Load() != invocationPending {
+			return nil, backoff.Permanent(errors.New("response already started"))
+		}
 		rResp, rErr := a.directMessaging.Invoke(ctx, targetID, req)
 		if rErr != nil {
 			// Allowlist policies that are applied on the callee side can return a Permission Denied error.
@@ -270,6 +274,14 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			return rResp, backoff.Permanent(errors.New("already completed"))
 		}
 
+		isSSE := sse.IsSSEHttpRequest(r)
+		_, canFlush := w.(http.Flusher)
+		if isSSE && !canFlush {
+			// Let the SSE helper send its error before committing the upstream status.
+			defer stream.mu.Unlock()
+			return nil, sse.FlushSSEResponse(ctx, w, nil)
+		}
+
 		headers := rResp.Headers()
 		if len(headers) > 0 {
 			invokev1.InternalMetadataToHTTPHeader(r.Context(), headers, w.Header().Add)
@@ -282,7 +294,6 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		if reader == nil {
 			reader = rResp.RawData()
 		}
-		isSSE := sse.IsSSEHttpRequest(r)
 
 		statusCode := int(rResp.Status().GetCode())
 
@@ -290,9 +301,8 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			sse.AddSSEHeaders(w)
 		}
 		w.WriteHeader(statusCode)
-		_, canFlush := w.(http.Flusher)
+		stream.mu.Unlock()
 		if !isSSE {
-			stream.mu.Unlock()
 			// Use a flushing writer to ensure each chunk is sent to the
 			// client immediately. Without this, Go's HTTP server buffers
 			// the response in a 4KB bufio.Writer, preventing true
@@ -307,16 +317,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 				return nil, backoff.Permanent(rErr)
 			}
 		} else {
-			// Without a flusher the SSE helper writes an error synchronously.
-			var sseErr error
-			if canFlush {
-				stream.mu.Unlock()
-				sseErr = sse.FlushSSEResponse(r.Context(), stream, reader)
-			} else {
-				sseErr = sse.FlushSSEResponse(r.Context(), w, reader)
-				stream.mu.Unlock()
-			}
-			if sseErr != nil {
+			if sseErr := sse.FlushSSEResponse(r.Context(), stream, reader); sseErr != nil {
 				return nil, backoff.Permanent(sseErr)
 			}
 		}
@@ -551,6 +552,7 @@ func (w *invocationResponseWriter) StartSSE(ctx context.Context, setHeaders func
 		return false
 	}
 	setHeaders(w.Header())
+	w.WriteHeader(http.StatusOK)
 	return true
 }
 

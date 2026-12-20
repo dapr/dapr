@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1078,14 +1079,19 @@ func TestV1DirectMessagingEndpointsWithResiliency(t *testing.T) {
 }
 
 type sseTransport struct {
-	body io.ReadCloser
+	body  io.ReadCloser
+	calls atomic.Int32
 }
 
-func (s sseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+func (s *sseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	body := s.body
+	if s.calls.Add(1) > 1 {
+		body = io.NopCloser(strings.NewReader("data: retry\n\n"))
+	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Stream": {"events"}},
-		Body:       s.body,
+		Body:       body,
 	}, nil
 }
 
@@ -1098,18 +1104,24 @@ func (c localSSEChannel) Invoke(ctx context.Context, _ string, req *invokev1.Inv
 }
 
 func TestDirectMessageHTTPChannelSSE(t *testing.T) {
-	for _, mode := range []string{"complete", "cancel", "timeout"} {
+	for _, mode := range []string{
+		"complete", "cancel", "timeout", "timeout before first event",
+		"retry before first event", "unsupported streaming",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := testResiliency.DeepCopy()
 				app := cfg.Spec.Targets.Apps["failingApp"]
-				app.Retry = ""
+				if mode != "retry before first event" {
+					app.Retry = ""
+				}
 				cfg.Spec.Targets.Apps["failingApp"] = app
 				store := compstore.New()
 				reader, writer := io.Pipe()
 				defer writer.Close()
+				transport := &sseTransport{body: reader}
 				ch, err := httpchannel.CreateHTTPChannel(httpchannel.ChannelConfiguration{
-					Client:     &http.Client{Transport: sseTransport{body: reader}},
+					Client:     &http.Client{Transport: transport},
 					Endpoint:   "http://app",
 					CompStore:  store,
 					Middleware: func(next http.Handler) http.Handler { return next },
@@ -1130,8 +1142,45 @@ func TestDirectMessageHTTPChannelSSE(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					a.onDirectMessage(rec, req)
+					var dst http.ResponseWriter = rec
+					if mode == "unsupported streaming" {
+						dst = struct{ http.ResponseWriter }{rec}
+					}
+					a.onDirectMessage(dst, req)
 				}()
+
+				if mode == "unsupported streaming" {
+					require.NoError(t, writer.Close())
+					<-done
+					assert.Equal(t, http.StatusInternalServerError, rec.Code)
+					assert.Contains(t, rec.Body.String(), "Streaming unsupported!")
+					return
+				}
+
+				if mode == "timeout before first event" || mode == "retry before first event" {
+					<-done
+					synctest.Wait()
+					if mode == "retry before first event" {
+						assert.Equal(t, int32(2), transport.calls.Load())
+						assert.Equal(t, http.StatusOK, rec.Code)
+						assert.Equal(t, "data: retry\n\n", rec.Body.String())
+						assert.True(t, rec.Flushed)
+					} else {
+						assert.Equal(t, int32(1), transport.calls.Load())
+						assert.Equal(t, http.StatusInternalServerError, rec.Code)
+						assert.Contains(t, rec.Body.String(), "ERR_DIRECT_INVOKE")
+						assert.Contains(t, rec.Body.String(), "context deadline exceeded")
+						assert.Empty(t, rec.Header().Get("X-Stream"))
+					}
+					rec.Flushed = false
+					before := rec.Body.String()
+					_, err = io.WriteString(writer, "data: late\n\n")
+					require.NoError(t, err)
+					synctest.Wait()
+					assert.Equal(t, before, rec.Body.String())
+					assert.False(t, rec.Flushed)
+					return
+				}
 
 				const first = "data: first\n\n"
 				_, err = io.WriteString(writer, first)
@@ -1169,18 +1218,23 @@ func TestDirectMessageResponseLifetime(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		timeout bool
+		retry   bool
 		sse     bool
 	}{
 		{name: "client cancellation"},
 		{name: "policy timeout", timeout: true},
+		{name: "timeout after first write with retry", timeout: true, retry: true},
 		{name: "server-sent events", sse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				// Run the invocation on the timeout runner's goroutine without retries.
+				// Use a real policy timeout while the response body is blocked.
 				cfg := testResiliency.DeepCopy()
 				app := cfg.Spec.Targets.Apps["failingApp"]
 				app.Retry = ""
+				if tc.retry {
+					app.Retry = "singleRetry"
+				}
 				cfg.Spec.Targets.Apps["failingApp"] = app
 				policy := resiliency.FromConfigurations(logger.NewLogger("test"), cfg)
 
@@ -1189,6 +1243,8 @@ func TestDirectMessageResponseLifetime(t *testing.T) {
 				dm := new(daprt.MockDirectMessaging)
 				dm.On("Invoke", mock.Anything, "failingApp", mock.Anything).
 					Return(getFakeDirectMessageResponse().WithRawData(reader), nil).Once()
+				dm.On("Invoke", mock.Anything, "failingApp", mock.Anything).
+					Return(getFakeDirectMessageResponse(), nil).Maybe()
 				a := &api{
 					directMessaging: dm,
 					universal: universal.New(universal.Options{
@@ -1221,6 +1277,7 @@ func TestDirectMessageResponseLifetime(t *testing.T) {
 					cancel()
 				}
 				<-done
+				dm.AssertNumberOfCalls(t, "Invoke", 1)
 				rec.Flushed = false
 				_, err = writer.Write([]byte("late"))
 				require.NoError(t, err)

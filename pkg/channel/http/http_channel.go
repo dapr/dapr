@@ -501,11 +501,18 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 				}
 				statusOK := clientResp.StatusCode >= 200 && clientResp.StatusCode < 300
 				if isSse && req.HTTPResponseWriter() != nil && statusOK {
+					reader := bufio.NewReader(clientResp.Body)
 					callerResponseWriter := req.HTTPResponseWriter()
 					setHeaders := func(h http.Header) { copyHeader(h, clientResp.Header) }
 					if starter, ok := callerResponseWriter.(interface {
 						StartSSE(context.Context, func(http.Header)) bool
 					}); ok {
+						// Wait for the first byte without consuming it or holding the writer.
+						// Until then a timeout can still be retried or sent to the caller.
+						if _, peekErr := reader.Peek(1); peekErr != nil && !errors.Is(peekErr, io.EOF) {
+							handlerErr = peekErr
+							return
+						}
 						if !starter.StartSSE(ctx, setHeaders) {
 							handlerErr = context.Canceled
 							return
@@ -513,7 +520,6 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 					} else {
 						setHeaders(callerResponseWriter.Header())
 					}
-					reader := bufio.NewReader(clientResp.Body)
 					handlerErr = sse.FlushSSEResponse(ctx, callerResponseWriter, reader)
 					if handlerErr != nil {
 						return
