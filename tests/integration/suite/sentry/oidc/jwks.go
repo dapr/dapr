@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	jwxjwt "github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	jwxjwt "github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -178,11 +178,12 @@ func (c *customJWKSTest) testIssuedTokenMatchesJWKS(t *testing.T, ctx context.Co
 	// Validate JWT signature & claims using JWX library
 	tok, err := jwxjwt.Parse([]byte(jwtTok.GetValue()), jwxjwt.WithKeySet(set), jwxjwt.WithValidate(true))
 	require.NoError(t, err, "token must validate against provided JWKS")
-	aud := tok.Audience()
+	aud, _ := tok.Audience()
 	assert.Contains(t, aud, "custom-aud")
 	assert.Contains(t, aud, "localhost") // trust domain automatically added
 	expectedSub := "spiffe://localhost/ns/default/" + "custom-app"
-	assert.Equal(t, expectedSub, tok.Subject())
+	sub, _ := tok.Subject()
+	assert.Equal(t, expectedSub, sub)
 
 	// Decode header to assert kid
 	parts := strings.Split(jwtTok.GetValue(), ".")
@@ -240,7 +241,7 @@ func (c *customJWKSTest) testInvalidSentryJWKSSetup(t *testing.T, parentCtx cont
 				b.JWT.SigningKeyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 				// Different key for JWKS
 				otherPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
-				otherJWK, _ := jwk.FromRaw(&otherPriv.PublicKey)
+				otherJWK, _ := jwk.Import(&otherPriv.PublicKey)
 				otherJWK.Set(jwk.KeyUsageKey, "sig")
 				otherJWK.Set(jwk.AlgorithmKey, "RS256")
 				otherJWK.Set(jwk.KeyIDKey, "other-key")
@@ -400,7 +401,7 @@ func (c *customJWKSTest) generateX509Bundle(t *testing.T) bundle.Bundle {
 func (c *customJWKSTest) generateJWTKeyAndJWKS(t *testing.T) (*rsa.PrivateKey, jwk.Key, []byte, string) {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	pubJWK, err := jwk.FromRaw(&priv.PublicKey)
+	pubJWK, err := jwk.Import(&priv.PublicKey)
 	require.NoError(t, err)
 	require.NoError(t, pubJWK.Set(jwk.KeyUsageKey, "sig"))
 	require.NoError(t, pubJWK.Set(jwk.AlgorithmKey, "RS256"))
