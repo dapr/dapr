@@ -1143,6 +1143,52 @@ func TestDirectMessageResponseLifetime(t *testing.T) {
 	}
 }
 
+type deadlineResponseWriter struct {
+	http.ResponseWriter
+	deadline chan struct{}
+}
+
+func (w *deadlineResponseWriter) SetWriteDeadline(t time.Time) error {
+	err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(t)
+	close(w.deadline)
+	return err
+}
+
+func TestInvocationResponseWriterCloseBeforeStart(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &deadlineResponseWriter{ResponseWriter: w, deadline: make(chan struct{})}
+		stream := &invocationResponseWriter{ResponseWriter: rec}
+
+		// An attempt holds the lock but observes cancellation before committing headers.
+		stream.mu.Lock()
+		done := make(chan bool, 1)
+		go func() { done <- stream.close() }()
+
+		var started bool
+		select {
+		case <-rec.deadline:
+			stream.mu.Unlock()
+			started = <-done
+		case started = <-done:
+			stream.mu.Unlock()
+		}
+		if !started {
+			http.Error(w, "invocation timed out", http.StatusGatewayTimeout)
+		}
+	}))
+	defer server.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "invocation timed out\n", string(body))
+}
+
 type blockingFlushWriter struct {
 	*httptest.ResponseRecorder
 	deadline chan struct{}
@@ -1167,11 +1213,12 @@ func TestInvocationResponseWriterCloseDuringFlush(t *testing.T) {
 			deadline:         make(chan struct{}),
 		}
 		stream := &invocationResponseWriter{ResponseWriter: rec}
+		stream.state.Store(invocationStarted)
 		go stream.Flush()
 		synctest.Wait()
 
 		// Closing the writer must unblock the in-flight flush and wait for it.
-		stream.close()
+		require.True(t, stream.close())
 		require.True(t, rec.Flushed)
 		rec.Flushed = false
 		stream.Flush()

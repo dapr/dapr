@@ -25,6 +25,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -261,13 +262,12 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		// If we get to this point, we must consider the operation as successful, so we invoke this only once and we consider all errors returned by this to be permanent (so the policy function doesn't retry)
 		// We still need to be within the policy function because if we return, the context passed to `Invoke` is canceled, so the `Copy` operation below can fail with a ContextCanceled error
 		stream.mu.Lock()
-		if stream.started || stream.closed || ctx.Err() != nil {
+		if ctx.Err() != nil || !stream.state.CompareAndSwap(invocationPending, invocationStarted) {
 			stream.mu.Unlock()
 			// This error will never be returned to a client but it's here to prevent retries
 			return rResp, backoff.Permanent(errors.New("already completed"))
 		}
 
-		stream.started = true
 		headers := rResp.Headers()
 		if len(headers) > 0 {
 			invokev1.InternalMetadataToHTTPHeader(r.Context(), headers, w.Header().Add)
@@ -325,7 +325,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		// The response has already been written to the caller above.
 		// "Permanent" prevents retries (which are impossible for
 		// streaming requests anyway), and the error handler sees
-		// stream.started == true so it won't try to write the response again.
+		// the response has started and will not write it again.
 		if (req.IsStreamingRequest() || errorBodyTooLarge) && (statusCode < 200 || statusCode > 399) {
 			if errorBodyTooLarge {
 				// As for a buffered error body.
@@ -527,32 +527,41 @@ func (ie invokeError) Error() string {
 	return fmt.Sprintf("invokeError (statusCode='%d') msg='%v'", ie.statusCode, string(ie.msg))
 }
 
+const (
+	invocationPending uint32 = iota
+	invocationStarted
+	invocationClosed
+)
+
 // A timed-out invocation can still be reading the response body when the
 // handler returns. Serialize writes and flushes with close, never body reads.
 type invocationResponseWriter struct {
 	http.ResponseWriter
-	mu      sync.Mutex
-	started bool
-	closed  bool
+	mu    sync.Mutex
+	state atomic.Uint32
 }
 
 // close revokes the invocation's access to the writer and reports whether it
 // already committed a response.
 func (w *invocationResponseWriter) close() bool {
+	// An attempt can hold mu while checking cancellation. If it has not claimed
+	// the response, leave the connection writable for the handler's error.
+	if w.state.Swap(invocationClosed) != invocationStarted {
+		return false
+	}
 	if !w.mu.TryLock() {
 		// Interrupt a blocked write where supported before waiting for it.
 		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now())
 		w.mu.Lock()
 	}
-	defer w.mu.Unlock()
-	w.closed = true
-	return w.started
+	w.mu.Unlock()
+	return true
 }
 
 func (w *invocationResponseWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed {
+	if w.state.Load() != invocationStarted {
 		return 0, context.Canceled
 	}
 	return w.ResponseWriter.Write(p)
@@ -561,7 +570,7 @@ func (w *invocationResponseWriter) Write(p []byte) (int, error) {
 func (w *invocationResponseWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.closed {
+	if w.state.Load() == invocationStarted {
 		w.ResponseWriter.(http.Flusher).Flush()
 	}
 }
