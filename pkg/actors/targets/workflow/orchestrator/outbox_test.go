@@ -330,23 +330,27 @@ func Test_eventNotify_fenceAndDelete(t *testing.T) {
 	})
 }
 
-// Test_owedSends_holdPurgeAndRecreate pins that a completed workflow with
-// sent events still owed is not purged, retention included, nor recreated,
-// and that delivering the last one arms retention again.
+// Test_owedSends_holdPurgeAndRecreate pins that a workflow with sent events
+// still owed is not purged, retention included, nor recreated, that a refused
+// purge keeps the actor active whatever refused it, and that delivering the
+// last one arms retention again.
 func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 	t.Parallel()
 
 	etag := "1"
-	newOrch := func(t *testing.T, failRefresh bool) (*orchestrator, *[]string) {
+	newOrch := func(t *testing.T, failRefresh, running bool) (*orchestrator, *[]string) {
 		t.Helper()
 		opts := wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"}
 		st := wfenginestate.NewState(opts)
-		st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
+		events := []*backend.HistoryEvent{
 			{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
 			{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{Name: "sender"}}},
 			{EventId: 0, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}},
-			{EventId: 1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionCompleted{ExecutionCompleted: &protos.ExecutionCompletedEvent{WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED}}},
-		}})
+		}
+		if !running {
+			events = append(events, &backend.HistoryEvent{EventId: 1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionCompleted{ExecutionCompleted: &protos.ExecutionCompletedEvent{WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED}}})
+		}
+		st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: events})
 		req, err := st.GetSaveRequest("wf-1")
 		require.NoError(t, err)
 		rows := map[string][]byte{}
@@ -404,7 +408,7 @@ func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 
 	t.Run("a retention purge waits and keeps the actor active", func(t *testing.T) {
 		t.Parallel()
-		o, _ := newOrch(t, false)
+		o, _ := newOrch(t, false, false)
 		err := o.purgeWorkflowState(t.Context(), map[string]*internalsv1pb.ListStringValue{
 			todo.MetadataPurgeRetentionCall: {Values: []string{"true"}},
 		})
@@ -412,9 +416,25 @@ func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
 	})
 
+	t.Run("a purge of a running sender keeps the actor active", func(t *testing.T) {
+		t.Parallel()
+		o, _ := newOrch(t, false, true)
+		err := o.purgeWorkflowState(t.Context(), nil)
+		require.ErrorIs(t, err, api.ErrNotCompleted)
+		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
+	})
+
+	t.Run("a recursive purge of a running sender keeps the actor active", func(t *testing.T) {
+		t.Parallel()
+		o, _ := newOrch(t, false, true)
+		_, err := o.recursivePurgeWorkflowState(t.Context(), nil)
+		require.ErrorIs(t, err, api.ErrNotCompleted)
+		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
+	})
+
 	t.Run("a recreate is refused as retryable", func(t *testing.T) {
 		t.Parallel()
-		o, _ := newOrch(t, false)
+		o, _ := newOrch(t, false, false)
 		state, _, err := o.loadInternalState(t.Context())
 		require.NoError(t, err)
 		start := &backend.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
@@ -427,14 +447,14 @@ func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 
 	t.Run("delivering the last owed send arms retention again", func(t *testing.T) {
 		t.Parallel()
-		o, created := newOrch(t, false)
+		o, created := newOrch(t, false, false)
 		require.NoError(t, o.drainOutbox(t.Context(), false))
 		assert.Contains(t, *created, retentionReminderName)
 	})
 
 	t.Run("retention is armed again when the refresh after the save fails", func(t *testing.T) {
 		t.Parallel()
-		o, created := newOrch(t, true)
+		o, created := newOrch(t, true, false)
 		require.NoError(t, o.drainOutbox(t.Context(), false))
 		assert.Contains(t, *created, retentionReminderName)
 	})

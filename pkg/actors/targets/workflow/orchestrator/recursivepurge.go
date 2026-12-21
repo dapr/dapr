@@ -78,6 +78,8 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 	}
 
 	if !force {
+		// Set before any refusal: a running sender owes its sends too.
+		keep = state.HasOutbox()
 		if o.rstate.GetStalled() != nil {
 			return nil, api.ErrStalled
 		}
@@ -85,7 +87,6 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 			return nil, api.ErrNotCompleted
 		}
 		if state.HasOutbox() {
-			keep = true
 			return nil, api.ErrNotCompleted
 		}
 	}

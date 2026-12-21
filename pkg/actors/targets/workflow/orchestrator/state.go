@@ -632,6 +632,8 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if state == nil {
 		return api.ErrInstanceNotFound
 	}
+	// Set before any refusal: a running sender owes its sends too.
+	keep = state.HasOutbox()
 
 	if o.rstate.GetStalled() != nil {
 		return api.ErrStalled
@@ -648,7 +650,6 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	// purge waits for them, a retention purge too: the delivery that empties
 	// the outbox arms retention again.
 	if state.HasOutbox() {
-		keep = true
 		return api.ErrNotCompleted
 	}
 	s, ok := meta[todo.MetadataPurgeRetentionCall]
