@@ -505,16 +505,17 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 					callerResponseWriter := req.HTTPResponseWriter()
 					setHeaders := func(h http.Header) { copyHeader(h, clientResp.Header) }
 					if starter, ok := callerResponseWriter.(interface {
-						StartSSE(context.Context, func(http.Header)) bool
+						StartSSE(context.Context, func(http.Header), []byte) error
 					}); ok {
-						// Wait for the first byte without consuming it or holding the writer.
-						// Until then a timeout can still be retried or sent to the caller.
-						if _, peekErr := reader.Peek(1); peekErr != nil && !errors.Is(peekErr, io.EOF) {
-							handlerErr = peekErr
+						// Read outside the writer guard so a stalled stream can time out.
+						var first [1024]byte
+						n, readErr := io.ReadAtLeast(reader, first[:], 1)
+						if readErr != nil && !errors.Is(readErr, io.EOF) {
+							handlerErr = readErr
 							return
 						}
-						if !starter.StartSSE(ctx, setHeaders) {
-							handlerErr = context.Canceled
+						handlerErr = starter.StartSSE(ctx, setHeaders, first[:n])
+						if handlerErr != nil || readErr != nil {
 							return
 						}
 					} else {
