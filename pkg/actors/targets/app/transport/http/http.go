@@ -123,17 +123,30 @@ func (t *Transport) Invoke(ctx context.Context, req *internalv1pb.InternalInvoke
 	}
 	defer imRes.Close()
 
-	if imRes.Status().GetCode() == http.StatusNotFound {
-		return nil, backoff.Permanent(fmt.Errorf("actor method not found: %s", msg.GetMethod()))
-	}
-	if imRes.Status().GetCode() != http.StatusOK {
-		respData, _ := imRes.RawDataFull()
-		return nil, fmt.Errorf("error from actor service: (%d) %s", imRes.Status().GetCode(), string(respData))
-	}
-
 	res, err := imRes.ProtoWithData()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response data: %w", err)
+	}
+
+	// Preserve an application response with any status other than 200 as an
+	// actor error so its status code, headers, and body survive to the caller.
+	// Synthesize the error marker header so cross-daprd calls detect the error
+	// class from headers alone.
+	if imRes.Status().GetCode() != http.StatusOK {
+		headers := make(map[string]*internalv1pb.ListStringValue, len(res.GetHeaders())+1)
+		for k, v := range res.GetHeaders() {
+			headers[k] = v
+		}
+		if len(headers[transport.ErrorResponseHeader].GetValues()) == 0 {
+			headers[transport.ErrorResponseHeader] = &internalv1pb.ListStringValue{Values: []string{"true"}}
+		}
+		res.Headers = headers
+
+		actorErr := actorerrors.NewActorError(res)
+		if imRes.Status().GetCode() == http.StatusNotFound {
+			return res, backoff.Permanent(actorErr)
+		}
+		return res, actorErr
 	}
 
 	// .NET SDK signals actor failure through a response header instead of a
