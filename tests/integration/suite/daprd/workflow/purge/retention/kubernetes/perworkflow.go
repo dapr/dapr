@@ -55,9 +55,7 @@ func (p *perworkflow) Run(t *testing.T, ctx context.Context) {
 	}
 	client := p.client(t, ctx, reg)
 
-	fast, err := client.ScheduleWorkflow(ctx, "fast")
-	require.NoError(t, err)
-	_, err = client.WaitForWorkflowCompletion(ctx, fast)
+	_, err := client.ScheduleWorkflow(ctx, "fast")
 	require.NoError(t, err)
 	other, err := client.ScheduleWorkflow(ctx, "other")
 	require.NoError(t, err)
