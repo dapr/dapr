@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
 	"github.com/dapr/dapr/tests/integration/framework"
@@ -120,9 +121,13 @@ func (o *overlapHTTP) Run(t *testing.T, ctx context.Context) {
 	ids := []string{"e0", "e1", "e2", "e3"}
 	o.broker.PublishCloudEvents(t, ctx, "overlap", ids...)
 
-	assert.Equal(t, ids, o.sub.ReceiveBulkEventIDs(t, ctx), "first attempt")
-	assert.Equal(t, ids, o.sub.ReceiveBulkEventIDs(t, ctx), "the timed out attempt is not accumulated")
-	assert.Equal(t, []string{"e1", "e3"}, o.sub.ReceiveBulkEventIDs(t, ctx), "only the entries asked to retry")
+	// daprd dispatches the messages of a pluggable component concurrently, so
+	// the entries of the bulk message are in no particular order. Later
+	// attempts keep the order of the first.
+	first := o.sub.ReceiveBulkEventIDs(t, ctx)
+	require.ElementsMatch(t, ids, first, "first attempt")
+	assert.Equal(t, first, o.sub.ReceiveBulkEventIDs(t, ctx), "the timed out attempt is not accumulated")
+	assert.Equal(t, []string{first[1], first[3]}, o.sub.ReceiveBulkEventIDs(t, ctx), "only the entries asked to retry")
 	assert.Equal(t, map[string]string{"e0": "", "e1": "", "e2": "", "e3": ""}, o.broker.Acks(t, ctx, len(ids)))
 	o.sub.AssertBulkEventChanLen(t, 0)
 }

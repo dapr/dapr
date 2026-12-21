@@ -410,7 +410,7 @@ func (s *server) OnTopicEvent(ctx context.Context, in *runtimev1pb.TopicEventReq
 				}, err
 			}
 		} else if strings.HasPrefix(in.GetDataContentType(), "text/") {
-			msg = (string)(in.GetData())
+			msg = string(in.GetData())
 		} else if strings.Contains(in.GetTopic(), "raw") {
 			// All raw payload topics are assumed to have "raw" in the name
 			// this is for the bulk case
