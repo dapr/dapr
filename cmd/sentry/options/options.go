@@ -26,6 +26,7 @@ import (
 	"github.com/dapr/dapr/pkg/modes"
 	"github.com/dapr/dapr/pkg/sentry/config"
 	"github.com/dapr/dapr/pkg/sentry/server/ca/bundle"
+	"github.com/dapr/kit/crypto/spiffe"
 	"github.com/dapr/kit/logger"
 )
 
@@ -50,9 +51,16 @@ type Options struct {
 	Metrics               *metrics.FlagOptions
 	Mode                  string
 
+	// CAKeyAlgorithm is set by Validate from the ca-key-algorithm flag. Nil
+	// when the flag was not given.
+	CAKeyAlgorithm *spiffe.KeyAlgorithm
+
 	X509 X509Options
 	JWT  JWTOptions
 	OIDC OIDCOptions
+
+	caKeyAlgorithm    string
+	caKeyAlgorithmSet bool
 }
 
 type X509Options struct {
@@ -122,6 +130,7 @@ func New(origArgs []string) *Options {
 	fs.StringVar(&opts.X509.IssuerCertFilename, "issuer-certificate-filename", config.DefaultIssuerCertFilename, "Issuer certificate filename")
 	fs.StringVar(&opts.X509.IssuerKeyFilename, "issuer-key-filename", config.DefaultIssuerKeyFilename, "Issuer private key filename")
 	fs.StringVar(&opts.TrustDomain, "trust-domain", "localhost", "The CA trust domain")
+	fs.StringVar(&opts.caKeyAlgorithm, "ca-key-algorithm", spiffe.DefaultKeyAlgorithm.String(), "Algorithm of the root and issuer keys generated when no CA exists yet: 'ed25519', 'ecdsa-p256', 'ecdsa-p384', 'rsa-2048', 'rsa-3072', 'rsa-4096', 'mldsa65' or 'mldsa87'. The ML-DSA (post-quantum) values need every Dapr sidecar and control plane service to be built with Go 1.27 or later. Has no effect on an existing CA")
 	fs.IntVar(&opts.Port, "port", config.DefaultPort, "The port for the sentry server to listen on")
 	fs.StringVar(&opts.ListenAddress, "listen-address", "", "The listen address for the sentry server")
 	fs.IntVar(&opts.HealthzPort, "healthz-port", 8080, "The port for the healthz server to listen on")
@@ -131,7 +140,7 @@ func New(origArgs []string) *Options {
 	fs.StringVar(&opts.JWT.SigningKeyFilename, "jwt-key-filename", config.DefaultJWTSigningKeyFilename, "JWT signing key filename")
 	fs.StringVar(&opts.JWT.JWKSFilename, "jwks-filename", config.DefaultJWKSFilename, "JWKS (JSON Web Key Set) filename")
 	fs.StringVar(&opts.JWT.issuer, "jwt-issuer", "", "Issuer value for JWT tokens (no issuer if empty)")
-	fs.StringVar(&opts.JWT.SigningAlgorithm, "jwt-signing-algorithm", string(bundle.DefaultJWTSignatureAlgorithm), "Algorithm used for JWT signing, must be supported by signing key")
+	fs.StringVar(&opts.JWT.SigningAlgorithm, "jwt-signing-algorithm", bundle.DefaultJWTSignatureAlgorithm.String(), "Algorithm used for JWT signing, must be supported by signing key")
 	fs.StringVar(&opts.JWT.keyID, "jwt-key-id", "", "Key ID (kid) used for JWT signing (defaults to base64 encoded SHA-256 of the signing key)")
 	fs.DurationVar(&opts.JWT.TTL, "jwt-ttl", config.DefaultJWTTTL, "Time-to-live for JWT tokens (default 24h)")
 	fs.BoolVar(&opts.OIDC.Enabled, "oidc-enabled", false, "Enable OIDC HTTP server for Dapr Sentry")
@@ -159,6 +168,7 @@ func New(origArgs []string) *Options {
 	// Ignore errors; flagset is set for ExitOnError
 	_ = fs.Parse(args)
 
+	opts.caKeyAlgorithmSet = fs.Changed("ca-key-algorithm")
 	if fs.Changed("oidc-server-tls-cert-file") {
 		opts.OIDC.TLSCertFile = &opts.OIDC.tlsCertFile
 	}
@@ -182,6 +192,14 @@ func New(origArgs []string) *Options {
 }
 
 func (o *Options) Validate() error {
+	caKeyAlgorithm, err := spiffe.ParseKeyAlgorithm(o.caKeyAlgorithm)
+	if err != nil {
+		return fmt.Errorf("invalid value for 'ca-key-algorithm' option: %w", err)
+	}
+	if o.caKeyAlgorithmSet {
+		o.CAKeyAlgorithm = &caKeyAlgorithm
+	}
+
 	if o.Mode != string(modes.KubernetesMode) && o.Mode != string(modes.StandaloneMode) {
 		return fmt.Errorf("invalid mode: %s", o.Mode)
 	}

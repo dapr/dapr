@@ -17,6 +17,7 @@ package components
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,8 +44,9 @@ type spiffeProbeStore struct {
 }
 
 // SpiffeProbeX509KeyTypeKey is the key whose Get returns the Go type of the
-// X.509 SVID private key. daprd prefixes keys with the app ID, so it is
-// matched as a suffix.
+// X.509 SVID private key, followed by the curve name for ECDSA keys (for
+// example "*ecdsa.PrivateKey P-384"). daprd prefixes keys with the app ID, so
+// it is matched as a suffix.
 const SpiffeProbeX509KeyTypeKey = "x509-key-type"
 
 // Get reports which SVID sources are present in ctx, ignoring any stored value.
@@ -58,7 +60,11 @@ func (s *spiffeProbeStore) Get(ctx context.Context, req *contribstate.GetRequest
 		if err != nil {
 			return nil, err
 		}
-		return &contribstate.GetResponse{Data: fmt.Appendf(nil, "%T", svid.PrivateKey)}, nil
+		data := fmt.Appendf(nil, "%T", svid.PrivateKey)
+		if key, ok := svid.PrivateKey.(*ecdsa.PrivateKey); ok {
+			data = fmt.Appendf(data, " %s", key.Curve.Params().Name)
+		}
+		return &contribstate.GetResponse{Data: data}, nil
 	}
 
 	_, hasX509 := spiffecontext.X509From(ctx)

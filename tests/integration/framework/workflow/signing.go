@@ -150,6 +150,18 @@ func VerifySignatureChain(t *testing.T, ctx context.Context, db *sqlite.SQLite, 
 	require.NoError(t, err)
 }
 
+// SignatureAlgorithms returns the algorithm recorded on each stored history
+// signature of the given workflow instance, in chain order.
+func SignatureAlgorithms(t *testing.T, ctx context.Context, db *sqlite.SQLite, instanceID string) []protos.SignatureAlgorithm {
+	t.Helper()
+	sigs := UnmarshalSigningData(t, ctx, db, instanceID).Signatures
+	algs := make([]protos.SignatureAlgorithm, len(sigs))
+	for i, sig := range sigs {
+		algs[i] = sig.GetAlgorithm()
+	}
+	return algs
+}
+
 // parsePEMCertificates parses a PEM-encoded certificate bundle into x509
 // certificates.
 func parsePEMCertificates(t *testing.T, pemData []byte) []*x509.Certificate {
