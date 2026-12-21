@@ -189,17 +189,29 @@ func TestClose_NonLatestDoesNotPerturb(t *testing.T) {
 // return ErrNoConnection when no live connection advertises it.
 func TestSendForType_RoutesOnlyToHostingStream(t *testing.T) {
 	mgr := runManager(t)
+	taggedReply := func(tag string) func(id string) *runtimev1pb.SubscribeActorEventsRequestAlpha1 {
+		return func(id string) *runtimev1pb.SubscribeActorEventsRequestAlpha1 {
+			return &runtimev1pb.SubscribeActorEventsRequestAlpha1{
+				RequestType: &runtimev1pb.SubscribeActorEventsRequestAlpha1_InvokeResponse{
+					InvokeResponse: &runtimev1pb.SubscribeActorEventsRequestInvokeResponseAlpha1{
+						Id:   id,
+						Data: []byte(tag),
+					},
+				},
+			}
+		}
+	}
 
 	cA := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeA"}})
 	cB := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeB"}})
 
-	echoConn(t, cA, invokeReply)
-	echoConn(t, cB, invokeReply)
+	echoConn(t, cA, taggedReply("cA"))
+	echoConn(t, cB, taggedReply("cB"))
 
 	// Disjoint types must route to their owning stream even though cB is newer.
 	resp, err := mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
 	require.NoError(t, err)
-	require.NotNil(t, resp.GetInvokeResponse())
+	assert.Equal(t, "cA", string(resp.GetInvokeResponse().GetData()))
 
 	// Unknown type must not be sent to cB.
 	_, err = mgr.SendForType(t.Context(), "typeC", invokeBuild("typeC"))
@@ -207,16 +219,17 @@ func TestSendForType_RoutesOnlyToHostingStream(t *testing.T) {
 
 	// A newer stream hosting typeA takes over routing for typeA.
 	cA2 := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeA"}})
-	echoConn(t, cA2, invokeReply)
+	echoConn(t, cA2, taggedReply("cA2"))
 	resp, err = mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
 	require.NoError(t, err)
-	require.NotNil(t, resp.GetInvokeResponse())
+	assert.Equal(t, "cA2", string(resp.GetInvokeResponse().GetData()))
 
-	// Closing cA2 falls back to cA, which still hosts typeA.
+	// Closing cA2 falls back to cA (not cB), which still hosts typeA.
 	mgr.Close(cA2, nil)
-	assert.Eventually(t, func() bool {
-		_, err := mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
-		return err == nil
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		resp, err := mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
+		assert.NoError(c, err)
+		assert.Equal(c, "cA", string(resp.GetInvokeResponse().GetData()))
 	}, time.Second, 10*time.Millisecond)
 }
 
