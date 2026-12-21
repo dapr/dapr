@@ -154,8 +154,6 @@ func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 			}
 		}
 	}, 10*time.Second, 100*time.Millisecond, "a first result was not taken from its row")
-	copies, _ := h.workflow.DaprN(1).ActiveActorCount(t, ctx, h.workflow.ExecutorActorType(1))
-	require.Positive(t, copies, "daprd 1 keeps no copy")
 
 	// The later dispatches come more than the clock skew they allow after
 	// the first results were received.
@@ -167,17 +165,25 @@ func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 		assert.GreaterOrEqual(c, second.Load(), int32(instances))
 	}, 20*time.Second, 10*time.Millisecond)
 
-	// A worker on daprd 2 moves some keys there from daprd 1, whose actors
-	// hand their copies to daprd 2.
+	// Each key on daprd 1 has its copy there, in its executor actor, which
+	// is all that activates one there: the later dispatches wait locally.
 	activityType := h.workflow.ActivityActorType(1)
+	executorType := h.workflow.ExecutorActorType(1)
 	onDaprd1, _ := h.workflow.DaprN(1).ActiveActorCount(t, ctx, activityType)
 	require.Positive(t, onDaprd1, "no second generation runs on daprd 1")
+	copies, _ := h.workflow.DaprN(1).ActiveActorCount(t, ctx, executorType)
+	require.Equal(t, onDaprd1, copies, "a key on daprd 1 keeps no copy there")
+
+	// A worker on daprd 2 moves some keys there from daprd 1. The executor
+	// actor of each such key retires on daprd 1, which hands its copy to
+	// daprd 2; daprd 2's own count cannot tell, as a key's nudge stream
+	// activates the same actor there.
 	worker := h.workflow.ConnectWorkerN(t, ctx, 2, h.workflow.RegistryN(2))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		n, _ := h.workflow.DaprN(1).ActiveActorCount(c, ctx, activityType)
 		assert.Less(c, n, onDaprd1, "no key has moved from daprd 1 yet")
-		held, _ := h.workflow.DaprN(2).ActiveActorCount(c, ctx, h.workflow.ExecutorActorType(2))
-		assert.Positive(c, held, "daprd 2 holds no handed-off copy")
+		held, _ := h.workflow.DaprN(1).ActiveActorCount(c, ctx, executorType)
+		assert.Equal(c, n, held, "a key that left daprd 1 has not handed its copy off")
 	}, 20*time.Second, 50*time.Millisecond)
 
 	// When it leaves, daprd 2's actors hand the copies on to the owners the
