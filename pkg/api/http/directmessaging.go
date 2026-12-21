@@ -282,6 +282,11 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 
 		if !isSSE {
 			w.WriteHeader(statusCode)
+			// Flush the status and headers immediately so they do not wait for
+			// the first body byte.
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
 			// Use a flushing writer to ensure each chunk is sent to the
 			// client immediately. Without this, Go's HTTP server buffers
 			// the response in a 4KB bufio.Writer, preventing true
