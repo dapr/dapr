@@ -213,11 +213,21 @@ func (c *connector) maybeClientConnect(ctx context.Context) {
 		return
 	}
 
+	var started bool
 	for addr, h := range c.hosts {
 		if len(h.clients) == 0 || h.cancel != nil {
 			continue
 		}
 		c.connect(ctx, addr, h)
+		started = true
+	}
+
+	// Logged here and not by each host's cluster, so that it names every
+	// scheduler once.
+	if started && !c.supportsPullSlots && c.workflowSpec.HasPullActivityDispatch() {
+		addrs := slices.Sorted(maps.Keys(c.hosts))
+		addrs = slices.DeleteFunc(addrs, func(addr string) bool { return addr == "" })
+		log.Warnf("Pull activity dispatch is configured but not every scheduler in %v supports it: activities use regular dispatch until they all do", addrs)
 	}
 }
 

@@ -16,8 +16,13 @@ package ports
 import (
 	"errors"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -50,8 +55,8 @@ func TestPortsCeil(t *testing.T) {
 }
 
 func TestFreeWaitsForInFlightFork(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Free waits for forks on linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("children are forked on linux and darwin only")
 	}
 
 	p := Reserve(t, 1)
@@ -70,8 +75,8 @@ func TestFreeWaitsForInFlightFork(t *testing.T) {
 }
 
 func TestFreeWaitsForExecingChild(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Free waits for forks on linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("children are forked on linux and darwin only")
 	}
 
 	p := Reserve(t, 1)
@@ -93,4 +98,57 @@ func TestFreeWaitsForExecingChild(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 	require.NoError(t, err)
 	require.NoError(t, ln.Close())
+}
+
+// otherBinaryEnv names the file to which TestOtherBinaryReserves, run as
+// another test binary, writes the ports it reserved.
+const otherBinaryEnv = "DAPR_TEST_PORTS_OTHER_BINARY"
+
+func TestReserveSkipsPortFreedByOtherBinary(t *testing.T) {
+	if os.Getenv(otherBinaryEnv) != "" {
+		t.Skip("this process is the other binary")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("test binaries claim their ports on linux only")
+	}
+
+	p := Reserve(t, 1)
+	port := p.Port(t)
+	// What a process's Run does just before it starts the process.
+	p.Free(t)
+
+	// Another run of the tests on the same host starts probing where this
+	// one did, and finds the port free until the process has bound it.
+	out := filepath.Join(t.TempDir(), "reserved")
+	//nolint:gosec
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOtherBinaryReserves$")
+	cmd.Env = append(os.Environ(), otherBinaryEnv+"="+out)
+	b, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(b))
+
+	b, err = os.ReadFile(out)
+	require.NoError(t, err)
+	reserved := strings.Fields(string(b))
+	require.NotEmpty(t, reserved)
+	assert.False(t, slices.Contains(reserved, strconv.Itoa(port)),
+		"another test binary reserved port %d, which this one had freed for its process", port)
+}
+
+// TestOtherBinaryReserves is run by TestReserveSkipsPortFreedByOtherBinary as
+// another test binary.
+func TestOtherBinaryReserves(t *testing.T) {
+	out := os.Getenv(otherBinaryEnv)
+	if out == "" {
+		t.Skip("run by TestReserveSkipsPortFreedByOtherBinary")
+	}
+
+	Reserve(t, 1)
+
+	lock.Lock()
+	defer lock.Unlock()
+	var b strings.Builder
+	for _, r := range resvP {
+		b.WriteString(strconv.Itoa(r.port) + "\n")
+	}
+	require.NoError(t, os.WriteFile(out, []byte(b.String()), 0o600))
 }

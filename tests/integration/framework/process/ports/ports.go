@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -24,7 +25,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -102,6 +102,9 @@ type Ports struct {
 type reservedPort struct {
 	ln   net.Listener
 	port int
+	// claim keeps other test binaries off the port until the test that
+	// reserved it has finished. It is nil where there is none (see claimPort).
+	claim io.Closer
 }
 
 func Reserve(t *testing.T, count int) *Ports {
@@ -128,14 +131,22 @@ func Reserve(t *testing.T, count int) *Ports {
 				}
 				delete(recentlyFreed, last)
 			}
+			claim, ok := claimPort(last)
+			if !ok {
+				i--
+				continue
+			}
 			ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(last))
 			if err != nil {
+				if claim != nil {
+					claim.Close()
+				}
 				i--
 				continue
 			}
 			tcp, ok := ln.Addr().(*net.TCPAddr)
 			require.True(t, ok)
-			resvP = append(resvP, &reservedPort{ln, tcp.Port})
+			resvP = append(resvP, &reservedPort{ln, tcp.Port, claim})
 		}
 		resvPLen += blockSize
 	}
@@ -147,9 +158,46 @@ func Reserve(t *testing.T, count int) *Ports {
 	}
 	resvPIx += count
 
-	t.Cleanup(func() { p.Free(t) })
+	// Registered before the test's processes are, so it runs after they have
+	// been stopped.
+	t.Cleanup(func() {
+		p.Free(t)
+		p.unclaim()
+	})
 
 	return p
+}
+
+// claimPort claims port for this test binary, and reports false if another
+// test binary in the same network namespace holds a claim on it. Without it,
+// a binary probing for ports takes one that another binary has freed for its
+// process to bind, before the process has bound it: recentlyFreed covers a
+// binary's own probes only, and every binary starts probing at the same port.
+// That happens wherever several test runs share a network, such as sessions
+// on one machine. The claim is an abstract unix socket, which belongs to the
+// network namespace as the port does; a lock file would not be seen by
+// sandboxes that each have their own /tmp. Linux only: other systems have no
+// abstract sockets, and their CI jobs run one test binary.
+func claimPort(port int) (io.Closer, bool) {
+	if runtime.GOOS != "linux" {
+		return nil, true
+	}
+	ln, err := net.Listen("unix", "@dapr-integration-tests-port-"+strconv.Itoa(port))
+	if err != nil {
+		return nil, false
+	}
+	return ln, true
+}
+
+// unclaim lets other test binaries reserve the ports again.
+func (p *Ports) unclaim() {
+	lock.Lock()
+	defer lock.Unlock()
+	for i := p.start; i < p.end; i++ {
+		if resvP[i].claim != nil {
+			resvP[i].claim.Close()
+		}
+	}
 }
 
 func (p *Ports) Port(t *testing.T) int {
@@ -200,18 +248,10 @@ func (p *Ports) Free(t *testing.T) {
 		}
 	}()
 
-	// A child forked while the listeners were open holds copies of them until
-	// its exec has finished, and the process the ports go to fails to bind
-	// them meanwhile. forkExec holds ForkLock until its vfork child has
-	// started to exec, so taking it waits for those children; the probes then
-	// wait out the rest of their exec, and no fork can copy a probe while
-	// ForkLock is held. Linux only: darwin releases ForkLock before its child
-	// execs, and its net.Listen takes ForkLock itself.
-	if runtime.GOOS != "linux" {
-		return
-	}
-	syscall.ForkLock.RLock()
-	defer syscall.ForkLock.RUnlock()
+	// A child forked by any test while the listeners were open holds copies
+	// of them until its exec has closed them, and the process the ports go to
+	// cannot bind them until then. On darwin fork returns, and ForkLock is
+	// released, before the child execs, so only this wait covers it.
 	for _, port := range freed {
 		waitBindable(port)
 	}
@@ -219,12 +259,8 @@ func (p *Ports) Free(t *testing.T) {
 
 // waitBindable waits, for up to 2s, until port can be bound.
 func waitBindable(port int) {
-	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
-		ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
-		if err == nil {
-			ln.Close()
-			return
-		}
+	for end := time.Now().Add(2 * time.Second); !bindable(port) && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
 	}
 }
 

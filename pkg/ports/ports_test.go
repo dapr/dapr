@@ -50,13 +50,23 @@ func TestGetStablePort(t *testing.T) {
 	})
 
 	t.Run("Invoking with different appIDs returns different ports", func(t *testing.T) {
+		// Two app IDs can hash to the same stable port: for these 10 IDs, in
+		// about 1 environment (working directory, user, hostname) in 1000.
+		// Apps on one host still get different ports because each holds its
+		// port, as daprd does, so the next app finds it busy and falls back
+		// to a random one. Hold each port here the same way.
 		ports := make(map[int]bool)
 		for i := range 10 {
 			port := getPort(t, fmt.Sprintf("different-app-%d", i))
+			addr, err := net.ResolveTCPAddr("tcp", "localhost:"+strconv.Itoa(port))
+			require.NoError(t, err)
+			l, err := net.ListenTCP("tcp", addr)
+			require.NoError(t, err)
+			t.Cleanup(func() { l.Close() })
 			ports[port] = true
 		}
 		assert.Len(t, ports, 10,
-			"all 10 different app IDs should produce different stable ports")
+			"10 apps holding their ports should all get different ports")
 	})
 
 	t.Run("returns a random port if the stable one is busy", func(t *testing.T) {
