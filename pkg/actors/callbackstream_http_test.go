@@ -14,9 +14,11 @@ limitations under the License.
 package actors
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/pkg/actors/callbackstream"
@@ -110,5 +112,95 @@ func TestRegisterHostedCallbackStreamWithHTTPAppChannel(t *testing.T) {
 			AppChannel:       httpCh,
 			CallbackStream:   mgr,
 		}))
+	})
+
+	t.Run("rejects HTTP registration while callback stream is active", func(t *testing.T) {
+		t.Parallel()
+		a := newTestActorsForCallbackStream(t)
+
+		require.NoError(t, a.RegisterHosted(ctx, hostconfig.Config{
+			HostedActorTypes: []string{"streamActor"},
+			AppChannel:       httpCh,
+			CallbackStream:   mgr,
+		}))
+
+		err := a.RegisterHosted(ctx, hostconfig.Config{
+			HostedActorTypes: []string{"httpActor"},
+			AppChannel:       httpCh,
+		})
+		require.ErrorIs(t, err, ErrCallbackStreamWithHTTPActors)
+
+		// After the stream unregisters its actor types, HTTP registration succeeds.
+		require.NoError(t, a.UnRegisterHosted(ctx, "streamActor"))
+		require.NoError(t, a.RegisterHosted(ctx, hostconfig.Config{
+			HostedActorTypes: []string{"httpActor"},
+			AppChannel:       httpCh,
+		}))
+	})
+
+	t.Run("closing older stream preserves newer stream registration", func(t *testing.T) {
+		t.Parallel()
+		a := newTestActorsForCallbackStream(t)
+
+		// Stream A and Stream B both register "sharedActor".
+		require.NoError(t, a.RegisterHosted(ctx, hostconfig.Config{
+			HostedActorTypes: []string{"sharedActor"},
+			AppChannel:       httpCh,
+			CallbackStream:   mgr,
+		}))
+		require.NoError(t, a.RegisterHosted(ctx, hostconfig.Config{
+			HostedActorTypes: []string{"sharedActor"},
+			AppChannel:       httpCh,
+			CallbackStream:   mgr,
+		}))
+
+		// Stream A disconnects: "sharedActor" stays registered for Stream B.
+		require.NoError(t, a.UnRegisterHosted(ctx, "sharedActor"))
+		assert.Contains(t, a.table.Registered(), "sharedActor")
+		err := a.RegisterHosted(ctx, hostconfig.Config{
+			HostedActorTypes: []string{"httpActor"},
+			AppChannel:       httpCh,
+		})
+		require.ErrorIs(t, err, ErrCallbackStreamWithHTTPActors)
+
+		// Stream B disconnects: "sharedActor" is unregistered and HTTP can register again.
+		require.NoError(t, a.UnRegisterHosted(ctx, "sharedActor"))
+		assert.NotContains(t, a.table.Registered(), "sharedActor")
+		require.NoError(t, a.RegisterHosted(ctx, hostconfig.Config{
+			HostedActorTypes: []string{"httpActor"},
+			AppChannel:       httpCh,
+		}))
+	})
+
+	t.Run("concurrent HTTP and stream registrations allow only one mode", func(t *testing.T) {
+		t.Parallel()
+		for range 25 {
+			a := newTestActorsForCallbackStream(t)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var httpErr, streamErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				httpErr = a.RegisterHosted(ctx, hostconfig.Config{
+					HostedActorTypes: []string{"actorX"},
+					AppChannel:       httpCh,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				streamErr = a.RegisterHosted(ctx, hostconfig.Config{
+					HostedActorTypes: []string{"actorX"},
+					AppChannel:       httpCh,
+					CallbackStream:   mgr,
+				})
+			}()
+			close(start)
+			wg.Wait()
+			assert.True(t, (httpErr == nil) != (streamErr == nil),
+				"expected exactly one registration to succeed, got httpErr=%v streamErr=%v", httpErr, streamErr)
+		}
 	})
 }
