@@ -23,6 +23,7 @@ import (
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
@@ -218,9 +219,11 @@ func (o *orchestrator) InvokeStream(ctx context.Context, req *internalsv1pb.Inte
 	}
 	defer o.wg.Done()
 
+	o.holdStreamUntilRetiredForTest(ctx)
+
 	unlock, err := o.contextLockMeasured(ctx, "stream")
 	if err != nil {
-		return fmt.Errorf("failed to invoke reminder for workflow '%s': %w", o.actorID, err)
+		return fmt.Errorf("failed to invoke stream for workflow '%s': %w", o.actorID, err)
 	}
 
 	var ok bool
@@ -241,6 +244,46 @@ func (o *orchestrator) enter(kind string) error {
 	}
 	o.wg.Add(1)
 	return nil
+}
+
+// isRetired reports whether Deactivate has run.
+func (o *orchestrator) isRetired() bool {
+	o.retireLock.Lock()
+	defer o.retireLock.Unlock()
+	return o.retired
+}
+
+// holdStreamsBudget is a test-only fault injection: the first
+// DAPR_WORKFLOW_TEST_HOLD_STREAMS_UNTIL_RETIRED streams wait until Deactivate
+// retires the actor, and only then take its lock, so the lock refuses them as
+// closed. This makes a stream always lose the race with the deactivation
+// that follows a completed workflow. Not a supported production knob.
+var (
+	holdStreamsBudget = sync.OnceValue(func() int64 {
+		return common.EnvInt64Or("DAPR_WORKFLOW_TEST_HOLD_STREAMS_UNTIL_RETIRED", 0)
+	})
+	heldStreams atomic.Int64
+)
+
+func holdStreamsForTest() bool {
+	n := holdStreamsBudget()
+	return n != 0 && heldStreams.Add(1) <= n
+}
+
+func (o *orchestrator) holdStreamUntilRetiredForTest(ctx context.Context) {
+	if !holdStreamsForTest() {
+		return
+	}
+	log.Warnf("TEST INJECTION: holding the stream of workflow '%s' until the actor is retired", o.actorID)
+	t := time.NewTicker(time.Millisecond)
+	defer t.Stop()
+	for !o.isRetired() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // DeactivateActor implements actors.InternalActor
