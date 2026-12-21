@@ -45,7 +45,7 @@ func (d *duplicatereport) Setup(t *testing.T) []framework.Option {
 func (d *duplicatereport) Run(t *testing.T, ctx context.Context) {
 	d.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	const instances = 32
 	other := d.workflow.DaprN(1).GRPCConn(t, ctx)
 	route := &workflow.RouteComplete{Other: other, Duplicate: other}
 	m := d.workflow.StartMovedActivities(t, ctx, route, instances)

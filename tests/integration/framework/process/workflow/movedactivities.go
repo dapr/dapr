@@ -121,15 +121,24 @@ func (m *MovedActivities) WaitAllCompleted(t *testing.T, ctx context.Context, wi
 	}, within, 200*time.Millisecond)
 }
 
+// minMovedKeys is the fewest running activities MoveKeys moves from. A
+// joining daprd takes about half of the keys, and with two daprds never less
+// than about 40% of them, but no one key is sure to move: with 24 keys the
+// chance that none does is below one in a hundred thousand for any pair of
+// addresses, and with 12 it was one in a few thousand, which a CI run of
+// every mode reaches.
+const minMovedKeys = 24
+
 // MoveKeys connects a worker to daprd index, so that placement moves about
 // half of the keys to it, and waits until daprd 0 has applied the move: it
 // halted the activity actors, running there, of the keys that moved. The
-// worker's Disconnect moves them back.
+// worker's Disconnect moves them back. At least minMovedKeys activities must
+// run on daprd 0.
 func (w *Workflow) MoveKeys(t *testing.T, ctx context.Context, index int) *ConnectedWorker {
 	t.Helper()
 	activityType := w.ActivityActorType(0)
 	before, _ := w.DaprN(0).ActiveActorCount(t, ctx, activityType)
-	require.Positive(t, before, "no activity actor runs on daprd 0")
+	require.GreaterOrEqual(t, before, minMovedKeys, "too few activities run on daprd 0 for a key to move for sure")
 	worker := w.ConnectWorkerN(t, ctx, index, w.RegistryN(index))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.True(c, w.HostsActorType(c, ctx, index, w.ExecutorActorType(index)))

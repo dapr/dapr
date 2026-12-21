@@ -62,7 +62,7 @@ func (l *legacymoveback) Setup(t *testing.T) []framework.Option {
 func (l *legacymoveback) Run(t *testing.T, ctx context.Context) {
 	l.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	const instances = 32
 	route := &workflow.RouteComplete{Other: l.workflow.DaprN(1).GRPCConn(t, ctx)}
 	m := l.workflow.StartMovedActivities(t, ctx, route, instances)
 	worker := l.workflow.MoveKeys(t, ctx, 1)

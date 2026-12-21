@@ -51,7 +51,7 @@ func (k *keptreports) Setup(t *testing.T) []framework.Option {
 func (k *keptreports) Run(t *testing.T, ctx context.Context) {
 	k.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	const instances = 32
 	route := &workflow.RouteComplete{Other: k.workflow.DaprN(1).GRPCConn(t, ctx)}
 	m := k.workflow.StartMovedActivities(t, ctx, route, instances)
 	k.workflow.MoveKeys(t, ctx, 1)

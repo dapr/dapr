@@ -60,7 +60,7 @@ func (r *rowwritefails) Setup(t *testing.T) []framework.Option {
 func (r *rowwritefails) Run(t *testing.T, ctx context.Context) {
 	r.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	const instances = 32
 	route := &workflow.RouteComplete{Other: r.workflow.DaprN(1).GRPCConn(t, ctx)}
 	m := r.workflow.StartMovedActivities(t, ctx, route, instances)
 

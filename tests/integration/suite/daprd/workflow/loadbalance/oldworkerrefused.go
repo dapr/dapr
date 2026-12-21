@@ -61,7 +61,7 @@ func (o *oldworkerrefused) Setup(t *testing.T) []framework.Option {
 func (o *oldworkerrefused) Run(t *testing.T, ctx context.Context) {
 	o.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	const instances = 32
 	route := &workflow.RouteComplete{Other: o.workflow.DaprN(1).GRPCConn(t, ctx), DropFailed: true}
 	m := o.workflow.StartMovedActivities(t, ctx, route, instances)
 	o.workflow.MoveKeys(t, ctx, 1)

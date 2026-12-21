@@ -51,7 +51,7 @@ func (l *toolarge) Setup(t *testing.T) []framework.Option {
 func (l *toolarge) Run(t *testing.T, ctx context.Context) {
 	l.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	const instances = 32
 	output := strings.Repeat("x", 500*1024)
 	route := &workflow.RouteComplete{Other: l.workflow.DaprN(1).GRPCConn(t, ctx)}
 	m := l.workflow.StartMovedActivitiesOutput(t, ctx, route, instances, output)

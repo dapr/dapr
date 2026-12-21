@@ -52,7 +52,7 @@ func (f *fullrowpruned) Setup(t *testing.T) []framework.Option {
 func (f *fullrowpruned) Run(t *testing.T, ctx context.Context) {
 	f.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	const instances = 32
 	route := &workflow.RouteComplete{Other: f.workflow.DaprN(1).GRPCConn(t, ctx), DropFailed: true}
 	m := f.workflow.StartMovedActivities(t, ctx, route, instances)
 
