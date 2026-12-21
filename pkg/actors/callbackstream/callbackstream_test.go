@@ -184,6 +184,42 @@ func TestClose_NonLatestDoesNotPerturb(t *testing.T) {
 	require.NotNil(t, resp.GetInvokeResponse())
 }
 
+// TestSendForType_RoutesOnlyToHostingStream verifies that callbacks for a type
+// go to the most recently registered live connection advertising that type, and
+// return ErrNoConnection when no live connection advertises it.
+func TestSendForType_RoutesOnlyToHostingStream(t *testing.T) {
+	mgr := runManager(t)
+
+	cA := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeA"}})
+	cB := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeB"}})
+
+	echoConn(t, cA, invokeReply)
+	echoConn(t, cB, invokeReply)
+
+	// Disjoint types must route to their owning stream even though cB is newer.
+	resp, err := mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetInvokeResponse())
+
+	// Unknown type must not be sent to cB.
+	_, err = mgr.SendForType(t.Context(), "typeC", invokeBuild("typeC"))
+	require.ErrorIs(t, err, ErrNoConnection)
+
+	// A newer stream hosting typeA takes over routing for typeA.
+	cA2 := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeA"}})
+	echoConn(t, cA2, invokeReply)
+	resp, err = mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetInvokeResponse())
+
+	// Closing cA2 falls back to cA, which still hosts typeA.
+	mgr.Close(cA2, nil)
+	assert.Eventually(t, func() bool {
+		_, err := mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
+		return err == nil
+	}, time.Second, 10*time.Millisecond)
+}
+
 // TestClose_AllDisconnectsResetsState verifies that once every connection
 // is gone, the manager looks brand-new: HasConnection is false,
 // CurrentConfig is nil, and Send fails with ErrNoConnection.

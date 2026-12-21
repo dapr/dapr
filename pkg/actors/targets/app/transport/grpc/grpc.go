@@ -66,7 +66,7 @@ func (t *Transport) Invoke(ctx context.Context, req *internalv1pb.InternalInvoke
 	policyRunner := resiliency.NewRunner[*runtimev1pb.SubscribeActorEventsRequestInvokeResponseAlpha1](ctx, policyDef)
 
 	resp, err := policyRunner(func(ctx context.Context) (*runtimev1pb.SubscribeActorEventsRequestInvokeResponseAlpha1, error) {
-		incoming, sendErr := t.stream.Send(ctx, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
+		incoming, sendErr := t.stream.SendForType(ctx, t.actorType, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
 			return &runtimev1pb.SubscribeActorEventsResponseAlpha1{
 				ResponseType: &runtimev1pb.SubscribeActorEventsResponseAlpha1_InvokeRequest{
 					InvokeRequest: &runtimev1pb.SubscribeActorEventsResponseInvokeRequestAlpha1{
@@ -114,7 +114,7 @@ func (t *Transport) InvokeReminder(ctx context.Context, reminder *api.Reminder, 
 	policyRunner := resiliency.NewRunner[*runtimev1pb.SubscribeActorEventsRequestReminderResponseAlpha1](ctx, policyDef)
 
 	resp, err := policyRunner(func(ctx context.Context) (*runtimev1pb.SubscribeActorEventsRequestReminderResponseAlpha1, error) {
-		incoming, sendErr := t.stream.Send(ctx, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
+		incoming, sendErr := t.stream.SendForType(ctx, reminder.ActorType, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
 			return &runtimev1pb.SubscribeActorEventsResponseAlpha1{
 				ResponseType: &runtimev1pb.SubscribeActorEventsResponseAlpha1_ReminderRequest{
 					ReminderRequest: &runtimev1pb.SubscribeActorEventsResponseReminderRequestAlpha1{
@@ -148,7 +148,7 @@ func (t *Transport) InvokeTimer(ctx context.Context, reminder *api.Reminder, md 
 	policyRunner := resiliency.NewRunner[*runtimev1pb.SubscribeActorEventsRequestReminderResponseAlpha1](ctx, policyDef)
 
 	resp, err := policyRunner(func(ctx context.Context) (*runtimev1pb.SubscribeActorEventsRequestReminderResponseAlpha1, error) {
-		incoming, sendErr := t.stream.Send(ctx, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
+		incoming, sendErr := t.stream.SendForType(ctx, reminder.ActorType, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
 			return &runtimev1pb.SubscribeActorEventsResponseAlpha1{
 				ResponseType: &runtimev1pb.SubscribeActorEventsResponseAlpha1_TimerRequest{
 					TimerRequest: &runtimev1pb.SubscribeActorEventsResponseTimerRequestAlpha1{
@@ -178,7 +178,7 @@ func (t *Transport) InvokeTimer(ctx context.Context, reminder *api.Reminder, md 
 
 // Deactivate issues a deactivate callback through the stream.
 func (t *Transport) Deactivate(ctx context.Context, actorType, actorID string) error {
-	_, err := t.stream.Send(ctx, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
+	_, err := t.stream.SendForType(ctx, actorType, func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1 {
 		return &runtimev1pb.SubscribeActorEventsResponseAlpha1{
 			ResponseType: &runtimev1pb.SubscribeActorEventsResponseAlpha1_DeactivateRequest{
 				DeactivateRequest: &runtimev1pb.SubscribeActorEventsResponseDeactivateRequestAlpha1{

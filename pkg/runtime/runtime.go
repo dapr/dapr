@@ -22,6 +22,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,8 +116,9 @@ type DaprRuntime struct {
 	jobsManager           *scheduler.Scheduler
 	isAppHealthy          chan struct{}
 	appHealth             *apphealth.AppHealth
-	appHealthReady        func(context.Context) error // Invoked the first time the app health becomes ready
-	appHealthLock         sync.Mutex
+	appHealthReady           func(context.Context) error // Invoked the first time the app health becomes ready
+	appHealthLock            sync.Mutex
+	hostedEntitiesRegistered []string // Actor types registered by the HTTP health lifecycle (guarded by appHealthLock)
 	httpMiddleware        *middlewarehttp.HTTP
 	compStore             *compstore.ComponentStore
 	pubsubAdapter         pubsub.Adapter
@@ -1018,6 +1020,8 @@ func (a *DaprRuntime) appHealthChanged(ctx context.Context, status *apphealth.St
 		})
 		if err != nil {
 			log.Warnf("Failed to register hosted actors: %s", err)
+		} else {
+			a.hostedEntitiesRegistered = slices.Clone(a.appConfig.Entities)
 		}
 
 		a.jobsManager.StartApp()
@@ -1034,8 +1038,11 @@ func (a *DaprRuntime) appHealthChanged(ctx context.Context, status *apphealth.St
 		a.processor.Subscriber().StopAppSubscriptions()
 		a.processor.Binding().StopReadingFromBindings(false)
 
-		if err := a.actors.UnRegisterHosted(ctx, a.appConfig.Entities...); err != nil {
-			log.Warnf("Failed to unregister hosted actors: %s", err)
+		if len(a.hostedEntitiesRegistered) > 0 {
+			if err := a.actors.UnRegisterHosted(ctx, a.hostedEntitiesRegistered...); err != nil {
+				log.Warnf("Failed to unregister hosted actors: %s", err)
+			}
+			a.hostedEntitiesRegistered = nil
 		}
 	}
 }

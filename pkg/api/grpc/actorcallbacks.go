@@ -25,6 +25,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/actors/callbackstream"
 	"github.com/dapr/dapr/pkg/actors/hostconfig"
+	"github.com/dapr/dapr/pkg/actors/reserved"
 	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
 	"github.com/dapr/dapr/pkg/config"
 	runtimev1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
@@ -53,6 +54,9 @@ func (a *api) SubscribeActorEventsAlpha1(stream runtimev1pb.Dapr_SubscribeActorE
 		return status.Error(codes.InvalidArgument, "first message must be SubscribeActorEventsRequestInitialAlpha1")
 	}
 	cfg := initialToAppConfig(initial)
+	if err := validateCallbackStreamConfig(cfg); err != nil {
+		return err
+	}
 
 	// Drive the lifecycle imperatively from the API handler, the same shape
 	// as the subscriptions flow in pkg/api/grpc/subscribe.go. Register the
@@ -202,6 +206,24 @@ func (a *api) actorCallbackStream() *callbackstream.Manager {
 		return gc.ActorCallbackStream()
 	}
 	return a.channels.ActorCallbackStream()
+}
+
+// validateCallbackStreamConfig rejects reserved internal actor types (such as
+// workflow actors) so a callback stream cannot hijack runtime-owned factories.
+func validateCallbackStreamConfig(cfg *config.ApplicationConfig) error {
+	for _, actorType := range cfg.Entities {
+		if reserved.IsInternalActorType(actorType) {
+			return status.Errorf(codes.PermissionDenied, "actor type %q is reserved for internal Dapr use", actorType)
+		}
+	}
+	for _, ec := range cfg.EntityConfigs {
+		for _, actorType := range ec.Entities {
+			if reserved.IsInternalActorType(actorType) {
+				return status.Errorf(codes.PermissionDenied, "actor type %q is reserved for internal Dapr use", actorType)
+			}
+		}
+	}
+	return nil
 }
 
 // initialToAppConfig translates the wire-level registration message into

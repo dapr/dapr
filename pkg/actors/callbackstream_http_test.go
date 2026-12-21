@@ -154,9 +154,11 @@ func TestRegisterHostedCallbackStreamWithHTTPAppChannel(t *testing.T) {
 			CallbackStream:   mgr,
 		}))
 
-		// Stream A disconnects: "sharedActor" stays registered for Stream B.
+		// Stream A disconnects: "sharedActor" stays registered for Stream B
+		// and registration readiness remains closed.
 		require.NoError(t, a.UnRegisterHosted(ctx, "sharedActor"))
 		assert.Contains(t, a.table.Registered(), "sharedActor")
+		require.NoError(t, a.WaitForRegisteredHosts(ctx))
 		err := a.RegisterHosted(ctx, hostconfig.Config{
 			HostedActorTypes: []string{"httpActor"},
 			AppChannel:       httpCh,

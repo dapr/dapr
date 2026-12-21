@@ -18,6 +18,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/actors/callbackstream"
 	"github.com/dapr/dapr/pkg/channel/http"
@@ -69,5 +71,40 @@ func TestActorCallbackStream(t *testing.T) {
 
 		a := &api{channels: chs}
 		assert.Same(t, mgr, a.actorCallbackStream())
+	})
+}
+
+func TestValidateCallbackStreamConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("allows regular actor types", func(t *testing.T) {
+		t.Parallel()
+		err := validateCallbackStreamConfig(&config.ApplicationConfig{
+			Entities: []string{"myActor"},
+			EntityConfigs: []config.EntityConfig{
+				{Entities: []string{"myActor"}},
+			},
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects reserved workflow type in Entities", func(t *testing.T) {
+		t.Parallel()
+		err := validateCallbackStreamConfig(&config.ApplicationConfig{
+			Entities: []string{"dapr.internal.default.app.workflow"},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	})
+
+	t.Run("rejects reserved internal type in EntityConfigs", func(t *testing.T) {
+		t.Parallel()
+		err := validateCallbackStreamConfig(&config.ApplicationConfig{
+			EntityConfigs: []config.EntityConfig{
+				{Entities: []string{"dapr.internal.default.app.activity"}},
+			},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
 	})
 }
