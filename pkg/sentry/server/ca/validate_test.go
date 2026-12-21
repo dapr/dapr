@@ -14,10 +14,12 @@ limitations under the License.
 package ca
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -26,11 +28,12 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"os"
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -41,6 +44,18 @@ func genCrt(t *testing.T,
 	name string,
 	signCrt *x509.Certificate,
 	signKey crypto.Signer,
+) ([]byte, *x509.Certificate, []byte, crypto.Signer) {
+	_, pk, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	return genCrtWithKey(t, name, signCrt, signKey, pk)
+}
+
+func genCrtWithKey(t *testing.T,
+	name string,
+	signCrt *x509.Certificate,
+	signKey crypto.Signer,
+	pk crypto.Signer,
 ) ([]byte, *x509.Certificate, []byte, crypto.Signer) {
 	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	require.NoError(t, err)
@@ -54,9 +69,6 @@ func genCrt(t *testing.T,
 		NotBefore:             time.Now(),
 		NotAfter:              time.Now().Add(time.Hour),
 	}
-
-	_, pk, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
 
 	if signCrt == nil {
 		signCrt = &tmpl
@@ -256,6 +268,91 @@ func TestVerifyBundle(t *testing.T) {
 	}
 }
 
+func TestVerifyBundleKeyAllowlist(t *testing.T) {
+	rsa1024, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec
+	require.NoError(t, err)
+	p224, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+	require.NoError(t, err)
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	// Each role needs its own key, or a certificate looks self-signed.
+	mldsaKey := func(params mldsa.Parameters) crypto.Signer {
+		key, kerr := mldsa.GenerateKey(params)
+		require.NoError(t, kerr)
+		return key
+	}
+	mldsa44, mldsa65, mldsa87 := mldsa.MLDSA44(), mldsa.MLDSA65(), mldsa.MLDSA87()
+
+	tests := map[string]struct {
+		rootKey crypto.Signer
+		int1Key crypto.Signer
+		issKey  crypto.Signer
+		expErr  string
+	}{
+		"allowed keys": {rootKey: p384, int1Key: rsa2048, issKey: p384},
+		"ML-DSA CA":    {rootKey: mldsaKey(mldsa87), int1Key: mldsaKey(mldsa65), issKey: mldsaKey(mldsa65)},
+		"ML-DSA-44 CA": {rootKey: mldsaKey(mldsa44), int1Key: mldsaKey(mldsa44), issKey: mldsaKey(mldsa44), expErr: "issuer chain public key is not allowed: unsupported ML-DSA parameter set ML-DSA-44"},
+		"ML-DSA-44 trust anchor the issuer chains to": {rootKey: mldsaKey(mldsa44), int1Key: mldsaKey(mldsa65), issKey: mldsaKey(mldsa65), expErr: "trust anchor public key is not allowed: unsupported ML-DSA parameter set ML-DSA-44"},
+		"ML-DSA root, classic":                        {rootKey: mldsaKey(mldsa87), int1Key: rsa2048, issKey: p384},
+		"classic root, ML-DSA":                        {rootKey: p384, int1Key: rsa2048, issKey: mldsaKey(mldsa65)},
+		"RSA 1024 issuer":                             {rootKey: p384, int1Key: p384, issKey: rsa1024, expErr: "issuer chain public key is not allowed: unsupported RSA key size 1024"},
+		"RSA 1024 intermediate":                       {rootKey: p384, int1Key: rsa1024, issKey: p384, expErr: "issuer chain public key is not allowed: unsupported RSA key size 1024"},
+		"RSA 1024 trust anchor the issuer chains to":  {rootKey: rsa1024, int1Key: p384, issKey: p384, expErr: "trust anchor public key is not allowed: unsupported RSA key size 1024"},
+		"P-224 trust anchor the issuer chains to":     {rootKey: p224, int1Key: p384, issKey: p384, expErr: "trust anchor public key is not allowed: unsupported ECDSA curve P-224"},
+	}
+
+	t.Run("trust anchors the issuer chain does not use are only warned about", func(t *testing.T) {
+		var logs bytes.Buffer
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(os.Stdout) })
+
+		rootPEM, rootCrt, _, _ := genCrtWithKey(t, "root", nil, p384, p384)
+		issPEM, _, issKeyPEM, _ := genCrtWithKey(t, "iss", rootCrt, p384, rsa2048)
+		legacyRSAPEM, _, _, _ := genCrtWithKey(t, "legacy-rsa", nil, rsa1024, rsa1024)
+		legacyP224PEM, _, _, _ := genCrtWithKey(t, "legacy-p224", nil, p224, p224)
+
+		bndle, err := verifyX509Bundle(joinPEM(legacyRSAPEM, rootPEM, legacyP224PEM), issPEM, issKeyPEM)
+		require.NoError(t, err)
+		assert.Equal(t, joinPEM(legacyRSAPEM, rootPEM, legacyP224PEM), bndle.TrustAnchors)
+
+		assert.Contains(t, logs.String(), `Trust anchor \"O=legacy-rsa\" is not used by the issuer chain`)
+		assert.Contains(t, logs.String(), "unsupported RSA key size 1024")
+		assert.Contains(t, logs.String(), `Trust anchor \"O=legacy-p224\" is not used by the issuer chain`)
+		assert.Contains(t, logs.String(), "unsupported ECDSA curve P-224")
+		assert.NotContains(t, logs.String(), "O=root")
+	})
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			rootPEM, rootCrt, _, _ := genCrtWithKey(t, "root", nil, test.rootKey, test.rootKey)
+			int1PEM, int1Crt, _, _ := genCrtWithKey(t, "int1", rootCrt, test.rootKey, test.int1Key)
+			issPEM, _, issKeyPEM, _ := genCrtWithKey(t, "iss", int1Crt, test.int1Key, test.issKey)
+
+			_, err := verifyX509Bundle(rootPEM, joinPEM(issPEM, int1PEM), issKeyPEM)
+			if test.expErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, test.expErr)
+		})
+	}
+}
+
+func TestLoadJWTSigningKeyMLDSA(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+
+	_, err = loadJWTSigningKey(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	require.ErrorContains(t, err, "ML-DSA keys are not supported for JWT signing")
+
+	require.ErrorContains(t, validateKeyAlgorithmCompatibility(key, jwa.RS256()), "requires an RSA key")
+}
+
 // TestVerifyJWKS tests the verifyJWKS function which validates that a JWKS contains
 // a matching public key for a given signing key.
 func TestVerifyJWKS(t *testing.T) {
@@ -326,14 +423,14 @@ func TestVerifyJWKS(t *testing.T) {
 
 	t.Run("match key by keyID", func(t *testing.T) {
 		// Create a signing key with a specific key ID
-		privateJWK, err := jwk.FromRaw(signingKey)
+		privateJWK, err := jwk.Import(signingKey)
 		require.NoError(t, err, "Failed to convert signing key to JWK")
 
 		err = privateJWK.Set(jwk.KeyIDKey, "specific-kid")
 		require.NoError(t, err, "Failed to set key ID")
 
 		// Create a JWKS with a key that has the same ID
-		key, err := jwk.FromRaw(signingKey.Public())
+		key, err := jwk.Import(signingKey.Public())
 		require.NoError(t, err, "Failed to create public key")
 
 		err = key.Set(jwk.KeyIDKey, "specific-kid")
@@ -398,28 +495,18 @@ func TestVerifyJWKS(t *testing.T) {
 	})
 
 	t.Run("mixed key types in JWKS", func(t *testing.T) {
-		// Create a JWKS with mixed key types (EC and RSA)
-		mixedJWKS := []byte(`{
-			"keys": [
-				{
-					"kty": "RSA",
-					"use": "sig",
-					"kid": "rsa-key",
-					"n": "someRSAModulus",
-					"e": "AQAB"
-				},
-				{
-					"kty": "EC",
-					"use": "sig",
-					"kid": "ec-key",
-					"crv": "P-256",
-					"x": "someECPointX",
-					"y": "someECPointY"
-				}
-			]
-		}`)
+		// jwx v3 validates keys when parsing a JWKS, so the keys must be real.
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
 
-		err := verifyJWKS(mixedJWKS, signingKey, nil)
+		mixedJWKS := createMultiKeyJWKS(t, map[string]crypto.Signer{
+			"rsa-key": rsaKey,
+			"ec-key":  ecKey,
+		})
+
+		err = verifyJWKS(mixedJWKS, signingKey, nil)
 		require.Error(t, err, "JWKS verification should fail when no matching key is found")
 		assert.Contains(t, err.Error(), "JWKS doesn't contain a matching public key")
 	})
@@ -483,7 +570,7 @@ func TestVerifyJWKS(t *testing.T) {
 // Helper function to create a JWKS from a signing key
 func createJWKS(t *testing.T, signingKey crypto.Signer, keyID string) []byte {
 	// Convert the key to a JWK
-	key, err := jwk.FromRaw(signingKey.Public())
+	key, err := jwk.Import(signingKey.Public())
 	require.NoError(t, err, "Failed to convert public key to JWK")
 
 	// Set the key ID
@@ -515,7 +602,7 @@ func createMultiKeyJWKS(t *testing.T, keys map[string]crypto.Signer) []byte {
 
 	for keyID, signingKey := range keys {
 		// Convert the key to a JWK
-		key, err := jwk.FromRaw(signingKey.Public())
+		key, err := jwk.Import(signingKey.Public())
 		require.NoError(t, err, "Failed to convert public key to JWK")
 
 		// Set the key ID
@@ -570,100 +657,100 @@ func TestValidateKeyAlgorithmCompatibility(t *testing.T) {
 		{
 			name:      "nil key",
 			key:       nil,
-			algorithm: jwa.RS256,
+			algorithm: jwa.RS256(),
 			wantErr:   true,
 			errMsg:    "signing key is nil",
 		},
 		{
 			name:      "RSA key with RS256",
 			key:       rsaKey,
-			algorithm: jwa.RS256,
+			algorithm: jwa.RS256(),
 			wantErr:   false,
 		},
 		{
 			name:      "RSA key with PS256",
 			key:       rsaKey,
-			algorithm: jwa.PS256,
+			algorithm: jwa.PS256(),
 			wantErr:   false,
 		},
 		{
 			name:      "RSA key with ES256",
 			key:       rsaKey,
-			algorithm: jwa.ES256,
+			algorithm: jwa.ES256(),
 			wantErr:   true,
 			errMsg:    "ECDSA algorithm ES256 requires an ECDSA key",
 		},
 		{
 			name:      "ECDSA P-256 key with ES256",
 			key:       ecdsaP256Key,
-			algorithm: jwa.ES256,
+			algorithm: jwa.ES256(),
 			wantErr:   false,
 		},
 		{
 			name:      "ECDSA P-384 key with ES384",
 			key:       ecdsaP384Key,
-			algorithm: jwa.ES384,
+			algorithm: jwa.ES384(),
 			wantErr:   false,
 		},
 		{
 			name:      "ECDSA P-521 key with ES512",
 			key:       ecdsaP521Key,
-			algorithm: jwa.ES512,
+			algorithm: jwa.ES512(),
 			wantErr:   false,
 		},
 		{
 			name:      "ECDSA P-256 key with ES384",
 			key:       ecdsaP256Key,
-			algorithm: jwa.ES384,
+			algorithm: jwa.ES384(),
 			wantErr:   true,
 			errMsg:    "ES384 requires a P-384 curve",
 		},
 		{
 			name:      "ECDSA P-256 key with RS256",
 			key:       ecdsaP256Key,
-			algorithm: jwa.RS256,
+			algorithm: jwa.RS256(),
 			wantErr:   true,
 			errMsg:    "RSA algorithm RS256 requires an RSA key",
 		},
 		{
 			name:      "Ed25519 key with EdDSA",
 			key:       edPrivateKey,
-			algorithm: jwa.EdDSA,
+			algorithm: jwa.EdDSA(),
 			wantErr:   true,
 			errMsg:    "unsupported signature algorithm: EdDSA",
 		},
 		{
 			name:      "Ed25519 key with ES256",
 			key:       edPrivateKey,
-			algorithm: jwa.ES256,
+			algorithm: jwa.ES256(),
 			wantErr:   true,
 			errMsg:    "ECDSA algorithm ES256 requires an ECDSA key",
 		},
 		{
 			name:      "Ed25519 key with RS256",
 			key:       edPrivateKey,
-			algorithm: jwa.RS256,
+			algorithm: jwa.RS256(),
 			wantErr:   true,
 			errMsg:    "RSA algorithm RS256 requires an RSA key",
 		},
 		{
 			name:      "RSA key with EdDSA",
 			key:       rsaKey,
-			algorithm: jwa.EdDSA,
+			algorithm: jwa.EdDSA(),
 			wantErr:   true,
 			errMsg:    "unsupported signature algorithm: EdDSA",
 		},
 		{
 			name:      "ECDSA key with EdDSA",
 			key:       ecdsaP256Key,
-			algorithm: jwa.EdDSA,
+			algorithm: jwa.EdDSA(),
 			wantErr:   true,
 			errMsg:    "unsupported signature algorithm: EdDSA",
 		},
 		{
 			name:      "Unsupported algorithm",
 			key:       rsaKey,
-			algorithm: "unsupported",
+			algorithm: jwa.NewSignatureAlgorithm("unsupported"),
 			wantErr:   true,
 			errMsg:    "unsupported signature algorithm",
 		},

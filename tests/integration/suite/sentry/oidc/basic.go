@@ -32,7 +32,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
-	"github.com/lestrrat-go/jwx/v2/jws"
+	"github.com/lestrrat-go/jwx/v3/jws"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
@@ -223,7 +223,8 @@ func (o *basicOIDCServer) testJWTTokenValidation(t *testing.T) {
 	msg, err := jws.Parse([]byte(tokenString.GetValue()))
 	require.NoError(t, err)
 	require.Len(t, msg.Signatures(), 1)
-	assert.Equal(t, "JWT", msg.Signatures()[0].ProtectedHeaders().Type(), "typ header should default to JWT")
+	typ, _ := msg.Signatures()[0].ProtectedHeaders().Type()
+	assert.Equal(t, "JWT", typ, "typ header should default to JWT")
 
 	// Verify trust domain audience validation
 	trustDomainVerifier := o.oidcProvider.Verifier(&oidc.Config{ClientID: "localhost"})
