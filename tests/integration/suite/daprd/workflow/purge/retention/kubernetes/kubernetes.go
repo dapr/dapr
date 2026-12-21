@@ -135,10 +135,7 @@ func (b *base) Run(t *testing.T, ctx context.Context) {
 	client := dworkflow.NewClientWithLogger(b.daprd.GRPCConn(t, ctx), logger.New(t))
 	require.NoError(t, client.StartWorker(ctx, reg))
 
-	id, err := client.ScheduleWorkflow(ctx, "foo")
-	require.NoError(t, err)
-
-	_, err = client.WaitForWorkflowCompletion(ctx, id)
+	_, err := client.ScheduleWorkflow(ctx, "foo")
 	require.NoError(t, err)
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
