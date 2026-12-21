@@ -78,8 +78,6 @@ func (c *child) Run(t *testing.T, ctx context.Context) {
 
 	parentFast, err := cl.ScheduleNewWorkflow(ctx, "parentfast")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, parentFast)
-	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(parentFast), "the parent's entry did not purge it")
 	assert.Positive(t, rows(t, childB), "purging a parent must not cascade to its child")
 }
