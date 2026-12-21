@@ -1020,7 +1020,6 @@ type VectorQuery struct {
 	// Exactly one of vector or by_id is set.
 	//
 	// Types that are assignable to Kind:
-	//
 	//	*VectorQuery_Vector
 	//	*VectorQuery_ById
 	Kind isVectorQuery_Kind `protobuf_oneof:"kind"`
@@ -1366,7 +1365,6 @@ type BatchQueryResultAlpha1 struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Result:
-	//
 	//	*BatchQueryResultAlpha1_Response
 	//	*BatchQueryResultAlpha1_Error
 	Result isBatchQueryResultAlpha1_Result `protobuf_oneof:"result"`

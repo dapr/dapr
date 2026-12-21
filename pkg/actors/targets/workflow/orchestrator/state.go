@@ -617,7 +617,7 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 		return api.ErrInstanceNotFound
 	}
 
-	if o.rstate.Stalled != nil {
+	if o.rstate.GetStalled() != nil {
 		return api.ErrStalled
 	}
 

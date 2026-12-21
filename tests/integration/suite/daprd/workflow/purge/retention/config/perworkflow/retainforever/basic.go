@@ -67,8 +67,6 @@ func (r *basic) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	other, err := cl.ScheduleNewWorkflow(ctx, "other")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, other)
-	require.NoError(t, err)
 
 	// keep completed before other, so the 1s app-wide TTL has elapsed for it
 	// by the time other is purged; only retainForever can have kept it.
