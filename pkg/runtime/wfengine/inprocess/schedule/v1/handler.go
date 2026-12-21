@@ -307,10 +307,31 @@ func validate(ws *protos.WorkflowSchedule, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if sched.Next(now.UTC()).IsZero() {
+	first := sched.Next(now.UTC())
+	if first.IsZero() {
 		return fmt.Errorf("schedule %q never matches", ws.GetSchedule())
 	}
+
+	// The first run is at the due time, or else at the first match, as next
+	// has it. A schedule that expires before it would complete at once with
+	// no run, so it is refused.
+	exp := ws.GetExpirationTime()
+	switch {
+	case exp == nil:
+	case ws.GetDueTime() != nil:
+		if due := ws.GetDueTime().AsTime(); due.After(exp.AsTime()) {
+			return fmt.Errorf("expiration time %s is before the due time %s: the schedule would never start a run",
+				formatTime(exp.AsTime()), formatTime(due))
+		}
+	case first.After(exp.AsTime()):
+		return fmt.Errorf("expiration time %s is before the first time schedule %q matches, %s: the schedule would never start a run",
+			formatTime(exp.AsTime()), ws.GetSchedule(), formatTime(first))
+	}
 	return nil
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func notFound(name string) error {
