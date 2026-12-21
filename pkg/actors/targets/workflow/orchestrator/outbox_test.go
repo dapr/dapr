@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -548,10 +550,82 @@ func Test_drainOutbox_stopsOnTombstone(t *testing.T) {
 	}, func(req *internalsv1pb.InternalInvokeRequest) error {
 		calls = append(calls, req.GetActor().GetActorId())
 		// The workflow is tombstoned while its first target call runs.
-		o.tombstones.Add(1)
+		o.ended.Add(1)
 		return nil
 	})
 
 	require.NoError(t, o.drainOutbox(t.Context(), true))
 	assert.Equal(t, []string{"b"}, calls)
+}
+
+// Test_tombstone_stopsDeliveryBeforeCleanup pins that a running delivery
+// sees the tombstone before Tombstone deletes the reminders, which it
+// retries after the failure is saved.
+func Test_tombstone_stopsDeliveryBeforeCleanup(t *testing.T) {
+	t.Parallel()
+
+	o := newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(*internalsv1pb.InternalInvokeRequest) error {
+		return nil
+	})
+	var seen []uint64
+	o.signing = &signing.Signing{
+		ActorID:           "wf-1",
+		ActorType:         "workflow",
+		ActivityActorType: "activity",
+		Reminders: remindersfake.New().WithDeleteByActorID(func(context.Context, *actorapi.DeleteRemindersByActorIDRequest) error {
+			seen = append(seen, o.ended.Load())
+			return nil
+		}),
+	}
+	state, _, err := o.loadInternalState(t.Context())
+	require.NoError(t, err)
+
+	_, _, err = o.tombstoneTamperedState(t.Context(), o.stateOptions(), state, errors.New("tampered"))
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{1, 1}, seen)
+}
+
+// Test_purge_stopsDeliveryBeforeCleanup pins that a running delivery sees
+// the purge before its rows and reminders are deleted.
+func Test_purge_stopsDeliveryBeforeCleanup(t *testing.T) {
+	t.Parallel()
+
+	o := newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(*internalsv1pb.InternalInvokeRequest) error {
+		return nil
+	})
+	var mu sync.Mutex
+	var seen []uint64
+	o.reminders = remindersfake.New().WithDeleteByActorID(func(context.Context, *actorapi.DeleteRemindersByActorIDRequest) error {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, o.ended.Load())
+		return nil
+	})
+	// A purge runs under the turn lock, which its deactivation waits for.
+	unlock, err := o.contextLockMeasured(t.Context(), "purge")
+	require.NoError(t, err)
+	state, _, err := o.loadInternalState(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, o.cleanupWorkflowStateInternal(t.Context(), state, true))
+	unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []uint64{1, 1, 1}, seen)
+}
+
+// Test_drainOutbox_recordsNothingAfterEnd pins that a delivery whose last
+// target call ran across a tombstone or purge does not load and record
+// against the state that follows it, which may be a new execution's.
+func Test_drainOutbox_recordsNothingAfterEnd(t *testing.T) {
+	t.Parallel()
+
+	var o *orchestrator
+	o = newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(*internalsv1pb.InternalInvokeRequest) error {
+		o.ended.Add(1)
+		return nil
+	})
+
+	require.NoError(t, o.drainOutbox(t.Context(), true))
+	require.NotNil(t, o.state)
+	assert.True(t, o.state.HasOutbox(), "the delivery must not record against the state after the workflow ended")
 }

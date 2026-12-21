@@ -109,9 +109,9 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 	}
 	defer o.wg.Done()
 
-	// Read before the snapshot: a tombstone after it empties the outbox the
-	// snapshot reads, and one during the loop stops it.
-	tombstones := o.tombstones.Load()
+	// Read before the snapshot: a tombstone or purge after it empties the
+	// outbox the snapshot reads, and one during the loop stops it.
+	ended := o.ended.Load()
 	sent, err := o.snapshotOutbox(ctx, fromReminder)
 	if err != nil || len(sent) == 0 {
 		return err
@@ -128,7 +128,7 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 		if o.isRetired() {
 			return targeterrors.NewClosed("outbox")
 		}
-		if o.tombstones.Load() != tombstones {
+		if o.ended.Load() != ended {
 			return nil
 		}
 		// An empty target app routes to this app, as an explicit one does.
@@ -157,6 +157,11 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 		return err
 	}
 	defer unlock()
+	// A tombstone or purge during the last target call: the state loaded
+	// below may be a new execution's.
+	if o.ended.Load() != ended {
+		return nil
+	}
 	o.dropFallbackCache(ctx)
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil || state == nil {

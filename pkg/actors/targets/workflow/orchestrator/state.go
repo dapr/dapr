@@ -139,11 +139,14 @@ func (o *orchestrator) loadInternalState(ctx context.Context) (*wfenginestate.St
 // tamper marker + delete reminders) and refreshes the orchestrator's
 // cached state/runtime/metadata views with the new failed state.
 func (o *orchestrator) tombstoneTamperedState(ctx context.Context, opts wfenginestate.Options, prior *wfenginestate.State, cause error) (*wfenginestate.State, *backend.WorkflowMetadata, error) {
+	// Stop a running delivery before Tombstone, which saves the failure and
+	// then retries the reminder deletes. If Tombstone fails, the events stay
+	// owed and the next load detects the tampering again.
+	o.ended.Add(1)
 	failed, err := o.signing.Tombstone(ctx, o.actorState, opts, prior, cause)
 	if err != nil {
 		return nil, nil, err
 	}
-	o.tombstones.Add(1)
 
 	o.cacheDurable(failed)
 
@@ -504,6 +507,11 @@ func (o *orchestrator) cleanupWorkflowStateInternal(ctx context.Context, state *
 			o.activityResultAwaited.Store(false)
 		}
 	}()
+
+	// A force purge drops sent events a running delivery still holds, and
+	// the actor deactivates later, so a create could start a new execution
+	// while that delivery sends the old one's events.
+	o.ended.Add(1)
 
 	// This will create a request to purge everything.
 	req, err := state.GetPurgeRequest(o.actorID)
