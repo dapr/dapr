@@ -143,6 +143,7 @@ func (o *orchestrator) tombstoneTamperedState(ctx context.Context, opts wfengine
 	if err != nil {
 		return nil, nil, err
 	}
+	o.tombstones.Add(1)
 
 	o.cacheDurable(failed)
 

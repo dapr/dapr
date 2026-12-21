@@ -109,6 +109,9 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 	}
 	defer o.wg.Done()
 
+	// Read before the snapshot: a tombstone after it empties the outbox the
+	// snapshot reads, and one during the loop stops it.
+	tombstones := o.tombstones.Load()
 	sent, err := o.snapshotOutbox(ctx, fromReminder)
 	if err != nil || len(sent) == 0 {
 		return err
@@ -125,7 +128,15 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 		if o.isRetired() {
 			return targeterrors.NewClosed("outbox")
 		}
-		target := e.GetRouter().GetTargetAppID() + "/" + e.GetEventSent().GetInstanceId()
+		if o.tombstones.Load() != tombstones {
+			return nil
+		}
+		// An empty target app routes to this app, as an explicit one does.
+		app := e.GetRouter().GetTargetAppID()
+		if app == "" {
+			app = o.appID
+		}
+		target := app + "/" + e.GetEventSent().GetInstanceId()
 		if _, ok := failed[target]; ok {
 			continue
 		}

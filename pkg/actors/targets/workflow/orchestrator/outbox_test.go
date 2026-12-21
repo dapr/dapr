@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/kit/ptr"
 )
 
 // Test_savePartialDispatch_keepsSentEvents pins that a turn saved after a
@@ -437,23 +438,15 @@ func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 	})
 }
 
-// Test_drainOutbox_keepsOrderPerTarget pins that a target whose delivery
-// failed gets none of its later events in the same pass, while other targets
-// still get theirs.
-func Test_drainOutbox_keepsOrderPerTarget(t *testing.T) {
-	t.Parallel()
-
+// newDrainOrch returns an orchestrator whose stored outbox holds sends, and
+// whose target calls go to call.
+func newDrainOrch(t *testing.T, sends []*backend.HistoryEvent, call func(*internalsv1pb.InternalInvokeRequest) error) *orchestrator {
+	t.Helper()
 	etag := "1"
-	sent := func(id int32, target, name string) *backend.HistoryEvent {
-		return &backend.HistoryEvent{EventId: id, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: target, Name: name}}}
-	}
 	st := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
-	st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
+	st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: append([]*backend.HistoryEvent{
 		{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
-		sent(0, "b", "start"),
-		sent(1, "c", "other"),
-		sent(2, "b", "stop"),
-	}})
+	}, sends...)})
 	req, err := st.GetSaveRequest("wf-1")
 	require.NoError(t, err)
 	rows := map[string][]byte{}
@@ -478,12 +471,9 @@ func Test_drainOutbox_keepsOrderPerTarget(t *testing.T) {
 		WithTransactionalStateOperationFn(func(context.Context, bool, *actorapi.TransactionalRequest, bool) error {
 			return nil
 		})
-	var calls []string
 	rt := routerfake.New().WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
-		target := req.GetActor().GetActorId()
-		calls = append(calls, target)
-		if target == "b" {
-			return nil, errors.New("target b unavailable")
+		if cerr := call(req); cerr != nil {
+			return nil, cerr
 		}
 		return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: http.StatusOK}}, nil
 	})
@@ -498,13 +488,70 @@ func Test_drainOutbox_keepsOrderPerTarget(t *testing.T) {
 			WithState(func(context.Context) (actorstate.Interface, error) { return store, nil }),
 	})
 	require.NoError(t, err)
-	o := fact.GetOrCreate("wf-1").(*orchestrator)
+	return fact.GetOrCreate("wf-1").(*orchestrator)
+}
 
-	require.Error(t, o.drainOutbox(t.Context(), true))
-	assert.Equal(t, []string{"b", "c"}, calls, "stop must not reach b before start")
-	require.NotNil(t, o.state)
-	owed := o.state.Outbox()
-	require.Len(t, owed, 2)
-	assert.Equal(t, "start", owed[0].GetEventSent().GetName())
-	assert.Equal(t, "stop", owed[1].GetEventSent().GetName())
+func sentTo(id int32, target, name string, router *protos.TaskRouter) *backend.HistoryEvent {
+	return &backend.HistoryEvent{
+		EventId: id, Timestamp: timestamppb.Now(), Router: router,
+		EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: target, Name: name}},
+	}
+}
+
+// Test_drainOutbox_keepsOrderPerTarget pins that a target whose delivery
+// failed gets none of its later events in the same pass, while other targets
+// still get theirs. A send that names this app is the same target as one
+// that names no app.
+func Test_drainOutbox_keepsOrderPerTarget(t *testing.T) {
+	t.Parallel()
+
+	for name, stopRouter := range map[string]*protos.TaskRouter{
+		"no target app":        nil,
+		"this app, explicitly": {SourceAppID: "testapp", TargetAppID: ptr.Of("testapp")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls []string
+			o := newDrainOrch(t, []*backend.HistoryEvent{
+				sentTo(0, "b", "start", nil),
+				sentTo(1, "c", "other", nil),
+				sentTo(2, "b", "stop", stopRouter),
+			}, func(req *internalsv1pb.InternalInvokeRequest) error {
+				calls = append(calls, req.GetActor().GetActorId())
+				if req.GetActor().GetActorId() == "b" {
+					return errors.New("target b unavailable")
+				}
+				return nil
+			})
+
+			require.Error(t, o.drainOutbox(t.Context(), true))
+			assert.Equal(t, []string{"b", "c"}, calls, "stop must not reach b before start")
+			require.NotNil(t, o.state)
+			owed := o.state.Outbox()
+			require.Len(t, owed, 2)
+			assert.Equal(t, "start", owed[0].GetEventSent().GetName())
+			assert.Equal(t, "stop", owed[1].GetEventSent().GetName())
+		})
+	}
+}
+
+// Test_drainOutbox_stopsOnTombstone pins that a delivery already running
+// delivers nothing more once the workflow is tombstoned.
+func Test_drainOutbox_stopsOnTombstone(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	var o *orchestrator
+	o = newDrainOrch(t, []*backend.HistoryEvent{
+		sentTo(0, "b", "first", nil),
+		sentTo(1, "c", "second", nil),
+	}, func(req *internalsv1pb.InternalInvokeRequest) error {
+		calls = append(calls, req.GetActor().GetActorId())
+		// The workflow is tombstoned while its first target call runs.
+		o.tombstones.Add(1)
+		return nil
+	})
+
+	require.NoError(t, o.drainOutbox(t.Context(), true))
+	assert.Equal(t, []string{"b"}, calls)
 }
