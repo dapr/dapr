@@ -124,7 +124,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 
 			entryIdIndexMap[message.EntryId] = i
 			if rawPayload {
-				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &(msg.Entries[i]), i, string(message.Event))
+				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, string(message.Event))
 				if routeErr != nil {
 					hasAnyError = true
 					continue
@@ -135,7 +135,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 					message.ContentType = "application/octet-stream"
 				}
 
-				todo.PopulateBulkSubcribedMessage(&(msg.Entries[i]), dataB64, &routePathBulkMessageMap, rPath, i, msg, false, psName, message.ContentType, namespacedConsumer, s.namespace)
+				todo.PopulateBulkSubcribedMessage(&msg.Entries[i], dataB64, &routePathBulkMessageMap, rPath, i, msg, false, psName, message.ContentType, namespacedConsumer, s.namespace)
 			} else {
 				var cloudEvent map[string]any
 
@@ -169,7 +169,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 					continue
 				}
 
-				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &(msg.Entries[i]), i, cloudEvent)
+				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, cloudEvent)
 				if routeErr != nil {
 					hasAnyError = true
 					continue
@@ -179,7 +179,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 					message.ContentType = contenttype.CloudEventContentType
 				}
 
-				todo.PopulateBulkSubcribedMessage(&(msg.Entries[i]), cloudEvent, &routePathBulkMessageMap, rPath, i, msg, true, psName, message.ContentType, namespacedConsumer, s.namespace)
+				todo.PopulateBulkSubcribedMessage(&msg.Entries[i], cloudEvent, &routePathBulkMessageMap, rPath, i, msg, true, psName, message.ContentType, namespacedConsumer, s.namespace)
 			}
 		}
 

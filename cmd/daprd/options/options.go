@@ -33,6 +33,7 @@ import (
 	"github.com/dapr/dapr/pkg/modes"
 	"github.com/dapr/dapr/pkg/runtime"
 	"github.com/dapr/dapr/pkg/security/consts"
+	"github.com/dapr/kit/crypto/spiffe"
 	"github.com/dapr/kit/logger"
 )
 
@@ -86,6 +87,7 @@ type Options struct {
 	AppHealthCheckPath            string
 	AppChannelAddress             string
 	SentryRequestJwtAudiences     []string
+	WorkloadKeyAlgorithm          *spiffe.KeyAlgorithm
 	Logger                        logger.Options
 	Metrics                       *metrics.FlagOptions
 	DisableInitEndpoints          []string
@@ -100,10 +102,11 @@ func New(origArgs []string) (*Options, error) {
 		ReadBufferSize:            runtime.DefaultReadBufferSize,
 	}
 	var (
-		maxRequestSizeMB int
-		maxBodySize      string
-		readBufferSizeKB int
-		readBufferSize   string
+		maxRequestSizeMB     int
+		maxBodySize          string
+		readBufferSizeKB     int
+		readBufferSize       string
+		workloadKeyAlgorithm string
 	)
 
 	// We are using pflag to parse the CLI flags
@@ -146,6 +149,7 @@ func New(origArgs []string) (*Options, error) {
 	fs.StringVar(&opts.ControlPlaneTrustDomain, "control-plane-trust-domain", "localhost", "Trust domain of the Dapr control plane")
 	fs.StringVar(&opts.ControlPlaneNamespace, "control-plane-namespace", "default", "Namespace of the Dapr control plane")
 	fs.StringSliceVar(&opts.SentryRequestJwtAudiences, "sentry-request-jwt-audiences", nil, "JWT audience list for certificate signing requests. If not specified, the trust domain will be used")
+	fs.StringVar(&workloadKeyAlgorithm, "workload-key-algorithm", spiffe.DefaultKeyAlgorithm.String(), "Algorithm of the private key of the workload's X.509 SVID: 'ed25519', 'ecdsa-p256' (alias 'ecdsa'), 'ecdsa-p384', 'mldsa65' or 'mldsa87'. The ML-DSA (post-quantum) values need Go 1.27 or later builds of every Dapr sidecar and control plane service this sidecar talks to. Components that authenticate with AWS IAM Roles Anywhere need an ECDSA algorithm")
 	fs.StringVar(&opts.AllowedOrigins, "allowed-origins", cors.DefaultAllowedOrigins, "Allowed HTTP origins")
 	fs.BoolVar(&opts.EnableProfiling, "enable-profiling", false, "Enable profiling")
 	fs.BoolVar(&opts.RuntimeVersion, "version", false, "Prints the runtime version")
@@ -278,6 +282,25 @@ func New(origArgs []string) (*Options, error) {
 		if ok {
 			opts.SchedulerAddress = strings.Split(addr, ",")
 		}
+	}
+
+	if !fs.Changed("workload-key-algorithm") {
+		// A variable that is set but empty counts as unset.
+		if alg := os.Getenv(consts.WorkloadKeyAlgorithmEnvVar); alg != "" {
+			workloadKeyAlgorithm = alg
+		}
+	}
+
+	keyAlg, err := spiffe.ParseKeyAlgorithm(workloadKeyAlgorithm)
+	if err != nil {
+		return nil, fmt.Errorf("invalid value for 'workload-key-algorithm' option: %w", err)
+	}
+	switch keyAlg {
+	case spiffe.KeyAlgorithmRSA, spiffe.KeyAlgorithmRSA3072, spiffe.KeyAlgorithmRSA4096:
+		// RSA has never been accepted for sidecars.
+		return nil, fmt.Errorf("invalid value for 'workload-key-algorithm' option: RSA is not supported for workloads, got %q", workloadKeyAlgorithm)
+	default:
+		opts.WorkloadKeyAlgorithm = &keyAlg
 	}
 
 	if opts.ActorsDisseminationTimeout <= 0 {

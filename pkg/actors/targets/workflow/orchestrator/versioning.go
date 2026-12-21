@@ -43,8 +43,8 @@ func (o *orchestrator) handleStalled(ctx context.Context, state *wfenginestate.S
 }
 
 func (o *orchestrator) hasPatchMismatch(rs *backend.WorkflowRuntimeState) (bool, string) {
-	historyPatches := collectAllPatches(rs.OldEvents)
-	currentPatches := getLastPatches(rs.NewEvents)
+	historyPatches := collectAllPatches(rs.GetOldEvents())
+	currentPatches := getLastPatches(rs.GetNewEvents())
 	if len(historyPatches) == 0 {
 		return false, ""
 	}
@@ -64,13 +64,13 @@ func (o *orchestrator) stallWorkflow(ctx context.Context, state *wfenginestate.S
 	rs.CompletedEvent = nil
 	rs.CompletedTime = nil
 
-	hasFilteredNewEvents := len(rs.NewEvents) > 0
+	hasFilteredNewEvents := len(rs.GetNewEvents()) > 0
 	rs.NewEvents = []*protos.HistoryEvent{}
 
 	hasStalledEvent := false
 	var lastStalledEvent *protos.ExecutionStalledEvent
-	if n := len(rs.OldEvents); n > 0 {
-		lastStalledEvent = rs.OldEvents[n-1].GetExecutionStalled()
+	if n := len(rs.GetOldEvents()); n > 0 {
+		lastStalledEvent = rs.GetOldEvents()[n-1].GetExecutionStalled()
 	}
 	if lastStalledEvent == nil || lastStalledEvent.GetDescription() != description {
 		hasStalledEvent = true
@@ -133,11 +133,11 @@ func getLastPatches(events []*protos.HistoryEvent) []string {
 }
 
 func compactPatches(rs *backend.WorkflowRuntimeState) {
-	for _, e := range rs.NewEvents {
+	for _, e := range rs.GetNewEvents() {
 		if os := e.GetWorkflowStarted(); os != nil {
 			if v := os.GetVersion(); v != nil && len(v.GetPatches()) > 0 {
 				existingPatchCounts := make(map[string]int)
-				for _, oldEvent := range rs.OldEvents {
+				for _, oldEvent := range rs.GetOldEvents() {
 					if oldOS := oldEvent.GetWorkflowStarted(); oldOS != nil {
 						if oldV := oldOS.GetVersion(); oldV != nil {
 							for _, p := range oldV.GetPatches() {

@@ -185,8 +185,7 @@ type ConversationRequestAlpha2 struct {
 	// Structured outputs described using a JSON Schema object.
 	// Use this when you want strict, typed structured output.
 	// This corresponds to OpenAI's:
-	//
-	//	{ "type": "json_schema", "json_schema": { ... } }
+	//   { "type": "json_schema", "json_schema": { ... } }
 	//
 	// The schema must be provided as a parsed JSON object.
 	// Note: This is currently only supported by OpenAI components.
@@ -466,7 +465,6 @@ type ConversationMessage struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to MessageTypes:
-	//
 	//	*ConversationMessage_OfDeveloper
 	//	*ConversationMessage_OfSystem
 	//	*ConversationMessage_OfUser
@@ -912,7 +910,6 @@ type ConversationToolCalls struct {
 
 	Id *string `protobuf:"bytes,1,opt,name=id,proto3,oneof" json:"id,omitempty"`
 	// Types that are assignable to ToolTypes:
-	//
 	//	*ConversationToolCalls_Function
 	ToolTypes isConversationToolCalls_ToolTypes `protobuf_oneof:"tool_types"`
 }
@@ -1707,7 +1704,6 @@ type ConversationTools struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to ToolTypes:
-	//
 	//	*ConversationTools_Function
 	ToolTypes isConversationTools_ToolTypes `protobuf_oneof:"tool_types"`
 }

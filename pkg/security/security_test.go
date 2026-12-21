@@ -18,7 +18,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"net/url"
@@ -27,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -502,4 +505,17 @@ func TestNew_OptionsTrustAnchorsAndJWKS(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotNil(t, p)
 	})
+}
+
+func Test_jwkLegacyDefaults(t *testing.T) {
+	pk, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // deliberately small
+	require.NoError(t, err)
+	key, err := jwk.Import(pk.Public())
+	require.NoError(t, err, "RSA keys under 2048 bits must still be accepted")
+	require.NoError(t, key.Set(jwk.KeyUsageKey, "custom"))
+
+	b, err := json.Marshal(key)
+	require.NoError(t, err)
+	_, err = jwk.ParseKey(b)
+	require.NoError(t, err, "small RSA keys and custom \"use\" values must still parse")
 }

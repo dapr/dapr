@@ -47,8 +47,8 @@ func (o *orchestrator) createTimers(ctx context.Context, es []*backend.HistoryEv
 func hasUnfiredTimers(rs *protos.WorkflowRuntimeState) bool {
 	var created, fired int
 	for _, events := range [2][]*protos.HistoryEvent{
-		(rs.GetOldEvents()),
-		(rs.GetNewEvents()),
+		rs.GetOldEvents(),
+		rs.GetNewEvents(),
 	} {
 		for _, e := range events {
 			if e.GetTimerCreated() != nil {

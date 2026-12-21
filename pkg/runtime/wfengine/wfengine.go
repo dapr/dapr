@@ -40,6 +40,7 @@ import (
 	"github.com/dapr/dapr/pkg/runtime/wfengine/wfregistrar"
 	"github.com/dapr/dapr/pkg/security"
 	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/durabletask-go/backend/historysigning"
 	"github.com/dapr/kit/crypto/spiffe/signer"
 	"github.com/dapr/kit/logger"
 )
@@ -150,6 +151,11 @@ func New(opts Options) (Interface, error) {
 		// is a misconfiguration. Signing requires mTLS for the SPIFFE identity
 		// used as the signing key.
 		return nil, errors.New("WorkflowHistorySigning feature flag is enabled but mTLS is not configured; workflow history signing requires mTLS to be active")
+	} else if _, err := historysigning.Sign(s, historysigning.SignOptions{RawEvents: [][]byte{nil}}); err != nil {
+		// Fail at startup rather than on the first workflow, for example when
+		// the workload key algorithm is not supported for history signing.
+		// The probe signs one empty event and stores nothing.
+		return nil, fmt.Errorf("WorkflowHistorySigning feature flag is enabled but the workload identity cannot sign workflow history: %w", err)
 	}
 
 	// Scheduler-enforced concurrency limits gate per job delivery, which
