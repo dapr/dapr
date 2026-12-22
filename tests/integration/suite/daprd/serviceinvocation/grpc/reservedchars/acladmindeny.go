@@ -18,15 +18,15 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -49,15 +49,14 @@ func init() {
 	suite.Register(new(acladmindenygrpc))
 }
 
-// acladmindenygrpc is the gRPC-client counterpart of acladmindeny: default
-// action allow, explicit deny rules on /admin (exact) and /admin/*
-// (wildcard prefix), verifying the ACL evaluates the exact trailing-slash
-// preserving normalized method the app receives (dapr/dapr#7686,
-// dapr/dapr#9833).
+// acladmindenygrpc is the gRPC API counterpart of acladmindeny. The callee
+// is an HTTP app, so the ACL matches the operation as the app routes it
+// (decoded, with and without ";" parameters).
 type acladmindenygrpc struct {
-	caller    *procdaprd.Daprd
-	callee    *procdaprd.Daprd
-	adminHits *atomic.Int64
+	callerExact    *procdaprd.Daprd
+	callerWildcard *procdaprd.Daprd
+	callee         *procdaprd.Daprd
+	adminHits      *atomic.Int64
 }
 
 func (r *acladmindenygrpc) Setup(t *testing.T) []framework.Option {
@@ -66,11 +65,10 @@ func (r *acladmindenygrpc) Setup(t *testing.T) []framework.Option {
 
 	handler := http.NewServeMux()
 	handler.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasPrefix(req.URL.Path, "/admin") {
+			adminHits.Add(1)
+		}
 		w.Write([]byte("path:" + req.URL.Path))
-	})
-	handler.HandleFunc("/admin/", func(w http.ResponseWriter, req *http.Request) {
-		adminHits.Add(1)
-		w.Write([]byte("admin"))
 	})
 	srv := prochttp.New(t, prochttp.WithHandler(handler))
 
@@ -89,14 +87,27 @@ func (r *acladmindenygrpc) Setup(t *testing.T) []framework.Option {
 		scheduler.WithID("dapr-scheduler-server-0"),
 	)
 
-	r.caller = procdaprd.New(t)
-	callerAppID := r.caller.AppID()
+	callerExactID := uuid.New().String()
+	callerWildcardID := uuid.New().String()
+	calleeID := uuid.New().String()
+
+	policy := func(appID, operation string) configapi.AppPolicySpec {
+		return configapi.AppPolicySpec{
+			AppName:       appID,
+			DefaultAction: "allow",
+			TrustDomain:   "public",
+			Namespace:     "default",
+			AppOperationActions: []configapi.AppOperationAction{
+				{Operation: operation, HTTPVerb: []string{"*"}, Action: "deny"},
+			},
+		}
+	}
 
 	cnf := configapi.Configuration{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "dapr.io/v1alpha1", Kind: "Configuration"},
 		ObjectMeta: metav1.ObjectMeta{Name: "acl-admin-deny-config-grpc", Namespace: "default"},
 		Spec: configapi.ConfigurationSpec{
-			NameResolutionSpec: &configapi.NameResolutionSpec{Component: "mdns"},
+			NameResolutionSpec: procdaprd.NameResolutionSpec(t),
 			MTLSSpec: &configapi.MTLSSpec{
 				ControlPlaneTrustDomain: "localhost",
 				SentryAddress:           sen.Address(),
@@ -105,16 +116,8 @@ func (r *acladmindenygrpc) Setup(t *testing.T) []framework.Option {
 				DefaultAction: "allow",
 				TrustDomain:   "public",
 				AppPolicies: []configapi.AppPolicySpec{
-					{
-						AppName:       callerAppID,
-						DefaultAction: "allow",
-						TrustDomain:   "public",
-						Namespace:     "default",
-						AppOperationActions: []configapi.AppOperationAction{
-							{Operation: "/admin", HTTPVerb: []string{"*"}, Action: "deny"},
-							{Operation: "/admin/*", HTTPVerb: []string{"*"}, Action: "deny"},
-						},
-					},
+					policy(callerExactID, "/admin"),
+					policy(callerWildcardID, "/admin/*"),
 				},
 			},
 		},
@@ -126,6 +129,11 @@ func (r *acladmindenygrpc) Setup(t *testing.T) []framework.Option {
 			"default",
 			sen.Port(),
 		),
+		kubernetes.WithDaprPods(t, "default", map[string]string{
+			callerExactID:    "acl-admin-deny-config-grpc",
+			callerWildcardID: "acl-admin-deny-config-grpc",
+			calleeID:         "acl-admin-deny-config-grpc",
+		}),
 		kubernetes.WithClusterDaprConfigurationList(t, &configapi.ConfigurationList{
 			TypeMeta: metav1.TypeMeta{APIVersion: "dapr.io/v1alpha1", Kind: "ConfigurationList"},
 			Items:    []configapi.Configuration{cnf},
@@ -154,30 +162,24 @@ func (r *acladmindenygrpc) Setup(t *testing.T) []framework.Option {
 		return append(opts, extra...)
 	}
 
-	// Callee is an HTTP app so the deny rule is exercised across the
-	// same constructRequest URL-building path used by real HTTP apps.
-	r.callee = procdaprd.New(t, daprdOpts(procdaprd.WithAppPort(srv.Port()))...)
-	r.caller = procdaprd.New(t, daprdOpts(procdaprd.WithAppID(callerAppID))...)
+	r.callee = procdaprd.New(t, daprdOpts(
+		procdaprd.WithAppID(calleeID),
+		procdaprd.WithAppPort(srv.Port()),
+	)...)
+	r.callerExact = procdaprd.New(t, daprdOpts(procdaprd.WithAppID(callerExactID))...)
+	r.callerWildcard = procdaprd.New(t, daprdOpts(procdaprd.WithAppID(callerWildcardID))...)
 
 	return []framework.Option{
-		framework.WithProcesses(srv, sen, kubeapi, pl, sch, op, r.callee, r.caller),
+		framework.WithProcesses(srv, sen, kubeapi, pl, sch, op, r.callee, r.callerExact, r.callerWildcard),
 	}
 }
 
 func (r *acladmindenygrpc) Run(t *testing.T, ctx context.Context) {
-	r.caller.WaitUntilRunning(t, ctx)
+	r.callerExact.WaitUntilRunning(t, ctx)
+	r.callerWildcard.WaitUntilRunning(t, ctx)
 	r.callee.WaitUntilRunning(t, ctx)
 
-	//nolint:staticcheck
-	conn, err := grpc.DialContext(ctx, r.caller.GRPCAddress(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithBlock(),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	client := rtv1.NewDaprClient(conn)
-
-	invoke := func(t *testing.T, method string) (string, codes.Code) {
+	invoke := func(t *testing.T, client rtv1.DaprClient, method string) (string, codes.Code) {
 		t.Helper()
 		resp, err := client.InvokeService(ctx, &rtv1.InvokeServiceRequest{
 			Id: r.callee.AppID(),
@@ -187,39 +189,50 @@ func (r *acladmindenygrpc) Run(t *testing.T, ctx context.Context) {
 			},
 		})
 		if err != nil {
-			return status.Convert(err).Message(), status.Convert(err).Code()
+			return status.Convert(err).Message(), status.Code(err)
 		}
 		return string(resp.GetData().GetValue()), codes.OK
 	}
 
-	t.Run("sanity: unrelated path allowed by default action", func(t *testing.T) {
-		_, code := invoke(t, "public")
-		assert.Equal(t, codes.OK, code)
-	})
+	// A call the callee's ACL denies fails with Internal on the gRPC API.
+	for name, test := range map[string]struct {
+		client rtv1.DaprClient
+		code   map[string]codes.Code
+	}{
+		"deny /admin": {
+			client: r.callerExact.GRPCClient(t, ctx),
+			code: map[string]codes.Code{
+				"public":        codes.OK,
+				"admin":         codes.Internal,
+				"admin/":        codes.Internal,
+				"admin/secret/": codes.Internal,
+				"../admin/":     codes.Internal,
+			},
+		},
+		"deny /admin/* only": {
+			client: r.callerWildcard.GRPCClient(t, ctx),
+			code: map[string]codes.Code{
+				"public/":           codes.OK,
+				"admin":             codes.Internal,
+				"admin/":            codes.Internal,
+				"admin/secret":      codes.Internal,
+				"admin/secret/":     codes.Internal,
+				"admin/secret;x/":   codes.Internal,
+				"../admin/secret/":  codes.Internal,
+				"admin/../public/":  codes.OK,
+				"/admin/secret/":    codes.Internal,
+				"admin//secret//":   codes.Internal,
+				"admin/./secret/./": codes.Internal,
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for method, code := range test.code {
+				body, got := invoke(t, test.client, method)
+				assert.Equalf(t, code, got, "method %q, response: %s", method, body)
+			}
+		})
+	}
 
-	t.Run("exact deny: admin with trailing slash is denied", func(t *testing.T) {
-		body, code := invoke(t, "admin/")
-		assert.Equalf(t, codes.Internal, code, "callee received: %s", body)
-	})
-
-	t.Run("wildcard deny: admin subpath with trailing slash is denied", func(t *testing.T) {
-		body, code := invoke(t, "admin/secret/")
-		assert.Equalf(t, codes.Internal, code, "callee received: %s", body)
-	})
-
-	t.Run("traversal into admin with trailing slash still denied", func(t *testing.T) {
-		// gRPC methods are a plain string field, not a URL, so "../admin/"
-		// is sent to daprd exactly as written (no client-side collapsing).
-		// NormalizeMethod strips the leading "../" on a rootless relative
-		// path, normalizing this to "admin/", which the exact deny still
-		// matches.
-		body, code := invoke(t, "../admin/")
-		assert.Equalf(t, codes.Internal, code,
-			"should normalize to admin/ and be denied: callee received: %s", body)
-	})
-
-	t.Run("callee /admin/ handler was never reached", func(t *testing.T) {
-		assert.Equalf(t, int64(0), r.adminHits.Load(),
-			"the /admin/ handler was hit %d times — ACL bypass detected!", r.adminHits.Load())
-	})
+	assert.Equalf(t, int64(0), r.adminHits.Load(), "callee received an admin path %d times", r.adminHits.Load())
 }

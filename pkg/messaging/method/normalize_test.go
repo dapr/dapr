@@ -136,7 +136,7 @@ func TestNormalizeMethod(t *testing.T) {
 	t.Run("root slash stays as empty", func(t *testing.T) {
 		got, err := NormalizeMethod("/")
 		require.NoError(t, err)
-		assert.Equal(t, "", got)
+		assert.Empty(t, got)
 	})
 }
 

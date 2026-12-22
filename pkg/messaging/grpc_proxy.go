@@ -184,7 +184,9 @@ func (p *proxy) intercept(ctx context.Context, fullName string, fromApp bool) (c
 		// A percent-encoded name is refused for the same reason: a server
 		// which decodes the path would route a method other than the one
 		// checked, and protobuf identifiers never contain a percent sign.
-		if normalizedName != fullName || strings.ContainsRune(fullName, '%') {
+		// NormalizeMethod keeps a trailing slash, which no gRPC full method
+		// name has, so it is refused here.
+		if normalizedName != fullName || strings.HasSuffix(fullName, "/") || strings.ContainsRune(fullName, '%') {
 			return ctx, nil, nil, nopTeardown, status.Errorf(codes.InvalidArgument, "invalid method: not in normalized form: %q", fullName)
 		}
 

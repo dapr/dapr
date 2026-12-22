@@ -549,3 +549,61 @@ func TestHTTPMetricsPathMatchingNormalizationDedup(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "/orders", matchedPath)
 }
+
+func TestHTTPMetricsPathMatchingTrailingSlash(t *testing.T) {
+	newMetrics := func(t *testing.T, paths []string, legacy bool) (*httpMetrics, *view.Meter) {
+		t.Helper()
+		testHTTP := newHTTPMetrics()
+		meter := view.NewMeter()
+		meter.Start()
+		t.Cleanup(meter.Stop)
+		require.NoError(t, testHTTP.Init(meter, "fakeID", NewHTTPMonitoringConfig(paths, legacy, false), config.LoadDefaultConfiguration().GetMetricsSpec().GetLatencyDistribution(log)))
+		return testHTTP, &meter
+	}
+
+	t.Run("low cardinality: a trailing slash matches the rule without it", func(t *testing.T) {
+		testHTTP, _ := newMetrics(t, []string{"/orders/{id}", "/items/{id}/"}, false)
+		for path, want := range map[string]string{
+			"/orders/5":                          "/orders/{id}",
+			"/orders/5/":                         "/orders/{id}",
+			"orders/5/":                          "/orders/{id}",
+			"/v1.0/invoke/app/method/orders/5/":  "/v1.0/invoke/{app_id}/method/orders/{id}",
+			"/items/5/":                          "/items/{id}/",
+			"/items/5/x/":                        "/items/{id}/",
+			"/basket/":                           "",
+			"/v1.0/invoke/app/method/basket/5/":  "",
+			"/v1.0/invoke/app/method/orders/5/6": "",
+		} {
+			assert.Equalf(t, want, testHTTP.getMetricsPath(path), "path %q", path)
+		}
+	})
+
+	t.Run("root registered: a trailing slash matches the rule without it, not the root", func(t *testing.T) {
+		testHTTP, _ := newMetrics(t, []string{"/orders/{id}", "/"}, false)
+		assert.Equal(t, "/orders/{id}", testHTTP.getMetricsPath("/orders/5/"))
+		assert.Equal(t, "/", testHTTP.getMetricsPath("/basket/"))
+	})
+
+	t.Run("increased cardinality: a trailing slash matches the rule without it", func(t *testing.T) {
+		testHTTP, _ := newMetrics(t, []string{"/orders/{id}"}, true)
+		assert.Equal(t, "/orders/{id}", testHTTP.getMetricsPath("/orders/5/"))
+		assert.Equal(t, "/basket/5/", testHTTP.getMetricsPath("/basket/5/"))
+	})
+
+	t.Run("client metrics record the rule for a path with a trailing slash", func(t *testing.T) {
+		for _, legacy := range []bool{false, true} {
+			t.Run(strconv.FormatBool(legacy), func(t *testing.T) {
+				testHTTP, meter := newMetrics(t, []string{"/orders/{id}"}, legacy)
+				testHTTP.ClientRequestStarted(t.Context(), http.MethodGet, "orders/5/", 0)
+				testHTTP.ClientRequestCompleted(t.Context(), http.MethodGet, "/orders/5/", "200", 0, 1)
+
+				for _, name := range []string{"http/client/sent_bytes", "http/client/completed_count", "http/client/roundtrip_latency"} {
+					rows, err := (*meter).RetrieveData(name)
+					require.NoError(t, err)
+					require.Lenf(t, rows, 1, "view %s", name)
+					assert.Equalf(t, "/orders/{id}", getPathTag(rows[0]), "view %s", name)
+				}
+			})
+		}
+	})
+}

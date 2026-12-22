@@ -213,6 +213,89 @@ func TestCallLocalValidateACLHTTPVerb(t *testing.T) {
 	}
 }
 
+// TestCallLocalValidateACLTrailingSlash sends methods straight to the callee,
+// as a caller that skips its own sidecar's normalization could, and checks
+// that a "/admin/*" deny rule still applies with any trailing slash form.
+func TestCallLocalValidateACLTrailingSlash(t *testing.T) {
+	accessControlList, err := acl.ParseAccessControlSpec(&config.AccessControlSpec{
+		DefaultAction: config.AllowAccess,
+		TrustDomain:   "example.org",
+		AppPolicies: []config.AppPolicySpec{{
+			AppName:       "caller",
+			DefaultAction: config.AllowAccess,
+			TrustDomain:   "example.org",
+			Namespace:     "ns1",
+			AppOperationActions: []config.AppOperation{{
+				Operation: "/admin/*",
+				HTTPVerb:  []string{"*"},
+				Action:    config.DenyAccess,
+			}},
+		}},
+	}, true)
+	require.NoError(t, err)
+
+	ctx := test.GenPKI(t, test.PKIOptions{
+		LeafID:   spiffeid.RequireFromString("spiffe://example.org/ns/ns1/callee"),
+		ClientID: spiffeid.RequireFromString("spiffe://example.org/ns/ns1/caller"),
+	}).ClientGRPCCtx(t)
+
+	denied := []string{
+		"admin/secret",
+		"admin/secret/",
+		"admin/secret//",
+		"admin/secret/./",
+		"admin//secret//",
+		"./admin/secret/",
+		"x/../admin/secret/",
+		"../admin/secret/",
+		"/admin/secret/",
+		"admin/secret/a/../",
+		"admin/x/../",
+	}
+	allowed := map[string]string{
+		"public/":    "public/",
+		"public//":   "public/",
+		"admin/a/b/": "admin/a/b/",
+	}
+
+	for name, appProtocol := range map[string]protocol.Protocol{
+		"http app": protocol.HTTPProtocol,
+		"grpc app": protocol.GRPCProtocol,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeAPI := &api{
+				Universal: universal.New(universal.Options{
+					AppID:               "callee",
+					AppConnectionConfig: config.AppConnectionConfig{Protocol: appProtocol},
+				}),
+				accessControlList: accessControlList,
+			}
+			call := func(method string) (*invokev1.InvokeMethodRequest, error) {
+				req, err := invokev1.FromInternalInvokeRequest(&internalv1pb.InternalInvokeRequest{
+					Ver: internalv1pb.APIVersion_V1,
+					Message: &commonv1pb.InvokeRequest{
+						Method:        method,
+						HttpExtension: &commonv1pb.HTTPExtension{Verb: commonv1pb.HTTPExtension_GET},
+					},
+				})
+				require.NoError(t, err)
+				t.Cleanup(func() { req.Close() })
+				return req, fakeAPI.callLocalValidateACL(ctx, req)
+			}
+
+			for _, method := range denied {
+				_, err := call(method)
+				assert.Equalf(t, codes.PermissionDenied, status.Code(err), "method %q", method)
+			}
+			for method, want := range allowed {
+				req, err := call(method)
+				require.NoErrorf(t, err, "method %q", method)
+				assert.Equalf(t, want, req.Message().GetMethod(), "method %q is sent to the app as", method)
+			}
+		})
+	}
+}
+
 func TestCallActorIdentityMetadata(t *testing.T) {
 	spoofed := func() map[string]*internalv1pb.ListStringValue {
 		return internalv1pb.MetadataToInternalMetadata(map[string][]string{

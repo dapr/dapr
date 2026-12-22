@@ -15,6 +15,7 @@ limitations under the License.
 package acl
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -737,3 +738,118 @@ func Test_isOperationAllowedByAccessControlPolicyEncoded(t *testing.T) {
 // runtime. Normalization is the responsibility of the service invocation
 // entry points (NormalizeMethod). The behavior previously tested here is
 // covered by pkg/method.TestNormalizeMethod.
+
+func Test_isOperationAllowedByAccessControlPolicyTrailingSlash(t *testing.T) {
+	td := spiffeid.RequireTrustDomainFromString("public")
+	spiffeID, err := spiffe.FromStrings(td, "ns1", app1)
+	require.NoError(t, err)
+
+	parse := func(t *testing.T, isHTTP bool, defaultAction, ruleAction string, ops ...string) *config.AccessControlList {
+		t.Helper()
+		rules := make([]config.AppOperation, 0, len(ops))
+		for _, op := range ops {
+			rules = append(rules, config.AppOperation{Action: ruleAction, HTTPVerb: []string{"*"}, Operation: op})
+		}
+		acl, err := ParseAccessControlSpec(&config.AccessControlSpec{
+			DefaultAction: defaultAction,
+			TrustDomain:   "public",
+			AppPolicies: []config.AppPolicySpec{{
+				AppName:             app1,
+				DefaultAction:       defaultAction,
+				TrustDomain:         "public",
+				Namespace:           "ns1",
+				AppOperationActions: rules,
+			}},
+		}, isHTTP)
+		require.NoError(t, err)
+		return acl
+	}
+
+	tests := map[string]struct {
+		defaultAction string
+		ruleAction    string
+		rules         []string
+		allowed       map[string]bool
+	}{
+		"deny /admin/* only": {
+			defaultAction: config.AllowAccess,
+			ruleAction:    config.DenyAccess,
+			rules:         []string{"/admin/*"},
+			allowed: map[string]bool{
+				"/admin/secret": false,
+				"/admin":        false,
+				"/admin/a/b":    true,
+				"/public":       true,
+				"admin/secret":  false,
+			},
+		},
+		"deny /admin only": {
+			defaultAction: config.AllowAccess,
+			ruleAction:    config.DenyAccess,
+			rules:         []string{"/admin"},
+			allowed: map[string]bool{
+				"/admin":        false,
+				"/admin/secret": false,
+				"/public":       true,
+			},
+		},
+		"allow /orders/* only": {
+			defaultAction: config.DenyAccess,
+			ruleAction:    config.AllowAccess,
+			rules:         []string{"/orders/*"},
+			allowed: map[string]bool{
+				"/orders/5":   true,
+				"/orders":     true,
+				"/orders/5/6": false,
+				"/admin":      false,
+			},
+		},
+		"allow /public only": {
+			defaultAction: config.DenyAccess,
+			ruleAction:    config.AllowAccess,
+			rules:         []string{"/public"},
+			allowed: map[string]bool{
+				"/public": true,
+				"/admin":  false,
+			},
+		},
+	}
+
+	for name, test := range tests {
+		for _, isHTTP := range []bool{true, false} {
+			verb := common.HTTPExtension_NONE
+			if isHTTP {
+				verb = common.HTTPExtension_GET
+			}
+			t.Run(fmt.Sprintf("%s isHTTP=%t", name, isHTTP), func(t *testing.T) {
+				acl := parse(t, isHTTP, test.defaultAction, test.ruleAction, test.rules...)
+				for op, allowed := range test.allowed {
+					got, _ := isOperationAllowedByAccessControlPolicy(spiffeID, op, verb, isHTTP, acl)
+					assert.Equalf(t, allowed, got, "operation %q", op)
+					got, _ = isOperationAllowedByAccessControlPolicy(spiffeID, op+"/", verb, isHTTP, acl)
+					assert.Equalf(t, allowed, got, "operation %q", op+"/")
+				}
+			})
+		}
+	}
+
+	t.Run("root is not trimmed", func(t *testing.T) {
+		for _, isHTTP := range []bool{true, false} {
+			acl := parse(t, isHTTP, config.DenyAccess, config.AllowAccess, "/")
+			got, _ := isOperationAllowedByAccessControlPolicy(spiffeID, "/", common.HTTPExtension_GET, isHTTP, acl)
+			assert.Truef(t, got, "isHTTP=%t", isHTTP)
+		}
+	})
+
+	t.Run("http path parameters before a trailing slash", func(t *testing.T) {
+		acl := parse(t, true, config.AllowAccess, config.DenyAccess, "/admin/*")
+		for op, allowed := range map[string]bool{
+			"/admin/secret;x/": false,
+			"/admin/secret/;x": false,
+			"/public;x/":       true,
+		} {
+			got, _ := isOperationAllowedByAccessControlPolicy(spiffeID, op, common.HTTPExtension_GET, true, acl)
+			assert.Equalf(t, allowed, got, "operation %q", op)
+		}
+	})
+}
