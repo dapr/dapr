@@ -1232,6 +1232,46 @@ func TestV1DirectMessagingHeadersBeforeBody(t *testing.T) {
 	})
 }
 
+func TestV1DirectMessagingFailsAfterStatusWritten(t *testing.T) {
+	mockDirectMessaging := new(daprt.MockDirectMessaging)
+	fakeServer := newFakeHTTPServer()
+	testAPI := &api{
+		directMessaging: mockDirectMessaging,
+		universal: universal.New(universal.Options{
+			CompStore: compstore.New(),
+			// failingApp has a retry policy.
+			Resiliency: resiliency.FromConfigurations(logger.NewLogger("messaging.test"), testResiliency),
+		}),
+	}
+	fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+	t.Cleanup(fakeServer.Shutdown)
+
+	// As the app channel does for an event stream through the app's own
+	// sidecar: it writes the app's status and headers to the caller, then
+	// the app fails before its first event.
+	mockDirectMessaging.
+		On(
+			"Invoke",
+			mock.MatchedBy(matchContextInterface),
+			mock.MatchedBy(func(b string) bool { return b == "failingApp" }),
+			mock.AnythingOfType("*v1.InvokeMethodRequest"),
+		).
+		Run(func(args mock.Arguments) {
+			w := args.Get(2).(*invokev1.InvokeMethodRequest).HTTPResponseWriter()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+		}).
+		Return(nil, errors.New("the app closed the connection"))
+
+	resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/failingApp/method/fakeMethod", nil, nil, "Accept", "text/event-stream")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "text/event-stream", resp.ContentType)
+	// Neither a retry's events nor an error is added to the stream.
+	assert.Empty(t, string(resp.RawBody))
+	mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+}
+
 func getFakeDirectMessageResponse() *invokev1.InvokeMethodResponse {
 	return getFakeDirectMessageResponseWithStatusCode(http.StatusOK)
 }

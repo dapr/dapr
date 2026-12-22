@@ -38,6 +38,7 @@ import (
 	"github.com/dapr/dapr/pkg/messages/errorcodes"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
+	"github.com/dapr/dapr/pkg/responsewriter"
 	"github.com/dapr/dapr/pkg/sse"
 )
 
@@ -121,6 +122,12 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// For an event stream, the app channel can write the response straight
+	// to w. Once it has written the status, the response is the caller's:
+	// it can be neither retried nor replaced with an error.
+	rw := responsewriter.EnsureResponseWriter(w)
+	w = rw
+
 	var policyDef *resiliency.PolicyDefinition
 	switch {
 	case strings.HasPrefix(targetID, "http://") || strings.HasPrefix(targetID, "https://"):
@@ -164,6 +171,10 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 	// Since we don't want to return the actual error, we have to extract several things in order to construct our response.
 	resp, err := policyRunner(func(ctx context.Context) (*invokev1.InvokeMethodResponse, error) {
 		rResp, rErr := a.directMessaging.Invoke(ctx, targetID, req)
+		if rErr != nil && rw.Written() {
+			success.Store(true)
+			return nil, backoff.Permanent(rErr)
+		}
 		if rErr != nil {
 			// Allowlist policies that are applied on the callee side can return a Permission Denied error.
 			// For everything else, treat it as a gRPC transport error
