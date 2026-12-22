@@ -368,6 +368,8 @@ func (o *orchestrator) resetForPurgedInstance() {
 }
 
 func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginestate.State, turn *todo.Durable) error {
+	o.decideRetention(state)
+
 	// generate and run a state store operation that saves all changes
 	req, err := state.GetSaveRequest(o.actorID)
 	if err != nil {
