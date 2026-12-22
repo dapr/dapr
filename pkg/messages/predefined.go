@@ -94,6 +94,7 @@ var (
 	ErrActorReminderOpActorNotHosted = APIError{"operations on actor reminders are only possible on hosted actor types", errorcodes.ActorReminderNonHosted, http.StatusForbidden, grpcCodes.PermissionDenied}
 	ErrActorTypeReserved             = APIError{"actor type %q is reserved for the Dapr workflow runtime; direct actor API access is not permitted", errorcodes.ActorTypeReserved, http.StatusForbidden, grpcCodes.PermissionDenied}
 	ErrActorRuntimeNotFound          = APIError{`the state store is not configured to use the actor runtime. Have you set the - name: actorStateStore value: "true" in your state store component file?`, errorcodes.ActorRuntimeNotFound, http.StatusInternalServerError, grpcCodes.Internal}
+	ErrActorStateStoreNotFound       = APIError{"actor type %s is bound to state store %s, which is not loaded", errorcodes.ActorStateStoreNotFound, http.StatusInternalServerError, grpcCodes.Internal}
 	ErrActorNoAppChannel             = APIError{"app channel is not initialized", errorcodes.ErrActorNoAppChannel, http.StatusBadRequest, grpcCodes.Unavailable}
 	ErrActorInstanceMissing          = APIError{"actor instance is missing", errorcodes.ActorInstanceMissing, http.StatusBadRequest, grpcCodes.Internal}
 	ErrActorInvoke                   = APIError{"error invoke actor method: %s", errorcodes.ActorInvokeMethod, http.StatusInternalServerError, grpcCodes.Internal}
@@ -149,4 +150,15 @@ var (
 	ErrConversationInvalidParams = APIError{"failed conversing with component %s: invalid params: %s", errorcodes.ConversationInvalidParms, http.StatusBadRequest, grpcCodes.InvalidArgument}
 	ErrConversationInvoke        = APIError{"failed conversing with component %s: %s", errorcodes.ConversationInvoke, http.StatusInternalServerError, grpcCodes.Internal}
 	ErrConversationMissingInputs = APIError{"failed conversing with component %s: missing inputs in request", errorcodes.ConversationMissingInputs, http.StatusBadRequest, grpcCodes.InvalidArgument}
+
+	// Binary Store
+	ErrBinaryStoreNotFound     = APIError{"failed finding binary store component %s", errorcodes.BinaryStoreNotFound, http.StatusBadRequest, grpcCodes.InvalidArgument}
+	ErrBinaryStoreNameMissing  = APIError{"file name is required", errorcodes.BinaryStoreNameMissing, http.StatusBadRequest, grpcCodes.InvalidArgument}
+	ErrBinaryStoreSet          = APIError{"failed storing binary file %q in component %s: %s", errorcodes.BinaryStoreSet, http.StatusInternalServerError, grpcCodes.Internal}
+	ErrBinaryStoreGet          = APIError{"failed retrieving binary file %q from component %s: %s", errorcodes.BinaryStoreGet, http.StatusInternalServerError, grpcCodes.Internal}
+	ErrBinaryStoreDelete       = APIError{"failed deleting binary file %q from component %s: %s", errorcodes.BinaryStoreDelete, http.StatusInternalServerError, grpcCodes.Internal}
+	ErrBinaryStoreFileNotFound = APIError{"binary file %q not found in component %s", errorcodes.BinaryStoreFileNotFound, http.StatusNotFound, grpcCodes.NotFound}
+	ErrBinaryStoreFileExists   = APIError{"binary file %q already exists in component %s", errorcodes.BinaryStoreFileExists, http.StatusConflict, grpcCodes.AlreadyExists}
+	ErrBinaryStoreTooLarge     = APIError{"binary file %q exceeds the maximum size allowed by component %s", errorcodes.BinaryStoreFileTooLarge, http.StatusRequestEntityTooLarge, grpcCodes.ResourceExhausted}
+	ErrBinaryStoreFull         = APIError{"component %s cannot store binary file %q: store is full", errorcodes.BinaryStoreFull, http.StatusInsufficientStorage, grpcCodes.ResourceExhausted}
 )

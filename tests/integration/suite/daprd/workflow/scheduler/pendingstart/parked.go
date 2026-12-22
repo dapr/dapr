@@ -88,5 +88,9 @@ func (p *parked) Run(t *testing.T, ctx context.Context) {
 	meta, err = client.WaitForWorkflowCompletion(ctx, api.InstanceID(instanceID))
 	require.NoError(t, err)
 	assert.Equal(t, api.RUNTIME_STATUS_COMPLETED, meta.GetRuntimeStatus())
-	assert.Positive(t, p.workflow.Dapr().Metrics(t, ctx).SumWithLabels("dapr_runtime_workflow_local_wake_count", "status:pending_start_redriven"))
+	// The metric is recorded after the reminder create returns, which can be
+	// after the workflow it fires has completed.
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Positive(c, p.workflow.Dapr().Metrics(c, ctx).SumWithLabels("dapr_runtime_workflow_local_wake_count", "status:pending_start_redriven"))
+	}, 10*time.Second, 10*time.Millisecond)
 }

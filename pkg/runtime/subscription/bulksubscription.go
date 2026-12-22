@@ -18,12 +18,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-
-	"github.com/google/uuid"
+	"strings"
 
 	"github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
+	diag "github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/resiliency"
 	rtpubsub "github.com/dapr/dapr/pkg/runtime/pubsub"
 	"github.com/dapr/dapr/pkg/runtime/subscription/todo"
@@ -71,6 +71,12 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 	}
 
 	bulkHandler := func(ctx context.Context, msg *contribpubsub.BulkMessage) ([]contribpubsub.BulkSubscribeResponseEntry, error) {
+		if !s.deliveryAllowed(msg.Topic) {
+			log.Debugf("dropping messages from protected topic %s received by bulk subscription to topic %s on pubsub %s", msg.Topic, topic, psName)
+			diag.DefaultComponentMonitoring.BulkPubsubIngressEventEntries(ctx, psName, msg.Topic, string(contribpubsub.Drop), int64(len(msg.Entries)))
+			return nil, nil
+		}
+
 		if msg.Metadata == nil {
 			msg.Metadata = make(map[string]string, 1)
 		}
@@ -118,7 +124,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 
 			entryIdIndexMap[message.EntryId] = i
 			if rawPayload {
-				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &(msg.Entries[i]), i, string(message.Event))
+				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, string(message.Event))
 				if routeErr != nil {
 					hasAnyError = true
 					continue
@@ -129,7 +135,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 					message.ContentType = "application/octet-stream"
 				}
 
-				todo.PopulateBulkSubcribedMessage(&(msg.Entries[i]), dataB64, &routePathBulkMessageMap, rPath, i, msg, false, psName, message.ContentType, namespacedConsumer, s.namespace)
+				todo.PopulateBulkSubcribedMessage(&msg.Entries[i], dataB64, &routePathBulkMessageMap, rPath, i, msg, false, psName, message.ContentType, namespacedConsumer, s.namespace)
 			} else {
 				var cloudEvent map[string]any
 
@@ -163,7 +169,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 					continue
 				}
 
-				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &(msg.Entries[i]), i, cloudEvent)
+				rPath, routeErr := s.getRouteIfProcessable(ctx, &bulkSubCallData, route, &msg.Entries[i], i, cloudEvent)
 				if routeErr != nil {
 					hasAnyError = true
 					continue
@@ -173,7 +179,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 					message.ContentType = contenttype.CloudEventContentType
 				}
 
-				todo.PopulateBulkSubcribedMessage(&(msg.Entries[i]), cloudEvent, &routePathBulkMessageMap, rPath, i, msg, true, psName, message.ContentType, namespacedConsumer, s.namespace)
+				todo.PopulateBulkSubcribedMessage(&msg.Entries[i], cloudEvent, &routePathBulkMessageMap, rPath, i, msg, true, psName, message.ContentType, namespacedConsumer, s.namespace)
 			}
 		}
 
@@ -196,7 +202,6 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 		if hasAnyError {
 			// Sending msg to dead letter queue.
 			// If no DLQ is configured, return error for backwards compatibility (component-level retry).
-			bulkSubDiag.SetRetryReported()
 			dlqErr := s.sendBulkToDLQIfConfigured(ctx, &bulkSubCallData, msg, false, route)
 			if dlqErr != nil {
 				todo.ReportBulkSubDiagnostics(ctx, topic, bulkSubDiag)
@@ -222,7 +227,35 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 		return bulkSubscriber.BulkSubscribe(ctx, req, bulkHandler)
 	}
 
-	return rtpubsub.NewDefaultBulkSubscriber(s.pubsub.Component).BulkSubscribe(ctx, req, bulkHandler)
+	return rtpubsub.NewDefaultBulkSubscriber(deliveryFilter{PubSub: s.pubsub.Component, s: s}).BulkSubscribe(ctx, req, bulkHandler)
+}
+
+// deliveryAllowed returns whether a message which the component reports as
+// coming from msgTopic may be delivered to this subscription.
+func (s *Subscription) deliveryAllowed(msgTopic string) bool {
+	if s.pubsub.NamespaceScoped {
+		msgTopic = strings.Replace(msgTopic, s.namespace, "", 1)
+	}
+	return rtpubsub.IsDeliveryAllowed(s.topic, msgTopic, s.pubsub)
+}
+
+// deliveryFilter drops messages which may not be delivered to the
+// subscription before the default bulk subscriber batches them, because a
+// batch no longer carries the topic of each entry.
+type deliveryFilter struct {
+	contribpubsub.PubSub
+	s *Subscription
+}
+
+func (f deliveryFilter) Subscribe(ctx context.Context, req contribpubsub.SubscribeRequest, handler contribpubsub.Handler) error {
+	return f.PubSub.Subscribe(ctx, req, func(ctx context.Context, msg *contribpubsub.NewMessage) error {
+		if !f.s.deliveryAllowed(msg.Topic) {
+			log.Debugf("dropping message from protected topic %s received by bulk subscription to topic %s on pubsub %s", msg.Topic, f.s.topic, f.s.pubsubName)
+			diag.DefaultComponentMonitoring.BulkPubsubIngressEventEntries(ctx, f.s.pubsubName, msg.Topic, string(contribpubsub.Drop), 1)
+			return nil
+		}
+		return handler(ctx, msg)
+	})
 }
 
 // sendBulkToDLQIfConfigured sends the message to the dead letter queue if configured.
@@ -238,7 +271,11 @@ func (s *Subscription) sendBulkToDLQIfConfigured(ctx context.Context, bulkSubCal
 		}
 	}
 
-	bscData.BulkSubDiag.AddRetriesIfNotReported(int64(len(msg.Entries)))
+	// Entries that failed delivery were already counted as retries by the
+	// postman, so only count them here when none were delivered.
+	if sendAllEntries {
+		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, int64(len(msg.Entries)))
+	}
 
 	return errors.New("failed to send to DLQ as DLQ was not configured")
 }
@@ -286,17 +323,9 @@ func (s *Subscription) createEnvelopeAndInvokeSubscriber(ctx context.Context, bu
 ) error {
 	bscData := *bulkSubCallData
 
-	var id string
-
-	idObj, err := uuid.NewRandom()
-	if err != nil {
-		id = idObj.String()
-	}
-
 	psm.PubSubMessages = psm.PubSubMessages[:psm.Length]
 	psm.Path = path
 	envelope := rtpubsub.NewBulkSubscribeEnvelope(&rtpubsub.BulkSubscribeEnvelope{
-		ID:       id,
 		Topic:    bscData.Topic,
 		Pubsub:   bscData.PsName,
 		Metadata: msg.Metadata,
@@ -331,7 +360,13 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 		data = data[:n]
 	}
 
-	bscData.BulkSubDiag.AddDeadLettered(int64(len(data)))
+	bscData.BulkSubDiag.AddStatusCount(contribpubsub.Drop, int64(len(data)))
+	if !sendAllEntries {
+		// Entries whose delivery failed were counted as retries by the postman.
+		// Entries that failed before delivery, such as on an invalid event or a
+		// routing error, were not, but are taken out of the retry count too.
+		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, -int64(len(data)))
+	}
 
 	req := &contribpubsub.BulkPublishRequest{
 		Entries:    data,

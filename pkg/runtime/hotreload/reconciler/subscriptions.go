@@ -52,8 +52,6 @@ func NewSubscriptions(opts Options[subapi.Subscription]) *Reconciler[subapi.Subs
 
 // The go linter does not yet understand that these functions are being used by
 // the generic reconciler.
-//
-//nolint:unused
 func (s *subscriptions) update(ctx context.Context, sub subapi.Subscription) error {
 	oldSub, exists := s.store.GetDeclarativeSubscription(sub.Name)
 
@@ -106,7 +104,6 @@ func (s *subscriptions) update(ctx context.Context, sub subapi.Subscription) err
 	}
 }
 
-//nolint:unused
 func (s *subscriptions) delete(ctx context.Context, sub subapi.Subscription) error {
 	if err := s.proc.CloseSubscription(ctx, &sub); err != nil {
 		log.Errorf("Failed to close Subscription: %s", err)

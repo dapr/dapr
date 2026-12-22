@@ -17,6 +17,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/config"
@@ -44,6 +46,18 @@ type Options struct {
 	PlacementAddresses []string
 }
 
+// host is the connections to one scheduler host and the cluster that runs the
+// streams on them.
+type host struct {
+	clients    []schedulerv1pb.SchedulerClient
+	closeConns []context.CancelFunc
+
+	// cancel stops the cluster and done is closed once it has stopped. Both
+	// are nil while no cluster runs.
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 type connector struct {
 	namespace          string
 	appID              string
@@ -56,10 +70,15 @@ type connector struct {
 	currentAppRunning   bool
 	currentActorTypes   []string
 	currentActorAddress string
-	clients             []schedulerv1pb.SchedulerClient
-	closeConns          []context.CancelFunc
+	// hosts is keyed by scheduler address. Each host has its own cluster so
+	// that a host which stays in the host list keeps its streams, and the
+	// jobs in flight on them, when another host joins or leaves.
+	hosts             map[string]*host
+	supportsPullSlots bool
 
-	closeCluster context.CancelFunc
+	// pull is the sidecar's pull dispatch state. It outlives the clusters so
+	// pull activities keep running across scheduler stream reconnects.
+	pull *cluster.Pull
 }
 
 func New(opts Options) loop.Interface[loops.EventConn] {
@@ -93,21 +112,62 @@ func (c *connector) Handle(ctx context.Context, event loops.EventConn) error {
 }
 
 func (c *connector) handleConnect(ctx context.Context, e *loops.Connect) {
-	c.handleDisconnect()
+	next := make(map[string]*host, len(e.Clients))
+	for i, closeConn := range e.CloseConns {
+		// A connection without an address cannot be matched to a host that
+		// stays, so it is always replaced.
+		var addr string
+		if i < len(e.Addresses) {
+			addr = e.Addresses[i]
+		}
+		h, ok := next[addr]
+		if !ok {
+			h = new(host)
+			next[addr] = h
+		}
+		h.closeConns = append(h.closeConns, closeConn)
+		if i < len(e.Clients) {
+			h.clients = append(h.clients, e.Clients[i])
+		}
+	}
 
-	c.clients = e.Clients
-	c.closeConns = e.CloseConns
+	// The streams of a host that stays are kept: closing them cancels the
+	// jobs they are delivering, and a canceled workflow turn runs again and
+	// can schedule its activities a second time. Pull support is part of
+	// every stream, so a change of it replaces them all.
+	keep := e.SupportsPullSlots == c.supportsPullSlots
+	var gone []*host
+	for addr, old := range c.hosts {
+		if dialed, ok := next[addr]; ok && keep && addr != "" && len(dialed.clients) == len(old.clients) {
+			closeHosts(dialed)
+			next[addr] = old
+			continue
+		}
+		gone = append(gone, old)
+	}
+	closeHosts(gone...)
+
+	c.hosts = next
+	c.supportsPullSlots = e.SupportsPullSlots
+	if c.pull == nil {
+		c.pull = cluster.NewPull(ctx)
+	}
+	// With pull off no stream will take a held result.
+	if e.SupportsPullSlots {
+		c.pull.Retain(e.Addresses)
+	} else {
+		c.pull.Retain(nil)
+	}
 	c.maybeClientConnect(ctx)
 }
 
 func (c *connector) handleDisconnect() {
-	c.closeClusterConnections()
-	c.closeClientConnections()
-	c.clients = nil
+	closeHosts(slices.Collect(maps.Values(c.hosts))...)
+	c.hosts = nil
 }
 
 func (c *connector) handleReconnect(ctx context.Context, e *loops.Reconnect) {
-	c.closeClusterConnections()
+	closeClusters(slices.Collect(maps.Values(c.hosts))...)
 
 	if e.AppTarget != nil {
 		c.currentAppRunning = *e.AppTarget
@@ -120,24 +180,51 @@ func (c *connector) handleReconnect(ctx context.Context, e *loops.Reconnect) {
 	c.maybeClientConnect(ctx)
 }
 
-func (c *connector) closeClusterConnections() {
-	if c.closeCluster == nil {
-		return
+// closeHosts stops the clusters of the hosts, then closes their connections.
+func closeHosts(hosts ...*host) {
+	closeClusters(hosts...)
+	for _, h := range hosts {
+		for _, closeCon := range h.closeConns {
+			closeCon()
+		}
+		h.closeConns = nil
 	}
-
-	c.closeCluster()
 }
 
-func (c *connector) closeClientConnections() {
-	for _, closeCon := range c.closeConns {
-		closeCon()
+// closeClusters stops the clusters of the hosts and waits for them. All are
+// canceled before any is waited for, as when they were a single cluster.
+func closeClusters(hosts ...*host) {
+	for _, h := range hosts {
+		if h.cancel != nil {
+			h.cancel()
+		}
 	}
-	c.closeConns = nil
+	for _, h := range hosts {
+		if h.done != nil {
+			<-h.done
+		}
+		h.cancel, h.done = nil, nil
+	}
 }
 
+// maybeClientConnect starts the cluster of every host that has none running.
 func (c *connector) maybeClientConnect(ctx context.Context) {
-	if len(c.clients) == 0 || (!c.currentAppRunning && len(c.currentActorTypes) == 0) {
+	if !c.currentAppRunning && len(c.currentActorTypes) == 0 {
 		return
+	}
+
+	for addr, h := range c.hosts {
+		if len(h.clients) == 0 || h.cancel != nil {
+			continue
+		}
+		c.connect(ctx, addr, h)
+	}
+}
+
+func (c *connector) connect(ctx context.Context, addr string, h *host) {
+	addresses := make([]string, len(h.clients))
+	for i := range addresses {
+		addresses[i] = addr
 	}
 
 	cluster := cluster.New(cluster.Options{
@@ -152,11 +239,16 @@ func (c *connector) maybeClientConnect(ctx context.Context) {
 		AppTarget:    c.currentAppRunning,
 		ActorTypes:   c.currentActorTypes,
 		ActorAddress: c.currentActorAddress,
-		Clients:      c.clients,
+		Clients:      h.clients,
+
+		Addresses:         addresses,
+		SupportsPullSlots: c.supportsPullSlots,
+		Pull:              c.pull,
 	})
 
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, h.cancel = context.WithCancel(ctx)
 	doneCh := make(chan struct{})
+	h.done = doneCh
 
 	go func() {
 		err := cluster.Run(ctx)
@@ -166,11 +258,4 @@ func (c *connector) maybeClientConnect(ctx context.Context) {
 
 		close(doneCh)
 	}()
-
-	c.closeCluster = func() {
-		cancel()
-		<-doneCh
-
-		c.closeCluster = nil
-	}
 }

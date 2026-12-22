@@ -15,9 +15,12 @@ package daprd
 
 import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/actors"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/binarystore"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/binding"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/config"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/conversation"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/crypto"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/grpcserver"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/hotreload"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/httpendpoints"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/httpserver"
@@ -28,6 +31,7 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/middleware"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/mtls"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/multipleconfigs"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/nameresolution"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/outbox"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/placement"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/pluggable"
@@ -36,6 +40,7 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/resources"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/routes"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/scheduler"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/search"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/secret"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/serviceinvocation"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/shutdown"
@@ -43,5 +48,6 @@ import (
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/state"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/subscriptions"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/tracing"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/vector"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow"
 )

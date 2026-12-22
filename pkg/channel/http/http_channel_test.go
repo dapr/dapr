@@ -789,6 +789,53 @@ func TestContentLength(t *testing.T) {
 	testServer.Close()
 }
 
+func TestInvokeMethodSSE(t *testing.T) {
+	ctx := t.Context()
+
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("data: hello\n\n"))
+	}))
+	t.Cleanup(testServer.Close)
+	c := Channel{
+		baseAddress: testServer.URL,
+		client:      http.DefaultClient,
+		compStore:   compstore.New(),
+		middleware:  httpMiddleware.New().BuildPipelineFromSpec("test", nil),
+	}
+
+	t.Run("response writer attached streams to the caller and returns no response", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := invokev1.NewInvokeMethodRequest("method").
+			WithMetadata(map[string][]string{"Accept": {"text/event-stream"}}).
+			WithHTTPExtension(http.MethodGet, "").
+			WithHTTPResponseWriter(rec)
+		defer req.Close()
+
+		resp, err := c.InvokeMethod(ctx, req, "")
+		require.NoError(t, err)
+		assert.Nil(t, resp)
+		assert.Equal(t, "data: hello\n\n", rec.Body.String())
+	})
+
+	t.Run("no response writer returns a regular response", func(t *testing.T) {
+		req := invokev1.NewInvokeMethodRequest("method").
+			WithMetadata(map[string][]string{"Accept": {"text/event-stream"}}).
+			WithHTTPExtension(http.MethodGet, "")
+		defer req.Close()
+
+		resp, err := c.InvokeMethod(ctx, req, "")
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Close()
+		assert.Equal(t, int32(http.StatusOK), resp.Status().GetCode())
+		body, err := resp.RawDataFull()
+		require.NoError(t, err)
+		assert.Equal(t, "data: hello\n\n", string(body))
+	})
+}
+
 func TestAppToken(t *testing.T) {
 	t.Run("token present", func(t *testing.T) {
 		ctx := t.Context()

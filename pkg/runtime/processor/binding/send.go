@@ -26,7 +26,6 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 	md "google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/dapr/components-contrib/bindings"
@@ -349,7 +348,7 @@ func (b *binding) sendBindingEventToApp(ctx context.Context, bindingName string,
 		if diag.DefaultGRPCMonitoring.IsEnabled() {
 			diag.DefaultGRPCMonitoring.ServerRequestSent(ctx,
 				"/dapr.proto.runtime.v1.AppCallback/OnBindingEvent",
-				status.Code(err).String(),
+				diag.GRPCStatusLabel(err),
 				int64(len(req.GetData())), int64(len(resp.GetData())),
 				start)
 		}

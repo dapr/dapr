@@ -130,8 +130,8 @@ func (d *disseminator) handleOrderV2(ctx context.Context, order *loops.StreamOrd
 		log.Debugf("Dissemination round seq=%d complete (types %v), unlocking %s/%s",
 			seq, toUnlock, d.namespace, d.id)
 
-		d.scheduler.ReloadActorTypes(d.actorTable.Types())
-		d.inflight.UnlockTypes(toUnlock)
+		d.completeRound(ctx)
+		d.unlockRoundTypes(toUnlock)
 
 		d.streamLoop.Enqueue(&loops.StreamSend{
 			Ack: &loops.Ack{Op: loops.OrderUnlock, Version: seq},
@@ -139,7 +139,9 @@ func (d *disseminator) handleOrderV2(ctx context.Context, order *loops.StreamOrd
 
 		ready := true
 		for _, t := range d.actorTable.Types() {
-			if !d.inflight.HasTables([]string{t}) && d.inflight.IsBlocked(t) {
+			// A type which only a halt blocks is not waiting for a round.
+			blocked := d.inflight.IsBlocked(t) && (d.halting[t] == 0 || d.roundBlocks(t))
+			if !d.inflight.HasTables([]string{t}) && blocked {
 				ready = false
 				break
 			}

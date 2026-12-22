@@ -141,6 +141,25 @@ func TestInternalMetadataToHTTPHeaderStripsConnectionNominatedMixedCase(t *testi
 	assert.Equal(t, []string{"x-custom-header"}, savedHeaderKeyNames)
 }
 
+func TestInternalMetadataToHTTPHeaderKeepsConnectionNominatedDaprHeaders(t *testing.T) {
+	fakeMetadata := map[string]*internalv1pb.ListStringValue{
+		"Connection":               {Values: []string{"dapr-reentrancy-id, X-Foo", "DAPR-ACTOR-ACTIVATION-ID"}},
+		"Dapr-Reentrancy-Id":       {Values: []string{"r1"}},
+		"Dapr-Actor-Activation-Id": {Values: []string{"a1"}},
+		"X-Foo":                    {Values: []string{"should-be-stripped"}},
+	}
+
+	saved := map[string]string{}
+	InternalMetadataToHTTPHeader(t.Context(), fakeMetadata, func(k, v string) {
+		saved[k] = v
+	})
+
+	assert.Equal(t, map[string]string{
+		"dapr-reentrancy-id":       "r1",
+		"dapr-actor-activation-id": "a1",
+	}, saved)
+}
+
 func TestIsJSONContentType(t *testing.T) {
 	contentTypeTests := []struct {
 		in  string
@@ -297,6 +316,46 @@ func TestInternalMetadataToGrpcMetadata(t *testing.T) {
 	})
 }
 
+func TestInternalMetadataEmptyValues(t *testing.T) {
+	// A peer can send an InternalInvokeRequest whose metadata entries have no
+	// values; they must be skipped rather than indexed.
+	emptyMD := map[string]*internalv1pb.ListStringValue{
+		"content-type":   {},
+		"traceparent":    {},
+		"tracestate":     {},
+		"grpc-trace-bin": {},
+		"baggage":        {Values: []string{}},
+		"custom-header":  nil,
+	}
+
+	ctx := t.Context()
+
+	t.Run("IsGRPCProtocol", func(t *testing.T) {
+		assert.False(t, IsGRPCProtocol(emptyMD))
+	})
+
+	// Trace headers are always (re)generated from the context span, so only
+	// check that the empty entries themselves are not forwarded.
+	notForwarded := []string{"content-type", "baggage", "custom-header"}
+
+	t.Run("InternalMetadataToGrpcMetadata", func(t *testing.T) {
+		convertedMD := InternalMetadataToGrpcMetadata(ctx, emptyMD, true)
+		for _, k := range notForwarded {
+			assert.NotContains(t, convertedMD, k)
+		}
+	})
+
+	t.Run("InternalMetadataToHTTPHeader", func(t *testing.T) {
+		saved := map[string][]string{}
+		InternalMetadataToHTTPHeader(ctx, emptyMD, func(k, v string) {
+			saved[k] = append(saved[k], v)
+		})
+		for _, k := range notForwarded {
+			assert.NotContains(t, saved, k)
+		}
+	})
+}
+
 func TestErrorFromHTTPResponseCode(t *testing.T) {
 	t.Run("OK", func(t *testing.T) {
 		// act
@@ -323,7 +382,7 @@ func TestErrorFromHTTPResponseCode(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, codes.NotFound, s.Code())
 		assert.Equal(t, "Not Found", s.Message())
-		errInfo := (s.Details()[0]).(*epb.ErrorInfo)
+		errInfo := s.Details()[0].(*epb.ErrorInfo)
 		assert.Equal(t, "404", errInfo.GetMetadata()[errorInfoHTTPCodeMetadata])
 		assert.Equal(t, "Not Found", errInfo.GetMetadata()[errorInfoHTTPErrorMetadata])
 	})
@@ -337,7 +396,7 @@ func TestErrorFromHTTPResponseCode(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, codes.Unknown, s.Code())
 		assert.Equal(t, "Internal Server Error", s.Message())
-		errInfo := (s.Details()[0]).(*epb.ErrorInfo)
+		errInfo := s.Details()[0].(*epb.ErrorInfo)
 		assert.Equal(t, "500", errInfo.GetMetadata()[errorInfoHTTPCodeMetadata])
 		assert.Equal(t, "HTTPExtensions is not given", errInfo.GetMetadata()[errorInfoHTTPErrorMetadata])
 	})
@@ -350,7 +409,7 @@ func TestErrorFromHTTPResponseCode(t *testing.T) {
 
 		// assert
 		s, _ := status.FromError(err)
-		errInfo := (s.Details()[0]).(*epb.ErrorInfo)
+		errInfo := s.Details()[0].(*epb.ErrorInfo)
 		assert.Len(t, errInfo.GetMetadata()[errorInfoHTTPErrorMetadata], 63)
 	})
 }
