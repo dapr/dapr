@@ -200,9 +200,10 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 	}
 
 	// A redelivered RaiseEvent (e.g. an AddWorkflowEvent retried under
-	// placement churn) keeps its ingestion timestamp, so it matches by (name,
-	// timestamp). Distinct RaiseEvents get distinct timestamps at ingestion
-	// (Actors.uniqueEventTimestamp) even when raced onto the same nanosecond.
+	// placement churn, or a sent event delivered again) keeps its timestamp,
+	// so it matches by (name, timestamp, payload). Client RaiseEvents get
+	// distinct timestamps at ingestion (Actors.uniqueEventTimestamp); sent
+	// events carry their sender's timestamp, which two senders can share.
 	if dedup.IsDuplicateExternalEvent(e, state.History, state.Inbox) {
 		if runtimestate.IsCompleted(o.rstate) {
 			return admission{reason: reasonDuplicateOfCompleted}
