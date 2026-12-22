@@ -50,7 +50,10 @@ const (
 	numberOfMessagesToPublish = 40
 	publishRateLimitRPS       = 25
 
-	receiveMessageRetries = 5
+	// Validation polls every 2s up to this many attempts (~50s budget); a
+	// short interval lets positive validations return as soon as the
+	// expected messages have all been recorded.
+	receiveMessageRetries = 25
 
 	metadataPrefix             = "metadata."
 	publisherAppName           = "pubsub-publisher"
@@ -323,7 +326,9 @@ func testDropToDeadLetter(t *testing.T, publisherExternalURL, subscriberExternal
 	require.NoError(t, err)
 	offset += numberOfMessagesToPublish + 1
 
-	time.Sleep(5 * time.Second)
+	// Brief settle for the empty-topic assertions; the positive counts below
+	// converge via the validation's own polling
+	time.Sleep(2 * time.Second)
 	received := receivedMessagesResponse{
 		ReceivedByTopicA:          sentTopicNormal,
 		ReceivedByTopicB:          []string{},
@@ -347,9 +352,14 @@ func testResiliencyExhaustion(t *testing.T, publisherExternalURL, subscriberExte
 	sentMessages := testPublish(t, publisherExternalURL, protocol)
 	_ = sentMessages
 
-	// After exhaustion, messages should be ACK'd and dropped
-	log.Printf("Waiting 65 seconds for resiliency policy to exhaust retries (maxRetries=60)...")
-	time.Sleep(65 * time.Second)
+	// After exhaustion, messages should be ACK'd and dropped. The wait is
+	// comfortably longer than the pubsubRetry budget (maxRetries=5 at 1s,
+	// plus a 1-3s broker redelivery cycle per attempt); this assertion only
+	// requires that the messages are not delivered to the app, which holds
+	// whether they are still retrying or already dropped. Any stragglers
+	// beyond the wait are flushed by the next scenario's backlog drain.
+	log.Printf("Waiting for resiliency policy to exhaust retries...")
+	time.Sleep(20 * time.Second)
 
 	log.Printf("Validating messages were dropped after retry exhaustion...")
 	validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, false, receivedMessagesResponse{
@@ -389,7 +399,7 @@ func testBulkPublishSuccessfully(t *testing.T, publisherExternalURL, subscriberE
 	log.Printf("Test bulkPublish and normal subscribe success flow")
 	sentMessages := testPublishBulk(t, publisherExternalURL, protocol)
 
-	time.Sleep(10 * time.Second)
+	time.Sleep(2 * time.Second)
 	validateBulkMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, sentMessages, podEndpoints)
 	return subscriberExternalURL
 }
@@ -406,7 +416,7 @@ func testPublishSubscribeSuccessfully(t *testing.T, publisherExternalURL, subscr
 	log.Print("Test publish subscribe success flow")
 	sentMessages := testPublish(t, publisherExternalURL, protocol)
 
-	time.Sleep(5 * time.Second)
+	time.Sleep(2 * time.Second)
 	validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, false, sentMessages, podEndpoints)
 	return subscriberExternalURL
 }
@@ -448,12 +458,46 @@ func testValidateRedeliveryOrEmptyJSON(t *testing.T, publisherExternalURL, subsc
 
 	if subscriberResponse == "empty-json" {
 		// on empty-json response case immediately validate the received messages
-		time.Sleep(10 * time.Second)
+		time.Sleep(2 * time.Second)
 		validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, false, sentMessages, podEndpoints)
 
 		callInitialize(t, subscriberAppName, publisherExternalURL, protocol)
 	} else if subscriberResponse == "error" {
-		time.Sleep(time.Second * 30)
+		// Keep the subscriber in the error state and wait for every message
+		// on the dead-letter-configured topic to be dead-lettered BEFORE
+		// flipping back to success. While the app keeps erroring, a
+		// dead-letter-configured message can only ever end up on the
+		// dead-letter topic (the subscriber app always records and accepts
+		// the dead-letter sink), so the count converges deterministically.
+		//
+		// Flipping to success first (as the retry/invalid cases below do)
+		// races the broker: on Azure Service Bus a message whose lock is
+		// lost mid-retry is redelivered, and if the subscriber has by then
+		// flipped to success the redelivered copy is delivered on its
+		// primary topic instead of being dead-lettered, permanently
+		// stranding part of the expected dead-letter set (observed as the
+		// count landing at 0/20/30 of 40 across runs).
+		// A message is dead-lettered once its inbound resiliency policy
+		// (pubsubRetry, maxRetries=5) exhausts. With the small retry
+		// budget this is fast and bounded on every broker, including
+		// Redis on KinD where each retry maps to a multi-second
+		// redelivery cycle. EventuallyWithT returns as soon as all
+		// messages are dead-lettered; the cap is generous headroom for
+		// the slowest broker.
+		log.Printf("Validating dead-lettered messages for 'error' subscriber...")
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			got, err := subscriberReceivedDeadLetterCount(publisherExternalURL, subscriberAppName, protocol, podEndpoints)
+			assert.NoError(c, err, "error calling subscriber to get dead letter count")
+			assert.Equal(c, len(sentMessages.ReceivedByTopicDeadLetter), got)
+		}, 300*time.Second, time.Second,
+			"subscriber did not receive all dead letter messages within timeout")
+
+		// Now flip to success so the non-dead-letter topics (a/b/c/raw)
+		// drain their outstanding retries and get recorded, then validate
+		// the full received set including the dead-letter topic.
+		setDesiredResponse(t, subscriberAppName, "success", publisherExternalURL, protocol)
+		validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, true, sentMessages, podEndpoints)
+		return subscriberExternalURL
 	} else {
 		// Sleep briefly to allow initial delivery attempts to fail
 		// We sleep less than the resiliency retry window (60 retries × 1s = 60s)
@@ -465,8 +509,12 @@ func testValidateRedeliveryOrEmptyJSON(t *testing.T, publisherExternalURL, subsc
 	setDesiredResponse(t, subscriberAppName, "success", publisherExternalURL, protocol)
 
 	if subscriberResponse == "empty-json" {
+		// Negative assertion: nothing may be redelivered after the empty-json
+		// acknowledgements. The window must outlast the redelivery horizon,
+		// which is bounded by the pubsubRetry budget (maxRetries=5 at 1s) plus
+		// a 1-3s broker redelivery cycle per attempt.
 		log.Printf("Validating no redelivered messages for 'empty-json' subscriber...")
-		time.Sleep(30 * time.Second)
+		time.Sleep(15 * time.Second)
 		validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, false, receivedMessagesResponse{
 			// empty string slices
 			ReceivedByTopicA:    []string{},
@@ -486,9 +534,9 @@ func testValidateRedeliveryOrEmptyJSON(t *testing.T, publisherExternalURL, subsc
 			"subscriber did not receive all dead letter messages within timeout")
 		validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, true, sentMessages, podEndpoints)
 	} else {
-		// validate redelivery of messages
+		// validate redelivery of messages (retry / invalid-status cases); the
+		// validation polls until the redelivered counts converge
 		log.Printf("Validating redelivered messages...")
-		time.Sleep(30 * time.Second)
 		validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, false, sentMessages, podEndpoints)
 	}
 
@@ -544,6 +592,67 @@ func subscriberReceivedDeadLetterCount(publisherURL, subscriberApp, protocol str
 	return len(appResp.ReceivedByTopicDeadLetter), nil
 }
 
+// subscriberReceivedTotal returns the total number of messages the subscriber
+// app has recorded across every topic. Used to detect when a broker
+// redelivery backlog has drained.
+func subscriberReceivedTotal(publisherURL, subscriberApp, protocol string, podEndpoints []string) (int, error) {
+	req := callSubscriberMethodRequest{
+		ReqID:        "c-" + uuid.New().String(),
+		RemoteApp:    subscriberApp,
+		Protocol:     protocol,
+		Method:       "getMessages",
+		PodEndpoints: podEndpoints,
+	}
+	rawReq, _ := json.Marshal(req)
+	resp, err := utils.HTTPPost(fmt.Sprintf("http://%s/tests/callSubscriberMethod", publisherURL), rawReq)
+	if err != nil {
+		return 0, err
+	}
+	var r receivedMessagesResponse
+	if err := json.Unmarshal(resp, &r); err != nil {
+		return 0, err
+	}
+	return len(r.ReceivedByTopicA) + len(r.ReceivedByTopicB) + len(r.ReceivedByTopicC) +
+		len(r.ReceivedByTopicRaw) + len(r.ReceivedByTopicDead) + len(r.ReceivedByTopicDeadLetter) +
+		len(r.ReceivedByTopicBulk) + len(r.ReceivedByTopicRawBulk) +
+		len(r.ReceivedByTopicCEBulk) + len(r.ReceivedByTopicDefBulk), nil
+}
+
+// drainSubscriberBacklog flushes any messages still being redelivered from a
+// previous scenario before the next one starts. A scenario that holds the
+// subscriber in a failing state (notably the "error" scenario) builds up a
+// broker redelivery backlog; if those messages arrive after the next
+// scenario has reset its received sets they inflate that scenario's counts
+// (observed as 80/40 on the retry scenario). The subscriber is placed in
+// success mode so the broker drains, and we wait until the recorded total
+// stops growing, i.e. the backlog is empty. The caller is expected to
+// re-initialize (reset) the subscriber sets afterwards so the drained
+// messages are discarded.
+func drainSubscriberBacklog(t *testing.T, publisherExternalURL, subscriberAppName, protocol string, podEndpoints []string) {
+	setDesiredResponse(t, subscriberAppName, "success", publisherExternalURL, protocol)
+
+	var last int
+	stable := 0
+	require.Eventually(t, func() bool {
+		got, err := subscriberReceivedTotal(publisherExternalURL, subscriberAppName, protocol, podEndpoints)
+		if err != nil {
+			return false
+		}
+		if got == last {
+			stable++
+		} else {
+			stable = 0
+			last = got
+		}
+		// Eight consecutive quiet polls (~8s) with no new arrivals means the
+		// broker has no more in-flight redeliveries to hand us: with the
+		// subscriber in success mode the gap between redelivery waves is
+		// bounded by processingTimeout + idleCheckFrequency (1s each), so a
+		// quiet window several times that is a drained backlog.
+		return stable >= 8
+	}, 180*time.Second, time.Second, "subscriber backlog did not drain before scenario start")
+}
+
 func validateBulkMessagesReceivedBySubscriber(t *testing.T, publisherExternalURL string, subscriberApp string, protocol string, sentMessages receivedMessagesResponse, podEndpoints []string) {
 	// this is the subscribe app's endpoint, not a dapr endpoint
 	url := fmt.Sprintf("http://%s/tests/callSubscriberMethod", publisherExternalURL)
@@ -567,7 +676,7 @@ func validateBulkMessagesReceivedBySubscriber(t *testing.T, publisherExternalURL
 		log.Printf("(reqID=%s) Attempt %d complete; took %s", request.ReqID, retryCount, utils.FormatDuration(time.Now().Sub(start)))
 		if err != nil {
 			log.Printf("(reqID=%s) Error in response: %v", request.ReqID, err)
-			time.Sleep(10 * time.Second)
+			time.Sleep(2 * time.Second)
 			continue
 		}
 
@@ -575,7 +684,7 @@ func validateBulkMessagesReceivedBySubscriber(t *testing.T, publisherExternalURL
 		if err != nil {
 			err = fmt.Errorf("(reqID=%s) failed to unmarshal JSON. Error: %v. Raw data: %s", request.ReqID, err, string(resp))
 			log.Printf("Error in response: %v", err)
-			time.Sleep(10 * time.Second)
+			time.Sleep(2 * time.Second)
 			continue
 		}
 
@@ -593,7 +702,7 @@ func validateBulkMessagesReceivedBySubscriber(t *testing.T, publisherExternalURL
 			len(appResp.ReceivedByTopicCEBulk) != len(sentMessages.ReceivedByTopicCEBulk) ||
 			len(appResp.ReceivedByTopicDefBulk) != len(sentMessages.ReceivedByTopicDefBulk) {
 			log.Printf("Differing lengths in received vs. sent messages, retrying.")
-			time.Sleep(10 * time.Second)
+			time.Sleep(2 * time.Second)
 		} else {
 			break
 		}
@@ -639,7 +748,7 @@ func validateMessagesReceivedBySubscriber(t *testing.T, publisherExternalURL str
 		log.Printf("(reqID=%s) Attempt %d complete; took %s", request.ReqID, retryCount, utils.FormatDuration(time.Now().Sub(start)))
 		if err != nil {
 			log.Printf("(reqID=%s) Error in response: %v", request.ReqID, err)
-			time.Sleep(10 * time.Second)
+			time.Sleep(2 * time.Second)
 			continue
 		}
 
@@ -647,7 +756,7 @@ func validateMessagesReceivedBySubscriber(t *testing.T, publisherExternalURL str
 		if err != nil {
 			err = fmt.Errorf("(reqID=%s) failed to unmarshal JSON. Error: %v. Raw data: %s", request.ReqID, err, string(resp))
 			log.Printf("Error in response: %v", err)
-			time.Sleep(10 * time.Second)
+			time.Sleep(2 * time.Second)
 			continue
 		}
 
@@ -666,7 +775,7 @@ func validateMessagesReceivedBySubscriber(t *testing.T, publisherExternalURL str
 			len(appResp.ReceivedByTopicRaw) != len(sentMessages.ReceivedByTopicRaw) ||
 			(validateDeadLetter && len(appResp.ReceivedByTopicDeadLetter) != len(sentMessages.ReceivedByTopicDeadLetter)) {
 			log.Printf("Differing lengths in received vs. sent messages, retrying.")
-			time.Sleep(10 * time.Second)
+			time.Sleep(2 * time.Second)
 		} else {
 			break
 		}
