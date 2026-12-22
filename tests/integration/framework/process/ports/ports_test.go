@@ -190,7 +190,11 @@ func TestRefillInTinyRange(t *testing.T) {
 
 	lock.Lock()
 	defer lock.Unlock()
-	portsCeil, last = portsBase()+blockSize/2, portsBase()
+	// A range with fewer ports than a refill needs, for root as for any other
+	// user: for root, portsBase is derived from portsCeil, so it is pinned.
+	portsBase = func() int { return 1024 }
+	portsCeil, last = 1024+blockSize/2, 1024
+	require.Less(t, portsCeil-portsBase(), blockSize)
 	fds := openFDs(t)
 
 	err = refill()

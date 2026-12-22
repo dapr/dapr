@@ -50,8 +50,9 @@ const freedGrace = 30 * time.Second
 // portsBase returns the starting port for reservation probing. A test binary
 // re-executed inside an unshare user namespace (where our mapped euid is 0)
 // probes the top fifth of the range to avoid colliding with the parent
-// process's reservations on the lower port range.
-func portsBase() int {
+// process's reservations on the lower port range. A variable, so that a test
+// can pin it.
+var portsBase = func() int {
 	if os.Geteuid() == 0 {
 		return portsCeil - portsCeil/5
 	}
