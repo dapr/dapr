@@ -69,7 +69,7 @@ func (t *trailingslash) Run(tst *testing.T, ctx context.Context) {
 	t.callee.WaitUntilRunning(tst, ctx)
 
 	assert.EventuallyWithT(tst, func(c *assert.CollectT) {
-		table := t.caller.Placement().PlacementTables(tst, ctx)
+		table := t.caller.PlacementTables(tst, ctx)
 		if !assert.Contains(c, table.Tables, "default") {
 			return
 		}
