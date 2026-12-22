@@ -1151,7 +1151,8 @@ type EncryptRequestOptions struct {
 	// Name (or name/version) of the key. Required.
 	KeyName string `protobuf:"bytes,2,opt,name=key_name,json=keyName,proto3" json:"key_name,omitempty"`
 	// Key wrapping algorithm to use. Required.
-	// Supported options include: A256KW (alias: AES), A128CBC, A192CBC, A256CBC, RSA-OAEP-256 (alias: RSA).
+	// Supported options include: A256KW (alias: AES), A128CBC, A192CBC, A256CBC, RSA-OAEP-256 (alias: RSA),
+	// and the post-quantum hybrid algorithms MLKEM768-X25519 and MLKEM1024-P384.
 	KeyWrapAlgorithm string `protobuf:"bytes,3,opt,name=key_wrap_algorithm,json=keyWrapAlgorithm,proto3" json:"key_wrap_algorithm,omitempty"`
 	// Cipher used to encrypt data (optional): "aes-gcm" (default) or "chacha20-poly1305"
 	DataEncryptionCipher string `protobuf:"bytes,10,opt,name=data_encryption_cipher,json=dataEncryptionCipher,proto3" json:"data_encryption_cipher,omitempty"`
