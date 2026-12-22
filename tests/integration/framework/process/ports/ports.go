@@ -170,7 +170,7 @@ func refill() error {
 				i, blockSize, tried, portsBase(), portsCeil-1, freedGrace))
 		}
 		last++
-		if last+i >= portsCeil {
+		if last >= portsCeil {
 			last = portsBase()
 		}
 		if freedAt, ok := recentlyFreed[last]; ok {

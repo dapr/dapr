@@ -217,3 +217,60 @@ func openFDs(t *testing.T) int {
 	require.NoError(t, err)
 	return len(fds)
 }
+
+func TestRefillReachesTopOfRange(t *testing.T) {
+	lock.Lock()
+	defer lock.Unlock()
+
+	oldBase, oldCeil, oldLast := portsBase, portsCeil, last
+	defer func() { portsBase, portsCeil, last = oldBase, oldCeil, oldLast }()
+
+	// A range of 150 ports whose only free ports are its top 100, as many as
+	// a refill needs.
+	const taken = 50
+	base := freeTop(t, oldCeil, taken, blockSize)
+	for port := base; port < base+taken; port++ {
+		if ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port)); err == nil {
+			defer ln.Close()
+		}
+	}
+	portsBase = func() int { return base }
+	portsCeil, last = base+taken+blockSize, base
+
+	n := len(resvP)
+	err := refill()
+	got := len(resvP) - n
+	for _, r := range resvP[n:] {
+		r.ln.Close()
+		if r.claim != nil {
+			r.claim.Close()
+		}
+	}
+	resvP = resvP[:n]
+
+	require.NoError(t, err)
+	assert.Equal(t, blockSize, got)
+}
+
+// freeTop returns a base below ceil whose ports base+below to
+// base+below+free-1 can all be reserved now.
+func freeTop(t *testing.T, ceil, below, free int) int {
+	t.Helper()
+	for base := ceil - below - free; base > portsBase()+below+free; base -= below + free {
+		ok := true
+		for port := base + below; ok && port < base+below+free; port++ {
+			r, err := reservePort(port)
+			if ok = err == nil; ok {
+				r.ln.Close()
+				if r.claim != nil {
+					r.claim.Close()
+				}
+			}
+		}
+		if ok {
+			return base
+		}
+	}
+	t.Skip("no range with enough free ports below the ceiling")
+	return 0
+}
