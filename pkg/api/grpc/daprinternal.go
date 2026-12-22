@@ -256,7 +256,15 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 		}()
 	}
 
-	proto := &internalv1pb.InternalInvokeResponseStream{}
+	// Send the leading response metadata as soon as the app has returned its
+	// status and headers, without waiting for the first body byte.
+	proto := &internalv1pb.InternalInvokeResponseStream{
+		Response: resProto,
+	}
+	if err = stream.SendMsg(proto); err != nil {
+		return fmt.Errorf("error sending message: %w", err)
+	}
+
 	var (
 		n    int
 		seq  uint64
@@ -267,14 +275,8 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 			return ctx.Err()
 		}
 
-		// First message only - add the response
-		if resProto != nil {
-			proto.Response = resProto
-			resProto = nil
-		} else {
-			// Reset the object so we can re-use it
-			proto.Reset()
-		}
+		// Reset the object so we can re-use it
+		proto.Reset()
 
 		if r != nil {
 			n, err = r.Read(*buf)
@@ -295,7 +297,7 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 		}
 
 		// Send the chunk if there's anything to send
-		if proto.GetResponse() != nil || proto.GetPayload() != nil {
+		if proto.GetPayload() != nil {
 			err = stream.SendMsg(proto)
 			if err != nil {
 				return fmt.Errorf("error sending message: %w", err)

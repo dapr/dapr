@@ -78,6 +78,10 @@ func FlushSSEResponse(ctx context.Context, writer http.ResponseWriter, reader io
 		return nil
 	}
 
+	// Flush headers and status immediately rather than waiting for the first
+	// body byte to arrive.
+	flusher.Flush()
+
 	// Add defer close for streaming case
 	closer, ok := reader.(io.Closer)
 	if ok {

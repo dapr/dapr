@@ -24,13 +24,14 @@ import (
 )
 
 type streamResponseWriter struct {
-	stream internalv1pb.ServiceInvocation_CallLocalStreamServer
-	header http.Header
-	buf    []byte
-	seq    uint64
-	status int
-	appID  string
-	logger logger.Logger
+	stream     internalv1pb.ServiceInvocation_CallLocalStreamServer
+	header     http.Header
+	buf        []byte
+	seq        uint64
+	status     int
+	headerSent bool
+	appID      string
+	logger     logger.Logger
 }
 
 func (lrw *streamResponseWriter) Write(b []byte) (int, error) {
@@ -43,28 +44,37 @@ func (lrw *streamResponseWriter) WriteHeader(statusCode int) {
 }
 
 func (lrw *streamResponseWriter) Flush() {
-	r := &internalv1pb.InternalInvokeResponse{}
+	chunk := &internalv1pb.InternalInvokeResponseStream{}
 
-	if lrw.seq == 0 {
-		r.Headers = internalv1pb.HTTPHeadersToInternalMetadata(lrw.header)
-		r.Status = &internalv1pb.Status{
-			Code: int32(codes.OK),
+	if !lrw.headerSent {
+		chunk.Response = &internalv1pb.InternalInvokeResponse{
+			Headers: internalv1pb.HTTPHeadersToInternalMetadata(lrw.header),
+			Status: &internalv1pb.Status{
+				Code: int32(codes.OK),
+			},
 		}
+		lrw.headerSent = true
 	}
 
-	err := lrw.stream.Send(&internalv1pb.InternalInvokeResponseStream{
-		Response: r,
-		Payload: &commonv1pb.StreamPayload{
+	if len(lrw.buf) > 0 {
+		chunk.Payload = &commonv1pb.StreamPayload{
 			Data: lrw.buf,
 			Seq:  lrw.seq,
-		},
-	})
+		}
+		lrw.seq++
+	}
+
+	if chunk.Response == nil && chunk.Payload == nil {
+		lrw.status = 0
+		return
+	}
+
+	err := lrw.stream.Send(chunk)
 	if err != nil {
 		lrw.logger.Errorf("Stream flush error: %s", err)
 	}
 
 	lrw.buf = lrw.buf[:0]
-	lrw.seq++
 	lrw.status = 0
 }
 
