@@ -523,8 +523,8 @@ github.com/dapr/components-contrib v1.19.6 h1:XLPM4HDjeQUO/SOo39gOQH9QalU0Mfmd0l
 github.com/dapr/components-contrib v1.19.6/go.mod h1:AjA2F0cKTmJCNISemw0pxCU0C11PkD/hmiRLI2Wkiv0=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf h1:vRT6BytcXSseSg+VZthVm93niltGVOFbhLeRXbwyWKI=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf/go.mod h1:NawmfMN065wKn8Jk39E1iwwgWe3kti/MfHBy1jQmSZs=
-github.com/dapr/durabletask-go v0.15.2 h1:CkYUGFYduxcmtkOKgcePDPzGQw4/2h53yHB6w2ijEmY=
-github.com/dapr/durabletask-go v0.15.2/go.mod h1:SnwjBkQH1IpABxjri/C0TgL08KwTu1UN0hWXG3bpBUw=
+github.com/dapr/durabletask-go v0.15.3 h1:A2pl3/LuITjfF1JAvmcp/SOMe3pV85TzNZcGXXi+4Ew=
+github.com/dapr/durabletask-go v0.15.3/go.mod h1:SnwjBkQH1IpABxjri/C0TgL08KwTu1UN0hWXG3bpBUw=
 github.com/dapr/kit v0.19.1 h1:qp/cpmEpDTq75BpX3BzZkgjOfuxVcHzRWXo7+wrxZsY=
 github.com/dapr/kit v0.19.1/go.mod h1:z9tyNHoQTOyzia74bB/gn4akqyUtmXOqazcpYD/7sbg=
 github.com/dave/jennifer v1.4.0/go.mod h1:fIb+770HOpJ2fmN9EPPKOqm1vMGhB+TwXKMZhrIygKg=
