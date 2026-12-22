@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -38,6 +40,7 @@ import (
 	actorstate "github.com/dapr/dapr/pkg/actors/state"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/dedup"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
@@ -47,6 +50,7 @@ import (
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/durabletask-go/backend/runtimestate"
 	"github.com/dapr/kit/ptr"
 )
 
@@ -554,6 +558,131 @@ func Test_drainOutbox_keepsOrderPerTarget(t *testing.T) {
 			assert.Equal(t, "start", owed[0].GetEventSent().GetName())
 			assert.Equal(t, "stop", owed[1].GetEventSent().GetName())
 		})
+	}
+}
+
+// Test_drainOutbox_redeliveryIsDuplicate pins that a delivery carries the
+// EventSent timestamp, so the target drops a redelivery of the same event.
+func Test_drainOutbox_redeliveryIsDuplicate(t *testing.T) {
+	t.Parallel()
+
+	send := sentTo(0, "b", "start", nil)
+	send.Timestamp = timestamppb.New(time.Now().Add(-time.Hour))
+	var delivered []*backend.HistoryEvent
+	o := newDrainOrch(t, []*backend.HistoryEvent{send}, func(req *internalsv1pb.InternalInvokeRequest) error {
+		var e backend.HistoryEvent
+		require.NoError(t, proto.Unmarshal(req.GetMessage().GetData().GetValue(), &e))
+		delivered = append(delivered, &e)
+		if len(delivered) == 1 {
+			// The target stored the event, but the sender saw a failure.
+			return errors.New("connection reset")
+		}
+		return nil
+	})
+
+	require.Error(t, o.drainOutbox(t.Context(), true))
+	require.NoError(t, o.drainOutbox(t.Context(), true))
+	require.Len(t, delivered, 2)
+	assert.True(t, proto.Equal(send.GetTimestamp(), delivered[0].GetTimestamp()))
+	assert.True(t, dedup.IsDuplicateExternalEvent(delivered[1], nil, delivered[:1]))
+}
+
+// Test_abandonedContinueAsNew_holdsOwedSends pins that a work item the
+// engine abandons after a ContinueAsNew does not save the new generation
+// while sends are owed: that save would replace the history the outbox points
+// into. The turn is held for its reminder to retry, as on the completed path.
+func Test_abandonedContinueAsNew_holdsOwedSends(t *testing.T) {
+	t.Parallel()
+
+	start := &backend.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
+		Name: "sender", WorkflowInstance: &protos.WorkflowInstance{InstanceId: "wf-1", ExecutionId: wrapperspb.String("exec-1")},
+	}}}
+	history := []*backend.HistoryEvent{
+		{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+		start,
+		sentTo(0, "b", "start", nil),
+	}
+	st := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+	st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: history})
+	st.AddToInbox(&backend.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventRaised{EventRaised: &protos.EventRaisedEvent{Name: "go"}}})
+	require.True(t, st.HasOutbox())
+
+	// The stored rows are what the delivery the turn starts reads.
+	req, err := st.GetSaveRequest("wf-1")
+	require.NoError(t, err)
+	etag := "1"
+	rows := map[string][]byte{}
+	for _, op := range req.Operations {
+		if u, ok := op.Request.(actorapi.TransactionalUpsert); ok {
+			rows[u.Key] = u.Value.([]byte)
+		}
+	}
+	var saves atomic.Int32
+	var mu sync.Mutex
+	var created []string
+	store := statefake.New().
+		WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
+			return &actorapi.StateResponse{Data: rows[req.Key], ETag: &etag}, nil
+		}).
+		WithGetBulkFn(func(_ context.Context, req *actorapi.GetBulkStateRequest, _ bool) (actorapi.BulkStateResponse, error) {
+			res := actorapi.BulkStateResponse{}
+			for _, k := range req.Keys {
+				if v, ok := rows[k]; ok {
+					res[k] = actorapi.BulkStateEntry{Data: v, ETag: &etag}
+				}
+			}
+			return res, nil
+		}).
+		WithTransactionalStateOperationFn(func(context.Context, bool, *actorapi.TransactionalRequest, bool) error {
+			saves.Add(1)
+			return nil
+		})
+	rt := routerfake.New().WithCallFn(func(context.Context, *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+		return nil, errors.New("target b unavailable")
+	})
+	rem := remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+		mu.Lock()
+		defer mu.Unlock()
+		created = append(created, req.Name)
+		return nil
+	})
+	fact, err := New(t.Context(), Options{
+		AppID:             "testapp",
+		WorkflowActorType: "workflow",
+		ActivityActorType: "activity",
+		ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
+		Scheduler: func(_ context.Context, wi *backend.WorkflowWorkItem) error {
+			proto.Reset(wi.State)
+			proto.Merge(wi.State, &protos.WorkflowRuntimeState{
+				InstanceId: "wf-1", ContinuedAsNew: true,
+				StartEvent: start.GetExecutionStarted(),
+				NewEvents: []*protos.HistoryEvent{
+					{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+					start,
+				},
+			})
+			wi.Properties[todo.CallbackChannelProperty].(chan bool) <- false
+			return nil
+		},
+		Actors: fake.New().
+			WithReminders(func(context.Context) (actorreminders.Interface, error) { return rem, nil }).
+			WithRouter(func(context.Context) (router.Interface, error) { return rt, nil }).
+			WithState(func(context.Context) (actorstate.Interface, error) { return store, nil }),
+	})
+	require.NoError(t, err)
+	o := fact.GetOrCreate("wf-1").(*orchestrator)
+	o.state = st
+	o.rstate = runtimestate.NewWorkflowRuntimeState("wf-1", nil, history)
+	o.ometa = o.ometaFromState(o.rstate, start.GetExecutionStarted())
+
+	completed, runErr := o.runWorkflow(t.Context(), &actorapi.Reminder{Name: "new-event-test"})
+	assert.Equal(t, todo.RunCompletedFalse, completed)
+	require.ErrorContains(t, runErr, "continue-as-new waits for 1 sent event(s)")
+	assert.Zero(t, saves.Load(), "the new generation must not be saved while sends are owed")
+	mu.Lock()
+	defer mu.Unlock()
+	for _, name := range created {
+		assert.False(t, strings.HasPrefix(name, reminderPrefixStart), "no start reminder for the new generation: %s", name)
 	}
 }
 
