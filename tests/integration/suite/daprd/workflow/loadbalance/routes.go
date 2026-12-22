@@ -37,14 +37,15 @@ func init() {
 
 // routes asserts that under WorkflowsClusteredDeployment the pending-task
 // waiters rendezvous with completions through the process-local pending map
-// (wait_local), not the watch-stream fallback (wait_watch): the executor
-// rendezvous actor shares its ID with the workflow/activity actor, so
-// placement co-locates it with the waiter. A worker is connected to BOTH
+// (wait_local), not the watch-stream fallback (wait_watch) or report rows
+// (wait_orphan): the executor rendezvous actor shares its ID with the
+// workflow/activity actor, so placement co-locates it with the waiter. A worker is connected to BOTH
 // daprds so every workflow actor type's placement ring spans two hosts and
 // actors spread across them: co-location is then a real property of the
 // shared ID, not a single-host tautology. If the executor actor ID did not
 // match the waiter's actor ID, placement would resolve it to the wrong host
-// for about half the waits and they would surface as wait_watch fallbacks.
+// for about half the waits and they would surface as wait_watch or
+// wait_orphan.
 type routes struct {
 	workflow *workflow.Workflow
 }
@@ -116,6 +117,7 @@ func (r *routes) Run(t *testing.T, ctx context.Context) {
 
 		assert.Positive(col, routeCounts["wait_local"], "expected waiters to use the co-located pending map")
 		assert.Zero(col, routeCounts["wait_watch"], "expected no watch-stream fallbacks in steady state")
+		assert.Zero(col, routeCounts["wait_orphan"], "expected no orphaned activity waiters in steady state")
 		// The worker is pinned to daprd 0, so its completions arrive on the
 		// waiter's own daprd and must be delivered without any actor
 		// machinery.

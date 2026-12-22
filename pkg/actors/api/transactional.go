@@ -97,12 +97,24 @@ func (t TransactionalOperation) StateOperation(baseKey string, opts StateOperati
 		// Fallback to using mapstructure to support other types
 		switch t.Operation {
 		case Upsert:
-			var upsert TransactionalUpsert
+			// Decoded without FirstWrite, which is for internal callers only
+			// and never comes from a request.
+			var upsert struct {
+				Key      string
+				Value    any
+				ETag     *string
+				Metadata map[string]string
+			}
 			err := mapstructure.Decode(x, &upsert)
 			if err != nil {
 				return op, err
 			}
-			return upsert.StateOperation(baseKey, opts)
+			return TransactionalUpsert{
+				Key:      upsert.Key,
+				Value:    upsert.Value,
+				ETag:     upsert.ETag,
+				Metadata: upsert.Metadata,
+			}.StateOperation(baseKey, opts)
 
 		case Delete:
 			var delete TransactionalDelete
@@ -125,7 +137,8 @@ type TransactionalUpsert struct {
 	ETag     *string           `json:"etag,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
 	// FirstWrite writes with first-write concurrency: without ETag, only a
-	// key that does not exist is written, on stores that support it.
+	// key that does not exist is written. Every transactional state store
+	// honours it. It is for internal callers only: a request cannot set it.
 	FirstWrite bool `json:"-"`
 }
 

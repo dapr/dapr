@@ -92,11 +92,12 @@ func Test_claimCompleteRace(t *testing.T) {
 		}()
 
 		waitCh := make(chan pending.Result, 1)
-		deregister := f.pending.RegisterCallback(PendingKey(TaskTypeWorkflow, "abc"), func(r pending.Result) {
+		deregister := f.pending.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, "abc"), nil, func(r pending.Result) bool {
 			select {
 			case waitCh <- r:
 			default:
 			}
+			return true
 		})
 
 		res, err := e.InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
@@ -274,11 +275,12 @@ func Test_claim(t *testing.T) {
 		e, f := newClaimTestExecutor(t)
 
 		waitCh := make(chan pending.Result, 1)
-		deregister := f.pending.RegisterCallback(PendingKey(TaskTypeWorkflow, "abc"), func(r pending.Result) {
+		deregister := f.pending.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, "abc"), nil, func(r pending.Result) bool {
 			select {
 			case waitCh <- r:
 			default:
 			}
+			return true
 		})
 		defer deregister()
 
@@ -324,8 +326,9 @@ func Test_blockedCompleterDeliversToRegisteredWaiter(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	got := make(chan []byte, 2)
-	t.Cleanup(f.pending.RegisterCallback(PendingKey(TaskTypeWorkflow, "abc"), func(r pending.Result) {
+	t.Cleanup(f.pending.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, "abc"), nil, func(r pending.Result) bool {
 		got <- r.Data
+		return true
 	}))
 	res, err := e.InvokeMethod(t.Context(), claimReq(TaskTypeWorkflow))
 	require.NoError(t, err)

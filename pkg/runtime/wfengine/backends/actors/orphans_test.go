@@ -18,6 +18,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opencensus.io/stats/view"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -38,6 +40,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report/reporttest"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
+	diag "github.com/dapr/dapr/pkg/diagnostics"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/durabletask-go/api"
@@ -113,7 +116,7 @@ func newOrphanTest(t *testing.T) *orphanTest {
 			return ctx.Err()
 		})
 	af := ot.st.Actors().WithRouter(func(context.Context) (router.Interface, error) { return rf, nil })
-	ot.reports = report.New(af, orphanTestActivityType, 0)
+	ot.reports = report.New(af, orphanTestActivityType)
 	ot.o = newOrphans(af, orphanTestExecutorType, ot.pending, ot.reports)
 	ot.o.now = func() time.Time {
 		ot.lock.Lock()
@@ -156,7 +159,7 @@ func reportOf(wi *backend.ActivityWorkItem, out string) []byte {
 func (ot *orphanTest) register(t *testing.T, wi *backend.ActivityWorkItem, accept func(*protos.ActivityResponse) bool) *[]string {
 	t.Helper()
 	var got []string
-	dereg := ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, orphanKey(wi)), func(r pending.Result) bool {
+	dereg := ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, orphanKey(wi)), nil, func(r pending.Result) bool {
 		var resp protos.ActivityResponse
 		require.NoError(t, proto.Unmarshal(r.Data, &resp))
 		got = append(got, resp.GetResult().GetValue())
@@ -211,7 +214,7 @@ func TestOrphans_rowTakenAndRemoved(t *testing.T) {
 	ot.o.markOrphaned(key)
 	assert.Zero(t, ot.checkDue(t), "first check is a second after the orphan mark")
 
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "result")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "result")))
 	ot.advance(orphanFirstCheck)
 	assert.Equal(t, 1, ot.checkDue(t))
 
@@ -227,8 +230,8 @@ func TestOrphans_takenRemovesOnlyItsReport(t *testing.T) {
 	ot.o.track(wi)
 	got := ot.register(t, wi, only("mine"))
 	key := orphanKey(wi)
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "mine")))
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "another dispatch's")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "mine")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "another dispatch's")))
 
 	ot.o.markOrphaned(key)
 	ot.advance(orphanFirstCheck)
@@ -246,7 +249,7 @@ func TestOrphans_rowNotTakenIsKept(t *testing.T) {
 	ot.o.track(wi)
 	got := ot.register(t, wi, func(*protos.ActivityResponse) bool { return false })
 	key := orphanKey(wi)
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "other dispatch")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "other dispatch")))
 
 	ot.o.markOrphaned(key)
 	ot.advance(orphanFirstCheck)
@@ -266,12 +269,12 @@ func TestOrphans_settledWhileRejectedLeavesRow(t *testing.T) {
 	key := orphanKey(wi)
 	// The report is rejected, and the dispatch settles another way at the
 	// same time, as by a result reported straight to its daprd.
-	dereg := ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, key), func(pending.Result) bool {
+	dereg := ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, key), nil, func(pending.Result) bool {
 		ot.o.untrack(wi)
 		return false
 	})
 	t.Cleanup(dereg)
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "current dispatch elsewhere")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "current dispatch elsewhere")))
 
 	ot.o.markOrphaned(key)
 	ot.advance(orphanFirstCheck)
@@ -294,8 +297,8 @@ func TestOrphans_supersededCheckLeavesRow(t *testing.T) {
 
 	ot.o.track(current)
 	got := ot.register(t, current, func(*protos.ActivityResponse) bool { return false })
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(current, "current")))
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(current, "late stale")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(current, "current")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(current, "late stale")))
 
 	ot.o.check(t.Context(), due[0])
 
@@ -446,7 +449,7 @@ func TestOrphans_nudgeDelivers(t *testing.T) {
 	ot := newOrphanTest(t)
 	wi := orphanWorkItem("wf1", 3)
 	key := orphanKey(wi)
-	require.NoError(t, ot.reports.Save(t.Context(), key, []byte("another dispatch's")))
+	require.NoError(t, save(t, ot.reports, key, []byte("another dispatch's")))
 	r, err := ot.reports.SaveReport(t.Context(), key, reportOf(wi, "result"), time.Now())
 	require.NoError(t, err)
 
@@ -462,7 +465,7 @@ func TestOrphans_nudgeDelivers(t *testing.T) {
 
 	got := make(chan string, 1)
 	ot.o.track(wi)
-	t.Cleanup(ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, key), func(res pending.Result) bool {
+	t.Cleanup(ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, key), nil, func(res pending.Result) bool {
 		var resp protos.ActivityResponse
 		if proto.Unmarshal(res.Data, &resp) != nil {
 			return false
@@ -527,8 +530,8 @@ func TestOrphans_genuineBeforeLateStale(t *testing.T) {
 	ot.o.track(wi)
 	got := ot.register(t, wi, only("genuine"))
 	key := orphanKey(wi)
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "genuine")))
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "stale")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "genuine")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "stale")))
 
 	ot.o.markOrphaned(key)
 	ot.advance(orphanFirstCheck)
@@ -544,10 +547,8 @@ func TestPurgeReportRows(t *testing.T) {
 	ot := newOrphanTest(t)
 	purges := newRowPurges(ot.reports, func(context.Context, string) (bool, error) { return true, nil })
 	require.NotNil(t, purges)
-	purges.recheckAfter = 50 * time.Millisecond
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go purges.run(ctx)
+	withRowRecheck(t, 50*time.Millisecond)
+	runPurges(t, purges)
 
 	old, recreated, skewed := orphanWorkItem("wf1", 0), orphanWorkItem("wf1", 1), orphanWorkItem("wf1", 2)
 	purgedAt := time.Now()
@@ -565,7 +566,6 @@ func TestPurgeReportRows(t *testing.T) {
 	assert.Equal(t, []string{"y"}, ot.rowOutputs(t, recreated))
 	assert.Equal(t, []string{"z"}, ot.rowOutputs(t, skewed))
 
-	assert.Nil(t, newRowPurges(report.New(ot.st.Actors(), orphanTestActivityType, time.Hour), nil), "rows that expire need no purge")
 	assert.Nil(t, (*rowPurges)(nil).purgeFunc())
 }
 
@@ -582,10 +582,8 @@ func TestPurgeReportRows_recentRechecked(t *testing.T) {
 		defer lock.Unlock()
 		return created[id], nil
 	})
-	purges.recheckAfter = 50 * time.Millisecond
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go purges.run(ctx)
+	withRowRecheck(t, 50*time.Millisecond)
+	runPurges(t, purges)
 
 	gone, again := orphanWorkItem("wf1", 0), orphanWorkItem("wf2", 0)
 	purgedAt := time.Now()
@@ -611,10 +609,8 @@ func TestPurgeReportRows_recentRefusalRechecked(t *testing.T) {
 		checks.Add(1)
 		return true, nil
 	})
-	purges.recheckAfter = 50 * time.Millisecond
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go purges.run(ctx)
+	withRowRecheck(t, 50*time.Millisecond)
+	runPurges(t, purges)
 
 	wi := orphanWorkItem("wf1", 0)
 	purgedAt := time.Now()
@@ -642,10 +638,8 @@ func TestPurgeReportRows_recheckAfterError(t *testing.T) {
 		}
 		return false, nil
 	})
-	purges.recheckAfter = 50 * time.Millisecond
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go purges.run(ctx)
+	withRowRecheck(t, 50*time.Millisecond)
+	runPurges(t, purges)
 
 	wi := orphanWorkItem("wf1", 0)
 	purgedAt := time.Now()
@@ -703,7 +697,7 @@ func TestOrphans_noClaimAfterTake(t *testing.T) {
 	ot.o.track(wi)
 	ot.register(t, wi, always)
 	key := orphanKey(wi)
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "result")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "result")))
 
 	ot.o.markOrphaned(key)
 	ot.advance(orphanFirstCheck)
@@ -714,11 +708,11 @@ func TestOrphans_noClaimAfterTake(t *testing.T) {
 
 // A result claimed from an owner that predates report rows and not taken here
 // is given back to it, for its own waiter; so is a parked cancellation it
-// hands over. One from an owner of this version is in a row too, and dropped.
+// hands over.
 func TestOrphans_givesBackWhatIsNotItsOwn(t *testing.T) {
 	for name, tc := range map[string]struct {
-		aborted, rowed bool
-		want           []string
+		aborted bool
+		want    []string
 	}{
 		"older owner's result": {want: []string{executor.MethodClaim, executor.MethodComplete}},
 		"older owner's cancel": {aborted: true, want: []string{executor.MethodClaim, executor.MethodCancel}},
@@ -800,7 +794,7 @@ func TestOrphans_rejectedOnce(t *testing.T) {
 	wi := orphanWorkItem("wf1", 3)
 	key := orphanKey(wi)
 	ot.o.track(wi)
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "stale")))
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "stale")))
 	ot.o.markOrphaned(key)
 
 	ot.advance(orphanFirstCheck)
@@ -858,7 +852,7 @@ func TestOrphans_nudgeBeforeDispatchSkipped(t *testing.T) {
 
 	delivered := make(chan string, 1)
 	ot.o.track(wi)
-	t.Cleanup(ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, key), func(res pending.Result) bool {
+	t.Cleanup(ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, key), nil, func(res pending.Result) bool {
 		var resp protos.ActivityResponse
 		if proto.Unmarshal(res.Data, &resp) != nil {
 			return false
@@ -907,11 +901,164 @@ func helloOf() *internalsv1pb.InternalInvokeResponse {
 	}
 }
 
+// A new dispatch of a key replaces the one before once its work item goes to
+// the engine, and ends that one's nudge stream then. One whose work item
+// never goes leaves the key to the dispatch before, whose waiter still waits,
+// unless that one settled meanwhile.
+func TestOrphans_replacedDispatch(t *testing.T) {
+	setup := func(t *testing.T) (*orphanTest, func() []context.Context) {
+		ot := newOrphanTest(t)
+		var streams []context.Context
+		ot.lock.Lock()
+		ot.stream = func(ctx context.Context, cb func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+			ot.lock.Lock()
+			streams = append(streams, ctx)
+			ot.lock.Unlock()
+			if _, err := cb(helloOf()); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		ot.lock.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		ot.o.lock.Lock()
+		ot.o.runCtx = ctx
+		ot.o.lock.Unlock()
+		return ot, func() []context.Context {
+			ot.lock.Lock()
+			defer ot.lock.Unlock()
+			return slices.Clone(streams)
+		}
+	}
+	current := func(ot *orphanTest, key string) *orphanItem {
+		ot.o.lock.Lock()
+		defer ot.o.lock.Unlock()
+		return ot.o.items[key]
+	}
+
+	t.Run("its stream ends once the new work item is sent", func(t *testing.T) {
+		ot, streams := setup(t)
+		first, next := orphanWorkItem("wf1", 3), orphanWorkItem("wf1", 3)
+		key := orphanKey(first)
+		ot.o.track(first)
+		ot.o.markOrphaned(key)
+		require.Eventually(t, func() bool { return len(streams()) == 1 }, 5*time.Second, time.Millisecond)
+		ot.o.track(next)
+		require.NoError(t, streams()[0].Err(), "open until the new work item is sent")
+		ot.o.sent(next)
+		require.Error(t, streams()[0].Err())
+		assert.Equal(t, next, current(ot, key).wi)
+	})
+
+	t.Run("a work item that never went leaves the key to the one before", func(t *testing.T) {
+		ot, streams := setup(t)
+		first, next := orphanWorkItem("wf1", 3), orphanWorkItem("wf1", 3)
+		key := orphanKey(first)
+		ot.o.track(first)
+		ot.o.markOrphaned(key)
+		require.Eventually(t, func() bool { return len(streams()) == 1 }, 5*time.Second, time.Millisecond)
+		ot.o.track(next)
+		ot.o.untrack(next)
+		item := current(ot, key)
+		require.NotNil(t, item)
+		assert.Equal(t, first, item.wi)
+		assert.NoError(t, streams()[0].Err(), "its stream stays open")
+	})
+
+	t.Run("orphaned meanwhile", func(t *testing.T) {
+		ot, _ := setup(t)
+		first, next := orphanWorkItem("wf1", 3), orphanWorkItem("wf1", 3)
+		key := orphanKey(first)
+		ot.o.track(first)
+		ot.o.track(next)
+		ot.o.markAllOrphaned()
+		ot.o.untrack(next)
+		ot.o.lock.Lock()
+		defer ot.o.lock.Unlock()
+		assert.True(t, ot.o.items[key].orphaned)
+	})
+
+	t.Run("one before that settled meanwhile is not restored", func(t *testing.T) {
+		ot, _ := setup(t)
+		first, next := orphanWorkItem("wf1", 3), orphanWorkItem("wf1", 3)
+		key := orphanKey(first)
+		ot.o.track(first)
+		ot.o.track(next)
+		ot.o.untrack(first)
+		ot.o.untrack(next)
+		assert.Nil(t, current(ot, key))
+	})
+}
+
+// An owner of release 1.19 answers a nudge stream as a result watch: with a
+// parked result, or a parked cancellation. One the waiter does not take, as
+// another dispatch's, is given back to the owner, which keeps it for its own
+// waiter, and the key is held off for a while.
+func TestOrphans_legacyStreamGivesBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		res    func(wi *backend.ActivityWorkItem) *internalsv1pb.InternalInvokeResponse
+		method string
+	}{
+		"a result for another dispatch": {
+			res: func(wi *backend.ActivityWorkItem) *internalsv1pb.InternalInvokeResponse {
+				return &internalsv1pb.InternalInvokeResponse{
+					Status:  &internalsv1pb.Status{Code: int32(codes.OK)},
+					Message: &commonv1pb.InvokeResponse{Data: &anypb.Any{Value: reportOf(wi, "another dispatch's")}},
+				}
+			},
+			method: executor.MethodComplete,
+		},
+		"a cancellation": {
+			res: func(*backend.ActivityWorkItem) *internalsv1pb.InternalInvokeResponse {
+				return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: int32(codes.Aborted)}}
+			},
+			method: executor.MethodCancel,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ot := newOrphanTest(t)
+			wi := orphanWorkItem("wf1", 3)
+			key := orphanKey(wi)
+			var served bool
+			ot.lock.Lock()
+			ot.stream = func(ctx context.Context, cb func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+				ot.lock.Lock()
+				first := !served
+				served = true
+				ot.lock.Unlock()
+				if first {
+					_, err := cb(tc.res(wi))
+					return err
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			ot.lock.Unlock()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ot.o.lock.Lock()
+			ot.o.runCtx = ctx
+			ot.o.lock.Unlock()
+
+			ot.o.track(wi)
+			got := ot.register(t, wi, func(*protos.ActivityResponse) bool { return false })
+			ot.o.markOrphaned(key)
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.Equal(c, []string{tc.method}, ot.callsMade())
+			}, 5*time.Second, time.Millisecond, "given back to the owner")
+			if tc.method == executor.MethodComplete {
+				assert.Equal(t, []string{"another dispatch's"}, *got)
+			}
+			assert.Positive(t, ot.o.legacyHeld(ot.o.items[key]), "the key is held off")
+		})
+	}
+}
+
 // While its nudge stream is open to an owner that writes report rows, an
-// orphaned waiter reads its row every streamCheckInterval and claims nothing;
-// the first stream of a waiter orphaned at registration reads nothing when it
-// opens, as the owner pushes what it wrote. A stream opened again reads the
-// row once at once. With no owner of this version answering, its reads
+// orphaned waiter reads its row every streamCheckInterval and claims nothing.
+// Each stream, the first one too, reads the row once at once as it opens. With no owner of this version answering, its reads
 // resume a second later, doubling up to orphanMaxInterval, with a claim each,
 // as the owner may predate report rows.
 func TestOrphans_paceWithStream(t *testing.T) {
@@ -1010,7 +1157,7 @@ func TestOrphans_placementChangeReadsOnOpen(t *testing.T) {
 	wi := orphanWorkItem("wf1", 3)
 	ot.o.track(wi)
 	got := make(chan string, 1)
-	t.Cleanup(ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, orphanKey(wi)), func(res pending.Result) bool {
+	t.Cleanup(ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, orphanKey(wi)), nil, func(res pending.Result) bool {
 		var resp protos.ActivityResponse
 		if proto.Unmarshal(res.Data, &resp) != nil {
 			return false
@@ -1018,7 +1165,7 @@ func TestOrphans_placementChangeReadsOnOpen(t *testing.T) {
 		got <- resp.GetResult().GetValue()
 		return true
 	}))
-	require.NoError(t, ot.reports.Save(t.Context(), orphanKey(wi), reportOf(wi, "written before the move")))
+	require.NoError(t, save(t, ot.reports, orphanKey(wi), reportOf(wi, "written before the move")))
 	ot.o.scan(func(*actorsapi.LookupActorRequest) bool { return false })
 	require.Eventually(t, func() bool { return ot.checkDue(t) == 1 }, 5*time.Second, time.Millisecond)
 	select {
@@ -1094,7 +1241,7 @@ func (ot *orphanTest) registerCancel(t *testing.T, wi *backend.ActivityWorkItem,
 	var lock sync.Mutex
 	var got []string
 	var cancels int
-	dereg := ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, orphanKey(wi)), func(r pending.Result) bool {
+	dereg := ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, orphanKey(wi)), nil, func(r pending.Result) bool {
 		lock.Lock()
 		defer lock.Unlock()
 		if r.Cancelled {
@@ -1188,7 +1335,7 @@ func TestOrphans_prunesEarlierReports(t *testing.T) {
 	ot.advance(orphanFirstCheck)
 	ot.checkDue(t)
 	assert.Empty(t, ot.rowOutputs(t, wi), "pruned")
-	require.NoError(t, ot.reports.Save(t.Context(), key, reportOf(wi, "genuine")), "the row has room")
+	require.NoError(t, save(t, ot.reports, key, reportOf(wi, "genuine")), "the row has room")
 }
 
 // A report the waiter takes comes before a refusal in the same row: the
@@ -1275,7 +1422,7 @@ func TestOrphans_takenTellsOwner(t *testing.T) {
 			}
 			delivered := make(chan struct{}, 8)
 			var took atomic.Bool
-			t.Cleanup(ot.pending.RegisterCheckedCallback(executor.PendingKey(executor.TaskTypeActivity, key), func(res pending.Result) bool {
+			t.Cleanup(ot.pending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeActivity, key), nil, func(res pending.Result) bool {
 				delivered <- struct{}{}
 				var resp protos.ActivityResponse
 				if proto.Unmarshal(res.Data, &resp) != nil || resp.GetResult().GetValue() != own || !took.CompareAndSwap(false, true) {
@@ -1400,4 +1547,241 @@ func TestOrphans_refusalKeptUntilWaiterRegisters(t *testing.T) {
 	row, _, err = ot.reports.Load(t.Context(), key)
 	require.NoError(t, err)
 	assert.Empty(t, row.Refusals)
+}
+
+// save saves response to key's row as received now.
+func save(t *testing.T, s *report.Store, key string, response []byte) error {
+	t.Helper()
+	_, err := s.SaveReport(t.Context(), key, response, time.Now())
+	return err
+}
+
+// runPurges runs purges until t ends, and waits for it to stop then, before
+// withRowRecheck's knob is restored.
+func runPurges(t *testing.T, purges *rowPurges) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		purges.run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+// withRowRecheck reads rows left as recent again after d, for t's purges.
+func withRowRecheck(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := rowRecheckAfter
+	rowRecheckAfter = func() time.Duration { return d }
+	t.Cleanup(func() { rowRecheckAfter = prev })
+}
+
+// When two dispatches of a key go out after the later one was tracked, on two
+// work item streams, their tokens are recorded in either order: the
+// dispatch's own token is then not known, and its refusals are told by time,
+// as a tokenless worker's are.
+func TestOrphans_twoTokensForOneDispatch(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	key := orphanKey(wi)
+	ot.o.track(wi)
+	item := ot.o.items[key]
+	ot.o.dispatchedToken(key, "its own")
+	ot.o.dispatchedToken(key, "superseded")
+	refusals := []report.Refusal{{At: ot.o.now(), Token: "its own"}}
+	_, own := ot.o.ownRefusal(item, refusals)
+	assert.True(t, own, "its refusal, by time")
+	ot.o.dispatchedToken(key, "its own")
+	_, own = ot.o.ownRefusal(item, refusals)
+	assert.True(t, own, "its token stays unknown")
+}
+
+// A refusal records a long completion token as its hash, which still names
+// its dispatch.
+func TestOrphans_ownRefusalLongToken(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	key := orphanKey(wi)
+	ot.o.track(wi)
+	long := strings.Repeat("t", 1024)
+	ot.o.dispatchedToken(key, long)
+	_, own := ot.o.ownRefusal(ot.o.items[key], []report.Refusal{{At: ot.o.now(), Token: report.RefusalToken(long)}})
+	assert.True(t, own)
+	_, own = ot.o.ownRefusal(ot.o.items[key], []report.Refusal{{At: ot.o.now(), Token: report.RefusalToken(long + "x")}})
+	assert.False(t, own, "another dispatch's")
+}
+
+// A dispatch is stamped again as the engine takes its work item, which can
+// wait long after it was tracked for a free activity slot: a report received
+// while it waited is an earlier dispatch's.
+func TestOrphans_dispatchStampedWhenStarted(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	key := orphanKey(wi)
+	ot.o.track(wi)
+	tracked := ot.o.now()
+	ot.advance(2 * time.Minute)
+	ot.o.started(wi)
+	item := ot.o.items[key]
+
+	waited := report.Report{Response: reportOf(wi, "an earlier dispatch's"), SavedMs: tracked.Add(time.Minute).UnixMilli()}
+	assert.True(t, ot.o.skipReport(item, waited))
+	assert.True(t, ot.o.predates(ot.o.dispatchOf(key), waited.SavedAt()))
+	since := report.Report{Response: reportOf(wi, "its own"), SavedMs: ot.o.now().UnixMilli()}
+	assert.False(t, ot.o.skipReport(item, since))
+}
+
+// A dispatch prunes what predates it from a crowded row at once, so that a
+// row that earlier dispatches filled makes room for its report. From a row
+// with room it prunes only what is AbandonAge old: an earlier dispatch on
+// another daprd may not have read its report yet.
+func TestOrphans_pruneKeepsRowWithRoom(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reports int
+		kept    bool
+	}{
+		"a row with room": {reports: 1, kept: true},
+		"a crowded row":   {reports: 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ot := newOrphanTest(t)
+			wi := orphanWorkItem("wf1", 3)
+			key := orphanKey(wi)
+			ot.o.track(wi)
+			earlier := ot.o.now().Add(-2 * time.Minute).UnixMilli()
+			reports := make([]report.Report, 0, tc.reports)
+			for i := range tc.reports {
+				reports = append(reports, report.Report{Response: reportOf(wi, "earlier "+strconv.Itoa(i)), SavedMs: earlier})
+			}
+			ot.st.Put(orphanTestActivityType, key, "report", report.Row{Reports: reports})
+
+			ot.o.check(t.Context(), ot.o.items[key])
+			if tc.kept {
+				assert.Len(t, ot.rowOutputs(t, wi), tc.reports)
+			} else {
+				assert.Empty(t, ot.rowOutputs(t, wi))
+			}
+		})
+	}
+}
+
+// A row that a purge deleted is read once more: on Redis, a rewrite that read
+// the row before the delete writes it again, as an ETag passes on a key that
+// no longer exists. The second read deletes it again.
+func TestPurgeReportRows_deletedRowReadAgain(t *testing.T) {
+	ot := newOrphanTest(t)
+	ot.st.RedisETags = true
+	purges := newRowPurges(ot.reports, func(context.Context, string) (bool, error) { return false, nil })
+	withRowRecheck(t, time.Second)
+	runPurges(t, purges)
+
+	wi := orphanWorkItem("wf1", 0)
+	key := orphanKey(wi)
+	purgedAt := time.Now()
+	ot.st.Put(orphanTestActivityType, key, "report", report.Row{Reports: []report.Report{{Response: reportOf(wi, "x"), SavedMs: purgedAt.Add(-time.Hour).UnixMilli()}}})
+	row, etag, err := ot.reports.Load(t.Context(), key)
+	require.NoError(t, err)
+
+	purges.add("wf1", []int32{0}, purgedAt)
+	require.Eventually(t, func() bool {
+		return ot.st.Raw(orphanTestActivityType, key, "report") == nil
+	}, 5*time.Second, 10*time.Millisecond, "the purge deletes the row")
+
+	value, err := report.Encode(*row)
+	require.NoError(t, err)
+	st, err := ot.st.Actors().State(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, st.TransactionalStateOperation(t.Context(), true, &actorsapi.TransactionalRequest{
+		ActorType: orphanTestActivityType,
+		ActorID:   key,
+		Operations: []actorsapi.TransactionalOperation{{
+			Operation: actorsapi.Upsert,
+			Request:   actorsapi.TransactionalUpsert{Key: "report", Value: value, ETag: etag, FirstWrite: true},
+		}},
+	}, false))
+	require.NotNil(t, ot.st.Raw(orphanTestActivityType, key, "report"), "the stale rewrite creates the row again")
+
+	assert.Eventually(t, func() bool {
+		return ot.st.Raw(orphanTestActivityType, key, "report") == nil
+	}, 5*time.Second, 10*time.Millisecond, "the purge reads the row again and deletes it")
+}
+
+// An activity waiter counts one wait route: wait_orphan when it registers
+// while its key is elsewhere, and nothing more when it is orphaned later, as
+// a waiter that counted wait_local at registration is when its key moves.
+func TestOrphans_waitOrphanCountedAtRegistration(t *testing.T) {
+	routes := routeCounts(t)
+	ot := newOrphanTest(t)
+	elsewhere, moved := orphanWorkItem("wf1", 1), orphanWorkItem("wf1", 2)
+	ot.o.track(elsewhere)
+	ot.o.track(moved)
+	ot.o.markOrphaned(orphanKey(elsewhere))
+	ot.o.markOrphaned(orphanKey(elsewhere))
+	ot.o.scan(func(*actorsapi.LookupActorRequest) bool { return false })
+	ot.o.markAllOrphaned()
+	assert.Equal(t, int64(1), routes(diag.CompletionRouteWaitOrphan))
+}
+
+// routeCounts gives the workflow metrics a meter of the test's own, and
+// returns the count of a completion route. Tests that use it must not run in
+// parallel.
+func routeCounts(t *testing.T) func(route string) int64 {
+	t.Helper()
+	meter := view.NewMeter()
+	meter.Start()
+	dist := view.Distribution(1, 10)
+	require.NoError(t, diag.DefaultWorkflowMonitoring.Init(meter, "test", "default", dist, dist))
+	return func(route string) int64 {
+		rows, err := meter.RetrieveData("runtime/workflow/completion/route/count")
+		require.NoError(t, err)
+		var n int64
+		for _, row := range rows {
+			for _, tag := range row.Tags {
+				if tag.Key.Name() == "route" && tag.Value == route {
+					n += row.Data.(*view.CountData).Value
+				}
+			}
+		}
+		return n
+	}
+}
+
+// Rows left to read again are read in the order they are due: a purge's first
+// pass, due sooner, does not wait behind a recheck queued before it.
+func TestPurgeReportRows_readAgainInDueOrder(t *testing.T) {
+	ot := newOrphanTest(t)
+	var lock sync.Mutex
+	var checked []string
+	purges := newRowPurges(ot.reports, func(_ context.Context, id string) (bool, error) {
+		lock.Lock()
+		defer lock.Unlock()
+		checked = append(checked, id)
+		if id == "y" {
+			return false, errors.New("unavailable")
+		}
+		return false, nil
+	})
+	checks := func() []string {
+		lock.Lock()
+		defer lock.Unlock()
+		return slices.Clone(checked)
+	}
+	withRowRecheck(t, time.Second)
+	runPurges(t, purges)
+
+	for _, id := range []string{"y", "z"} {
+		wi := orphanWorkItem(id, 0)
+		ot.st.Put(orphanTestActivityType, orphanKey(wi), "report", report.Row{Reports: []report.Report{{Response: reportOf(wi, "x"), SavedMs: time.Now().UnixMilli()}}})
+	}
+	// y's first pass is due at once, and its recheck a second later.
+	purges.add("y", []int32{0}, time.Now().Add(-time.Second))
+	require.Eventually(t, func() bool { return len(checks()) == 1 }, 5*time.Second, 10*time.Millisecond)
+	// z's first pass is due half a second later.
+	purges.add("z", []int32{0}, time.Now().Add(-500*time.Millisecond))
+	require.Eventually(t, func() bool { return len(checks()) >= 3 }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{"y", "z", "y"}, checks()[:3])
 }

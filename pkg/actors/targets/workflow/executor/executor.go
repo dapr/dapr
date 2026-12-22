@@ -190,6 +190,10 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	if n, ok := handoffsIn(req.GetMetadata()); ok {
 		d.Headers[MetadataHandoffs] = &internalsv1pb.ListStringValue{Values: []string{strconv.Itoa(n)}}
 	}
+	rowed := taskType == TaskTypeActivity && rowedIn(req.GetMetadata())
+	if rowed {
+		d.Headers[MetadataRowed] = &internalsv1pb.ListStringValue{Values: []string{headerTrue}}
+	}
 	received, _ := receivedOf(req.GetMetadata())
 	d.Headers[MetadataReceivedMs] = &internalsv1pb.ListStringValue{Values: []string{strconv.FormatInt(received.UnixMilli(), 10)}}
 	data := req.GetMessage().GetData().GetValue()
@@ -204,6 +208,15 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 	// park are one critical section: a claim can never observe the channel
 	// empty after the map was checked but before the park lands.
 	e.mu.Lock()
+	if rowed && e.predatesDispatch != nil {
+		// A copy of a result in a row, handed off: this daprd's waiters read
+		// rows (see MetadataRowed). It is only parked again.
+		if e.closedLocked() {
+			e.mu.Unlock()
+			return nil, nil, targeterrors.NewClosed("executor")
+		}
+		return e.parkCopy(d)
+	}
 	if run, ok := e.deliverLocked(taskType, d, data, received); ok {
 		// The actor asks to deactivate only once run has returned, after
 		// any report row a rejected delivery writes; see InvokeMethod.
@@ -220,7 +233,11 @@ func (e *executor) complete(ctx context.Context, req *internalsv1pb.InternalInvo
 		return nil, nil, targeterrors.NewClosed("executor")
 	}
 
-	if taskType == TaskTypeActivity && e.reports != nil {
+	// A key of the older "<instanceID>/<taskID>" form gets no report row,
+	// which nothing reads or deletes there: an owner of release 1.19
+	// forwards a result to it for a waiter of release 1.18, and it is parked
+	// as before.
+	if _, _, legacy := legacyActivityKey(e.actorID); taskType == TaskTypeActivity && e.reports != nil && !legacy {
 		return e.completeUnwaited(ctx, d, data, received)
 	}
 
@@ -567,8 +584,8 @@ func (e *executor) retire(ctx context.Context, idle bool) {
 }
 
 // deactivate closes the actor and returns what was still parked on it: the
-// completions in the channel and the displaced slot, and the recorded
-// cancellation that nothing served.
+// completions in the channel, the displaced slot and e.waiting, and the
+// recorded cancellation that nothing served.
 func (e *executor) deactivate(idle bool) ([]*internalsv1pb.InternalInvokeResponse, parkedCancel) {
 	// Close under mu, where every park happens, so nothing can park after
 	// the drain. wg.Wait stays outside: in-flight invocations hold wg and
@@ -576,7 +593,8 @@ func (e *executor) deactivate(idle bool) ([]*internalsv1pb.InternalInvokeRespons
 	e.mu.Lock()
 	if idle && !e.idleLocked() {
 		// Something came to keep the actor since it asked: a report row
-		// write, a nudge stream or a displaced completion.
+		// write, a nudge stream, a displaced completion or a copy waiting
+		// for the slot (e.waiting).
 		e.mu.Unlock()
 		return nil, parkedCancel{}
 	}

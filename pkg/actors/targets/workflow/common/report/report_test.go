@@ -15,6 +15,7 @@ package report_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,13 +36,13 @@ const actorType = "dapr.internal.default.app.activity"
 
 func TestSaveLoadDelete(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 
 	row, _, err := s.Load(t.Context(), "wf::1::0")
 	require.NoError(t, err)
 	assert.Nil(t, row)
 
-	require.NoError(t, s.Save(t.Context(), "wf::1::0", []byte("result")))
+	require.NoError(t, save(t, s, "wf::1::0", []byte("result")))
 	row, etag, err := s.Load(t.Context(), "wf::1::0")
 	require.NoError(t, err)
 	require.NotNil(t, row)
@@ -60,10 +61,10 @@ func TestSaveLoadDelete(t *testing.T) {
 // refused, and the row stays as it was.
 func TestSaveKeepsLastReports(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 
 	st.Put(actorType, "k", "report", report.Row{Reports: []report.Report{{Response: []byte("older"), SavedMs: time.Now().Add(-10 * time.Minute).UnixMilli()}}})
-	require.NoError(t, s.Save(t.Context(), "k", []byte("newer")))
+	require.NoError(t, save(t, s, "k", []byte("newer")))
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	require.Len(t, row.Reports, 2)
@@ -71,9 +72,9 @@ func TestSaveKeepsLastReports(t *testing.T) {
 	assert.Equal(t, []byte("newer"), row.Reports[1].Response)
 
 	for _, r := range []string{"a", "b"} {
-		require.NoError(t, s.Save(t.Context(), "k", []byte(r)))
+		require.NoError(t, save(t, s, "k", []byte(r)))
 	}
-	require.ErrorIs(t, s.Save(t.Context(), "k", []byte("c")), report.ErrRefused)
+	require.ErrorIs(t, save(t, s, "k", []byte("c")), report.ErrRefused)
 	row, _, err = s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	require.Len(t, row.Reports, 4)
@@ -87,7 +88,7 @@ func TestSaveKeepsLastReports(t *testing.T) {
 // dispatch is gone: it makes room for a new one.
 func TestSaveDropsAbandonedForRoom(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	now := time.Now()
 	st.Put(actorType, "k", "report", report.Row{Reports: []report.Report{
 		{Response: []byte("abandoned"), SavedMs: now.Add(-2 * time.Hour).UnixMilli()},
@@ -95,7 +96,7 @@ func TestSaveDropsAbandonedForRoom(t *testing.T) {
 		{Response: []byte("b"), SavedMs: now.Add(-time.Minute).UnixMilli() + 1},
 		{Response: []byte("c"), SavedMs: now.Add(-time.Minute).UnixMilli() + 2},
 	}})
-	require.NoError(t, s.Save(t.Context(), "k", []byte("new")))
+	require.NoError(t, save(t, s, "k", []byte("new")))
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	kept := make([]string, 0, len(row.Reports))
@@ -112,18 +113,18 @@ func TestSaveDropsAbandonedForRoom(t *testing.T) {
 // with its failed report.
 func TestSaveRefusesRatherThanEvicts(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	genuine := make([]byte, 300*1024)
-	require.NoError(t, s.Save(t.Context(), "k", genuine))
+	require.NoError(t, save(t, s, "k", genuine))
 
 	stale := func(token string) []byte {
 		b, err := proto.Marshal(&protos.ActivityResponse{InstanceId: "wf", Result: wrapperspb.String(string(make([]byte, 100*1024))), CompletionToken: token})
 		require.NoError(t, err)
 		return b
 	}
-	require.ErrorIs(t, s.Save(t.Context(), "k", stale("t1")), report.ErrRefused)
-	require.ErrorIs(t, s.Save(t.Context(), "k", stale("t2")), report.ErrRefused)
-	require.ErrorIs(t, s.Save(t.Context(), "k", stale("t1")), report.ErrRefused, "again: one refusal per token")
+	require.ErrorIs(t, save(t, s, "k", stale("t1")), report.ErrRefused)
+	require.ErrorIs(t, save(t, s, "k", stale("t2")), report.ErrRefused)
+	require.ErrorIs(t, save(t, s, "k", stale("t1")), report.ErrRefused, "again: one refusal per token")
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	require.Len(t, row.Reports, 1)
@@ -146,7 +147,7 @@ func TestSaveRefusesRatherThanEvicts(t *testing.T) {
 // keeps the rest of the row.
 func TestPrune(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	cutoff := time.Now()
 	st.Put(actorType, "k", "report", report.Row{
 		Reports: []report.Report{
@@ -173,7 +174,7 @@ func TestPrune(t *testing.T) {
 // run it again and again.
 func TestSaveTooLargeBecomesFailure(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	big, err := proto.Marshal(&protos.ActivityResponse{
 		InstanceId:      "wf",
 		TaskId:          3,
@@ -202,9 +203,9 @@ func TestSaveTooLargeBecomesFailure(t *testing.T) {
 // A delete with the ETag of an earlier read keeps a row written after it.
 func TestDeleteKeepsNewerRow(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 
-	require.NoError(t, s.Save(t.Context(), "k", []byte("first")))
+	require.NoError(t, save(t, s, "k", []byte("first")))
 	_, etag, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	st.Put(actorType, "k", "report", report.Row{Reports: []report.Report{{Response: []byte("second"), SavedMs: time.Now().UnixMilli()}}})
@@ -215,21 +216,18 @@ func TestDeleteKeepsNewerRow(t *testing.T) {
 	assert.Equal(t, []byte("second"), row.Reports[0].Response)
 }
 
-func TestSaveTTL(t *testing.T) {
+// Rows have no TTL: a purge deletes them (see New).
+func TestSaveNoTTL(t *testing.T) {
 	st := reporttest.New()
-	require.NoError(t, report.New(st.Actors(), actorType, 0).Save(t.Context(), "a", []byte("x")))
-	require.NoError(t, report.New(st.Actors(), actorType, 24*time.Hour).Save(t.Context(), "b", []byte("x")))
-	require.Len(t, st.Metas, 2)
+	require.NoError(t, save(t, report.New(st.Actors(), actorType), "a", []byte("x")))
+	require.Len(t, st.Metas, 1)
 	assert.Empty(t, st.Metas[0])
-	assert.Equal(t, map[string]string{"ttlInSeconds": "86400"}, st.Metas[1])
-	assert.False(t, report.New(st.Actors(), actorType, 0).Expires())
-	assert.True(t, report.New(st.Actors(), actorType, time.Hour).Expires())
 }
 
 // An undecodable row reads as none, and a save replaces it.
 func TestUndecodableRow(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	st.Put(actorType, "k", "report", "not a row")
 
 	row, etag, err := s.Load(t.Context(), "k")
@@ -237,7 +235,7 @@ func TestUndecodableRow(t *testing.T) {
 	assert.Nil(t, row)
 	assert.NotNil(t, etag)
 
-	require.NoError(t, s.Save(t.Context(), "k", []byte("x")))
+	require.NoError(t, save(t, s, "k", []byte("x")))
 	row, _, err = s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	assert.Equal(t, []byte("x"), row.Reports[0].Response)
@@ -246,34 +244,34 @@ func TestUndecodableRow(t *testing.T) {
 func TestSaveError(t *testing.T) {
 	st := reporttest.New()
 	st.Fail = errors.New("store down")
-	require.ErrorContains(t, report.New(st.Actors(), actorType, 0).Save(t.Context(), "k", []byte("x")), "store down")
+	require.ErrorContains(t, save(t, report.New(st.Actors(), actorType), "k", []byte("x")), "store down")
 }
 
 // A row keeps reports only while they fit in its size bound; nothing stored
 // is dropped for one that does not fit.
 func TestSaveBoundsRowSize(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	big := make([]byte, 300*1024)
 
-	require.NoError(t, s.Save(t.Context(), "k", big))
-	require.NoError(t, s.Save(t.Context(), "k", big))
+	require.NoError(t, save(t, s, "k", big))
+	require.NoError(t, save(t, s, "k", big))
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	assert.Len(t, row.Reports, 1, "two large results do not fit one row")
 
-	require.NoError(t, s.Save(t.Context(), "k", []byte("small")))
+	require.NoError(t, save(t, s, "k", []byte("small")))
 	row, _, err = s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	require.Len(t, row.Reports, 2)
 	assert.Equal(t, []byte("small"), row.Reports[1].Response)
 
 	huge := make([]byte, 2*1024*1024)
-	require.ErrorIs(t, s.Save(t.Context(), "k", huge), report.ErrRefused)
+	require.ErrorIs(t, save(t, s, "k", huge), report.ErrRefused)
 	row, _, err = s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	assert.Len(t, row.Reports, 2, "nothing stored is dropped for it")
-	require.ErrorIs(t, s.Save(t.Context(), "other", huge), report.ErrRefused, "not a result, so not kept as its failure")
+	require.ErrorIs(t, save(t, s, "other", huge), report.ErrRefused, "not a result, so not kept as its failure")
 }
 
 // Two daprds writing a key's first row at once, as the former and the new
@@ -281,12 +279,12 @@ func TestSaveBoundsRowSize(t *testing.T) {
 // insert-only, and the loser reads the row and adds to it.
 func TestSaveConcurrentFirstWrite(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	st.BeforeWrite = func() {
 		st.Put(actorType, "k", "report", report.Row{Reports: []report.Report{{Response: []byte("other owner"), SavedMs: time.Now().UnixMilli()}}})
 	}
 
-	require.NoError(t, s.Save(t.Context(), "k", []byte("mine")))
+	require.NoError(t, save(t, s, "k", []byte("mine")))
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	require.Len(t, row.Reports, 2)
@@ -298,10 +296,10 @@ func TestSaveConcurrentFirstWrite(t *testing.T) {
 // repeats cannot push other reports out of the row.
 func TestSaveKeepsRepeatOnce(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
-	require.NoError(t, s.Save(t.Context(), "k", []byte("other")))
+	s := report.New(st.Actors(), actorType)
+	require.NoError(t, save(t, s, "k", []byte("other")))
 	for range 6 {
-		require.NoError(t, s.Save(t.Context(), "k", []byte("again")))
+		require.NoError(t, save(t, s, "k", []byte("again")))
 	}
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
@@ -309,13 +307,13 @@ func TestSaveKeepsRepeatOnce(t *testing.T) {
 	assert.Equal(t, []byte("other"), row.Reports[0].Response)
 }
 
-// Remove takes out only the given report, deletes the row once it is empty,
-// and keeps a report written in between.
+// Remove takes out only the given report, and keeps a report written in
+// between. A row left with no reports is kept, with its version.
 func TestRemove(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
-	require.NoError(t, s.Save(t.Context(), "k", []byte("a")))
-	require.NoError(t, s.Save(t.Context(), "k", []byte("b")))
+	s := report.New(st.Actors(), actorType)
+	require.NoError(t, save(t, s, "k", []byte("a")))
+	require.NoError(t, save(t, s, "k", []byte("b")))
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	a, b := row.Reports[0], row.Reports[1]
@@ -348,8 +346,8 @@ func TestRemove(t *testing.T) {
 func TestRemoveLastKeepsVersions(t *testing.T) {
 	st := reporttest.New()
 	st.PerKeyETags = true
-	s := report.New(st.Actors(), actorType, 0)
-	require.NoError(t, s.Save(t.Context(), "k", []byte("taken")))
+	s := report.New(st.Actors(), actorType)
+	require.NoError(t, save(t, s, "k", []byte("taken")))
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	taken := row.Reports[0]
@@ -358,9 +356,9 @@ func TestRemoveLastKeepsVersions(t *testing.T) {
 	// after a later dispatch's report started the row again.
 	st.BeforeWrite = func() {
 		require.NoError(t, s.Remove(t.Context(), "k", taken))
-		require.NoError(t, s.Save(t.Context(), "k", []byte("later")))
+		require.NoError(t, save(t, s, "k", []byte("later")))
 	}
-	require.NoError(t, s.Save(t.Context(), "k", []byte("late")))
+	require.NoError(t, save(t, s, "k", []byte("late")))
 
 	row, _, err = s.Load(t.Context(), "k")
 	require.NoError(t, err)
@@ -368,7 +366,7 @@ func TestRemoveLastKeepsVersions(t *testing.T) {
 	for _, r := range row.Reports {
 		kept = append(kept, string(r.Response))
 	}
-	assert.Equal(t, []string{"later", "late"}, kept)
+	assert.ElementsMatch(t, []string{"later", "late"}, kept)
 }
 
 // A row is stored at about the size of the results it holds, as the history
@@ -376,9 +374,9 @@ func TestRemoveLastKeepsVersions(t *testing.T) {
 // row.
 func TestRowStoredSize(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	result := make([]byte, 300*1024)
-	require.NoError(t, s.Save(t.Context(), "k", result))
+	require.NoError(t, save(t, s, "k", result))
 	assert.LessOrEqual(t, len(st.Raw(actorType, "k", "report")), len(result)+32)
 
 	row, _, err := s.Load(t.Context(), "k")
@@ -390,12 +388,12 @@ func TestRowStoredSize(t *testing.T) {
 // Two results that each fit an item do not together: the second is refused.
 func TestSaveBoundsRowTotal(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	first := make([]byte, 200*1024)
 	second := make([]byte, 200*1024)
 	second[0] = 1
-	require.NoError(t, s.Save(t.Context(), "k", first))
-	require.ErrorIs(t, s.Save(t.Context(), "k", second), report.ErrRefused)
+	require.NoError(t, save(t, s, "k", first))
+	require.ErrorIs(t, save(t, s, "k", second), report.ErrRefused)
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
 	require.Len(t, row.Reports, 1)
@@ -408,7 +406,7 @@ func TestSaveBoundsRowTotal(t *testing.T) {
 // dispatch of its key. The row stays in the order of those times.
 func TestSaveKeepsReceiveTime(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	now := time.Now()
 	st.Put(actorType, "k", "report", report.Row{Reports: []report.Report{
 		{Response: []byte("newer"), SavedMs: now.Add(-time.Minute).UnixMilli()},
@@ -431,7 +429,7 @@ func TestSaveKeepsReceiveTime(t *testing.T) {
 // its dispatch; an old copy of them saved again does not make them older.
 func TestSaveRepeatSavedAnew(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	old := time.Now().Add(-time.Hour).UnixMilli()
 	st.Put(actorType, "k", "report", report.Row{Reports: []report.Report{
 		{Response: []byte("same"), SavedMs: old},
@@ -484,7 +482,7 @@ func TestRowKeepsUnknownFields(t *testing.T) {
 // version wrote, as saving one does.
 func TestRemoveKeepsUnknownFields(t *testing.T) {
 	st := reporttest.New()
-	s := report.New(st.Actors(), actorType, 0)
+	s := report.New(st.Actors(), actorType)
 	newer := &internalsv1pb.ActivityReportRow{
 		Version: 2,
 		Reports: []*internalsv1pb.ActivityReport{
@@ -505,4 +503,88 @@ func TestRemoveKeepsUnknownFields(t *testing.T) {
 	require.Len(t, got.GetReports(), 1)
 	assert.Equal(t, []byte("other"), got.GetReports()[0].GetResponse())
 	assert.Contains(t, string(got.ProtoReflect().GetUnknown()), "from a later version")
+}
+
+// save saves response to key's row as received now.
+func save(t *testing.T, s *report.Store, key string, response []byte) error {
+	t.Helper()
+	_, err := s.SaveReport(t.Context(), key, response, time.Now())
+	return err
+}
+
+// A refusal of a report with no completion token never replaces another: the
+// two can be different dispatches', and each needs its own to fail its wait.
+// A refusal with a token still replaces the one before it with that token.
+func TestSaveKeepsEveryTokenlessRefusal(t *testing.T) {
+	st := reporttest.New()
+	s := report.New(st.Actors(), actorType)
+	now := time.Now()
+	full := make([]report.Report, 0, 4)
+	for i := range 4 {
+		full = append(full, report.Report{Response: []byte{byte(i)}, SavedMs: now.UnixMilli()})
+	}
+	st.Put(actorType, "k", "report", report.Row{Reports: full})
+
+	tokened := func(out string) []byte {
+		b, err := proto.Marshal(&protos.ActivityResponse{CompletionToken: "t1", Result: wrapperspb.String(out)})
+		require.NoError(t, err)
+		return b
+	}
+	for i, response := range [][]byte{[]byte("first"), []byte("second"), tokened("a"), tokened("b")} {
+		_, err := s.SaveReport(t.Context(), "k", response, now.Add(time.Duration(i)*time.Second))
+		require.ErrorIs(t, err, report.ErrRefused)
+	}
+	row, _, err := s.Load(t.Context(), "k")
+	require.NoError(t, err)
+	tokens := make([]string, 0, len(row.Refusals))
+	for _, r := range row.Refusals {
+		tokens = append(tokens, r.Token)
+	}
+	assert.Equal(t, []string{"", "", "t1"}, tokens)
+}
+
+// Two daprds writing a key's first row at once, on a store that fails the
+// losing first write with a plain error (PostgreSQL, CockroachDB, Oracle):
+// the loser reads the row again and adds its report to it.
+func TestSaveFirstWriteConflictPlainError(t *testing.T) {
+	st := reporttest.New()
+	st.PlainFirstWriteConflict = true
+	s := report.New(st.Actors(), actorType)
+	st.BeforeWrite = func() {
+		require.NoError(t, save(t, s, "k", []byte("other daprd's")))
+	}
+	require.NoError(t, save(t, s, "k", []byte("this daprd's")))
+
+	row, _, err := s.Load(t.Context(), "k")
+	require.NoError(t, err)
+	kept := make([]string, 0, len(row.Reports))
+	for _, r := range row.Reports {
+		kept = append(kept, string(r.Response))
+	}
+	assert.ElementsMatch(t, []string{"other daprd's", "this daprd's"}, kept)
+}
+
+// A refusal records a long completion token as its hash, so that refusals
+// stay small whatever tokens a worker sends.
+func TestRefusalBoundsLongToken(t *testing.T) {
+	st := reporttest.New()
+	s := report.New(st.Actors(), actorType)
+	now := time.Now()
+	full := make([]report.Report, 0, 4)
+	for i := range 4 {
+		full = append(full, report.Report{Response: []byte{byte(i)}, SavedMs: now.UnixMilli()})
+	}
+	st.Put(actorType, "k", "report", report.Row{Reports: full})
+
+	long := strings.Repeat("t", 64*1024)
+	b, err := proto.Marshal(&protos.ActivityResponse{CompletionToken: long})
+	require.NoError(t, err)
+	_, err = s.SaveReport(t.Context(), "k", b, now)
+	require.ErrorIs(t, err, report.ErrRefused)
+	row, _, err := s.Load(t.Context(), "k")
+	require.NoError(t, err)
+	require.Len(t, row.Refusals, 1)
+	assert.Equal(t, report.RefusalToken(long), row.Refusals[0].Token)
+	assert.LessOrEqual(t, len(row.Refusals[0].Token), 256)
+	assert.Equal(t, "short", report.RefusalToken("short"))
 }

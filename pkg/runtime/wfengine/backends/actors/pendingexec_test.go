@@ -16,6 +16,7 @@ package actors
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,4 +150,39 @@ func Test_callWithBackoffDoesNotRetryAmbiguousCompletion(t *testing.T) {
 	})
 	require.ErrorIs(t, err, local.ErrAmbiguousCompletion)
 	assert.Equal(t, 1, calls)
+}
+
+// Deliveries to one key run one at a time, so that a completion of the key's
+// work item while one runs is that delivery's: a second delivery waits, and
+// only it is told the engine took its result.
+func Test_checkDeliveryOneAtATime(t *testing.T) {
+	a := newActivityExecutions()
+	key := activityExecutionKey("wf1", 1)
+	running := make(chan struct{})
+	release := make(chan struct{})
+	first := make(chan bool, 1)
+	go func() {
+		first <- a.checkDelivery(key, func() {
+			close(running)
+			<-release
+		})
+	}()
+	<-running
+
+	secondStarted := make(chan struct{})
+	second := make(chan bool, 1)
+	go func() {
+		second <- a.checkDelivery(key, func() {
+			close(secondStarted)
+			a.taken(key)
+		})
+	}()
+	select {
+	case <-secondStarted:
+		require.FailNow(t, "a second delivery to the key ran during the first")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	assert.False(t, <-first)
+	assert.True(t, <-second)
 }

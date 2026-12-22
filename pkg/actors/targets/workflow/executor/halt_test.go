@@ -127,8 +127,9 @@ func Test_haltForwardsParkedCancellation(t *testing.T) {
 	require.NoError(t, err)
 
 	got := make(chan pending.Result, 1)
-	dereg := p.RegisterCallback(PendingKey(TaskTypeActivity, key), func(res pending.Result) {
+	dereg := p.RegisterDispatchCallback(PendingKey(TaskTypeActivity, key), nil, func(res pending.Result) bool {
 		got <- res
+		return true
 	})
 	t.Cleanup(dereg)
 
@@ -234,14 +235,20 @@ func Test_haltDoesNotForwardDeliveredCopy(t *testing.T) {
 	const key = "wf1"
 
 	turn1 := make(chan pending.Result, 1)
-	dereg1 := p.RegisterCallback(PendingKey(TaskTypeWorkflow, key), func(r pending.Result) { turn1 <- r })
+	dereg1 := p.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, key), nil, func(r pending.Result) bool {
+		turn1 <- r
+		return true
+	})
 	_, err := f.GetOrCreate(key).InvokeMethod(t.Context(), completeReq(TaskTypeWorkflow, []byte("turn1")))
 	require.NoError(t, err)
 	require.Equal(t, []byte("turn1"), (<-turn1).Data)
 	dereg1()
 
 	turn2 := make(chan pending.Result, 1)
-	t.Cleanup(p.RegisterCallback(PendingKey(TaskTypeWorkflow, key), func(r pending.Result) { turn2 <- r }))
+	t.Cleanup(p.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, key), nil, func(r pending.Result) bool {
+		turn2 <- r
+		return true
+	}))
 
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 
@@ -269,7 +276,10 @@ func Test_haltDoesNotForwardServedCancellation(t *testing.T) {
 	require.Equal(t, int32(codes.Aborted), res.GetStatus().GetCode())
 
 	retried := make(chan pending.Result, 1)
-	t.Cleanup(p.RegisterCallback(PendingKey(TaskTypeWorkflow, key), func(r pending.Result) { retried <- r }))
+	t.Cleanup(p.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, key), nil, func(r pending.Result) bool {
+		retried <- r
+		return true
+	}))
 
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 
@@ -304,7 +314,10 @@ func Test_haltDoesNotForwardCancellationServedToWatch(t *testing.T) {
 	require.Equal(t, int32(codes.Aborted), code)
 
 	retried := make(chan pending.Result, 1)
-	t.Cleanup(p.RegisterCallback(PendingKey(TaskTypeWorkflow, key), func(r pending.Result) { retried <- r }))
+	t.Cleanup(p.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, key), nil, func(r pending.Result) bool {
+		retried <- r
+		return true
+	}))
 
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 
@@ -333,7 +346,10 @@ func Test_haltDoesNotForwardForwardedCancellation(t *testing.T) {
 	require.NoError(t, err)
 
 	got := make(chan pending.Result, 1)
-	t.Cleanup(p.RegisterCallback(PendingKey(TaskTypeWorkflow, key), func(r pending.Result) { got <- r }))
+	t.Cleanup(p.RegisterDispatchCallback(PendingKey(TaskTypeWorkflow, key), nil, func(r pending.Result) bool {
+		got <- r
+		return true
+	}))
 
 	require.NoError(t, f.HaltNonHosted(t.Context(), func(*api.LookupActorRequest) bool { return false }))
 

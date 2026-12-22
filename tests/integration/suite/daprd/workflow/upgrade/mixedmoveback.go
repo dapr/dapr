@@ -62,7 +62,9 @@ type mixedmoveback struct {
 }
 
 func (m *mixedmoveback) Setup(t *testing.T) []framework.Option {
-	legacy := wfupgrade.LegacyDaprd(t, 1, 19)
+	// From 1.19.4 the release reads report rows and opens nudge streams, so
+	// its dispatches no longer wait on copies.
+	legacy := wfupgrade.LegacyDaprd(t, [3]int{1, 19, 0}, [3]int{1, 19, 4})
 	appID := uuid.NewString()
 	m.workflow = workflow.New(t,
 		workflow.WithDaprds(3),

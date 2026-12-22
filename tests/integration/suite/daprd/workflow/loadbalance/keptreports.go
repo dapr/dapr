@@ -24,6 +24,8 @@ import (
 
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report"
 	"github.com/dapr/dapr/tests/integration/framework"
+	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
+	"github.com/dapr/dapr/tests/integration/framework/process/exec"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -37,14 +39,17 @@ func init() {
 // another dispatch of the same task, as a dispatch on another daprd (a rerun,
 // or the next generation after continue-as-new) leaves while this one waits.
 // The keys move, and each waiting dispatch takes its own result from its row.
-// A dispatch may take only its own report out of a row: the other dispatch's
-// report must still be there afterwards, for that dispatch.
+// Nudges carry no report, so each dispatch reads its row, where the other
+// dispatch's report, saved later, is offered to its engine first and
+// discarded. A dispatch may take only its own report out of a row: the other
+// dispatch's report must still be there afterwards, for that dispatch.
 type keptreports struct {
 	workflow *workflow.Workflow
 }
 
 func (k *keptreports) Setup(t *testing.T) []framework.Option {
-	k.workflow = workflow.NewClustered(t, 2)
+	k.workflow = workflow.NewClustered(t, 2,
+		daprd.WithExecOptions(exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_NUDGES", "empty")))
 	return []framework.Option{framework.WithProcesses(k.workflow)}
 }
 
@@ -59,13 +64,16 @@ func (k *keptreports) Run(t *testing.T, ctx context.Context) {
 	for _, id := range m.IDs() {
 		k.workflow.WriteReportRow(t, ctx, id, report.Row{Reports: []report.Report{{
 			Response: workflow.OtherDispatchReport(t, id),
-			SavedMs:  time.Now().UnixMilli(),
+			SavedMs:  time.Now().Add(time.Minute).UnixMilli(),
 		}}})
 	}
 
 	m.Release()
 	m.WaitAllCompleted(t, ctx, 15*time.Second)
 	k.workflow.AssertReportRows(t, ctx, 1)
+	read, pushed := k.workflow.RowReads(t, ctx)
+	assert.Positive(t, read)
+	assert.Zero(t, pushed)
 
 	// A dispatch removes the report it took after the workflow has it.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {

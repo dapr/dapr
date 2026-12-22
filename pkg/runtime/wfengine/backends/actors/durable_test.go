@@ -23,7 +23,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -316,23 +318,24 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 		turn := todo.NewDurable()
 		taken := make(chan struct{})
 		var once sync.Once
-		dereg := ownerPending.RegisterCallback(executor.PendingKey(executor.TaskTypeWorkflow, "wf1"), func(res pending.Result) {
+		dereg := ownerPending.RegisterDispatchCallback(executor.PendingKey(executor.TaskTypeWorkflow, "wf1"), nil, func(res pending.Result) bool {
 			// The engine takes only the first result for the turn, as its
 			// waiter is gone once a result is accepted.
 			first := false
 			once.Do(func() { first = true })
 			if !first {
-				return
+				return true
 			}
 			var resp protos.WorkflowResponse
 			if uerr := proto.Unmarshal(res.Data, &resp); uerr != nil {
 				t.Errorf("unmarshal the forwarded result: %v", uerr)
-				return
+				return true
 			}
 			if ownerDurables != nil {
 				ownerDurables.Fulfil(executor.TaskTypeWorkflow, "wf1", "t1", turn)
 			}
 			close(taken)
+			return true
 		})
 		t.Cleanup(dereg)
 
@@ -415,7 +418,9 @@ func TestCompleteWorkflowTaskForwarded(t *testing.T) {
 func TestCompleteDurablyReportRow(t *testing.T) {
 	abe := newDurableBackend()
 	attempts := 0
-	err := abe.completeDurably(t.Context(), "activity", "wf1::1::0", "tok", func() error {
+	stream := new(headerStream)
+	ctx := grpc.NewContextWithServerTransportStream(t.Context(), stream)
+	err := abe.completeDurably(ctx, "activity", "wf1::1::0", "tok", func() error {
 		attempts++
 		if attempts == 1 {
 			return errors.New("forward failed")
@@ -425,4 +430,63 @@ func TestCompleteDurablyReportRow(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 2, attempts)
+	assert.Empty(t, stream.header.Get(todo.DurableHeader))
+
+	// A save in the workflow is answered with it.
+	saved := todo.NewDurable()
+	saved.Settle(nil)
+	require.NoError(t, abe.completeDurably(ctx, "activity", "wf1::2::0", "tok", func() error {
+		abe.durables.Fulfil("activity", "wf1::2::0", "tok", saved)
+		return nil
+	}))
+	assert.Equal(t, []string{"true"}, stream.header.Get(todo.DurableHeader))
+}
+
+// headerStream is a grpc.ServerTransportStream that keeps the headers set on
+// it.
+type headerStream struct {
+	header metadata.MD
+}
+
+func (s *headerStream) Method() string { return "" }
+
+func (s *headerStream) SetHeader(md metadata.MD) error {
+	s.header = metadata.Join(s.header, md)
+	return nil
+}
+
+func (s *headerStream) SendHeader(md metadata.MD) error { return s.SetHeader(md) }
+
+func (s *headerStream) SetTrailer(metadata.MD) error { return nil }
+
+// receivedBackend is a pending-tasks backend whose activity completions run
+// complete.
+type receivedBackend struct {
+	pendingtracker.Backend
+	complete func(context.Context) error
+}
+
+func (b *receivedBackend) CompleteActivityTask(ctx context.Context, _ *protos.ActivityResponse) error {
+	return b.complete(ctx)
+}
+
+// Every attempt of an activity completion call carries the time the call
+// received its result: a retry after a lost answer does not move the time of
+// the result's report forward.
+func TestCompleteActivityTaskKeepsReceiveTime(t *testing.T) {
+	abe := newDurableBackend()
+	var received []time.Time
+	abe.pendingTasksBackend = pendingtracker.New(&receivedBackend{
+		Backend: local.NewTasksBackend(),
+		complete: func(ctx context.Context) error {
+			received = append(received, receivedOf(ctx))
+			if len(received) == 1 {
+				return errors.New("the answer was lost")
+			}
+			return nil
+		},
+	})
+	_ = abe.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "wf1", TaskId: 1, CompletionToken: "tok"})
+	require.Len(t, received, 2)
+	assert.Equal(t, received[0], received[1])
 }

@@ -113,8 +113,9 @@ type ActivityReport struct {
 
 	// response is the ActivityResponse as the worker sent it.
 	Response []byte `protobuf:"bytes,1,opt,name=response,proto3" json:"response,omitempty"`
-	// saved is when the report was saved, to the millisecond, on the clock of
-	// the daprd that saved it.
+	// saved is when a daprd first received the report from its worker, to the
+	// millisecond, or when it was saved if its sender sent no such time. A
+	// re-save keeps the later of the two.
 	Saved *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=saved,proto3" json:"saved,omitempty"`
 }
 
@@ -170,8 +171,7 @@ type ActivityReportRefusal struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// refused is when it was refused, to the millisecond, on the clock of the
-	// daprd that refused it.
+	// refused is the time of the refused report, as ActivityReport.saved.
 	Refused *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=refused,proto3" json:"refused,omitempty"`
 	// completion_token is the completion token the report carried, which
 	// names the dispatch it belongs to; empty when it carried none.

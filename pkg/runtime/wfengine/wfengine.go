@@ -88,7 +88,6 @@ type Options struct {
 	InProcessExecutor *inprocess.Executor
 
 	EnableClusteredDeployment       bool
-	ActorStateTTL                   bool
 	WorkflowsRemoteActivityReminder bool
 	WorkflowsFastPath               bool
 	WorkflowHistorySigning          bool
@@ -209,7 +208,6 @@ func New(opts Options) (Interface, error) {
 		WorkflowAccessPolicies: opts.WorkflowAccessPolicies,
 
 		EnableClusteredDeployment:       opts.EnableClusteredDeployment,
-		ActorStateTTL:                   opts.ActorStateTTL,
 		WorkflowsRemoteActivityReminder: opts.WorkflowsRemoteActivityReminder,
 		WorkflowsFastPath:               fastPath,
 		WorkflowsStagedOperations:       opts.WorkflowsStagedOperations,

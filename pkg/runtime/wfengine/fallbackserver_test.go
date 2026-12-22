@@ -267,3 +267,15 @@ func TestFallbackAwareServer_CallerFeatureOff(t *testing.T) {
 		assert.Equal(t, int32(1), watches.Load())
 	})
 }
+
+// The engine's durabletask server records the completion token of each
+// activity work item it sends: the backend tells by it whether a refused
+// report is its dispatch's own.
+func TestEngineRecordsDispatchTokens(t *testing.T) {
+	srv := newFallbackTestServer(t, routerfake.New())
+	tokens, ok := srv.(dispatchTokensServer)
+	require.True(t, ok, "work items go out through registerDispatchTokens")
+	assert.NotNil(t, tokens.record)
+	_, ok = tokens.TaskHubSidecarServiceServer.(fallbackAwareServer)
+	assert.True(t, ok, "over the server that marks staged calls")
+}

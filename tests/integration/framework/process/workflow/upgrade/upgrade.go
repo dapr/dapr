@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -87,21 +88,25 @@ func New(t *testing.T, fopts ...Option) *Upgrade {
 
 // LegacyDaprd returns the path of the release daprd at
 // DAPR_INTEGRATION_DAPRD_LEGACY_PATH, for a test that runs it beside daprds
-// under test in a cluster of its own. It skips the test as New does, and when
-// the release is older than major.minor.
-func LegacyDaprd(t *testing.T, major, minor int) string {
+// under test in a cluster of its own. It skips the test as New does, and
+// unless the release is at least from and older than before, each a
+// major.minor.patch version.
+func LegacyDaprd(t *testing.T, from, before [3]int) string {
 	t.Helper()
 
 	legacy := legacyPath(t)
 	out, err := exec.Command(legacy, "--version").Output()
 	require.NoError(t, err)
 	version := strings.TrimSpace(string(out))
-	var gotMajor, gotMinor int
-	if _, err := fmt.Sscanf(version, "%d.%d", &gotMajor, &gotMinor); err != nil {
+	var got [3]int
+	if _, err := fmt.Sscanf(version, "%d.%d.%d", &got[0], &got[1], &got[2]); err != nil {
 		t.Skipf("the legacy daprd reports no release version: %q", version)
 	}
-	if gotMajor < major || (gotMajor == major && gotMinor < minor) {
-		t.Skipf("the legacy daprd is release %s, older than %d.%d", version, major, minor)
+	if slices.Compare(got[:], from[:]) < 0 {
+		t.Skipf("the legacy daprd is release %s, older than %d.%d.%d", version, from[0], from[1], from[2])
+	}
+	if slices.Compare(got[:], before[:]) >= 0 {
+		t.Skipf("the legacy daprd is release %s, not older than %d.%d.%d", version, before[0], before[1], before[2])
 	}
 	return legacy
 }

@@ -35,9 +35,8 @@ func init() {
 
 // purgedrows leaves a report row, saved before the purge, for the activity of
 // each of three completed instances, as a duplicate report that no dispatch
-// took leaves it. Without ActorStateTTL rows do not expire: a plain purge and
-// a force purge each delete their instance's row; the instance not purged
-// keeps its own.
+// took leaves it. Rows do not expire: a plain purge and a force purge each
+// delete their instance's row; the instance not purged keeps its own.
 type purgedrows struct {
 	workflow *workflow.Workflow
 }

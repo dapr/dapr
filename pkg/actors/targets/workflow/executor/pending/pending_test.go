@@ -26,7 +26,7 @@ func Test_deliverNoWaiter(t *testing.T) {
 	t.Parallel()
 
 	p := New()
-	assert.False(t, p.Deliver("a/1", []byte("result")))
+	assert.False(t, deliver(p, "a/1", []byte("result")))
 	assert.False(t, p.Cancel("a/1"))
 }
 
@@ -35,15 +35,21 @@ func Test_registerReplacesAndCancelsPrevious(t *testing.T) {
 
 	p := New()
 	var first, second *Result
-	dereg1 := p.RegisterCallback("a/1", func(res Result) { first = &res })
-	dereg2 := p.RegisterCallback("a/1", func(res Result) { second = &res })
+	dereg1 := p.RegisterDispatchCallback("a/1", nil, func(res Result) bool {
+		first = &res
+		return true
+	})
+	dereg2 := p.RegisterDispatchCallback("a/1", nil, func(res Result) bool {
+		second = &res
+		return true
+	})
 	t.Cleanup(dereg1)
 	t.Cleanup(dereg2)
 
 	require.NotNil(t, first)
 	assert.True(t, first.Cancelled, "superseded waiter must be cancelled")
 
-	require.True(t, p.Deliver("a/1", []byte("result")))
+	require.True(t, deliver(p, "a/1", []byte("result")))
 	require.NotNil(t, second)
 	assert.Equal(t, []byte("result"), second.Data)
 }
@@ -52,13 +58,13 @@ func Test_staleDeregisterDoesNotRemoveNewWaiter(t *testing.T) {
 	t.Parallel()
 
 	p := New()
-	dereg1 := p.RegisterCallback("a/1", func(Result) {})
-	dereg2 := p.RegisterCallback("a/1", func(Result) {})
+	dereg1 := p.RegisterDispatchCallback("a/1", nil, func(Result) bool { return true })
+	dereg2 := p.RegisterDispatchCallback("a/1", nil, func(Result) bool { return true })
 	t.Cleanup(dereg2)
 
 	dereg1()
 	assert.Equal(t, 1, p.Len(), "stale deregister must not remove the new waiter")
-	assert.True(t, p.Deliver("a/1", []byte("result")))
+	assert.True(t, deliver(p, "a/1", []byte("result")))
 }
 
 func Test_registerCallbackDeliver(t *testing.T) {
@@ -66,12 +72,13 @@ func Test_registerCallbackDeliver(t *testing.T) {
 
 	p := New()
 	var got *Result
-	dereg := p.RegisterCallback("a/1", func(res Result) {
+	dereg := p.RegisterDispatchCallback("a/1", nil, func(res Result) bool {
 		got = &res
+		return true
 	})
 	t.Cleanup(dereg)
 
-	require.True(t, p.Deliver("a/1", []byte("result")))
+	require.True(t, deliver(p, "a/1", []byte("result")))
 	require.NotNil(t, got, "callback must run before Deliver returns")
 	assert.Equal(t, []byte("result"), got.Data)
 	assert.False(t, got.Cancelled)
@@ -79,12 +86,12 @@ func Test_registerCallbackDeliver(t *testing.T) {
 
 	// The consumer can discard a delivery as stale (completion-token guard)
 	// and keep waiting: a later delivery must reach the same callback.
-	require.True(t, p.Deliver("a/1", []byte("second")))
+	require.True(t, deliver(p, "a/1", []byte("second")))
 	assert.Equal(t, []byte("second"), got.Data)
 
 	dereg()
 	assert.Equal(t, 0, p.Len())
-	assert.False(t, p.Deliver("a/1", []byte("third")), "a deregistered callback must not fire")
+	assert.False(t, deliver(p, "a/1", []byte("third")), "a deregistered callback must not fire")
 	assert.Equal(t, []byte("second"), got.Data)
 }
 
@@ -93,8 +100,9 @@ func Test_registerCallbackCancel(t *testing.T) {
 
 	p := New()
 	var got *Result
-	dereg := p.RegisterCallback("a/1", func(res Result) {
+	dereg := p.RegisterDispatchCallback("a/1", nil, func(res Result) bool {
 		got = &res
+		return true
 	})
 	t.Cleanup(dereg)
 
@@ -104,23 +112,24 @@ func Test_registerCallbackCancel(t *testing.T) {
 	assert.Equal(t, 1, p.Len(), "cancellation delivers but only deregister removes")
 }
 
-func Test_callbackDeliverDeferred(t *testing.T) {
+func Test_callbackDeliverDeferredCheckedIf(t *testing.T) {
 	t.Parallel()
 
 	p := New()
 	var got *Result
-	dereg := p.RegisterCallback("a/1", func(res Result) {
+	dereg := p.RegisterDispatchCallback("a/1", nil, func(res Result) bool {
 		got = &res
+		return true
 	})
 	t.Cleanup(dereg)
 
-	run, ok := p.DeliverDeferred("a/1", []byte("result"))
+	run, ok := p.DeliverDeferredCheckedIf("a/1", []byte("result"), nil)
 	require.True(t, ok)
 	require.NotNil(t, run, "callback waiter delivery must be returned as a thunk")
 	assert.Nil(t, got, "callback must not run before the thunk")
 	assert.Equal(t, 1, p.Len(), "the registration stays armed for later deliveries")
 
-	run()
+	assert.True(t, run())
 	require.NotNil(t, got)
 	assert.Equal(t, []byte("result"), got.Data)
 }
@@ -130,17 +139,21 @@ func Test_registerCallbackReplacesAndCancelsPrevious(t *testing.T) {
 
 	p := New()
 	var got *Result
-	_ = p.RegisterCallback("a/1", func(res Result) {
+	_ = p.RegisterDispatchCallback("a/1", nil, func(res Result) bool {
 		got = &res
+		return true
 	})
 	var second *Result
-	dereg := p.RegisterCallback("a/1", func(res Result) { second = &res })
+	dereg := p.RegisterDispatchCallback("a/1", nil, func(res Result) bool {
+		second = &res
+		return true
+	})
 	t.Cleanup(dereg)
 
 	require.NotNil(t, got, "superseded callback waiter must be cancelled on the registering goroutine")
 	assert.True(t, got.Cancelled)
 
-	require.True(t, p.Deliver("a/1", []byte("result")))
+	require.True(t, deliver(p, "a/1", []byte("result")))
 	require.NotNil(t, second)
 	assert.Equal(t, []byte("result"), second.Data)
 }
@@ -150,12 +163,13 @@ func Test_callbackDeregisterPreventsDelivery(t *testing.T) {
 
 	p := New()
 	fired := false
-	dereg := p.RegisterCallback("a/1", func(Result) {
+	dereg := p.RegisterDispatchCallback("a/1", nil, func(Result) bool {
 		fired = true
+		return true
 	})
 	dereg()
 
-	assert.False(t, p.Deliver("a/1", []byte("result")))
+	assert.False(t, deliver(p, "a/1", []byte("result")))
 	assert.False(t, fired)
 	assert.Equal(t, 0, p.Len())
 }
@@ -165,17 +179,19 @@ func Test_callbackReentrantRegister(t *testing.T) {
 
 	p := New()
 	var inner *Result
-	dereg := p.RegisterCallback("a/1", func(Result) {
+	dereg := p.RegisterDispatchCallback("a/1", nil, func(Result) bool {
 		// The delivering goroutine re-enters the registry, as a work item
 		// continuation dispatching the next turn does.
-		p.RegisterCallback("a/2", func(res Result) {
+		p.RegisterDispatchCallback("a/2", nil, func(res Result) bool {
 			inner = &res
+			return true
 		})
+		return true
 	})
 	t.Cleanup(dereg)
 
-	require.True(t, p.Deliver("a/1", []byte("x")))
-	require.True(t, p.Deliver("a/2", []byte("y")))
+	require.True(t, deliver(p, "a/1", []byte("x")))
+	require.True(t, deliver(p, "a/2", []byte("y")))
 	require.NotNil(t, inner)
 	assert.Equal(t, []byte("y"), inner.Data)
 }
@@ -190,15 +206,16 @@ func Test_concurrent(t *testing.T) {
 		wg.Add(2)
 		key := string(rune('a'+i%26)) + "/" + string(rune('0'+i%10))
 		delivered := make(chan struct{}, 1)
-		dereg := p.RegisterCallback(key, func(Result) {
+		dereg := p.RegisterDispatchCallback(key, nil, func(Result) bool {
 			select {
 			case delivered <- struct{}{}:
 			default:
 			}
+			return true
 		})
 		go func() {
 			defer wg.Done()
-			p.Deliver(key, []byte("x"))
+			deliver(p, key, []byte("x"))
 		}()
 		go func() {
 			defer wg.Done()
@@ -216,7 +233,7 @@ func TestDeliverChecked(t *testing.T) {
 	assert.False(t, accepted)
 
 	take := false
-	dereg := p.RegisterCheckedCallback("k", func(Result) bool { return take })
+	dereg := p.RegisterDispatchCallback("k", nil, func(Result) bool { return take })
 	found, accepted = p.DeliverChecked("k", []byte("x"))
 	assert.True(t, found)
 	assert.False(t, accepted, "the waiter discarded it")
@@ -226,7 +243,7 @@ func TestDeliverChecked(t *testing.T) {
 	assert.True(t, accepted)
 	dereg()
 
-	defer p.RegisterCallback("u", func(Result) {})()
+	defer p.RegisterDispatchCallback("u", nil, func(Result) bool { return true })()
 	_, accepted = p.DeliverChecked("u", []byte("x"))
 	assert.True(t, accepted, "an unchecked waiter takes every delivery")
 }
@@ -301,4 +318,10 @@ func Test_deliverCheckedIf(t *testing.T) {
 			assert.Len(t, got["earlier"], 2, "the call, and the cancellation of the earlier waiter as the later one registered")
 		})
 	}
+}
+
+// deliver hands data to the waiter for key, and reports whether there was one.
+func deliver(p *Pending, key string, data []byte) bool {
+	found, _ := p.DeliverChecked(key, data)
+	return found
 }

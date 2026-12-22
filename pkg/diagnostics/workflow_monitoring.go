@@ -153,16 +153,21 @@ const (
 	// (CompletionRouteCompleteLocal) or forwarded via the executor actor
 	// (CompletionRouteCompleteActor). An activity result that the key's owner
 	// had no waiter for is then also counted when it is written as a report
-	// row (CompletionRouteReportRow).
+	// row (CompletionRouteReportRow), or when it did not fit its row, which
+	// recorded a refusal so that the activity runs again
+	// (CompletionRouteReportRefused).
 	// A waiter whose key's owner is, or was, another daprd
-	// (CompletionRouteWaitOrphan) takes its result from a report row
-	// (CompletionRouteOrphanReport).
+	// (CompletionRouteWaitOrphan) takes its result as the owner pushes it on
+	// the waiter's nudge stream (CompletionRouteOrphanPush), or from a read
+	// of its report row (CompletionRouteOrphanReport).
 	CompletionRouteWaitLocal     = "wait_local"
 	CompletionRouteWaitWatch     = "wait_watch"
 	CompletionRouteWaitOrphan    = "wait_orphan"
 	CompletionRouteCompleteLocal = "complete_local"
 	CompletionRouteCompleteActor = "complete_actor"
 	CompletionRouteReportRow     = "report_row"
+	CompletionRouteReportRefused = "report_refused"
+	CompletionRouteOrphanPush    = "orphan_push"
 	CompletionRouteOrphanReport  = "orphan_report"
 )
 
@@ -211,9 +216,14 @@ type workflowMetrics struct {
 	activityPayloadSizeRatio *stats.Float64Measure
 	// completionRouteCount records how pending-task completions are routed
 	// under WorkflowsClusteredDeployment, tagged by task_type and route.
-	// In steady state completions should take the wait_local/complete_*
-	// routes; sustained wait_watch indicates broken co-location (e.g.
-	// placement churn or legacy-format reminders).
+	// Each waiter counts once, as it registers: wait_local when its executor
+	// actor is here, else wait_watch (a workflow waiter) or wait_orphan (an
+	// activity waiter, which reads its report row). report_row counts the
+	// results written as report rows, report_refused those that did not fit
+	// their rows, whose activities run again, and orphan_report those taken
+	// from rows. In steady state completions take the wait_local/complete_*
+	// routes; sustained wait_watch or wait_orphan indicates broken
+	// co-location (e.g. placement churn or legacy-format reminders).
 	completionRouteCount *stats.Int64Measure
 	// localWakeDriveLatency records the time from a local drive being queued
 	// to its turn invocation returning, under the WorkflowsFastPath

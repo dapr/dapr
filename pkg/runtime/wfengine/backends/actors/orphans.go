@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -67,9 +68,6 @@ const (
 	// A waiter whose key is elsewhere at registration opens its stream at
 	// once, as a daprd of release 1.19 opens its result watch there.
 	haltNudgePace = 2 * time.Millisecond
-	// reportRowTTL is how long a report row lives under the ActorStateTTL
-	// feature: far longer than a dispatcher waits to read it.
-	reportRowTTL = 24 * time.Hour
 	// purgeRowPace paces a purge's reads of report rows.
 	purgeRowPace = 10 * time.Millisecond
 	// takenTimeout bounds the call that tells a key's owner that a result
@@ -129,27 +127,40 @@ type orphans struct {
 
 	// now is the clock; replaced in tests.
 	now func() time.Time
-	// skew is rowClockSkew, which a test can shorten.
-	skew time.Duration
 }
 
+// orphanSkew is rowClockSkew, which an integration test can shorten with
+// DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW (test only, not a supported setting).
+var orphanSkew = sync.OnceValue(func() time.Duration {
+	return common.EnvDurationOr("DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW", rowClockSkew)
+})
+
 type orphanItem struct {
-	wi         *backend.ActivityWorkItem
-	key        string
-	dispatched time.Time
+	wi  *backend.ActivityWorkItem
+	key string
+	// dispatched is when the engine took the dispatch's work item (see
+	// started), in Unix nanoseconds; until then, when it was tracked.
+	// Atomic: predates reads it under the pending map's lock alone.
+	dispatched atomic.Int64
 	// token is the completion token of the dispatch, once its work item went
-	// to a worker of this daprd; see dispatchedToken. Guarded by lock.
-	token    string
-	orphaned bool
-	next     time.Time
-	interval time.Duration
-	checking bool
+	// to a worker of this daprd; see dispatchedToken. tokenUnknown: two
+	// tokens came for it, so its own is not known. Guarded by lock.
+	token        string
+	tokenUnknown bool
+	orphaned     bool
+	next         time.Time
+	interval     time.Duration
+	checking     bool
 	// recheck asks for a check as soon as the one running ends.
 	recheck bool
 	// streamOpen: the nudge stream is open to an owner that writes report
 	// rows, which has said so; see executor.MetadataNudgeOpen.
 	streamOpen bool
 	stopNudge  context.CancelFunc
+	// replaced is the dispatch of the key that this one replaced, until this
+	// one's work item goes to the engine (see sent): one that never does
+	// leaves the key to it again (see untrack).
+	replaced *orphanItem
 	// rejected holds the reports of the key's row that the engine discarded
 	// for this dispatch, which it is not given again.
 	rejected map[reportID]struct{}
@@ -170,10 +181,12 @@ func newOrphans(a actors.Interface, executorActorType string, p *pending.Pending
 		items:             make(map[string]*orphanItem),
 		wake:              make(chan struct{}, 1),
 		now:               time.Now,
-		// DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW is test only, not a supported
-		// setting.
-		skew: common.EnvDurationOr("DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW", rowClockSkew),
 	}
+}
+
+// dispatchedAt is when item's dispatch went out; see orphanItem.dispatched.
+func (i *orphanItem) dispatchedAt() time.Time {
+	return time.Unix(0, i.dispatched.Load())
 }
 
 func orphanKey(wi *backend.ActivityWorkItem) string {
@@ -181,20 +194,59 @@ func orphanKey(wi *backend.ActivityWorkItem) string {
 }
 
 // track records a dispatch, before its waiter registers. A dispatch of the
-// same key replaces an older one, whose waiter its registration replaces.
+// same key replaces an older one, whose waiter its registration replaces,
+// once its work item goes to the engine (see sent).
 func (o *orphans) track(wi *backend.ActivityWorkItem) {
 	key := orphanKey(wi)
 	now := o.now()
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	if old := o.items[key]; old != nil && old.stopNudge != nil {
-		old.stopNudge()
+	item := &orphanItem{
+		wi:       wi,
+		key:      key,
+		next:     now.Add(sweepAge),
+		replaced: o.items[key],
 	}
-	o.items[key] = &orphanItem{
-		wi:         wi,
-		key:        key,
-		dispatched: now,
-		next:       now.Add(sweepAge),
+	item.dispatched.Store(now.UnixNano())
+	o.items[key] = item
+}
+
+// sent records that wi's work item went to the engine: the dispatches of its
+// key that it replaced are done with, and their nudge streams end.
+func (o *orphans) sent(wi *backend.ActivityWorkItem) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	item, _ := o.findLocked(orphanKey(wi), wi)
+	if item == nil {
+		return
+	}
+	for r := item.replaced; r != nil; r = r.replaced {
+		if r.stopNudge != nil {
+			r.stopNudge()
+		}
+	}
+	item.replaced = nil
+}
+
+// findLocked returns the item of wi among the dispatch of key and those it
+// replaced, and the item that replaced it (nil for the key's own).
+func (o *orphans) findLocked(key string, wi *backend.ActivityWorkItem) (item, by *orphanItem) {
+	for it := o.items[key]; it != nil; by, it = it, it.replaced {
+		if it.wi == wi {
+			return it, by
+		}
+	}
+	return nil, nil
+}
+
+// started stamps the dispatch of wi as the engine takes its work item, which
+// can be long after it was tracked: the work item waits for a free activity
+// slot. A report received while it waited is an earlier dispatch's.
+func (o *orphans) started(wi *backend.ActivityWorkItem) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	if item := o.items[orphanKey(wi)]; item != nil && item.wi == wi {
+		item.dispatched.Store(o.now().UnixNano())
 	}
 }
 
@@ -218,7 +270,7 @@ func (o *orphans) dispatchOf(key string) any {
 // before it is tracked.
 func (o *orphans) predates(dispatch any, received time.Time) bool {
 	item, ok := dispatch.(*orphanItem)
-	return ok && received.Before(item.dispatched.Add(-o.skew))
+	return ok && received.Before(item.dispatchedAt().Add(-orphanSkew()))
 }
 
 // waitsFor returns the pending cond for a waiter of item: one registered for
@@ -233,17 +285,32 @@ func (o *orphans) waitsFor(item *orphanItem) func(any) bool {
 }
 
 // untrack forgets a dispatch once its work item has completed or been
-// abandoned.
+// abandoned. One whose work item never went to the engine leaves its key to
+// the dispatch it replaced, whose waiter still waits: orphaned too if it
+// was.
 func (o *orphans) untrack(wi *backend.ActivityWorkItem) {
 	key := orphanKey(wi)
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	if item := o.items[key]; item != nil && item.wi == wi {
-		if item.stopNudge != nil {
-			item.stopNudge()
+	item, by := o.findLocked(key, wi)
+	if item == nil {
+		return
+	}
+	if item.stopNudge != nil {
+		item.stopNudge()
+	}
+	switch {
+	case by != nil:
+		by.replaced = item.replaced
+	case item.replaced != nil:
+		o.items[key] = item.replaced
+		if item.orphaned {
+			o.markOrphanedLocked(item.replaced, false)
 		}
+	default:
 		delete(o.items, key)
 	}
+	item.replaced = nil
 }
 
 func (o *orphans) tracked(item *orphanItem) bool {
@@ -257,7 +324,11 @@ func (o *orphans) tracked(item *orphanItem) bool {
 func (o *orphans) markOrphaned(key string) {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	o.markOrphanedLocked(o.items[key], false)
+	if o.markOrphanedLocked(o.items[key], false) {
+		// Counted once, at registration, where a waiter whose key is here
+		// counts wait_local instead.
+		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), executor.TaskTypeActivity, diag.CompletionRouteWaitOrphan)
+	}
 }
 
 // markAllOrphaned marks every tracked waiter orphaned, when this daprd lost
@@ -283,15 +354,15 @@ func (o *orphans) scan(hosted func(*actorsapi.LookupActorRequest) bool) {
 
 // markOrphanedLocked marks item orphaned and opens its nudge stream: paced,
 // for waiters orphaned together.
-func (o *orphans) markOrphanedLocked(item *orphanItem, paced bool) {
+func (o *orphans) markOrphanedLocked(item *orphanItem, paced bool) bool {
 	if item == nil || item.orphaned {
-		return
+		return false
 	}
 	item.orphaned = true
 	item.interval = orphanFirstCheck
 	item.next = o.now().Add(orphanFirstCheck)
 	o.startNudgeLocked(item, paced)
-	diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), executor.TaskTypeActivity, diag.CompletionRouteWaitOrphan)
+	return true
 }
 
 // startNudgeLocked opens item's nudge stream, unless it has one or run has
@@ -379,9 +450,14 @@ func (o *orphans) check(ctx context.Context, item *orphanItem) {
 		return
 	}
 	if row != nil {
-		// What predates the dispatch is earlier dispatches': it goes, so
-		// that a row they filled makes room for this dispatch's report.
-		before := item.dispatched.Add(-o.skew)
+		// What predates the dispatch is earlier dispatches'. It goes at once
+		// from a crowded row, so that a row they filled makes room for this
+		// dispatch's report. A row with room keeps it until it is AbandonAge
+		// old: an earlier dispatch on another daprd may not have read it yet.
+		before := item.dispatchedAt().Add(-orphanSkew())
+		if abandoned := o.now().Add(-report.AbandonAge); !row.Crowded() && abandoned.Before(before) {
+			before = abandoned
+		}
 		if slices.ContainsFunc(row.Reports, func(r report.Report) bool { return r.SavedAt().Before(before) }) ||
 			slices.ContainsFunc(row.Refusals, func(r report.Refusal) bool { return r.At.Before(before) }) {
 			if err := o.reports.Prune(ctx, item.key, before); err != nil {
@@ -432,10 +508,10 @@ func (o *orphans) ownRefusal(item *orphanItem, refusals []report.Refusal) (repor
 	o.lock.Unlock()
 	for _, r := range slices.Backward(refusals) {
 		switch {
-		case r.At.Before(item.dispatched.Add(-o.skew)):
+		case r.At.Before(item.dispatchedAt().Add(-orphanSkew())):
 		case r.Token == "" || token == "":
 			return r, true
-		case r.Token == token:
+		case r.Token == report.RefusalToken(token):
 			return r, true
 		}
 	}
@@ -466,7 +542,15 @@ func (o *orphans) failWait(ctx context.Context, item *orphanItem, refusal report
 func (o *orphans) dispatchedToken(key, token string) {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	if item := o.items[key]; item != nil {
+	item := o.items[key]
+	switch {
+	case item == nil || item.tokenUnknown:
+	case item.token != "" && item.token != token:
+		// Two dispatches of key went out since item was tracked, on two
+		// work item streams in either order: item's own token is not known,
+		// and its refusals are told by time, as a tokenless worker's are.
+		item.token, item.tokenUnknown = "", true
+	default:
 		item.token = token
 	}
 }
@@ -492,8 +576,9 @@ func (o *orphans) mayClaim(item *orphanItem) bool {
 func (o *orphans) streamOpened(item *orphanItem) {
 	o.lock.Lock()
 	item.streamOpen = true
+	o.checkSoonLocked(item)
 	o.lock.Unlock()
-	o.checkSoon(item)
+	o.wakeUp()
 }
 
 // streamClosed records that item's nudge stream ended: its checks resume at
@@ -630,6 +715,12 @@ func (o *orphans) reschedule(item *orphanItem) {
 // checkSoon brings item's next check forward to now.
 func (o *orphans) checkSoon(item *orphanItem) {
 	o.lock.Lock()
+	o.checkSoonLocked(item)
+	o.lock.Unlock()
+	o.wakeUp()
+}
+
+func (o *orphans) checkSoonLocked(item *orphanItem) {
 	if o.items[item.key] == item {
 		item.next = o.now()
 		item.interval = orphanFirstCheck
@@ -637,7 +728,9 @@ func (o *orphans) checkSoon(item *orphanItem) {
 		// that brought this: it checks again when it ends.
 		item.recheck = item.checking
 	}
-	o.lock.Unlock()
+}
+
+func (o *orphans) wakeUp() {
 	select {
 	case o.wake <- struct{}{}:
 	default:
@@ -786,7 +879,7 @@ func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResp
 	switch {
 	case taken:
 		log.Debugf("Activity '%s' took its result from a nudge", item.key)
-		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), executor.TaskTypeActivity, diag.CompletionRouteOrphanReport)
+		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), executor.TaskTypeActivity, diag.CompletionRouteOrphanPush)
 		// The stream ends with the dispatch; the removal outlives it.
 		o.lock.Lock()
 		rctx := o.runCtx
@@ -864,7 +957,7 @@ func reportIDOf(r report.Report) reportID {
 // before the dispatch, so it is another dispatch's, or the engine discarded
 // it for this dispatch already.
 func (o *orphans) skipReport(item *orphanItem, r report.Report) bool {
-	if r.SavedAt().Before(item.dispatched.Add(-o.skew)) {
+	if r.SavedAt().Before(item.dispatchedAt().Add(-orphanSkew())) {
 		return true
 	}
 	o.lock.Lock()
@@ -893,8 +986,8 @@ func firstHeader(res *internalsv1pb.InternalInvokeResponse, name string) string 
 	return ""
 }
 
-// rowPurges deletes the report rows of purged instances, needed only when
-// rows cannot expire (see reportRowTTL). Purges queue their rows, and one
+// rowPurges deletes the report rows of purged instances, which have no TTL
+// (see report.New). Purges queue their rows, and one
 // worker of the daprd reads them at a steady pace, so that a bulk purge does
 // not load the store; rows are rare. A row whose reports all predate the
 // purge is deleted at once. One with a report saved near or after the purge,
@@ -907,10 +1000,15 @@ type rowPurges struct {
 	queue   chan rowPurge
 	// exists reports whether a workflow instance has state.
 	exists func(ctx context.Context, instanceID string) (bool, error)
-	// recheckAfter is how long after its purge a row left as recent is read
-	// again.
-	recheckAfter time.Duration
 }
+
+// rowRecheckAfter is how long after its purge a row left as recent is read
+// again: once the clock skew allowed has passed. An integration test shortens
+// it with DAPR_WORKFLOW_TEST_REPORT_ROW_RECHECK (test only, not a supported
+// setting); unit tests replace it.
+var rowRecheckAfter = sync.OnceValue(func() time.Duration {
+	return common.EnvDurationOr("DAPR_WORKFLOW_TEST_REPORT_ROW_RECHECK", rowClockSkew+time.Second)
+})
 
 // rowPurge is a purged instance's tasks whose report rows to delete.
 type rowPurge struct {
@@ -929,22 +1027,19 @@ const rowRechecks = 3
 
 // rowPurgeQueue bounds the purges waiting for their rows to be deleted, and
 // those waiting to read again the rows they left as recent. A purge beyond it
-// leaves its rows, if any, which are never read again; with ActorStateTTL
-// they expire.
+// leaves its rows, if any: unread unless an instance is created again under
+// the same ID, whose dispatches skip the reports saved before them.
 const rowPurgeQueue = 1024
 
-// newRowPurges returns nil when rows expire, or there are none.
+// newRowPurges returns nil when there are no rows.
 func newRowPurges(reports *report.Store, exists func(context.Context, string) (bool, error)) *rowPurges {
-	if reports == nil || reports.Expires() {
+	if reports == nil {
 		return nil
 	}
 	return &rowPurges{
 		reports: reports,
 		queue:   make(chan rowPurge, rowPurgeQueue),
 		exists:  exists,
-		// DAPR_WORKFLOW_TEST_REPORT_ROW_RECHECK is test only, not a supported
-		// production knob.
-		recheckAfter: common.EnvDurationOr("DAPR_WORKFLOW_TEST_REPORT_ROW_RECHECK", rowClockSkew+time.Second),
 	}
 }
 
@@ -1034,17 +1129,18 @@ func (p *rowPurges) run(ctx context.Context) {
 			continue
 		}
 		next := rowPurge{instanceID: job.instanceID, taskIDs: left, purgedAt: job.purgedAt, recheck: true, checks: job.checks + 1}
-		next.due = time.Now().Add(p.recheckAfter)
+		next.due = time.Now().Add(rowRecheckAfter())
 		if !job.recheck {
-			next.due = job.purgedAt.Add(p.recheckAfter)
+			next.due = job.purgedAt.Add(rowRecheckAfter())
 		}
-		later = append(later, next)
+		i, _ := slices.BinarySearchFunc(later, next, func(a, b rowPurge) int { return a.due.Compare(b.due) })
+		later = slices.Insert(later, i, next)
 	}
 }
 
 // purge deletes the report row of key for job, and reports whether to read
-// it again later: a row left as recent, or one whose read or instance check
-// failed.
+// it again later: a row left as recent, one whose read or instance check
+// failed, or one it deleted.
 func (p *rowPurges) purge(ctx context.Context, key string, job rowPurge) bool {
 	row, etag, err := p.reports.Load(ctx, key)
 	if err != nil {
@@ -1073,8 +1169,12 @@ func (p *rowPurges) purge(ctx context.Context, key string, job rowPurge) bool {
 	// Conditional on the row read: a report saved since is kept.
 	if err := p.reports.Delete(ctx, key, etag); err != nil {
 		log.Debugf("Failed to delete the report row of activity '%s' of a purged workflow: %v", key, err)
+		return false
 	}
-	return false
+	// A rewrite that read the row before the delete can write it again: on
+	// Redis, an ETag passes on a key that no longer exists. The row is read
+	// once more.
+	return true
 }
 
 // pacer spaces the calls of its users, together, by an interval.

@@ -25,8 +25,6 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/iowriter/logger"
-	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
-	"github.com/dapr/dapr/tests/integration/framework/process/exec"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
@@ -46,26 +44,21 @@ func init() {
 // any dispatch. Each workflow's first generation runs its activity on daprd 0,
 // whose worker reports without tokens to daprd 1, where about half of the
 // keys moved: daprd 1 writes those results as rows, which daprd 0 takes, and
-// keeps their copies. More than the clock skew a dispatch allows (shortened
-// here) later,
-// the workflows continue as new and schedule the same task again, which runs
-// on daprd 1 for the keys there. A worker on daprd 2 moves some of those keys
-// from daprd 1, whose actors hand their copies to daprd 2, which writes them as
-// rows again; when it leaves, the keys move back and the copies are handed to
-// daprd 1. Each copy keeps the time its result was received, so neither the
-// row nor the waiter gives it to the later dispatch: no workflow completes
-// before its second activity returns, and every one completes with its second
-// result.
+// keeps their copies. Within the clock skew a dispatch allows, the workflows
+// continue as new and schedule the same task again, which runs on daprd 1 for
+// the keys there. A worker on daprd 2 moves some of those keys from daprd 1,
+// whose actors hand their copies to daprd 2; when it leaves, the keys move
+// back and the copies are handed to daprd 1. A copy of a result written as a
+// row is only for the waiters of older daprds, which read no rows: neither
+// daprd 2 nor daprd 1 writes it as a row again or gives it to its own waiter.
+// No workflow completes before its second activity returns, and every one
+// completes with its second result.
 type handedoffcopy struct {
 	workflow *workflow.Workflow
 }
 
-const handedOffSkew = 2 * time.Second
-
 func (h *handedoffcopy) Setup(t *testing.T) []framework.Option {
-	h.workflow = workflow.NewClustered(t, 3, daprd.WithExecOptions(
-		exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_ROW_CLOCK_SKEW", handedOffSkew.String()),
-	))
+	h.workflow = workflow.NewClustered(t, 3)
 	return []framework.Option{framework.WithProcesses(h.workflow)}
 }
 
@@ -155,9 +148,6 @@ func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 		}
 	}, 10*time.Second, 100*time.Millisecond, "a first result was not taken from its row")
 
-	// The later dispatches come more than the clock skew they allow after
-	// the first results were received.
-	time.Sleep(handedOffSkew + time.Second)
 	for _, id := range ids {
 		require.NoError(t, cl.RaiseEvent(ctx, id, "go"))
 	}

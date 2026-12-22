@@ -41,15 +41,15 @@ message ActivityReport {
   // response is the ActivityResponse as the worker sent it.
   bytes response = 1;
 
-  // saved is when the report was saved, to the millisecond, on the clock of
-  // the daprd that saved it.
+  // saved is when a daprd first received the report from its worker, to the
+  // millisecond, or when it was saved if its sender sent no such time. A
+  // re-save keeps the later of the two.
   google.protobuf.Timestamp saved = 2;
 }
 
 // ActivityReportRefusal is a report that was refused.
 message ActivityReportRefusal {
-  // refused is when it was refused, to the millisecond, on the clock of the
-  // daprd that refused it.
+  // refused is the time of the refused report, as ActivityReport.saved.
   google.protobuf.Timestamp refused = 1;
 
   // completion_token is the completion token the report carried, which

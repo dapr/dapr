@@ -17,6 +17,7 @@ package reporttest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -43,6 +44,12 @@ type State struct {
 	// PerKeyETags numbers each key's versions from one, and from one again
 	// after the key is deleted, as Redis does.
 	PerKeyETags bool
+	// RedisETags lets an upsert with an ETag create a key that does not
+	// exist, as Redis does.
+	RedisETags bool
+	// PlainFirstWriteConflict fails a first write to a key that exists with
+	// a plain error, not an ETag mismatch, as PostgreSQL does.
+	PlainFirstWriteConflict bool
 }
 
 type row struct {
@@ -136,10 +143,13 @@ func (s *State) transact(_ context.Context, _ bool, req *actorsapi.Transactional
 		case actorsapi.TransactionalUpsert:
 			k := key(req.ActorType, req.ActorID, r.Key)
 			cur, ok := s.rows[k]
-			if r.ETag != nil && (!ok || cur.etag != *r.ETag) {
+			if r.ETag != nil && ((!ok && !s.RedisETags) || (ok && cur.etag != *r.ETag)) {
 				return contribstate.NewETagError(contribstate.ETagMismatch, nil)
 			}
 			if r.ETag == nil && r.FirstWrite && ok {
+				if s.PlainFirstWriteConflict {
+					return errors.New("duplicate key value violates unique constraint")
+				}
 				return contribstate.NewETagError(contribstate.ETagMismatch, nil)
 			}
 			s.Metas = append(s.Metas, r.Metadata)

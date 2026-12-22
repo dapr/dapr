@@ -71,9 +71,21 @@ func (f *fullrowpruned) Run(t *testing.T, ctx context.Context) {
 		f.workflow.WriteReportRow(t, ctx, id, full)
 	}
 
+	activityType := f.workflow.ActivityActorType(0)
+	before, _ := f.workflow.DaprN(0).ActiveActorCount(t, ctx, activityType)
 	f.workflow.MoveKeys(t, ctx, 1)
-	// The moved keys' dispatches read their rows as their streams open.
-	time.Sleep(2 * time.Second)
+	// The moved keys' dispatches read their rows as their streams open, and
+	// prune the earlier reports.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		n, _ := f.workflow.DaprN(0).ActiveActorCount(c, ctx, activityType)
+		var pruned int
+		for _, id := range m.IDs() {
+			if row := f.workflow.ReadReportRow(t, ctx, id); row != nil && len(row.Reports) == 0 {
+				pruned++
+			}
+		}
+		assert.GreaterOrEqual(c, pruned, before-n)
+	}, 10*time.Second, 100*time.Millisecond)
 	m.Release()
 
 	m.WaitAllCompleted(t, ctx, 15*time.Second)

@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/tests/integration/framework"
+	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
+	"github.com/dapr/dapr/tests/integration/framework/process/exec"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 )
@@ -34,13 +36,16 @@ func init() {
 // results to daprd 1, which forwards them to daprd 2, and then kills daprd 2.
 // Kept in daprd 2's memory, those results would die with it; written as report
 // rows, they reach daprd 0, which dispatched the activities, and every
-// workflow completes with no activity run twice.
+// workflow completes with no activity run twice. No daprd sends nudges, so
+// daprd 0 has none of the results before daprd 2 dies: it reads them from the
+// rows after.
 type ownergone struct {
 	workflow *workflow.Workflow
 }
 
 func (o *ownergone) Setup(t *testing.T) []framework.Option {
-	o.workflow = workflow.NewClustered(t, 3)
+	o.workflow = workflow.NewClustered(t, 3,
+		daprd.WithExecOptions(exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_NUDGES", "none")))
 	return []framework.Option{framework.WithProcesses(o.workflow)}
 }
 
@@ -61,8 +66,13 @@ func (o *ownergone) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(c, int32(instances), route.Answered.Load())
 	}, 10*time.Second, 10*time.Millisecond)
 	assert.Zero(t, route.Failed.Load())
+	read, pushed := o.workflow.RowReads(t, ctx)
+	require.Zero(t, read+pushed, "daprd 0 took no result before daprd 2 died")
 	o.workflow.DaprN(2).Kill(t)
 
 	m.WaitAllCompleted(t, ctx, 20*time.Second)
 	assert.Equal(t, int32(instances), m.Ran(), "no activity may run again")
+	read, pushed = o.workflow.RowReads(t, ctx)
+	assert.Positive(t, read, "taken from the rows daprd 2 wrote")
+	assert.Zero(t, pushed)
 }

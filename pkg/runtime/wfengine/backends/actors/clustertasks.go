@@ -173,7 +173,7 @@ func (be *ClusterTasksBackend) CancelWorkflowTask(ctx context.Context, id api.In
 // failed attempt and can tell that a retry may follow a delivery whose
 // answer was lost; see completeDurably.
 func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, token string, data []byte) error {
-	received := time.Now()
+	received := receivedOf(ctx)
 	// A local waiter that discards the result, as another dispatch's of the
 	// same key, is not its waiter: the dispatch it is for waits on another
 	// daprd, so the result is forwarded as if no waiter were here.
@@ -210,7 +210,12 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 	// The row is durable, but the workflow does not have the result yet, so
 	// the answer does not carry the durable header.
 	if v, ok := res.GetHeaders()[executor.MetadataReportRow]; ok && len(v.GetValues()) > 0 && v.GetValues()[0] == metadataTrue {
-		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, diag.CompletionRouteReportRow)
+		route := diag.CompletionRouteReportRow
+		if v := res.GetHeaders()[executor.MetadataRefused].GetValues(); len(v) > 0 && v[0] == metadataTrue {
+			// The row recorded a refusal: the activity runs again.
+			route = diag.CompletionRouteReportRefused
+		}
+		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, taskType, route)
 		if be.durables != nil {
 			be.durables.Fulfil(taskType, key, token, todo.NewReportRowDurable())
 		}
@@ -227,6 +232,22 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 		be.durables.Fulfil(taskType, key, token, durable)
 	}
 	return nil
+}
+
+// receivedKey keys the time a completion call received its result in its
+// context, which every attempt of the call carries (see completeDurably): a
+// retry does not move the time of the result's report forward.
+type receivedKey struct{}
+
+func withReceived(ctx context.Context, received time.Time) context.Context {
+	return context.WithValue(ctx, receivedKey{}, received)
+}
+
+func receivedOf(ctx context.Context) time.Time {
+	if received, ok := ctx.Value(receivedKey{}).(time.Time); ok {
+		return received
+	}
+	return time.Now()
 }
 
 // errNotSavedByOwner settles a forwarded completion whose owner reported

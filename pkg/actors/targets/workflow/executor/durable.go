@@ -35,16 +35,26 @@ const (
 	// or whose result no work item took, does not set it.
 	MetadataSaved = "saved"
 
-	// MetadataDelivered is a response header of Complete: "true" when the
-	// result was handed to a waiter on this daprd. Daprds that predate it set
-	// no such header.
-	MetadataDelivered = "delivered"
-
 	// MetadataReportRow is a response header of Complete: "true" when an
 	// activity result with no waiter on this daprd was written as a report
 	// row (see the report package) for the daprd that dispatched it. The row
 	// is durable, but the workflow does not have the result yet.
 	MetadataReportRow = "reportrow"
+
+	// MetadataRefused is a response header of Complete, beside
+	// MetadataReportRow: "true" when the result did not fit its report row,
+	// which recorded a refusal instead, so that its dispatch runs the
+	// activity again.
+	MetadataRefused = "refused"
+
+	// MetadataRowed marks the copy of an activity result that was written to
+	// its report row (or refused by it), parked for the waiters of daprds
+	// that predate report rows, and every handoff of that copy. Waiters that
+	// read rows have the result from the row, so such a copy is never given
+	// to one, nor written to a row again: a copy without a completion token
+	// would be accepted by whichever dispatch of the key waits, as the next
+	// generation's after a continue-as-new.
+	MetadataRowed = "rowed"
 
 	// MetadataNudge marks a WatchComplete stream that wants to be told when
 	// a report row is written for its key: a response with MetadataReportRow
@@ -128,12 +138,11 @@ func completionTokenOf(req *internalsv1pb.InternalInvokeRequest) string {
 // WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, so other activity completions are
 // answered at once.
 func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, run func() bool) (*internalsv1pb.InternalInvokeResponse, error) {
-	delivered := map[string]string{MetadataDelivered: headerTrue}
 	if e.durables == nil {
 		if !run() {
 			return e.rejected(ctx, req)
 		}
-		return headerResponse(delivered), nil
+		return headerResponse(nil), nil
 	}
 
 	receipt := e.durables.Expect(taskTypeOf(req, e.actorID), e.actorID, completionTokenOf(req))
@@ -143,7 +152,7 @@ func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.Intern
 		return e.rejected(ctx, req)
 	}
 	if durable == nil {
-		return headerResponse(delivered), nil
+		return headerResponse(nil), nil
 	}
 
 	// A save that settled as ctx ended is still reported.
@@ -157,6 +166,5 @@ func (e *executor) deliverDurably(ctx context.Context, req *internalsv1pb.Intern
 		}
 	}
 
-	delivered[MetadataSaved] = strconv.FormatBool(durable.Err() == nil)
-	return headerResponse(delivered), nil
+	return headerResponse(map[string]string{MetadataSaved: strconv.FormatBool(durable.Err() == nil)}), nil
 }

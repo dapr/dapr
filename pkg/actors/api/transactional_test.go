@@ -33,3 +33,19 @@ func TestTransactionalUpsertFirstWrite(t *testing.T) {
 	assert.Equal(t, state.FirstWrite, req.Options.Concurrency)
 	assert.Equal(t, "base||k", req.Key)
 }
+
+// A request decoded from its JSON form cannot ask for a first write, and a
+// firstWrite key of any type is ignored, as before the field existed.
+func TestTransactionalOperationFirstWriteFromRequest(t *testing.T) {
+	for _, firstWrite := range []any{true, "yes"} {
+		op, err := TransactionalOperation{
+			Operation: Upsert,
+			Request:   map[string]any{"key": "k", "value": "v", "firstWrite": firstWrite},
+		}.StateOperation("base||", StateOperationOpts{})
+		require.NoError(t, err)
+		req := op.(state.SetRequest)
+		assert.Empty(t, req.Options.Concurrency)
+		assert.Equal(t, "base||k", req.Key)
+		assert.Equal(t, "v", req.Value)
+	}
+}

@@ -52,33 +52,20 @@ func New() *Pending {
 	}
 }
 
-// RegisterCallback adds a callback waiter for the given execution key and
-// returns a deregister function. The callback runs on the goroutine
-// delivering the completion or cancellation, never with the registry lock
-// held. A registration STAYS ARMED across deliveries and is removed only by
-// its deregister function (or by being superseded): the consumer may discard
-// a delivery as stale (durabletask's completion-token guard) and keep
-// waiting, so consuming the registration on delivery would strand the
-// genuine completion with nowhere to land. The callback may therefore run
-// more than once; the consumer's arbiter settles exactly one delivery. A
-// superseded waiter's cancellation runs on the registering goroutine.
-func (p *Pending) RegisterCallback(key string, cb func(Result)) func() {
-	return p.RegisterCheckedCallback(key, func(r Result) bool {
-		cb(r)
-		return true
-	})
-}
-
-// RegisterCheckedCallback is RegisterCallback for a consumer that reports
-// whether it took a delivered completion: false when it discarded it, as
-// durabletask discards another dispatch's result by its completion token.
-// DeliverChecked returns the answer.
-func (p *Pending) RegisterCheckedCallback(key string, cb func(Result) bool) func() {
-	return p.RegisterDispatchCallback(key, nil, cb)
-}
-
-// RegisterDispatchCallback is RegisterCheckedCallback for a waiter of
-// dispatch, which the cond of DeliverCheckedIf and CancelIf is given.
+// RegisterDispatchCallback adds a callback waiter of dispatch for the given
+// execution key and returns a deregister function. The callback runs on the
+// goroutine delivering the completion or cancellation, never with the
+// registry lock held, and reports whether it took a delivered completion:
+// false when it discarded it, as durabletask discards another dispatch's
+// result by its completion token. DeliverChecked returns the answer. A
+// registration STAYS ARMED across deliveries and is removed only by its
+// deregister function (or by being superseded): the consumer may discard a
+// delivery as stale and keep waiting, so consuming the registration on
+// delivery would strand the genuine completion with nowhere to land. The
+// callback may therefore run more than once; the consumer's arbiter settles
+// exactly one delivery. A superseded waiter's cancellation runs on the
+// registering goroutine. The cond of DeliverCheckedIf and CancelIf is given
+// dispatch.
 func (p *Pending) RegisterDispatchCallback(key string, dispatch any, cb func(Result) bool) func() {
 	w := &waiter{cb: cb, dispatch: dispatch}
 	p.register(key, w)
@@ -106,19 +93,12 @@ func (p *Pending) deregisterFunc(key string, w *waiter) func() {
 	}
 }
 
-// Deliver hands a completion to the waiter registered for key, reporting
-// whether a waiter was present. The waiter stays registered (see
-// RegisterCallback) and its callback runs on the calling goroutine before
-// Deliver returns.
-func (p *Pending) Deliver(key string, data []byte) bool {
-	found, _ := p.DeliverChecked(key, data)
-	return found
-}
-
-// DeliverChecked is Deliver that also reports whether the waiter took the
-// completion; see RegisterCheckedCallback.
+// DeliverChecked hands a completion to the waiter registered for key,
+// reporting whether a waiter was present and whether it took the completion
+// (see RegisterDispatchCallback). The waiter stays registered and its
+// callback runs on the calling goroutine before DeliverChecked returns.
 func (p *Pending) DeliverChecked(key string, data []byte) (found, accepted bool) {
-	run, ok := p.DeliverDeferredChecked(key, data)
+	run, ok := p.take(key, Result{Data: data})
 	if !ok {
 		return false, false
 	}
@@ -139,7 +119,7 @@ func (p *Pending) DeliverCheckedIf(key string, data []byte, cond func(dispatch a
 }
 
 // Cancel cancels the waiter registered for key, reporting whether a waiter
-// was present, with the same deregistration semantics as Deliver.
+// was present, with the same deregistration semantics as DeliverChecked.
 func (p *Pending) Cancel(key string) bool {
 	run, ok := p.CancelDeferred(key)
 	if run != nil {
@@ -157,30 +137,14 @@ func (p *Pending) CancelIf(key string, cond func(dispatch any) bool) bool {
 	return ok
 }
 
-// DeliverDeferred is Deliver for callers holding their own locks: the
-// waiter's invocation is returned as run for the caller to execute after
-// releasing them.
-func (p *Pending) DeliverDeferred(key string, data []byte) (run func(), ok bool) {
-	run2, ok := p.take(key, Result{Data: data})
-	if !ok {
-		return nil, false
-	}
-	return func() { run2() }, true
-}
-
-// DeliverDeferredChecked is DeliverDeferred whose run reports whether the
-// waiter took the completion; see RegisterCheckedCallback.
-func (p *Pending) DeliverDeferredChecked(key string, data []byte) (run func() bool, ok bool) {
-	return p.take(key, Result{Data: data})
-}
-
-// DeliverDeferredCheckedIf is DeliverDeferredChecked with the cond of
-// DeliverCheckedIf.
+// DeliverDeferredCheckedIf is DeliverCheckedIf for callers holding their own
+// locks: the waiter's invocation is returned as run for the caller to execute
+// after releasing them.
 func (p *Pending) DeliverDeferredCheckedIf(key string, data []byte, cond func(dispatch any) bool) (run func() bool, ok bool) {
 	return p.takeIf(key, Result{Data: data}, cond)
 }
 
-// CancelDeferred is Cancel with the DeliverDeferred contract.
+// CancelDeferred is Cancel with the DeliverDeferredCheckedIf contract.
 func (p *Pending) CancelDeferred(key string) (run func(), ok bool) {
 	run2, ok := p.take(key, Result{Cancelled: true})
 	if !ok {
@@ -190,7 +154,7 @@ func (p *Pending) CancelDeferred(key string) (run func(), ok bool) {
 }
 
 // take delivers res to the waiter for key. The waiter stays registered (see
-// RegisterCallback) and its invocation is handed back as a thunk so it never
+// RegisterDispatchCallback) and its invocation is handed back as a thunk so it never
 // runs under the registry lock (the continuation it carries can re-enter
 // this registry or the caller's locks).
 func (p *Pending) take(key string, res Result) (func() bool, bool) {

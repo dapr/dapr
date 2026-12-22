@@ -54,7 +54,7 @@ func newUnwaitedExecutor(t *testing.T) (*executor, *reporttest.State) {
 		actorType:    "dapr.internal.default.test.executor",
 		deactivateCh: make(chan *executor, 10),
 		pending:      pending.New(),
-		reports:      report.New(st.Actors(), unwaitedActivityType, 0),
+		reports:      report.New(st.Actors(), unwaitedActivityType),
 	}
 	e, ok := f.GetOrCreate(unwaitedKey).(*executor)
 	require.True(t, ok)
@@ -90,8 +90,8 @@ func Test_completeUnwaited_writesRow(t *testing.T) {
 	req := unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("result"))
 	res, err := e.InvokeMethod(t.Context(), req)
 	require.NoError(t, err)
-	assert.Equal(t, "false", header(res, MetadataDelivered))
 	assert.Equal(t, headerTrue, header(res, MetadataReportRow))
+	assert.Empty(t, header(res, MetadataRefused))
 	assert.Empty(t, header(res, MetadataSaved), "a row is not a save in the workflow")
 
 	row := rowOf(t, e)
@@ -105,12 +105,14 @@ func Test_completeUnwaited_writesRow(t *testing.T) {
 func Test_complete_delivered(t *testing.T) {
 	e, _ := newUnwaitedExecutor(t)
 	got := make(chan []byte, 1)
-	defer e.pending.RegisterCallback(PendingKey(TaskTypeActivity, unwaitedKey), func(r pending.Result) { got <- r.Data })()
+	defer e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(r pending.Result) bool {
+		got <- r.Data
+		return true
+	})()
 
 	req := unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("result"))
 	res, err := e.InvokeMethod(t.Context(), req)
 	require.NoError(t, err)
-	assert.Equal(t, headerTrue, header(res, MetadataDelivered))
 	assert.Empty(t, header(res, MetadataReportRow))
 	assert.Equal(t, []byte("result"), <-got)
 	assert.Nil(t, rowOf(t, e))
@@ -292,7 +294,7 @@ func Test_completeUnwaited_closedDuringWrite(t *testing.T) {
 	e, st := newUnwaitedExecutor(t)
 	written := make(chan struct{}, 1)
 	release := make(chan struct{})
-	e.reports = report.New(reporttest.HeldActors(st, written, release), unwaitedActivityType, 0)
+	e.reports = report.New(reporttest.HeldActors(st, written, release), unwaitedActivityType)
 
 	done := make(chan error, 1)
 	go func() {
@@ -450,12 +452,22 @@ func Test_dropTaken(t *testing.T) {
 		assert.Equal(t, []string{result("t1", "a"), result("", "b")}, copies(e))
 	})
 
-	t.Run("a copy after the call", func(t *testing.T) {
+	t.Run("a result after the call", func(t *testing.T) {
 		e, st := newUnwaitedExecutor(t)
 		taken(t, e, result("t1", "a"))
-		completeActivity(t, e, result("t1", "a"))
+		res := completeActivity(t, e, result("t1", "a"))
+		assert.Equal(t, headerTrue, header(res, MetadataReportRow))
 		assert.Empty(t, copies(e))
-		assert.NotNil(t, st.Raw(unwaitedActivityType, unwaitedKey, "report"), "the row is written")
+		assert.Nil(t, st.Raw(unwaitedActivityType, unwaitedKey, "report"), "not saved again")
+	})
+
+	t.Run("a result after the call that the local waiter rejects", func(t *testing.T) {
+		e, st := newUnwaitedExecutor(t)
+		t.Cleanup(e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(pending.Result) bool { return false }))
+		taken(t, e, result("t1", "a"))
+		res := completeActivity(t, e, result("t1", "a"))
+		assert.Equal(t, headerTrue, header(res, MetadataReportRow))
+		assert.Nil(t, st.Raw(unwaitedActivityType, unwaitedKey, "report"), "not saved again")
 	})
 
 	t.Run("the last copy", func(t *testing.T) {
@@ -520,7 +532,11 @@ func Test_watchNudgeMissesNone(t *testing.T) {
 		_ = e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
 			MetadataTaskType: {TaskTypeActivity},
 			MetadataNudge:    {headerTrue},
-		}), func(*internalsv1pb.InternalInvokeResponse) (bool, error) {
+		}), func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
+			if header(res, MetadataReportRow) != headerTrue {
+				// The hello that says the stream is open.
+				return false, nil
+			}
 			if len(nudges) == 0 {
 				close(sending)
 				<-release
@@ -540,10 +556,15 @@ func Test_watchNudgeMissesNone(t *testing.T) {
 		require.NoError(t, err)
 	}
 	complete("one")
-	<-sending
+	select {
+	case <-sending:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no nudge for the first row")
+	}
 	complete("two")
 	close(release)
-	require.Eventually(t, func() bool { return len(nudges) == 2 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(nudges) == 2 }, 5*time.Second, 10*time.Millisecond,
+		"the row written while the first nudge was being sent gets its own")
 }
 
 // A row write that the state store holds up ends when the actor closes, so a
@@ -551,7 +572,7 @@ func Test_watchNudgeMissesNone(t *testing.T) {
 func Test_completeUnwaited_writeEndsOnClose(t *testing.T) {
 	e, st := newUnwaitedExecutor(t)
 	blocked := make(chan struct{})
-	e.reports = report.New(reporttest.BlockingActors(st, blocked), unwaitedActivityType, 0)
+	e.reports = report.New(reporttest.BlockingActors(st, blocked), unwaitedActivityType)
 
 	done := make(chan error, 1)
 	go func() {
@@ -575,11 +596,10 @@ func Test_completeUnwaited_writeEndsOnClose(t *testing.T) {
 // delivered.
 func Test_complete_rejectedWritesRow(t *testing.T) {
 	e, _ := newUnwaitedExecutor(t)
-	defer e.pending.RegisterCheckedCallback(PendingKey(TaskTypeActivity, unwaitedKey), func(pending.Result) bool { return false })()
+	defer e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(pending.Result) bool { return false })()
 
 	res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("other dispatch")))
 	require.NoError(t, err)
-	assert.Equal(t, "false", header(res, MetadataDelivered))
 	assert.Equal(t, headerTrue, header(res, MetadataReportRow))
 	reports := rowOf(t, e).Reports
 	require.Len(t, reports, 1)
@@ -614,8 +634,8 @@ func Test_claimResult(t *testing.T) {
 // not cut it short, or the sender's retry finds the same order again.
 func Test_complete_rejectedWrittenBeforeDeactivation(t *testing.T) {
 	e, st := newUnwaitedExecutor(t)
-	e.reports = report.New(reporttest.SlowActors(st, 200*time.Millisecond), unwaitedActivityType, 0)
-	defer e.pending.RegisterCheckedCallback(PendingKey(TaskTypeActivity, unwaitedKey), func(pending.Result) bool { return false })()
+	e.reports = report.New(reporttest.SlowActors(st, 200*time.Millisecond), unwaitedActivityType)
+	defer e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(pending.Result) bool { return false })()
 
 	// Deactivate as soon as the actor asks, as the factory's queue does.
 	ctx, cancel := context.WithCancel(t.Context())
@@ -634,7 +654,7 @@ func Test_complete_rejectedWrittenBeforeDeactivation(t *testing.T) {
 	res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("other dispatch")))
 	require.NoError(t, err)
 	assert.Equal(t, headerTrue, header(res, MetadataReportRow))
-	row, _, err := report.New(st.Actors(), unwaitedActivityType, 0).Load(t.Context(), unwaitedKey)
+	row, _, err := report.New(st.Actors(), unwaitedActivityType).Load(t.Context(), unwaitedKey)
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	assert.Equal(t, []byte("other dispatch"), row.Reports[0].Response)
@@ -645,7 +665,7 @@ func Test_complete_rejectedWrittenBeforeDeactivation(t *testing.T) {
 // row write is in flight, and a deactivation asked for earlier waits.
 func Test_completeUnwaited_writeNotCutByIdleDeactivation(t *testing.T) {
 	e, st := newUnwaitedExecutor(t)
-	e.reports = report.New(reporttest.SlowActors(st, 200*time.Millisecond), unwaitedActivityType, 0)
+	e.reports = report.New(reporttest.SlowActors(st, 200*time.Millisecond), unwaitedActivityType)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -680,7 +700,7 @@ func Test_completeUnwaited_writeNotCutByIdleDeactivation(t *testing.T) {
 	require.NoError(t, e.Deactivate(t.Context()))
 
 	require.NoError(t, <-done)
-	row, _, err := report.New(st.Actors(), unwaitedActivityType, 0).Load(t.Context(), unwaitedKey)
+	row, _, err := report.New(st.Actors(), unwaitedActivityType).Load(t.Context(), unwaitedKey)
 	require.NoError(t, err)
 	require.NotNil(t, row)
 }
@@ -845,7 +865,7 @@ func Test_complete_keepsReceiveTime(t *testing.T) {
 		actors:       actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) { return rf, nil }),
 		deactivateCh: make(chan *executor, 10),
 		pending:      pending.New(),
-		reports:      report.New(st.Actors(), unwaitedActivityType, 0),
+		reports:      report.New(st.Actors(), unwaitedActivityType),
 	}
 	e, ok := f.GetOrCreate(unwaitedKey).(*executor)
 	require.True(t, ok)
@@ -872,6 +892,7 @@ func Test_complete_keepsReceiveTime(t *testing.T) {
 	lock.Lock()
 	defer lock.Unlock()
 	assert.Equal(t, []string{ms}, handedOff[0].GetMetadata()[MetadataReceivedMs].GetValues())
+	assert.Equal(t, []string{headerTrue}, handedOff[0].GetMetadata()[MetadataRowed].GetValues(), "a copy of a result written to its row")
 	assert.Equal(t, []byte("old copy"), handedOff[0].GetMessage().GetData().GetValue())
 }
 
@@ -965,4 +986,122 @@ func Test_complete_ageCheckedWithWaiter(t *testing.T) {
 	defer lock.Unlock()
 	assert.Equal(t, []string{"the earlier dispatch's"}, got["earlier"])
 	assert.Empty(t, got["later"])
+}
+
+// A result for a key of the older "<instanceID>/<taskID>" form, which an
+// owner of release 1.19 forwards there for a waiter of release 1.18, gets no
+// report row, which nothing reads or deletes there: it is parked as before.
+func Test_completeUnwaited_olderKeyFormParks(t *testing.T) {
+	st := reporttest.New()
+	f := &factory{
+		actorType:    haltTestActorType,
+		deactivateCh: make(chan *executor, 10),
+		pending:      pending.New(),
+		reports:      report.New(st.Actors(), unwaitedActivityType),
+	}
+	e, ok := f.GetOrCreate("wf/3").(*executor)
+	require.True(t, ok)
+	res, err := e.InvokeMethod(t.Context(), internalsv1pb.NewInternalInvokeRequest(MethodComplete).
+		WithActor(haltTestActorType, "wf/3").
+		WithContentType(invokev1.ProtobufContentType).
+		WithMetadata(map[string][]string{MetadataTaskType: {TaskTypeActivity}, MetadataForwarded: {forwardedValue}}).
+		WithData([]byte("result")))
+	require.NoError(t, err)
+	assert.Empty(t, header(res, MetadataReportRow))
+	assert.Nil(t, st.Raw(unwaitedActivityType, "wf/3", "report"))
+	assert.Len(t, e.completeCh, 1)
+}
+
+// A handed-off copy of a result written to its row is only parked again on a
+// daprd whose waiters read rows: it is neither given to the waiter here,
+// which can be the next generation's dispatch of the key (whose engine takes
+// a result with no completion token for any dispatch), nor written to the row
+// again. On a daprd whose waiters read no rows, as release 1.19's, it goes to
+// the waiter as before.
+func Test_complete_rowedCopy(t *testing.T) {
+	for name, readsRows := range map[string]bool{"waiters that read rows": true, "waiters that read no rows": false} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := newUnwaitedExecutor(t)
+			if readsRows {
+				e.predatesDispatch = func(any, time.Time) bool { return false }
+			}
+			got := make(chan string, 1)
+			t.Cleanup(e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), "next generation", func(r pending.Result) bool {
+				got <- string(r.Data)
+				return true
+			}))
+			res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{
+				MetadataTaskType:   {TaskTypeActivity},
+				MetadataForwarded:  {forwardedValue},
+				MetadataHandoffs:   {"1"},
+				MetadataRowed:      {headerTrue},
+				MetadataReceivedMs: {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+			}).WithData([]byte("taken copy")))
+			require.NoError(t, err)
+			if !readsRows {
+				select {
+				case data := <-got:
+					assert.Equal(t, "taken copy", data)
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "the copy did not reach the waiter")
+				}
+				return
+			}
+			assert.Equal(t, headerTrue, header(res, MetadataReportRow))
+			assert.Empty(t, got, "not given to the waiter")
+			assert.Nil(t, rowOf(t, e), "not written to the row again")
+			require.Len(t, e.completeCh, 1)
+			assert.Equal(t, headerTrue, header(<-e.completeCh, MetadataRowed), "still marked for its next handoff")
+		})
+	}
+}
+
+// A handoff gives up on a failed call, so a handed-off result whose row write
+// fails is parked all the same, as before report rows, for a waiter that
+// takes parked results. Not being in a row, it is not marked rowed. A result
+// that is not handed off fails the call instead, which its sender retries.
+func Test_completeUnwaited_handoffParkedWhenRowFails(t *testing.T) {
+	e, st := newUnwaitedExecutor(t)
+	st.Fail = errors.New("store unavailable")
+	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{
+		MetadataTaskType:  {TaskTypeActivity},
+		MetadataForwarded: {forwardedValue},
+		MetadataHandoffs:  {"1"},
+	}).WithData([]byte("handed off")))
+	require.NoError(t, err)
+	require.Len(t, e.completeCh, 1)
+	assert.Empty(t, header(<-e.completeCh, MetadataRowed))
+
+	_, err = e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("from a worker")))
+	require.Error(t, err)
+	assert.Empty(t, e.completeCh)
+}
+
+// A result the waiter here rejected is written as a row after the actor's
+// invocation ended. If the actor closed during the write, no nudge stream was
+// told of it, so the call fails as closed, and its sender delivers it again
+// to the key's current actor.
+func Test_rejected_closedDuringWrite(t *testing.T) {
+	e, st := newUnwaitedExecutor(t)
+	t.Cleanup(e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(pending.Result) bool { return false }))
+	st.BeforeWrite = func() { e.deactivate(false) }
+	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("other dispatch")))
+	require.Error(t, err)
+	assert.True(t, targeterrors.IsClosed(err), err)
+}
+
+// A result that does not fit its row is answered as a row write, so that the
+// worker is answered OK, and says that it was refused: its activity runs
+// again.
+func Test_completeUnwaited_refusedSaysSo(t *testing.T) {
+	e, st := newUnwaitedExecutor(t)
+	full := make([]report.Report, 0, 4)
+	for i := range 4 {
+		full = append(full, report.Report{Response: []byte{byte(i)}, SavedMs: time.Now().UnixMilli()})
+	}
+	st.Put(unwaitedActivityType, unwaitedKey, "report", report.Row{Reports: full})
+
+	res := completeActivity(t, e, "does not fit")
+	assert.Equal(t, headerTrue, header(res, MetadataReportRow))
+	assert.Equal(t, headerTrue, header(res, MetadataRefused))
 }

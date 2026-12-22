@@ -149,13 +149,23 @@ func (w *Workflow) MoveKeys(t *testing.T, ctx context.Context, index int) *Conne
 }
 
 // AssertReportRows asserts that daprd reporter wrote report rows and that
-// daprd 0 took results from them: the moved keys' path ran.
+// daprd 0 took the results they hold, pushed on its nudge streams or read
+// from the rows: the moved keys' path ran.
 func (w *Workflow) AssertReportRows(t *testing.T, ctx context.Context, reporter int) {
 	t.Helper()
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Positive(c, w.DaprN(reporter).Metrics(c, ctx).SumWithLabels(
 			"dapr_runtime_workflow_completion_route_count", "route:report_row", "task_type:activity"))
-		assert.Positive(c, w.DaprN(0).Metrics(c, ctx).SumWithLabels(
-			"dapr_runtime_workflow_completion_route_count", "route:orphan_report", "task_type:activity"))
+		m := w.DaprN(0).Metrics(c, ctx)
+		assert.Positive(c, m.SumWithLabels("dapr_runtime_workflow_completion_route_count", "route:orphan_push", "task_type:activity")+
+			m.SumWithLabels("dapr_runtime_workflow_completion_route_count", "route:orphan_report", "task_type:activity"))
 	}, 10*time.Second, 100*time.Millisecond)
+}
+
+// RowReads returns how many results daprd 0 took from reads of report rows,
+// and how many as they were pushed on its nudge streams.
+func (w *Workflow) RowReads(t assert.TestingT, ctx context.Context) (read, pushed float64) {
+	m := w.DaprN(0).Metrics(t, ctx)
+	return m.SumWithLabels("dapr_runtime_workflow_completion_route_count", "route:orphan_report", "task_type:activity"),
+		m.SumWithLabels("dapr_runtime_workflow_completion_route_count", "route:orphan_push", "task_type:activity")
 }

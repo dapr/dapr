@@ -22,10 +22,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -61,7 +62,7 @@ type Row struct {
 }
 
 // Report is one saved report: the ActivityResponse as the worker sent it,
-// and when it was saved.
+// and its time (see SavedAt).
 type Report struct {
 	Response []byte
 	SavedMs  int64
@@ -69,15 +70,16 @@ type Report struct {
 	unknown protoreflect.RawFields
 }
 
-// SavedAt is when the report was saved, on the clock of the daprd that saved
-// it.
+// SavedAt is when a daprd first received the report from its worker
+// (executor.MetadataReceivedMs), or when it was saved if its sender sent no
+// such time. A re-save keeps the later of the two.
 func (r Report) SavedAt() time.Time {
 	return time.UnixMilli(r.SavedMs)
 }
 
-// Refusal is a report that did not fit its row: when it was refused, on the
-// clock of the daprd that refused it, and the completion token it carried,
-// which names its dispatch ("" when it carried none).
+// Refusal is a report that did not fit its row: the time of the refused
+// report, as SavedAt, and the completion token it carried, which names its
+// dispatch ("" when it carried none), as RefusalToken records it.
 type Refusal struct {
 	At    time.Time
 	Token string
@@ -88,6 +90,21 @@ type Refusal struct {
 // maxRefusals bounds the refusals a row keeps. A dispatch removes the ones
 // that predate it as it reads the row (see Prune), so they are few.
 const maxRefusals = 16
+
+// maxRefusalToken bounds the completion token a refusal keeps (see
+// RefusalToken), so that the refusals of a row, which fits does not count,
+// stay within the room rowBytes leaves below a store's item limit.
+const maxRefusalToken = 256
+
+// RefusalToken returns token as a refusal records it: as it is, or its
+// SHA-256 when it is longer than maxRefusalToken bytes.
+func RefusalToken(token string) string {
+	if len(token) <= maxRefusalToken {
+		return token
+	}
+	sum := sha256.Sum256([]byte(token))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 
 // rowVersion is the version of the rows this version writes.
 const rowVersion = 1
@@ -156,9 +173,10 @@ var ErrRefused = errors.New("the report did not fit its row, which records the r
 // send.
 const ResultTooLargeErrorType = "ResultTooLarge"
 
-// rowAbandonAge is how long after its save a report may be dropped to make
-// room in its row; see makeRoom.
-const rowAbandonAge = time.Hour
+// AbandonAge is how long after its time a report may be dropped although no
+// dispatch took it: to make room in its row (see makeRoom), or by a dispatch's
+// prune of a row that has room (see Row.Crowded).
+const AbandonAge = time.Hour
 
 // rowReports bounds the reports a row keeps. A key gets more than one report
 // when a result is reported again, or when a superseded dispatch reports
@@ -175,48 +193,36 @@ const rowBytes = 384 * 1024
 type Store struct {
 	actors    actors.Interface
 	actorType string
-	ttl       time.Duration
 }
 
-// New returns the store of report rows of the activity actor type. With ttl
-// set, rows expire after it; actor state supports a TTL only under the
-// ActorStateTTL feature.
-func New(a actors.Interface, activityActorType string, ttl time.Duration) *Store {
-	return &Store{actors: a, actorType: activityActorType, ttl: ttl}
-}
-
-// Expires reports whether rows expire on their own.
-func (s *Store) Expires() bool {
-	return s.ttl > 0
+// New returns the store of report rows of the activity actor type. Rows have
+// no TTL: a purge of their workflow deletes them. A first write could not
+// tell an expired row from none on a store that hides expired items but
+// keeps them, as Oracle does, and would fail on it for good.
+func New(a actors.Interface, activityActorType string) *Store {
+	return &Store{actors: a, actorType: activityActorType}
 }
 
 func (s *Store) state(ctx context.Context) (state.Interface, error) {
 	return s.actors.State(ctx)
 }
 
-// writeAttempts bounds the read-then-write rounds of Save that a concurrent
-// write of the same row can cost.
+// writeAttempts bounds the read-then-write rounds of SaveReport that a
+// concurrent write of the same row can cost.
 const writeAttempts = 3
 
-// Save adds response to the row of the activity actor actorID. A report that
-// does not fit beside the ones the row holds is not saved: no stored report is
-// dropped for it, so a genuine result is never lost to a late stale one, nor to
-// a newer one. The row records the refusal instead, and Save returns
-// ErrRefused. A result larger than any row may hold is saved as its failure, of
-// type ResultTooLargeErrorType, so that the workflow sees the task fail rather
-// than run it again and again. The report saved is stamped as the newest in its
-// row, even when another daprd's clock runs ahead. The write is conditional on
-// the row the read found (every state store that can hold actor state honours
-// the first-write option in a transaction), so two daprds writing at once, as
-// the key's former and new owner can during a move, cannot overwrite each
-// other's reports.
-func (s *Store) Save(ctx context.Context, actorID string, response []byte) error {
-	_, err := s.SaveReport(ctx, actorID, response, time.Now())
-	return err
-}
-
-// SaveReport is Save for a response first received at received, the time
-// the row keeps for it, and returns the report as the row holds it.
+// SaveReport adds response, first received at received, to the row of the
+// activity actor actorID, and returns the report as the row holds it. A report
+// that does not fit beside the ones the row holds is not saved: no stored
+// report is dropped for it, so a genuine result is never lost to a late stale
+// one, nor to a newer one. The row records the refusal instead, and SaveReport
+// returns ErrRefused. A result larger than any row may hold is saved as its
+// failure, of type ResultTooLargeErrorType, so that the workflow sees the task
+// fail rather than run it again and again. The report keeps received as its
+// time. The write is conditional on the row the read found (every
+// transactional state store in components-contrib honours the first-write
+// option in a transaction), so two daprds writing at once, as the key's former
+// and new owner can during a move, cannot overwrite each other's reports.
 func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte, received time.Time) (Report, error) {
 	if len(response) > rowBytes {
 		response = tooLargeResponse(response)
@@ -247,11 +253,10 @@ func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte,
 			report.SavedMs = max(report.SavedMs, r.SavedMs)
 			return true
 		})
-		slices.SortStableFunc(others, func(a, b Report) int { return cmp.Compare(a.SavedMs, b.SavedMs) })
 		now := time.Now()
 		kept, ok := makeRoom(others, len(response), now)
 		if !ok {
-			row.Refusals = addRefusal(row.Refusals, Refusal{At: time.UnixMilli(report.SavedMs), Token: TokenOf(response)})
+			row.Refusals = addRefusal(row.Refusals, Refusal{At: time.UnixMilli(report.SavedMs), Token: RefusalToken(TokenOf(response))})
 			if err = s.upsert(ctx, actorID, row, etag); err == nil {
 				return Report{}, ErrRefused
 			}
@@ -264,9 +269,18 @@ func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte,
 			}
 		}
 		var etagErr *contribstate.ETagError
-		if !errors.As(err, &etagErr) || etagErr.Kind() != contribstate.ETagMismatch {
-			return Report{}, err
+		if errors.As(err, &etagErr) && etagErr.Kind() == contribstate.ETagMismatch {
+			continue
 		}
+		if etag == nil {
+			// PostgreSQL, CockroachDB and Oracle fail a first write to a key
+			// that exists with a plain error, not an ETag mismatch: a row
+			// written since the read makes it the same conflict.
+			if now, _, lerr := s.Load(ctx, actorID); lerr == nil && now != nil {
+				continue
+			}
+		}
+		return Report{}, err
 	}
 	return Report{}, err
 }
@@ -274,10 +288,6 @@ func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte,
 func (s *Store) upsert(ctx context.Context, actorID string, row Row, etag *string) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
-	var md map[string]string
-	if s.ttl > 0 {
-		md = map[string]string{"ttlInSeconds": strconv.Itoa(int(s.ttl.Seconds()))}
-	}
 	st, err := s.state(ctx)
 	if err != nil {
 		return err
@@ -292,10 +302,9 @@ func (s *Store) upsert(ctx context.Context, actorID string, row Row, etag *strin
 		Operations: []actorsapi.TransactionalOperation{{
 			Operation: actorsapi.Upsert,
 			Request: actorsapi.TransactionalUpsert{
-				Key:      stateKey,
-				Value:    value,
-				ETag:     etag,
-				Metadata: md,
+				Key:   stateKey,
+				Value: value,
+				ETag:  etag,
 				// A row's first write too must not overwrite one written at
 				// the same time.
 				FirstWrite: true,
@@ -340,7 +349,7 @@ func (s *Store) Load(ctx context.Context, actorID string) (*Row, *string, error)
 // empty, not deleted: a store that numbers a key's versions from one again
 // after a delete, as Redis does, would give a later row the ETag of the
 // deleted one, and a write conditional on the deleted row would then
-// overwrite the later one. A purge deletes it, or its TTL.
+// overwrite the later one. A purge deletes it.
 func (s *Store) Remove(ctx context.Context, actorID string, report Report) error {
 	return s.rewrite(ctx, actorID, func(row *Row) bool {
 		n := len(row.Reports)
@@ -404,10 +413,11 @@ func (s *Store) rewrite(ctx context.Context, actorID string, change func(*Row) b
 	return err
 }
 
-// addRefusal records refusal, in place of an earlier one of the same token,
-// and keeps the newest maxRefusals.
+// addRefusal records refusal, in place of an earlier one with the same
+// non-empty token, and keeps the newest maxRefusals. Tokenless refusals can be
+// different dispatches', so each one stays.
 func addRefusal(refusals []Refusal, refusal Refusal) []Refusal {
-	refusals = slices.DeleteFunc(slices.Clone(refusals), func(r Refusal) bool { return r.Token == refusal.Token })
+	refusals = slices.DeleteFunc(slices.Clone(refusals), func(r Refusal) bool { return r.Token != "" && r.Token == refusal.Token })
 	refusals = append(refusals, refusal)
 	if n := len(refusals); n > maxRefusals {
 		refusals = refusals[n-maxRefusals:]
@@ -470,7 +480,7 @@ func (s *Store) Delete(ctx context.Context, actorID string, etag *string) error 
 // makeRoom returns the stored reports to keep beside a new report of size
 // bytes, and whether it fits beside them: within rowReports and rowBytes. A
 // stored report is never dropped to make room, as the dispatch it is for may
-// not have read it yet, unless it was saved more than rowAbandonAge ago: every
+// not have read it yet, unless it was saved more than AbandonAge ago: every
 // waiting dispatch reads its row within about 10 minutes of a save (see
 // orphans.go), so such a report was read and left, as another dispatch's, or
 // its dispatch is gone. Without that, a stale report would refuse its key's
@@ -480,9 +490,23 @@ func makeRoom(reports []Report, size int, now time.Time) ([]Report, bool) {
 		return reports, true
 	}
 	reports = slices.DeleteFunc(slices.Clone(reports), func(r Report) bool {
-		return r.SavedAt().Before(now.Add(-rowAbandonAge))
+		return r.SavedAt().Before(now.Add(-AbandonAge))
 	})
 	return reports, fits(reports, size)
+}
+
+// Crowded reports whether row needs the room of entries that no waiting
+// dispatch is known to want: it records a refusal, or it has no room for
+// another report as large as its largest.
+func (r Row) Crowded() bool {
+	if len(r.Refusals) > 0 {
+		return true
+	}
+	largest := 1
+	for _, rep := range r.Reports {
+		largest = max(largest, len(rep.Response))
+	}
+	return !fits(r.Reports, largest)
 }
 
 func fits(reports []Report, size int) bool {

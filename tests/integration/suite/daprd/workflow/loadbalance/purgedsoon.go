@@ -37,11 +37,14 @@ func init() {
 
 // purgedsoon purges two completed instances whose report rows hold a report
 // saved moments before, as a duplicate of the last result leaves when a
-// workflow is purged as soon as it completes. Without ActorStateTTL the purge
-// cannot tell such a report from one of an instance created again under the
-// same ID, so it leaves the rows, and reads them again once the clock skew
-// it allows has passed (shortened here). Then it deletes the row of the
+// workflow is purged as soon as it completes. The purge cannot tell such a
+// report from one of an instance created again under the same ID, so it
+// leaves the rows, and reads them again once the clock skew it allows has
+// passed (shortened here). Then it deletes the row of the
 // instance that is still gone, and keeps the row of the one created again.
+// The instance created again is purged first: rows are read again in purge
+// order, so the deletion of the other's row shows that its row was read
+// again too.
 type purgedsoon struct {
 	workflow *workflow.Workflow
 }
@@ -70,7 +73,7 @@ func (p *purgedsoon) Run(t *testing.T, ctx context.Context) {
 	cl := p.workflow.BackendClientN(t, ctx, 0)
 
 	gone, again := api.InstanceID("purgedsoon-gone"), api.InstanceID("purgedsoon-again")
-	for _, id := range []api.InstanceID{gone, again} {
+	for _, id := range []api.InstanceID{again, gone} {
 		_, err := cl.ScheduleNewWorkflow(ctx, "purgedsoon", api.WithInstanceID(id))
 		require.NoError(t, err)
 		_, err = cl.WaitForWorkflowCompletion(ctx, id)
@@ -80,15 +83,15 @@ func (p *purgedsoon) Run(t *testing.T, ctx context.Context) {
 			SavedMs:  time.Now().UnixMilli(),
 		}}})
 		require.NoError(t, cl.PurgeWorkflowState(ctx, id))
+		if id == again {
+			_, err = cl.ScheduleNewWorkflow(ctx, "purgedsoon", api.WithInstanceID(again))
+			require.NoError(t, err)
+		}
 	}
-	_, err := cl.ScheduleNewWorkflow(ctx, "purgedsoon", api.WithInstanceID(again))
-	require.NoError(t, err)
 
 	assert.NotNil(t, p.workflow.ReadReportRow(t, ctx, gone), "left by the purge itself")
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Nil(c, p.workflow.ReadReportRow(t, ctx, gone))
 	}, 10*time.Second, 100*time.Millisecond, "deleted once read again")
-	// The second purge's recheck is due moments after the first one's.
-	time.Sleep(time.Second)
 	assert.NotNil(t, p.workflow.ReadReportRow(t, ctx, again), "kept for the instance created again")
 }

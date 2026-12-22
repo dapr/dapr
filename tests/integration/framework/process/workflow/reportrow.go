@@ -67,6 +67,20 @@ func (w *Workflow) ReadReportRow(t *testing.T, ctx context.Context, id api.Insta
 	return &row
 }
 
+// ReportRowExpires reports whether the report row of task 0 of instance id
+// has an expiry time, and whether there is such a row.
+func (w *Workflow) ReportRowExpires(t *testing.T, ctx context.Context, id api.InstanceID) (expires, found bool) {
+	t.Helper()
+	err := w.db.GetConnection(t).QueryRowContext(ctx,
+		"SELECT expiration_time IS NOT NULL FROM "+w.db.TableName()+" WHERE key = ?", w.reportRowKey(id),
+	).Scan(&expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false
+	}
+	require.NoError(t, err)
+	return expires, true
+}
+
 // OtherDispatchReport is a report for task 0 of instance id from another
 // dispatch: its completion token, "another-dispatch", is no dispatch's here.
 func OtherDispatchReport(t *testing.T, id api.InstanceID) []byte {

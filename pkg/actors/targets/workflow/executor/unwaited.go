@@ -16,8 +16,10 @@ package executor
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/types/known/anypb"
@@ -38,7 +40,8 @@ import (
 // state, and the answer says so. A nudge stream attached for the key is told at
 // once. A copy is also parked, as before, for the waiter of a daprd that
 // predates the report row, which takes it on a watch stream, or from the
-// handoff when the key moves back to it. Such a waiter can be the one this
+// handoff when the key moves back to it. The copy is marked rowed (see
+// MetadataRowed), so no waiter that reads rows is given it. Such a waiter can be the one this
 // result is for while a nudge stream of another dispatch of the key is
 // attached, so the copy is parked whatever streams are. When the slot holds an
 // earlier result, the copy waits for it to free. A copy is kept, as before,
@@ -49,6 +52,13 @@ import (
 //
 // Must be called with mu held; it releases it.
 func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.InternalInvokeResponse, data []byte, received time.Time) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
+	if e.takenLocked(d) {
+		// Its dispatcher took this result from the row already (see
+		// dropTaken): a repeat, as a worker's duplicate or a retry after a
+		// lost answer, is not saved again.
+		e.mu.Unlock()
+		return nil, headerResponse(map[string]string{MetadataReportRow: headerTrue}), nil
+	}
 	e.pendingWrites++
 	e.mu.Unlock()
 
@@ -58,20 +68,7 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 	// actor closes. The call then fails as closed, as any call to a closed
 	// actor does, so that the sender forwards the result to the key's new
 	// owner rather than give it up.
-	if err := e.writeRow(ctx, data, received, true); err != nil {
-		e.mu.Lock()
-		closed := e.closedLocked()
-		idle := !closed && e.idleLocked() && len(e.completeCh) == 0
-		e.mu.Unlock()
-		if idle {
-			e.tryDeactivate()
-		}
-		if closed {
-			return nil, nil, targeterrors.NewClosed("executor")
-		}
-		return nil, nil, err
-	}
-
+	refused, err := e.writeRow(ctx, data, received, true)
 	e.mu.Lock()
 	if e.closedLocked() {
 		// A halt closed the actor while the row was written, and handed off
@@ -81,22 +78,50 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 		e.mu.Unlock()
 		return nil, nil, targeterrors.NewClosed("executor")
 	}
+	if err != nil {
+		if _, handedOff := handoffsIn(d.GetHeaders()); handedOff {
+			// A handoff gives up on a failed call, so the copy is parked
+			// all the same, as before report rows, for a waiter that takes
+			// parked results.
+			log.Warnf("Parking a handed-off result of activity '%s' that was not written to its report row", e.actorID)
+			return e.parkCopy(d)
+		}
+		idle := e.idleLocked() && len(e.completeCh) == 0
+		e.mu.Unlock()
+		if idle {
+			e.tryDeactivate()
+		}
+		return nil, nil, err
+	}
+
+	d.Headers[MetadataRowed] = &internalsv1pb.ListStringValue{Values: []string{headerTrue}}
+	_, res, err := e.parkCopy(d)
+	if refused {
+		res.Headers[MetadataRefused] = &internalsv1pb.ListStringValue{Values: []string{headerTrue}}
+	}
+	return nil, res, err
+}
+
+// parkCopy parks d, the copy of a result that has no waiter on this daprd,
+// for the waiter of a daprd that predates report rows, and answers as for a
+// report row written. When the slot holds an earlier result, the copy waits
+// for it to free; the answer does not. A copy whose result the key's
+// dispatcher took from the row is dropped. Must be called with mu held, on
+// an actor that has not closed; it releases mu.
+func (e *executor) parkCopy(d *internalsv1pb.InternalInvokeResponse) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
 	switch {
 	case e.takenLocked(d):
 	case e.parkLocked(d):
 	default:
-		// The slot holds an earlier result. The row is written, so the
-		// answer does not wait for the slot.
 		e.waiting = append(e.waiting, d)
 		go e.parkWhenFree(d, e.slotFreed)
 	}
-	idle := !e.closedLocked() && e.idleLocked() && len(e.completeCh) == 0
+	idle := e.idleLocked() && len(e.completeCh) == 0
 	e.mu.Unlock()
 	if idle {
 		e.tryDeactivate()
 	}
-
-	return nil, headerResponse(map[string]string{MetadataDelivered: "false", MetadataReportRow: headerTrue}), nil
+	return nil, headerResponse(map[string]string{MetadataReportRow: headerTrue}), nil
 }
 
 // parkWhenFree parks d, which waits in e.waiting, once the completeCh slot
@@ -196,10 +221,17 @@ func (e *executor) dropTaken(req *internalsv1pb.InternalInvokeRequest) {
 // completion token, that the key's dispatcher took from its report row. Must
 // be called with mu held.
 func (e *executor) takenLocked(d *internalsv1pb.InternalInvokeResponse) bool {
-	if len(e.taken) == 0 || parkedTaskType(d) != TaskTypeActivity {
+	return parkedTaskType(d) == TaskTypeActivity && e.takenTokenLocked(d.GetMessage().GetData().GetValue())
+}
+
+// takenTokenLocked reports whether the activity result data carries the
+// completion token of a result the key's dispatcher took from its row. Must
+// be called with mu held.
+func (e *executor) takenTokenLocked(data []byte) bool {
+	if len(e.taken) == 0 {
 		return false
 	}
-	token := report.TokenOf(d.GetMessage().GetData().GetValue())
+	token := report.TokenOf(data)
 	return token != "" && slices.Contains(e.taken, token)
 }
 
@@ -212,9 +244,10 @@ func (e *executor) idleLocked() bool {
 }
 
 // watchNudge serves a nudge stream (MetadataNudge): each report row written
-// for the key is told as a response with MetadataReportRow "true" and no
-// result. It holds no result and takes nothing parked, so it does not take
-// watchLock, which a result watcher of an older daprd needs.
+// for the key is told as a response with MetadataReportRow "true", which
+// carries the report written, or nothing when the row refused it. It takes
+// nothing parked, so it does not take watchLock, which a result watcher of
+// an older daprd needs.
 func (e *executor) watchNudge(ctx context.Context, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 	e.mu.Lock()
 	e.nudgeWatchers++
@@ -249,6 +282,12 @@ func (e *executor) watchNudge(ctx context.Context, stream func(*internalsv1pb.In
 			// it carries the newest report, and the dispatcher reads the
 			// row for any other.
 			seen = gen
+			if testNudges() == "none" {
+				continue
+			}
+			if testNudges() == "empty" {
+				last = report.Report{}
+			}
 			done, err := stream(nudgeResponse(last))
 			if err != nil || done {
 				return err
@@ -290,6 +329,13 @@ func (e *executor) onClose(fn func()) (stop func()) {
 	return func() { close(done) }
 }
 
+// testNudges is a test-only knob, DAPR_WORKFLOW_TEST_NUDGES, so that a
+// dispatcher takes results from report rows: "empty" sends nudges without
+// their report, which the dispatcher then reads from the row at once; "none"
+// sends none, so that the dispatcher reads rows only on its own checks. Not a
+// supported production knob.
+var testNudges = sync.OnceValue(func() string { return os.Getenv("DAPR_WORKFLOW_TEST_NUDGES") })
+
 // failReportRowForTest is a test-only fault injection: the first N report row
 // writes fail, as a failed state store write does. Not a supported production
 // knob.
@@ -302,22 +348,42 @@ var failReportRowForTest = common.TestBudget("DAPR_WORKFLOW_TEST_FAIL_REPORT_ROW
 // dispatch to read, rather than answered as delivered.
 func (e *executor) rejected(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
 	if taskTypeOf(req, e.actorID) != TaskTypeActivity || e.reports == nil {
-		return headerResponse(map[string]string{MetadataDelivered: "false"}), nil
+		return headerResponse(nil), nil
 	}
+	data := req.GetMessage().GetData().GetValue()
 	// This runs after the actor's invocation ended, which no halt waits
 	// for, so the write is not cut short when the actor closes.
 	e.mu.Lock()
+	if e.takenTokenLocked(data) {
+		e.mu.Unlock()
+		return headerResponse(map[string]string{MetadataReportRow: headerTrue}), nil
+	}
 	e.pendingWrites++
 	e.mu.Unlock()
 	received, _ := receivedOf(req.GetMetadata())
-	if err := e.writeRow(ctx, req.GetMessage().GetData().GetValue(), received, false); err != nil {
+	refused, err := e.writeRow(ctx, data, received, false)
+	if err != nil {
 		return nil, err
 	}
-	return headerResponse(map[string]string{MetadataDelivered: "false", MetadataReportRow: headerTrue}), nil
+	e.mu.Lock()
+	closed := e.closedLocked()
+	e.mu.Unlock()
+	if closed {
+		// The actor closed during the write, so no nudge stream was told of
+		// it. The sender delivers the result again, to the key's current
+		// actor, which tells its streams.
+		return nil, targeterrors.NewClosed("executor")
+	}
+	headers := map[string]string{MetadataReportRow: headerTrue}
+	if refused {
+		headers[MetadataRefused] = headerTrue
+	}
+	return headerResponse(headers), nil
 }
 
 // writeRow writes data as a report row, received when received says, and
-// nudges the key's nudge streams.
+// nudges the key's nudge streams. It reports whether the row refused data,
+// and recorded a refusal instead.
 // The caller counted it in pendingWrites, which writeRow releases: while it
 // runs, the actor neither asks to deactivate nor closes on such a request.
 // With endOnClose, the write ends when the actor closes all the same, as a
@@ -325,7 +391,7 @@ func (e *executor) rejected(ctx context.Context, req *internalsv1pb.InternalInvo
 // sender forwards the result to the key's new owner. A nudge is skipped once
 // the actor closed: its streams ended with it, and their dispatchers read
 // the row on their next check.
-func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time, endOnClose bool) error {
+func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time, endOnClose bool) (bool, error) {
 	defer func() {
 		e.mu.Lock()
 		e.pendingWrites--
@@ -333,7 +399,7 @@ func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time
 	}()
 	if failReportRowForTest() {
 		log.Warnf("TEST INJECTION: failing the report row write of activity '%s'", e.actorID)
-		return errors.New("test injection: report row write failed")
+		return false, errors.New("test injection: report row write failed")
 	}
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -342,7 +408,8 @@ func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time
 		defer stop()
 	}
 	r, err := e.reports.SaveReport(sctx, e.actorID, data, received)
-	if errors.Is(err, report.ErrRefused) {
+	refused := errors.Is(err, report.ErrRefused)
+	if refused {
 		// Saved as a refusal, which fails the wait of the key's dispatch so
 		// that its activity runs again, whatever the worker does: an older
 		// worker drops a report whose call failed. Nudge streams are told,
@@ -352,7 +419,7 @@ func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time
 	}
 	if err != nil {
 		log.Warnf("Failed to write the report row of activity '%s', which has no waiter for it on this daprd: %v", e.actorID, err)
-		return err
+		return false, err
 	}
 
 	e.mu.Lock()
@@ -363,5 +430,5 @@ func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time
 		e.nudged = make(chan struct{})
 	}
 	e.mu.Unlock()
-	return nil
+	return refused, nil
 }

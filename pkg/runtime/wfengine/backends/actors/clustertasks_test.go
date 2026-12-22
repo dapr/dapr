@@ -35,6 +35,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/report/reporttest"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
+	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
@@ -390,7 +391,7 @@ func Test_onCompletion(t *testing.T) {
 		t.Parallel()
 		st := reporttest.New()
 		durables := todo.NewDurables()
-		be, _ := newClusterTasksTestBackendWith(t, true, report.New(st.Actors(), "dapr.internal.default.test.activity", 0), durables)
+		be, _ := newClusterTasksTestBackendWith(t, true, report.New(st.Actors(), "dapr.internal.default.test.activity"), durables)
 
 		key := common.ActivityActorID("a10", 1)
 		receipt := durables.Expect(executor.TaskTypeActivity, key, "tok")
@@ -409,7 +410,7 @@ func Test_onCompletion(t *testing.T) {
 	t.Run("a result the local waiter discards is forwarded and written as a row", func(t *testing.T) {
 		t.Parallel()
 		st := reporttest.New()
-		be, _ := newClusterTasksTestBackendWith(t, true, report.New(st.Actors(), "dapr.internal.default.test.activity", 0), nil)
+		be, _ := newClusterTasksTestBackendWith(t, true, report.New(st.Actors(), "dapr.internal.default.test.activity"), nil)
 		be.checkDelivery = func(_ string, deliver func()) bool {
 			deliver()
 			return false
@@ -430,6 +431,25 @@ func Test_onCompletion(t *testing.T) {
 		}))
 		assert.Equal(t, 2, deliveries, "tried locally, then at the key's owner")
 		assert.NotNil(t, st.Raw("dapr.internal.default.test.activity", common.ActivityActorID("a11", 1), "report"))
+	})
+
+	t.Run("a row keeps the time its completion call received the result", func(t *testing.T) {
+		t.Parallel()
+		st := reporttest.New()
+		reports := report.New(st.Actors(), "dapr.internal.default.test.activity")
+		be, _ := newClusterTasksTestBackendWith(t, false, reports, nil)
+		received := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+
+		require.NoError(t, be.CompleteActivityTask(withReceived(ctx, received), &protos.ActivityResponse{
+			InstanceId:      "a12",
+			TaskId:          1,
+			Result:          wrapperspb.String("result"),
+			CompletionToken: "tok",
+		}))
+		row, _, err := reports.Load(ctx, common.ActivityActorID("a12", 1))
+		require.NoError(t, err)
+		require.Len(t, row.Reports, 1)
+		assert.Equal(t, received, row.Reports[0].SavedAt())
 	})
 
 	t.Run("activity waiter whose executor is elsewhere stays registered and is reported", func(t *testing.T) {
@@ -504,4 +524,24 @@ func Test_onCompletion(t *testing.T) {
 		}
 		assert.Equal(t, "genuine", (<-respCh).GetResult().GetValue())
 	})
+}
+
+// A result its row refused is counted as report_refused, not report_row: its
+// activity runs again.
+func TestCompleteActivityTaskCountsRefusedRoute(t *testing.T) {
+	routes := routeCounts(t)
+	st := reporttest.New()
+	const activityType = "dapr.internal.default.test.activity"
+	reports := report.New(st.Actors(), activityType)
+	be, _ := newClusterTasksTestBackendWith(t, false, reports, nil)
+	full := make([]report.Report, 0, 4)
+	for i := range 4 {
+		full = append(full, report.Report{Response: []byte{byte(i)}, SavedMs: time.Now().UnixMilli()})
+	}
+	st.Put(activityType, common.ActivityActorID("a13", 1), "report", report.Row{Reports: full})
+
+	require.NoError(t, be.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "a13", TaskId: 1, Result: wrapperspb.String("does not fit")}))
+	require.NoError(t, be.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "a14", TaskId: 1, Result: wrapperspb.String("fits")}))
+	assert.Equal(t, int64(1), routes(diag.CompletionRouteReportRefused))
+	assert.Equal(t, int64(1), routes(diag.CompletionRouteReportRow))
 }

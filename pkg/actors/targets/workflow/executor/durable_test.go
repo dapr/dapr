@@ -47,10 +47,11 @@ func TestCompleteWaitsForSave(t *testing.T) {
 			pending:      pending.New(),
 			durables:     durables,
 		}
-		dereg := f.pending.RegisterCallback(PendingKey(taskType, "abc"), func(pending.Result) {
+		dereg := f.pending.RegisterDispatchCallback(PendingKey(taskType, "abc"), nil, func(pending.Result) bool {
 			if turn != nil {
 				durables.Fulfil(taskType, "abc", "t1", turn)
 			}
+			return true
 		})
 		t.Cleanup(dereg)
 

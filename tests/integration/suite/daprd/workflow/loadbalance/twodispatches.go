@@ -62,7 +62,8 @@ func (d *twodispatches) Setup(t *testing.T) []framework.Option {
 func (d *twodispatches) Run(t *testing.T, ctx context.Context) {
 	d.workflow.WaitUntilRunning(t, ctx)
 
-	const instances = 12
+	// As MoveKeys' minMovedKeys: enough keys that one moves for sure.
+	const instances = 32
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	var first, second atomic.Int32
@@ -112,7 +113,9 @@ func (d *twodispatches) Run(t *testing.T, ctx context.Context) {
 	}, 20*time.Second, 10*time.Millisecond)
 
 	// A worker on daprd 1 that reports to daprd 0 moves about half of the
-	// keys to daprd 1.
+	// keys to daprd 1. Daprd 0 halts the activities of the keys that moved.
+	activityType := d.workflow.ActivityActorType(0)
+	before, _ := d.workflow.DaprN(0).ActiveActorCount(t, ctx, activityType)
 	route := &workflow.RouteComplete{
 		ClientConnInterface: d.workflow.DaprN(1).GRPCConn(t, ctx),
 		Other:               d.workflow.DaprN(0).GRPCConn(t, ctx),
@@ -120,6 +123,8 @@ func (d *twodispatches) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, client.NewTaskHubGrpcClient(route, logger.New(t)).StartWorkItemListener(ctx, d.workflow.RegistryN(1)))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.True(c, d.workflow.HostsActorType(c, ctx, 1, d.workflow.ExecutorActorType(1)))
+		n, _ := d.workflow.DaprN(0).ActiveActorCount(c, ctx, activityType)
+		assert.Less(c, n, before, "no key has moved from daprd 0 yet")
 	}, 20*time.Second, 50*time.Millisecond)
 
 	for _, id := range ids {

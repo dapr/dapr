@@ -124,5 +124,6 @@ func (w *workerlb) Run(t *testing.T, ctx context.Context) {
 		// forwarded via the executor actor.
 		assert.Positive(col, routeCounts["complete_actor"], "expected some completions to be forwarded via the executor actor")
 		assert.Zero(col, routeCounts["wait_watch"], "expected no watch-stream fallbacks: the rendezvous actor must be co-located")
+		assert.Zero(col, routeCounts["wait_orphan"], "expected no orphaned activity waiters: the rendezvous actor must be co-located")
 	}, time.Second*20, time.Millisecond*10)
 }

@@ -240,6 +240,9 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 		if v := d.GetHeaders()[MetadataReceivedMs].GetValues(); len(v) > 0 {
 			md[MetadataReceivedMs] = v
 		}
+		if rowedIn(d.GetHeaders()) {
+			md[MetadataRowed] = []string{headerTrue}
+		}
 		calls = append(calls, handoff{
 			what: "completion",
 			req: internalsv1pb.
@@ -342,6 +345,13 @@ func nextHandoff(headers map[string]*internalsv1pb.ListStringValue) (int, bool) 
 		return 0, false
 	}
 	return 1, true
+}
+
+// rowedIn reports whether a request's metadata or a parked result's headers
+// carry MetadataRowed.
+func rowedIn(m map[string]*internalsv1pb.ListStringValue) bool {
+	v, ok := m[MetadataRowed]
+	return ok && len(v.GetValues()) > 0 && v.GetValues()[0] == headerTrue
 }
 
 // handoffsIn reads the handoff count of a request's metadata or a parked

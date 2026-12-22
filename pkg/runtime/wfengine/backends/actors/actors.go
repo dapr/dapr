@@ -99,10 +99,6 @@ type Options struct {
 	// allowing to deploy multiple daprd replicas and expose them through a loadbalancer
 	EnableClusteredDeployment bool
 
-	// ActorStateTTL is whether the ActorStateTTL feature is on. Report rows
-	// (see orphans.go) then expire after reportRowTTL.
-	ActorStateTTL bool
-
 	// Enables a feature to make activities send their results to workflow when
 	// the workflow is running on a different application. Useful when using
 	// cross app workflows. Ensures that activities are not retried forever if
@@ -289,11 +285,7 @@ func New(opts Options) (*Actors, error) {
 	durables := todo.NewDurables()
 	if opts.EnableClusteredDeployment {
 		pendingCompletions = pending.New()
-		var ttl time.Duration
-		if opts.ActorStateTTL {
-			ttl = reportRowTTL
-		}
-		reports = report.New(opts.Actors, actorTypes.Activity, ttl)
+		reports = report.New(opts.Actors, actorTypes.Activity)
 		var onNonLocal func(string)
 		var dispatchOf func(string) any
 		if !testLegacyActivityWaiters() {
@@ -471,6 +463,9 @@ func (abe *Actors) factoryOptions() workflow.Options {
 				abe.releaseActivity()
 				return ctx.Err()
 			case abe.activityWorkItemChan <- wi: // blocks until the engine is ready to process the work item
+				if abe.orphans != nil {
+					abe.orphans.sent(wi)
+				}
 				return nil
 			}
 		},
@@ -1367,6 +1362,9 @@ func (abe *Actors) NextActivityWorkItem(ctx context.Context) (*backend.ActivityW
 			wi.NewEvent.GetEventId(),
 			wi.InstanceID)
 
+		if abe.orphans != nil {
+			abe.orphans.started(wi)
+		}
 		return wi, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -1411,6 +1409,7 @@ func (abe *Actors) CancelWorkflowTask(ctx context.Context, instanceID api.Instan
 // result is published to the parent workflow; see completeDurably and
 // fulfilActivityDurable.
 func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.ActivityResponse) error {
+	ctx = withReceived(ctx, time.Now())
 	key := common.ActivityActorID(response.GetInstanceId(), response.GetTaskId())
 	return abe.completeDurably(ctx, executor.TaskTypeActivity, key, response.GetCompletionToken(), func() error {
 		return abe.pendingTasksBackend.CompleteActivityTask(ctx, response)

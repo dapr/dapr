@@ -649,7 +649,9 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 
 // purgeLocalReportRows has the report rows a purged instance's activities on
 // this app may have left deleted, off the purge's path; see the report
-// package. Best effort: a row left behind is never read again.
+// package. Best effort: a row left behind stays, unread unless an instance
+// is created again under the same ID, whose dispatches of the same task IDs
+// read it and skip the reports saved before them.
 func (o *orchestrator) purgeLocalReportRows(state *wfenginestate.State) {
 	if o.purgeReportRows == nil {
 		return
