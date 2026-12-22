@@ -30,7 +30,6 @@ type mcpservers struct {
 	operatorpb.Operator_MCPServerUpdateClient
 }
 
-//nolint:unused
 func (m *mcpservers) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	resp, err := opclient.ListMCPServers(ctx, &operatorpb.ListMCPServersRequest{
 		Namespace: ns,
@@ -48,7 +47,6 @@ func (m *mcpservers) list(ctx context.Context, opclient operatorpb.OperatorClien
 	return resp.GetMcpServers(), nil
 }
 
-//nolint:unused
 func (m *mcpservers) close() error {
 	if m.Operator_MCPServerUpdateClient != nil {
 		return m.CloseSend()
@@ -56,7 +54,6 @@ func (m *mcpservers) close() error {
 	return nil
 }
 
-//nolint:unused
 func (m *mcpservers) recv(ctx context.Context) (*loader.Event[mcpserverapi.MCPServer], error) {
 	event, err := m.Recv()
 
@@ -84,7 +81,6 @@ func (m *mcpservers) recv(ctx context.Context) (*loader.Event[mcpserverapi.MCPSe
 	}, nil
 }
 
-//nolint:unused
 func (m *mcpservers) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	stream, err := opclient.MCPServerUpdate(ctx, &operatorpb.MCPServerUpdateRequest{
 		Namespace: ns,

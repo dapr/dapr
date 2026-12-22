@@ -129,7 +129,7 @@ func NewOperator(ctx context.Context, opts Options) (Operator, error) {
 		// The operator serves CRD conversion / validating / mutating webhooks
 		// to the Kubernetes API server, which on some cloud distributions
 		// rejects Ed25519 serving certs.
-		KeyAlgorithm: ptr.Of(spiffe.KeyAlgorithmRSA),
+		KeyAlgorithm: ptr.Of(spiffe.KeyAlgorithmRSA3072),
 	})
 	if err != nil {
 		return nil, err

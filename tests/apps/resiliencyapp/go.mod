@@ -1,11 +1,11 @@
 module github.com/dapr/dapr/tests/apps/resiliencyapp
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/dapr/dapr v0.0.0
 	github.com/gorilla/mux v1.8.1
-	google.golang.org/grpc v1.83.2
+	google.golang.org/grpc v1.85.0
 	google.golang.org/grpc/examples v0.0.0-20250407062114-b368379ef8f6
 	google.golang.org/protobuf v1.36.12
 )
