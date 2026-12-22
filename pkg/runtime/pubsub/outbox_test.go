@@ -591,6 +591,59 @@ func TestPublishInternal(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("multiple outbox projections are stripped from the returned operations", func(t *testing.T) {
+		published := map[string]string{}
+		o := newTestOutbox(func(ctx context.Context, pr *contribPubsub.PublishRequest) error {
+			var cloudEvent map[string]any
+			require.NoError(t, json.Unmarshal(pr.Data, &cloudEvent))
+			data := cloudEvent["data"].(string)
+			published[data] = data
+			return nil
+		}).(*outboxImpl)
+
+		o.AddOrUpdateOutbox(v1alpha1.Component{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "test",
+			},
+			Spec: v1alpha1.ComponentSpec{
+				Metadata: []common.NameValuePair{
+					{
+						Name: outboxPublishPubsubKey,
+						Value: common.DynamicValue{
+							JSON: v1.JSON{
+								Raw: []byte("a"),
+							},
+						},
+					},
+					{
+						Name: outboxPublishTopicKey,
+						Value: common.DynamicValue{
+							JSON: v1.JSON{
+								Raw: []byte("1"),
+							},
+						},
+					},
+				},
+			},
+		})
+
+		ops, err := o.PublishInternal(t.Context(), "test", []state.TransactionalStateOperation{
+			state.SetRequest{Key: "k1", Value: "m1"},
+			state.SetRequest{Key: "k1", Value: "p1", Metadata: map[string]string{"outbox.projection": "true"}},
+			state.SetRequest{Key: "k2", Value: "m2"},
+			state.SetRequest{Key: "k2", Value: "p2", Metadata: map[string]string{"outbox.projection": "true"}},
+		}, "testapp", "", "")
+		require.NoError(t, err)
+
+		assert.Equal(t, map[string]string{"p1": "p1", "p2": "p2"}, published)
+
+		require.Len(t, ops, 4)
+		assert.Equal(t, state.SetRequest{Key: "k1", Value: "m1"}, ops[0])
+		assert.Equal(t, state.SetRequest{Key: "k2", Value: "m2"}, ops[1])
+		assert.True(t, isOutboxStateKey(ops[2].GetKey()))
+		assert.True(t, isOutboxStateKey(ops[3].GetKey()))
+	})
+
 	t.Run("missing state store", func(t *testing.T) {
 		o := newTestOutbox(nil).(*outboxImpl)
 
