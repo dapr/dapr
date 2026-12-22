@@ -15,7 +15,10 @@ package cert
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	cryptotls "crypto/tls"
 	"crypto/x509"
@@ -77,20 +80,43 @@ func CaptureServingCert(t *testing.T, ctx context.Context, addr string) *x509.Ce
 	return cert
 }
 
-// AssertEd25519ServingCert asserts that the TLS server at addr presents a leaf
-// certificate whose public key is an Ed25519 key.
-func AssertEd25519ServingCert(t *testing.T, ctx context.Context, addr string) {
+// AssertECDSAP384ServingCert asserts that the TLS server at addr presents a
+// leaf certificate whose public key is an ECDSA P-384 key, the default
+// workload key algorithm.
+func AssertECDSAP384ServingCert(t *testing.T, ctx context.Context, addr string) {
 	t.Helper()
 	cert := CaptureServingCert(t, ctx, addr)
-	_, ok := cert.PublicKey.(ed25519.PublicKey)
-	assert.True(t, ok, "%s serving cert public key should be ed25519.PublicKey, got %T", addr, cert.PublicKey)
+	key, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if assert.True(t, ok, "%s serving cert public key should be *ecdsa.PublicKey, got %T", addr, cert.PublicKey) {
+		assert.Equal(t, elliptic.P384(), key.Curve, "%s serving cert curve", addr)
+	}
 }
 
 // AssertRSAServingCert asserts that the TLS server at addr presents a leaf
-// certificate whose public key is an RSA key.
+// certificate whose public key is an RSA 3072 key.
 func AssertRSAServingCert(t *testing.T, ctx context.Context, addr string) {
 	t.Helper()
 	cert := CaptureServingCert(t, ctx, addr)
-	_, ok := cert.PublicKey.(*rsa.PublicKey)
-	assert.True(t, ok, "%s serving cert public key should be *rsa.PublicKey, got %T", addr, cert.PublicKey)
+	key, ok := cert.PublicKey.(*rsa.PublicKey)
+	if assert.True(t, ok, "%s serving cert public key should be *rsa.PublicKey, got %T", addr, cert.PublicKey) {
+		assert.Equal(t, 3072, key.N.BitLen(), "%s serving cert key size", addr)
+	}
+}
+
+// IsECDSAKey returns a predicate which reports whether a public key is an
+// ECDSA key on the given curve.
+func IsECDSAKey(curve elliptic.Curve) func(crypto.PublicKey) bool {
+	return func(pub crypto.PublicKey) bool {
+		key, ok := pub.(*ecdsa.PublicKey)
+		return ok && key.Curve == curve
+	}
+}
+
+// IsMLDSAKey returns a predicate which reports whether a public key is an
+// ML-DSA key of the given parameter set.
+func IsMLDSAKey(params mldsa.Parameters) func(crypto.PublicKey) bool {
+	return func(pub crypto.PublicKey) bool {
+		key, ok := pub.(*mldsa.PublicKey)
+		return ok && key.Parameters() == params
+	}
 }

@@ -132,6 +132,30 @@ func TestRun(t *testing.T) {
 			expErr:  true,
 			expCode: codes.Internal,
 		},
+		"request with a public key the CA does not allow should be an invalid argument": {
+			sec: securityfake.New().WithGRPCServerOptionNoClientAuthFn(func() grpc.ServerOption {
+				return grpc.Creds(insecure.NewCredentials())
+			}),
+			val: validatorfake.New().WithValidateFn(func(ctx context.Context, req *sentryv1pb.SignCertificateRequest) (validator.ValidateResult, error) {
+				return validator.ValidateResult{
+					TrustDomain: spiffeid.RequireTrustDomainFromString("test"),
+				}, nil
+			}),
+			ca: cafake.New().WithSignIdentity(func(ctx context.Context, req *ca.SignRequest) ([]*x509.Certificate, error) {
+				return nil, fmt.Errorf("%w: too small", ca.ErrPublicKeyNotAllowed)
+			}),
+			req: &sentryv1pb.SignCertificateRequest{
+				Id:                        "my-id",
+				Token:                     "my-token",
+				TrustDomain:               "my-trust-domain",
+				Namespace:                 "my-namespace",
+				CertificateSigningRequest: csrPEM,
+				TokenValidator:            sentryv1pb.SignCertificateRequest_TokenValidator(-1),
+			},
+			expResp: nil,
+			expErr:  true,
+			expCode: codes.InvalidArgument,
+		},
 		"request with a bad csr should fail": {
 			sec: securityfake.New().WithGRPCServerOptionNoClientAuthFn(func() grpc.ServerOption {
 				return grpc.Creds(insecure.NewCredentials())

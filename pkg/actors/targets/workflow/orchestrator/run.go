@@ -107,7 +107,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	for _, e := range state.Inbox {
 		if es := e.GetExecutionStarted(); es != nil {
 			esHistoryEvent = e
-			if esHistoryEvent.Router == nil {
+			if esHistoryEvent.GetRouter() == nil {
 				// Set the source app ID for cross-app routing in durabletask-go
 				esHistoryEvent.Router = &protos.TaskRouter{
 					SourceAppID: o.appID,
@@ -757,7 +757,7 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	// ApplyRuntimeStateChanges. This works because ApplyRuntimeStateChanges
 	// reads rs.NewEvents by reference (via GetNewEvents()) and appends
 	// directly to state.History. It does not copy or retain the slice.
-	origNewEvents := rs.NewEvents
+	origNewEvents := rs.GetNewEvents()
 	filtered := origNewEvents[:0:0]
 	for _, e := range origNewEvents {
 		if isDispatchableEvent(e) {

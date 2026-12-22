@@ -61,7 +61,9 @@ func (s *stubScheduler) Create(_ context.Context, req *actorapi.CreateReminderRe
 	s.creates = append(s.creates, req)
 	return nil
 }
+
 func (s *stubScheduler) Delete(context.Context, *actorapi.DeleteReminderRequest) error { return nil }
+
 func (s *stubScheduler) DeleteByActorID(context.Context, *actorapi.DeleteRemindersByActorIDRequest) error {
 	return nil
 }

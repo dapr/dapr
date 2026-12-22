@@ -810,6 +810,76 @@ func TestVerifyInboxAttestation_StaleActivityTamperedSignatureStillTombstones(t 
 	assert.Contains(t, err.Error(), "verification failed")
 }
 
+// The attestation's algorithm field is not signed, so the stale check must
+// compare it with the certificate key type like full verification does.
+func TestVerifyInboxAttestation_StaleWithWrongAlgorithmStillTombstones(t *testing.T) {
+	t.Parallel()
+
+	certDER, priv := generateTestCert(t)
+	sgn := testSignerWithTrust(t, certDER, priv, true)
+	o := &Signing{Signer: sgn, ActorID: "parent-instance"}
+
+	const taskID int32 = 9
+	const wrongAlg = protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_MLDSA65
+
+	t.Run("child", func(t *testing.T) {
+		att, certChain, err := historysigning.BuildChildAttestation(sgn, historysigning.ChildAttestationInput{
+			ParentInstanceId:      o.ActorID,
+			ParentTaskScheduledId: taskID,
+			Input:                 wrapperspb.String("old-input"),
+			Output:                wrapperspb.String("out"),
+			TerminalStatus:        protos.TerminalStatus_TERMINAL_STATUS_COMPLETED,
+		})
+		require.NoError(t, err)
+		att.Algorithm = wrongAlg
+
+		st := testState(makeChildCreatedEvent(taskID, "child-new", "new-input"))
+		err = o.VerifyInboxAttestation(t.Context(), st, &backend.HistoryEvent{
+			EventId:   200,
+			Timestamp: timestamppb.New(time.Now()),
+			EventType: &protos.HistoryEvent_ChildWorkflowInstanceCompleted{
+				ChildWorkflowInstanceCompleted: &protos.ChildWorkflowInstanceCompletedEvent{
+					TaskScheduledId:   taskID,
+					Result:            wrapperspb.String("out"),
+					Attestation:       att,
+					SignerCertificate: certChain,
+				},
+			},
+		})
+		require.ErrorContains(t, err, "does not match certificate key type")
+		require.NotErrorIs(t, err, ErrUnknownTaskScheduledID)
+	})
+
+	t.Run("activity", func(t *testing.T) {
+		att, certChain, err := historysigning.BuildActivityAttestation(sgn, historysigning.ActivityAttestationInput{
+			ParentInstanceId:      o.ActorID,
+			ParentTaskScheduledId: taskID,
+			ActivityName:          "say",
+			Input:                 wrapperspb.String("old-input"),
+			Output:                wrapperspb.String("world"),
+			TerminalStatus:        protos.ActivityTerminalStatus_ACTIVITY_TERMINAL_STATUS_COMPLETED,
+		})
+		require.NoError(t, err)
+		att.Algorithm = wrongAlg
+
+		st := testState(makeTaskScheduledEvent(taskID, "say", "new-input"))
+		err = o.VerifyInboxAttestation(t.Context(), st, &backend.HistoryEvent{
+			EventId:   100,
+			Timestamp: timestamppb.New(time.Now()),
+			EventType: &protos.HistoryEvent_TaskCompleted{
+				TaskCompleted: &protos.TaskCompletedEvent{
+					TaskScheduledId:   taskID,
+					Result:            wrapperspb.String("world"),
+					Attestation:       att,
+					SignerCertificate: certChain,
+				},
+			},
+		})
+		require.ErrorContains(t, err, "does not match certificate key type")
+		require.NotErrorIs(t, err, ErrUnknownTaskScheduledID)
+	})
+}
+
 // The test cert carries spiffe://example.org/ns/default/app-a.
 func TestVerifyInboxAttestation_ActivitySignerBoundToDispatchTarget(t *testing.T) {
 	t.Parallel()

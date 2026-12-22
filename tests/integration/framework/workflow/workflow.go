@@ -40,7 +40,7 @@ func WaitForRuntimeStatus(t *testing.T, ctx context.Context, client *client.Task
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		md, err := client.FetchWorkflowMetadata(ctx, id)
 		require.NoError(c, err)
-		require.Equal(c, status.String(), md.RuntimeStatus.String())
+		require.Equal(c, status.String(), md.GetRuntimeStatus().String())
 	}, 20*time.Second, 10*time.Millisecond)
 }
 
@@ -48,11 +48,11 @@ func GetLastHistoryEventOfType[T any](t *testing.T, ctx context.Context, client 
 	t.Helper()
 	hist, err := client.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
-	for i := len(hist.Events) - 1; i >= 0; i-- {
-		t := hist.Events[i].GetEventType()
+	for i := len(hist.GetEvents()) - 1; i >= 0; i-- {
+		t := hist.GetEvents()[i].GetEventType()
 		_, ok := t.(any).(*T)
 		if ok {
-			return hist.Events[i]
+			return hist.GetEvents()[i]
 		}
 	}
 	return nil
@@ -63,7 +63,7 @@ func CountHistoryEventsOfType[T any](t *testing.T, ctx context.Context, client *
 	hist, err := client.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
 	count := 0
-	for _, event := range hist.Events {
+	for _, event := range hist.GetEvents() {
 		_, ok := event.GetEventType().(any).(*T)
 		if ok {
 			count++

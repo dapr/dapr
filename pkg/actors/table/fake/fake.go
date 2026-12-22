@@ -66,7 +66,9 @@ func (f *Fake) WithGetOrCreate(fn func(context.Context, string, string) (targets
 	f.getOrCreateFn = fn
 	return f
 }
+
 func (f *Fake) WithActorExists(fn func(string, string) bool) *Fake { f.actorExistsFn = fn; return f }
+
 func (f *Fake) WithRegisterActorTypes(fn func(table.RegisterActorTypeOptions)) *Fake {
 	f.registerActorTypesFn = fn
 	return f
@@ -108,7 +110,9 @@ func (f *Fake) GetOrCreate(ctx context.Context, actorType, actorID string) (targ
 func (f *Fake) ActorExists(actorType, actorKey string) bool {
 	return f.actorExistsFn(actorType, actorKey)
 }
+
 func (f *Fake) RegisterActorTypes(opts table.RegisterActorTypeOptions) { f.registerActorTypesFn(opts) }
+
 func (f *Fake) UnRegisterActorTypes(actorTypes ...string) error {
 	return f.unRegisterActorTypesFn(actorTypes...)
 }
