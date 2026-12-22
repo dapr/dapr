@@ -361,6 +361,8 @@ func (o *orchestrator) loadStateForCreate(ctx context.Context) (*wfenginestate.S
 // janitor the purge deleted must be asserted again for the new instance.
 // Called from releaseReplacedInstance only. The caller holds the turn lock.
 func (o *orchestrator) resetForPurgedInstance() {
+	// A delivery still running sends the purged instance's events.
+	o.ended.Add(1)
 	o.activityResultAwaited.Store(false)
 	o.janitorAsserted.Store(false)
 	o.janitorRedispatched = nil
@@ -519,15 +521,15 @@ func (o *orchestrator) cleanupWorkflowStateInternal(ctx context.Context, state *
 		return err
 	}
 
+	// The rows go before the reminders: a purge whose delete fails keeps
+	// them, and the reminders that drive them, such as event-notify for
+	// sent events still owed.
+	if err = o.actorState.TransactionalStateOperation(ctx, true, req, false); err != nil {
+		return err
+	}
+	rowsDeleted.Store(true)
+
 	runners := []concurrency.Runner{
-		func(ctx context.Context) error {
-			// This will do the purging
-			if terr := o.actorState.TransactionalStateOperation(ctx, true, req, false); terr != nil {
-				return terr
-			}
-			rowsDeleted.Store(true)
-			return nil
-		},
 		func(ctx context.Context) error {
 			return common.DeleteRemindersWithRetry(ctx, o.reminders, &actorsapi.DeleteRemindersByActorIDRequest{
 				ActorType:       o.actorType,

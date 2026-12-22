@@ -220,7 +220,7 @@ func Test_snapshotOutbox_reloadsAnEmptyCache(t *testing.T) {
 	cached.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{started}})
 	o.state = cached
 
-	sent, err := o.snapshotOutbox(t.Context(), false)
+	sent, _, err := o.snapshotOutbox(t.Context(), false)
 	require.NoError(t, err)
 	require.Len(t, sent, 1)
 	assert.Equal(t, "ping", sent[0].GetEventSent().GetName())
@@ -562,20 +562,32 @@ func Test_drainOutbox_keepsOrderPerTarget(t *testing.T) {
 func Test_drainOutbox_stopsOnTombstone(t *testing.T) {
 	t.Parallel()
 
-	var calls []string
-	var o *orchestrator
-	o = newDrainOrch(t, []*backend.HistoryEvent{
-		sentTo(0, "b", "first", nil),
-		sentTo(1, "c", "second", nil),
-	}, func(req *internalsv1pb.InternalInvokeRequest) error {
-		calls = append(calls, req.GetActor().GetActorId())
-		// The workflow is tombstoned while its first target call runs.
-		o.ended.Add(1)
-		return nil
-	})
+	for name, fromReminder := range map[string]bool{"from the reminder": true, "after a save": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls []string
+			var o *orchestrator
+			o = newDrainOrch(t, []*backend.HistoryEvent{
+				sentTo(0, "b", "first", nil),
+				sentTo(1, "c", "second", nil),
+			}, func(req *internalsv1pb.InternalInvokeRequest) error {
+				calls = append(calls, req.GetActor().GetActorId())
+				// The workflow is tombstoned while its first target call runs.
+				o.ended.Add(1)
+				return nil
+			})
 
-	require.NoError(t, o.drainOutbox(t.Context(), true))
-	assert.Equal(t, []string{"b"}, calls)
+			err := o.drainOutbox(t.Context(), fromReminder)
+			// The reminder run fails so the reminder is not acked; the run
+			// after a save leaves that save's reminder in place.
+			if fromReminder {
+				require.ErrorIs(t, err, errOutboxEnded)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, []string{"b"}, calls)
+		})
+	}
 }
 
 // Test_tombstone_stopsDeliveryBeforeCleanup pins that a running delivery
@@ -639,13 +651,77 @@ func Test_purge_stopsDeliveryBeforeCleanup(t *testing.T) {
 func Test_drainOutbox_recordsNothingAfterEnd(t *testing.T) {
 	t.Parallel()
 
-	var o *orchestrator
-	o = newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(*internalsv1pb.InternalInvokeRequest) error {
-		o.ended.Add(1)
+	for name, end := range map[string]func(*orchestrator){
+		"tombstone or purge": func(o *orchestrator) { o.ended.Add(1) },
+		// The load after the call finds another execution than the one the
+		// cache last held, as after a purge and create on another daprd.
+		"replacement the load detects": func(o *orchestrator) {
+			o.state = nil
+			o.cachedExecutionID = ptr.Of("replaced")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var o *orchestrator
+			o = newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(*internalsv1pb.InternalInvokeRequest) error {
+				end(o)
+				return nil
+			})
+
+			require.ErrorIs(t, o.drainOutbox(t.Context(), true), errOutboxEnded)
+			require.NotNil(t, o.state)
+			assert.True(t, o.state.HasOutbox(), "the delivery must not record against the state after the workflow ended")
+		})
+	}
+}
+
+// Test_purge_keepsRemindersWhenDeleteFails pins that a purge whose state
+// delete fails keeps the reminders, event-notify included, that drive the
+// sent events it leaves owed.
+func Test_purge_keepsRemindersWhenDeleteFails(t *testing.T) {
+	t.Parallel()
+
+	o := newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(*internalsv1pb.InternalInvokeRequest) error {
 		return nil
 	})
+	var deletes atomic.Int32
+	o.reminders = remindersfake.New().WithDeleteByActorID(func(context.Context, *actorapi.DeleteRemindersByActorIDRequest) error {
+		deletes.Add(1)
+		return nil
+	})
+	unlock, err := o.contextLockMeasured(t.Context(), "purge")
+	require.NoError(t, err)
+	defer unlock()
+	state, _, err := o.loadInternalState(t.Context())
+	require.NoError(t, err)
+	o.actorState = statefake.New().WithTransactionalStateOperationFn(func(context.Context, bool, *actorapi.TransactionalRequest, bool) error {
+		return errors.New("delete failed")
+	})
 
-	require.NoError(t, o.drainOutbox(t.Context(), true))
-	require.NotNil(t, o.state)
-	assert.True(t, o.state.HasOutbox(), "the delivery must not record against the state after the workflow ended")
+	require.Error(t, o.cleanupWorkflowStateInternal(t.Context(), state, true))
+	assert.Zero(t, deletes.Load())
+}
+
+// Test_drainOutbox_deliversAfterReplacementInSnapshot pins that a delivery
+// whose own snapshot load detects a replaced execution delivers the new
+// execution's events in that pass.
+func Test_drainOutbox_deliversAfterReplacementInSnapshot(t *testing.T) {
+	t.Parallel()
+
+	for name, fromReminder := range map[string]bool{"from the reminder": true, "after a save": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls []string
+			o := newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(req *internalsv1pb.InternalInvokeRequest) error {
+				calls = append(calls, req.GetActor().GetActorId())
+				return nil
+			})
+			// The cache last held another execution, as after a purge and
+			// create on another daprd.
+			o.cachedExecutionID = ptr.Of("replaced")
+
+			require.NoError(t, o.drainOutbox(t.Context(), fromReminder))
+			assert.Equal(t, []string{"b"}, calls)
+		})
+	}
 }

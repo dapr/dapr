@@ -76,9 +76,9 @@ type orchestrator struct {
 	// outboxBusy is set while a delivery runs (see outbox.go).
 	outboxKicked atomic.Bool
 	outboxBusy   atomic.Bool
-	// ended counts the tombstones and purges of this actor's workflow. A
-	// delivery stops when it changes, as a tombstoned or purged workflow
-	// delivers nothing.
+	// ended counts the tombstones, purges and replacements of this actor's
+	// workflow, each moved under the turn lock. A delivery stops when it
+	// changes, as an execution that ended delivers nothing more.
 	ended atomic.Uint64
 	// Drive-loop state (see wake.go localDrive/driveLoop): driveNotify is a
 	// buffered-1 coalescing notification channel, driveRunning guards the

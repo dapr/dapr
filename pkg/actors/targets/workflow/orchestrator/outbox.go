@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -33,6 +34,11 @@ import (
 	"github.com/dapr/durabletask-go/backend"
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
+
+// errOutboxEnded fails a delivery the event-notify reminder runs when the
+// workflow is tombstoned, purged or replaced during it, so the reminder fires
+// again if the cleanup that ended it fails and leaves the outbox behind.
+var errOutboxEnded = errors.New("workflow ended during outbox delivery")
 
 // outboxDeliveryTimeout bounds one SendEvent delivery to its target.
 const outboxDeliveryTimeout = 5 * time.Second
@@ -109,10 +115,17 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 	}
 	defer o.wg.Done()
 
-	// Read before the snapshot: a tombstone or purge after it empties the
-	// outbox the snapshot reads, and one during the loop stops it.
-	ended := o.ended.Load()
-	sent, err := o.snapshotOutbox(ctx, fromReminder)
+	// The snapshot reads ended under the turn lock, with the outbox it
+	// copies: a tombstone, purge or replacement after it stops the loop. A
+	// run of the event-notify reminder that stops fails, so the reminder is
+	// not acked; a run after a save leaves that save's reminder in place.
+	stop := func() error {
+		if fromReminder {
+			return errOutboxEnded
+		}
+		return nil
+	}
+	sent, ended, err := o.snapshotOutbox(ctx, fromReminder)
 	if err != nil || len(sent) == 0 {
 		return err
 	}
@@ -129,7 +142,7 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 			return targeterrors.NewClosed("outbox")
 		}
 		if o.ended.Load() != ended {
-			return nil
+			return stop()
 		}
 		// An empty target app routes to this app, as an explicit one does.
 		app := e.GetRouter().GetTargetAppID()
@@ -157,15 +170,15 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 		return err
 	}
 	defer unlock()
-	// A tombstone or purge during the last target call: the state loaded
-	// below may be a new execution's.
-	if o.ended.Load() != ended {
-		return nil
-	}
 	o.dropFallbackCache(ctx)
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil || state == nil {
 		return err
+	}
+	// A tombstone, purge or replacement during the last target call, or one
+	// this load detected: the state is no longer the one the events came from.
+	if o.ended.Load() != ended {
+		return stop()
 	}
 	// A save whose metadata refresh fails drops the cache, o.rstate included.
 	rstate := o.rstate
@@ -193,14 +206,15 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 	return owed
 }
 
-// snapshotOutbox copies the outbox under the turn lock. With fence, an empty
+// snapshotOutbox copies the outbox under the turn lock, and returns ended as
+// it stands for that copy, a load the snapshot made included. With fence, an empty
 // outbox is saved back before the reminder is acked: the save moves the
 // metadata row's ETag, so a turn save still in flight from a previous host
 // fails instead of landing sends after the ack, and its turn is retried.
-func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backend.HistoryEvent, error) {
+func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backend.HistoryEvent, uint64, error) {
 	unlock, err := o.contextLockMeasured(ctx, "outbox")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer unlock()
 	o.dropFallbackCache(ctx)
@@ -211,18 +225,18 @@ func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backe
 	}
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil || state == nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if fence && !state.HasOutbox() {
 		rstate := o.rstate
 		if err = o.signAndSaveState(ctx, state); err != nil {
-			return nil, fmt.Errorf("failed to save the empty outbox before acking the event-notify reminder: %w", err)
+			return nil, 0, fmt.Errorf("failed to save the empty outbox before acking the event-notify reminder: %w", err)
 		}
 		if err = o.retainOnceDelivered(ctx, state, rstate); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return append([]*backend.HistoryEvent(nil), state.Outbox()...), nil
+	return append([]*backend.HistoryEvent(nil), state.Outbox()...), o.ended.Load(), nil
 }
 
 // retainOnceDelivered arms retention again for a completed workflow whose
