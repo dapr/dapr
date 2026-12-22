@@ -15,7 +15,9 @@ limitations under the License.
 package http
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -761,6 +763,67 @@ func TestV1DirectMessagingEndpoints(t *testing.T) {
 	})
 
 	fakeServer.Shutdown()
+}
+
+func TestDirectMessagingFlushesHeadersBeforeBody(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		accept string
+		body   string
+	}{
+		{name: "GET", method: http.MethodGet, accept: "*/*", body: "hello"},
+		{name: "POST", method: http.MethodPost, accept: "*/*", body: "hello"},
+		{name: "SSE GET", method: http.MethodGet, accept: "text/event-stream", body: "data: hello\n\n"},
+		{name: "SSE POST", method: http.MethodPost, accept: "text/event-stream", body: "data: hello\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			mockDirectMessaging := new(daprt.MockDirectMessaging)
+			mockDirectMessaging.On("Invoke", mock.MatchedBy(matchContextInterface),
+				"fakeAppID", mock.AnythingOfType("*v1.InvokeMethodRequest")).
+				Return(invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil).
+					WithHTTPHeaders(map[string][]string{"X-Test-Header": {"ready"}}).
+					WithRawData(reader), nil).Once()
+			testAPI := &api{
+				directMessaging: mockDirectMessaging,
+				universal: universal.New(universal.Options{
+					CompStore:  compstore.New(),
+					Resiliency: resiliency.New(nil),
+				}),
+			}
+			server := newFakeHTTPServer()
+			server.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+			defer server.Shutdown()
+
+			var requestBody io.Reader
+			if tc.method == http.MethodPost {
+				requestBody = strings.NewReader("request data")
+			}
+			req, err := http.NewRequestWithContext(ctx, tc.method,
+				"http://127.0.0.1/v1.0/invoke/fakeAppID/method/fakeMethod", requestBody)
+			require.NoError(t, err)
+			req.Header.Set("Accept", tc.accept)
+			resp, err := server.client.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, "ready", resp.Header.Get("X-Test-Header"))
+
+			go func() {
+				defer writer.Close()
+				_, _ = io.WriteString(writer, tc.body)
+			}()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.body, string(body))
+			mockDirectMessaging.AssertExpectations(t)
+		})
+	}
 }
 
 func TestV1DirectMessagingEndpointsWithTracer(t *testing.T) {

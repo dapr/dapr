@@ -256,55 +256,33 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 		}()
 	}
 
-	proto := &internalv1pb.InternalInvokeResponseStream{}
-	var (
-		n    int
-		seq  uint64
-		done bool
-	)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	// Send the status and headers without waiting for the first body bytes.
+	if err = stream.SendMsg(&internalv1pb.InternalInvokeResponseStream{Response: resProto}); err != nil {
+		return fmt.Errorf("error sending message: %w", err)
+	}
+
+	var seq uint64
+	for r != nil {
+		if err = ctx.Err(); err != nil {
+			return err
 		}
 
-		// First message only - add the response
-		if resProto != nil {
-			proto.Response = resProto
-			resProto = nil
-		} else {
-			// Reset the object so we can re-use it
-			proto.Reset()
+		n, readErr := r.Read(*buf)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
 		}
-
-		if r != nil {
-			n, err = r.Read(*buf)
-			if errors.Is(err, io.EOF) {
-				done = true
-			} else if err != nil {
-				return err
-			}
-			if n > 0 {
-				proto.Payload = &commonv1pb.StreamPayload{
+		if n > 0 {
+			if err = stream.SendMsg(&internalv1pb.InternalInvokeResponseStream{
+				Payload: &commonv1pb.StreamPayload{
 					Data: (*buf)[:n],
 					Seq:  seq,
-				}
-				seq++
-			}
-		} else {
-			done = true
-		}
-
-		// Send the chunk if there's anything to send
-		if proto.GetResponse() != nil || proto.GetPayload() != nil {
-			err = stream.SendMsg(proto)
-			if err != nil {
+				},
+			}); err != nil {
 				return fmt.Errorf("error sending message: %w", err)
 			}
+			seq++
 		}
-
-		// Stop with the last chunk
-		// This will make the method return and close the stream
-		if done {
+		if errors.Is(readErr, io.EOF) {
 			break
 		}
 	}

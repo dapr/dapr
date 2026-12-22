@@ -84,6 +84,12 @@ func FlushSSEResponse(ctx context.Context, writer http.ResponseWriter, reader io
 		defer closer.Close()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The app may have flushed its headers long before its first event.
+	flusher.Flush()
+
 	// Stream SSE data in real-time
 	buf := make([]byte, 1024)
 	for {

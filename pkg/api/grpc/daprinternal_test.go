@@ -17,7 +17,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
@@ -426,6 +428,60 @@ func TestCallLocalStream(t *testing.T) {
 		_, err = st.Recv()
 		assert.Equal(t, codes.Internal, status.Code(err))
 	})
+}
+
+func TestCallLocalStreamSendsHeadersBeforeBody(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+
+	mockAppChannel := new(channelt.MockAppChannel)
+	mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface),
+		mock.AnythingOfType("*v1.InvokeMethodRequest")).
+		Return(invokev1.NewInvokeMethodResponse(http.StatusAccepted, "", nil).
+			WithHeaders(map[string][]string{"x-test-header": {"ready"}}).
+			WithRawData(reader), nil).Once()
+	fakeAPI := &api{
+		Universal: universal.New(universal.Options{AppID: "fakeAPI"}),
+		channels:  new(channels.Channels).WithAppChannel(mockAppChannel),
+	}
+	server, lis := startInternalServer(fakeAPI)
+	defer server.Stop()
+	conn := createTestClient(lis)
+	defer conn.Close()
+
+	client := internalv1pb.NewServiceInvocationClient(conn)
+	stream, err := client.CallLocalStream(ctx)
+	require.NoError(t, err)
+	request := invokev1.NewInvokeMethodRequest("method").
+		WithMetadata(map[string][]string{invokev1.DestinationIDHeader: {"fakeAPI"}})
+	defer request.Close()
+	require.NoError(t, stream.Send(&internalv1pb.InternalInvokeRequestStream{Request: request.Proto()}))
+	require.NoError(t, stream.CloseSend())
+
+	first, err := stream.Recv()
+	require.NoError(t, err)
+	assert.EqualValues(t, http.StatusAccepted, first.GetResponse().GetStatus().GetCode())
+	assert.Equal(t, []string{"ready"}, first.GetResponse().GetHeaders()["x-test-header"].GetValues())
+	assert.Nil(t, first.GetPayload())
+
+	go func() {
+		defer writer.Close()
+		_, _ = io.WriteString(writer, "first")
+		_, _ = io.WriteString(writer, "second")
+	}()
+	for seq, data := range []string{"first", "second"} {
+		chunk, recvErr := stream.Recv()
+		require.NoError(t, recvErr)
+		assert.Nil(t, chunk.GetResponse())
+		assert.EqualValues(t, seq, chunk.GetPayload().GetSeq())
+		assert.Equal(t, data, string(chunk.GetPayload().GetData()))
+	}
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	mockAppChannel.AssertExpectations(t)
 }
 
 func TestCallRemoteAppWithTracing(t *testing.T) {
