@@ -277,18 +277,30 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			reader = rResp.RawData()
 		}
 		isSSE := sse.IsSSEHttpRequest(r)
+		if isSSE {
+			sse.AddSSEHeaders(w)
+		}
 
 		statusCode := int(rResp.Status().GetCode())
+		w.WriteHeader(statusCode)
+
+		// Send the status and headers now, before the body, whose first
+		// bytes can be a long time coming in a stream. Without a
+		// Content-Type, net/http works one out from the first bytes of the
+		// body, so the headers wait for those.
+		flusher, canFlush := w.(http.Flusher)
+		if canFlush && w.Header().Get("Content-Type") != "" {
+			flusher.Flush()
+		}
 
 		if !isSSE {
-			w.WriteHeader(statusCode)
 			// Use a flushing writer to ensure each chunk is sent to the
 			// client immediately. Without this, Go's HTTP server buffers
 			// the response in a 4KB bufio.Writer, preventing true
 			// streaming for chunked responses.
 			dst := io.Writer(w)
-			if f, ok := w.(http.Flusher); ok {
-				dst = &flushWriter{w: w, f: f}
+			if canFlush {
+				dst = &flushWriter{w: w, f: flusher}
 			}
 			_, rErr = io.Copy(dst, reader)
 			if rErr != nil {
@@ -296,8 +308,6 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 				return nil, backoff.Permanent(rErr)
 			}
 		} else {
-			sse.AddSSEHeaders(w)
-			w.WriteHeader(statusCode)
 			sseErr := sse.FlushSSEResponse(r.Context(), w, reader)
 			if sseErr != nil {
 				return nil, backoff.Permanent(sseErr)

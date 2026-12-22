@@ -35,6 +35,7 @@ import (
 	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	httpMiddleware "github.com/dapr/dapr/pkg/middleware/http"
+	"github.com/dapr/dapr/pkg/responsewriter"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
 	"github.com/dapr/dapr/utils"
 )
@@ -834,6 +835,186 @@ func TestInvokeMethodSSE(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "data: hello\n\n", string(body))
 	})
+}
+
+// flushRecorder records what a ResponseRecorder held when it was first
+// flushed.
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	flushed     chan struct{}
+	once        sync.Once
+	code        int
+	header      http.Header
+	bodyWritten int
+}
+
+func newFlushRecorder() *flushRecorder {
+	return &flushRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		flushed:          make(chan struct{}),
+	}
+}
+
+func (f *flushRecorder) Flush() {
+	f.once.Do(func() {
+		f.code = f.Code
+		f.header = f.Header().Clone()
+		f.bodyWritten = f.Body.Len()
+		close(f.flushed)
+	})
+	f.ResponseRecorder.Flush()
+}
+
+func TestInvokeMethodSSEHeadersBeforeBody(t *testing.T) {
+	ctx := t.Context()
+
+	newChannel := func(t *testing.T, handler http.HandlerFunc) *Channel {
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		return &Channel{
+			baseAddress: srv.URL,
+			client:      http.DefaultClient,
+			compStore:   compstore.New(),
+			middleware:  httpMiddleware.New().BuildPipelineFromSpec("test", nil),
+		}
+	}
+
+	newRequest := func(t *testing.T, w http.ResponseWriter) *invokev1.InvokeMethodRequest {
+		req := invokev1.NewInvokeMethodRequest("method").
+			WithMetadata(map[string][]string{"Accept": {"text/event-stream"}}).
+			WithHTTPExtension(http.MethodGet, "").
+			WithHTTPResponseWriter(w)
+		t.Cleanup(func() { req.Close() })
+		return req
+	}
+
+	t.Run("the status and headers are flushed before the first event", func(t *testing.T) {
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseApp := func() { releaseOnce.Do(func() { close(release) }) }
+
+		c := newChannel(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusCreated)
+			w.(http.Flusher).Flush()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			w.Write([]byte("data: hello\n\n"))
+		})
+		// Registered after the server, so that it runs before the server
+		// waits for the app's handler to return.
+		t.Cleanup(releaseApp)
+
+		rec := newFlushRecorder()
+		// The hook stands in for the tracing middleware, which adds
+		// traceparent when the status is written.
+		rw := responsewriter.NewResponseWriter(rec)
+		rw.Before(func(rw responsewriter.ResponseWriter) {
+			rw.Header().Set("Traceparent", "set-by-hook")
+		})
+		req := newRequest(t, rw)
+
+		type result struct {
+			resp *invokev1.InvokeMethodResponse
+			err  error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			resp, err := c.InvokeMethod(ctx, req, "")
+			resCh <- result{resp, err}
+		}()
+
+		select {
+		case <-rec.flushed:
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "the status and headers were not flushed while the app held its first event")
+		}
+		assert.Equal(t, http.StatusCreated, rec.code)
+		assert.Equal(t, "text/event-stream", rec.header.Get("Content-Type"))
+		assert.Equal(t, "set-by-hook", rec.header.Get("Traceparent"))
+		assert.Zero(t, rec.bodyWritten)
+
+		releaseApp()
+		res := <-resCh
+		require.NoError(t, res.err)
+		assert.Nil(t, res.resp)
+		assert.Equal(t, "data: hello\n\n", rec.Body.String())
+	})
+
+	t.Run("without a Content-Type the headers wait for the first event", func(t *testing.T) {
+		c := newChannel(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			w.Write([]byte("data: hello\n\n"))
+		})
+
+		rec := newFlushRecorder()
+		resp, err := c.InvokeMethod(ctx, newRequest(t, rec), "")
+		require.NoError(t, err)
+		assert.Nil(t, resp)
+
+		// The first flush came with the body, so that net/http can work out
+		// the Content-Type from it.
+		select {
+		case <-rec.flushed:
+		default:
+			require.Fail(t, "the response was never flushed")
+		}
+		assert.Equal(t, len("data: hello\n\n"), rec.bodyWritten)
+	})
+}
+
+func TestInvokeMethodUnknownLength(t *testing.T) {
+	ctx := t.Context()
+
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		unknown bool
+	}{
+		"a body written before the handler returns has its length set": {
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte("hello"))
+			},
+			unknown: false,
+		},
+		"an empty body has its length set": {
+			handler: func(w http.ResponseWriter, r *http.Request) {},
+			unknown: false,
+		},
+		"a body sent after the headers were flushed has no length": {
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				w.Write([]byte("hello"))
+			},
+			unknown: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+			c := Channel{
+				baseAddress: srv.URL,
+				client:      http.DefaultClient,
+				compStore:   compstore.New(),
+				middleware:  httpMiddleware.New().BuildPipelineFromSpec("test", nil),
+			}
+
+			req := invokev1.NewInvokeMethodRequest("method").
+				WithHTTPExtension(http.MethodGet, "")
+			defer req.Close()
+
+			resp, err := c.InvokeMethod(ctx, req, "")
+			require.NoError(t, err)
+			defer resp.Close()
+			assert.Equal(t, tc.unknown, resp.HasUnknownLength())
+			_, err = resp.RawDataFull()
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestAppToken(t *testing.T) {

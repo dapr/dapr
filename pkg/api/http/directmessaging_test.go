@@ -16,6 +16,7 @@ package http
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -1142,6 +1143,93 @@ func TestFindTargetIDAndMethod(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestV1DirectMessagingHeadersBeforeBody(t *testing.T) {
+	mockDirectMessaging := new(daprt.MockDirectMessaging)
+	fakeServer := newFakeHTTPServer()
+	testAPI := &api{
+		directMessaging: mockDirectMessaging,
+		universal: universal.New(universal.Options{
+			CompStore:  compstore.New(),
+			Resiliency: resiliency.New(nil),
+		}),
+	}
+	fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+	t.Cleanup(fakeServer.Shutdown)
+
+	invokeReturns := func(res *invokev1.InvokeMethodResponse) {
+		mockDirectMessaging.
+			On(
+				"Invoke",
+				mock.MatchedBy(matchContextInterface),
+				mock.MatchedBy(func(b string) bool { return b == "fakeAppID" }),
+				mock.AnythingOfType("*v1.InvokeMethodRequest"),
+			).
+			Return(res, nil).
+			Once()
+	}
+
+	for name, accept := range map[string]string{
+		"regular":      "*/*",
+		"event stream": "text/event-stream",
+	} {
+		t.Run(name+": the status and headers come before the body", func(t *testing.T) {
+			pr, pw := io.Pipe()
+			t.Cleanup(func() { pw.Close() })
+			invokeReturns(invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil).
+				WithHTTPHeaders(map[string][]string{"X-Early": {"yes"}}).
+				WithRawData(pr).
+				WithContentType("text/event-stream"))
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/v1.0/invoke/fakeAppID/method/fakeMethod", nil)
+			require.NoError(t, err)
+			req.Header.Set("Accept", accept)
+
+			type result struct {
+				resp *http.Response
+				err  error
+			}
+			resCh := make(chan result, 1)
+			go func() {
+				//nolint:bodyclose
+				resp, doErr := fakeServer.client.Do(req)
+				resCh <- result{resp, doErr}
+			}()
+
+			var res result
+			select {
+			case res = <-resCh:
+			case <-time.After(5 * time.Second):
+				pw.Close()
+				res = <-resCh
+				assert.Fail(t, "the status and headers waited for the body")
+			}
+			require.NoError(t, res.err)
+			defer res.resp.Body.Close()
+			assert.Equal(t, http.StatusOK, res.resp.StatusCode)
+			assert.Equal(t, "yes", res.resp.Header.Get("X-Early"))
+			assert.Equal(t, "text/event-stream", res.resp.Header.Get("Content-Type"))
+
+			go func() {
+				pw.Write([]byte("data: 1\n\n"))
+				pw.Close()
+			}()
+			body, err := io.ReadAll(res.resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, "data: 1\n\n", string(body))
+		})
+	}
+
+	t.Run("without a Content-Type it is still worked out from the body", func(t *testing.T) {
+		invokeReturns(invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil).
+			WithRawDataString("<html><body>hello</body></html>"))
+
+		resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/fakeAppID/method/fakeMethod", nil, nil)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "text/html; charset=utf-8", resp.ContentType)
+		assert.Equal(t, "<html><body>hello</body></html>", string(resp.RawBody))
+	})
 }
 
 func getFakeDirectMessageResponse() *invokev1.InvokeMethodResponse {
