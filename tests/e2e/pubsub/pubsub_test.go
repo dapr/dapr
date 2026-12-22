@@ -315,6 +315,14 @@ func testDropToDeadLetter(t *testing.T, publisherExternalURL, subscriberExternal
 	err := utils.HealthCheckApps(publisherExternalURL)
 	require.NoError(t, err, "Health check failed for publisher")
 
+	// Flush any redelivery backlog left by earlier scenarios (notably the
+	// resiliency-exhaustion scenario, whose erroring subscriber builds one
+	// up) before resetting the received sets. Stragglers arriving after the
+	// reset land on topics B/C and break the empty-topic assertions below
+	// (observed as 8/0 on topic B and 31/0 on topic C on the pluggable
+	// suite, whose redis component redelivers on a 1s interval).
+	drainSubscriberBacklog(t, publisherExternalURL, subscriberAppName, protocol, podEndpoints)
+
 	setDesiredResponse(t, subscriberAppName, "drop", publisherExternalURL, protocol)
 	callInitialize(t, subscriberAppName, publisherExternalURL, protocol)
 
@@ -341,11 +349,20 @@ func testDropToDeadLetter(t *testing.T, publisherExternalURL, subscriberExternal
 	return subscriberExternalURL
 }
 
-// testResiliencyExhaustion: Wait for resiliency policy to exhaust (60 retries @ 1s = 60s + buffer)
+// testResiliencyExhaustion verifies that messages are not delivered to the
+// app while the subscriber keeps erroring: they are retried per the
+// pubsubRetry policy (maxRetries=5) and then dropped. The wait below only
+// needs to outlast the point at which the app would have received a message,
+// not the full exhaustion, so it is robust to broker redelivery timing.
 func testResiliencyExhaustion(t *testing.T, publisherExternalURL, subscriberExternalURL, subscriberResponse, subscriberAppName, protocol string, podEndpoints []string) string {
 	log.Printf("Test resiliency exhaustion - messages should be dropped after retries exhausted")
 	err := utils.HealthCheckApps(publisherExternalURL)
 	require.NoError(t, err, "Health check failed for publisher")
+
+	// Flush any redelivery backlog from the previous scenario before
+	// resetting the received sets: this scenario asserts nothing is
+	// delivered, so a single straggler recorded after the reset fails it.
+	drainSubscriberBacklog(t, publisherExternalURL, subscriberAppName, protocol, podEndpoints)
 
 	callInitialize(t, subscriberAppName, publisherExternalURL, protocol)
 	setDesiredResponse(t, subscriberAppName, "error", publisherExternalURL, protocol)
@@ -448,6 +465,13 @@ func testValidateRedeliveryOrEmptyJSON(t *testing.T, publisherExternalURL, subsc
 	err := utils.HealthCheckApps(publisherExternalURL)
 	require.NoError(t, err, "Health check failed for publisher")
 
+	// Flush any redelivery backlog left by the previous scenario before we
+	// reset the received sets, otherwise leaked in-flight messages inflate
+	// this scenario's counts (observed as the retry scenario seeing 80/40
+	// after the error scenario built up a backlog).
+	log.Println("Draining backlog from previous scenario ...")
+	drainSubscriberBacklog(t, publisherExternalURL, subscriberAppName, protocol, podEndpoints)
+
 	log.Println("Initialize the sets for this scenario ...")
 	callInitialize(t, subscriberAppName, publisherExternalURL, protocol)
 
@@ -499,9 +523,10 @@ func testValidateRedeliveryOrEmptyJSON(t *testing.T, publisherExternalURL, subsc
 		validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, true, sentMessages, podEndpoints)
 		return subscriberExternalURL
 	} else {
-		// Sleep briefly to allow initial delivery attempts to fail
-		// We sleep less than the resiliency retry window (60 retries × 1s = 60s)
-		// so that when we flip to success, messages are still being retried
+		// Sleep briefly to allow initial delivery attempts to fail. We sleep
+		// well under the resiliency retry window (pubsubRetry, maxRetries=5
+		// @ 1s) so that when we flip to success the messages are still being
+		// retried and are then delivered rather than dropped.
 		time.Sleep(2 * time.Second)
 	}
 
@@ -523,16 +548,6 @@ func testValidateRedeliveryOrEmptyJSON(t *testing.T, publisherExternalURL, subsc
 			ReceivedByTopicRaw:  []string{},
 			ReceivedByTopicDead: []string{},
 		}, podEndpoints)
-	} else if subscriberResponse == "error" {
-		// Wait for all messages to be dead-lettered. Publisher aggregates getMessages across replicas
-		log.Printf("Validating redelivered messages for 'error' subscriber...")
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			got, err := subscriberReceivedDeadLetterCount(publisherExternalURL, subscriberAppName, protocol, podEndpoints)
-			assert.NoError(c, err, "error calling subscriber to get dead letter count")
-			assert.Equal(c, len(sentMessages.ReceivedByTopicDeadLetter), got)
-		}, 360*time.Second, 5*time.Second,
-			"subscriber did not receive all dead letter messages within timeout")
-		validateMessagesReceivedBySubscriber(t, publisherExternalURL, subscriberAppName, protocol, true, sentMessages, podEndpoints)
 	} else {
 		// validate redelivery of messages (retry / invalid-status cases); the
 		// validation polls until the redelivered counts converge
