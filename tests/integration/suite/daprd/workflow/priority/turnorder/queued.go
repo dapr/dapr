@@ -25,14 +25,14 @@ import (
 )
 
 // waitQueued waits until daprd has queued a turn of each of ids for its
-// workflow slot. daprd logs this line for a turn just before it joins the
-// queue (pkg/runtime/wfengine/backends/actors), with no I/O in between, so
-// unlike a fixed pause it holds however slow the state store is.
+// workflow slot. daprd logs this line once the turn is in the queue
+// (turnQueue.wait in pkg/runtime/wfengine/backends/actors), so unlike a
+// fixed pause it holds however slow the state store is.
 func waitQueued(t *testing.T, ll *logline.LogLine, ids ...api.InstanceID) {
 	t.Helper()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for _, id := range ids {
-			assert.Positive(c, ll.Count(string(id)+": scheduling workflow execution with durabletask engine"), string(id))
+			assert.Positive(c, ll.Count(string(id)+": turn queued for a workflow slot"), string(id))
 		}
 	}, time.Second*10, time.Millisecond*10)
 }

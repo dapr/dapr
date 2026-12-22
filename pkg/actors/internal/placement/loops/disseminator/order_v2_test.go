@@ -313,6 +313,19 @@ func TestHandleOrderV2_ReportedTypesWaitForTheirRound(t *testing.T) {
 		assert.NotContains(t, completed[1].Pending, "abc")
 	})
 
+	t.Run("a later report on the stream does not wait", func(t *testing.T) {
+		diss := newDiss(t)
+		orders(t, diss, snapshot...)
+		orders(t, diss, round...)
+
+		diss.handleReportHost(&loops.ReportHost{Report: &loops.Report{
+			Address:    "localhost:3500",
+			ActorTypes: []string{"abc"},
+		}})
+		assert.Empty(t, diss.awaitingRound)
+		assert.True(t, answered(t, lookup(t, diss, "abc")).Response.Local)
+	})
+
 	t.Run("a halt meanwhile does not end the wait", func(t *testing.T) {
 		diss := newDiss(t)
 		events := make(chan loops.EventDiss, 10)

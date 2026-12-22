@@ -14,6 +14,7 @@ limitations under the License.
 package ports
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -151,4 +152,64 @@ func TestOtherBinaryReserves(t *testing.T) {
 		b.WriteString(strconv.Itoa(r.port) + "\n")
 	}
 	require.NoError(t, os.WriteFile(out, []byte(b.String()), 0o600))
+}
+
+// tinyRangeEnv makes TestRefillInTinyRange, run as a separate test binary,
+// refill from a range with fewer ports than a refill needs.
+const tinyRangeEnv = "DAPR_TEST_PORTS_TINY_RANGE"
+
+func TestRefillFailsWhenNoPortIsFree(t *testing.T) {
+	if os.Getenv(tinyRangeEnv) != "" {
+		t.Skip("this process is the separate test binary")
+	}
+
+	// A separate test binary has an empty pool, so refill takes the free
+	// ports of the range before it runs out.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	//nolint:gosec
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRefillInTinyRange$", "-test.v")
+	cmd.Env = append(os.Environ(), tinyRangeEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, ctx.Err(), "refill did not return:\n%s", out)
+	require.NoError(t, err, string(out))
+}
+
+// TestRefillInTinyRange is run by TestRefillFailsWhenNoPortIsFree as a
+// separate test binary.
+func TestRefillInTinyRange(t *testing.T) {
+	if os.Getenv(tinyRangeEnv) == "" {
+		t.Skip("run by TestRefillFailsWhenNoPortIsFree")
+	}
+
+	// Open and close a listener first, so that the descriptors of the network
+	// poller exist before they are counted.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, ln.Close())
+
+	lock.Lock()
+	defer lock.Unlock()
+	portsCeil, last = portsBase()+blockSize/2, portsBase()
+	fds := openFDs(t)
+
+	err = refill()
+	require.ErrorContains(t, err, "no free port")
+	t.Log(err)
+
+	// The ports it took on the way are released.
+	assert.Empty(t, resvP)
+	assert.Equal(t, fds, openFDs(t))
+}
+
+// openFDs counts the open file descriptors of this process, on linux, and
+// returns 0 elsewhere.
+func openFDs(t *testing.T) int {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	fds, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	return len(fds)
 }
