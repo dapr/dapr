@@ -15,18 +15,21 @@ package grpc
 
 import (
 	"context"
+	"encoding/hex"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/grpc/app"
 	testpb "github.com/dapr/dapr/tests/integration/framework/process/grpc/app/proto"
+	"github.com/dapr/dapr/tests/integration/framework/process/otel"
 	"github.com/dapr/dapr/tests/integration/suite"
 )
 
@@ -40,13 +43,15 @@ func init() {
 // value plus Dapr's own appended one (which downstream W3C propagators comma-join
 // and reject).
 type traceparentproxy struct {
-	daprd1 *daprd.Daprd
-	daprd2 *daprd.Daprd
-	ch     chan metadata.MD
+	daprd1    *daprd.Daprd
+	daprd2    *daprd.Daprd
+	collector *otel.Collector
+	ch        chan metadata.MD
 }
 
 func (p *traceparentproxy) Setup(t *testing.T) []framework.Option {
 	p.ch = make(chan metadata.MD, 1)
+	p.collector = otel.New(t)
 
 	srv := app.New(t,
 		app.WithPingFn(func(ctx context.Context, _ *testpb.PingRequest) (*testpb.PingResponse, error) {
@@ -56,32 +61,24 @@ func (p *traceparentproxy) Setup(t *testing.T) []framework.Option {
 		}),
 	)
 
-	tracingConfig := `apiVersion: dapr.io/v1alpha1
-kind: Configuration
-metadata:
-  name: tracing
-spec:
-  tracing:
-    samplingRate: "1.0"
-`
-
 	p.daprd1 = daprd.New(t,
 		daprd.WithAppID("app1"),
 		daprd.WithAppProtocol("grpc"),
-		daprd.WithConfigManifests(t, tracingConfig),
+		p.collector.GRPCDaprdConfiguration(t),
 	)
 	p.daprd2 = daprd.New(t,
 		daprd.WithAppProtocol("grpc"),
 		daprd.WithAppPort(srv.Port(t)),
-		daprd.WithConfigManifests(t, tracingConfig),
+		p.collector.GRPCDaprdConfiguration(t),
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(srv, p.daprd1, p.daprd2),
+		framework.WithProcesses(srv, p.collector, p.daprd1, p.daprd2),
 	}
 }
 
 func (p *traceparentproxy) Run(t *testing.T, ctx context.Context) {
+	p.collector.WaitUntilRunning(t, ctx)
 	p.daprd1.WaitUntilRunning(t, ctx)
 	p.daprd2.WaitUntilRunning(t, ctx)
 
@@ -98,6 +95,13 @@ func (p *traceparentproxy) Run(t *testing.T, ctx context.Context) {
 		require.Len(t, parts, 4)
 		assert.Equal(t, callerTraceID, parts[1], "callee should preserve the caller trace ID")
 		assert.NotEqual(t, callerSpanID, parts[2], "callee should receive a new span ID from the callee sidecar")
+
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			span := findSpan(p.collector, callerTraceID, parts[2])
+			if assert.NotNil(c, span, "no exported span matched the traceparent the app received") {
+				assert.Equal(c, tracepb.Span_SPAN_KIND_SERVER, span.GetKind(), "app should be parented by callee sidecar SERVER span")
+			}
+		}, 20*time.Second, 50*time.Millisecond)
 	}
 
 	// Remote proxy -> local app path (daprd1 -> daprd2 -> app2).
@@ -133,4 +137,20 @@ func (p *traceparentproxy) Run(t *testing.T, ctx context.Context) {
 	case <-time.After(10 * time.Second):
 		require.Fail(t, "timed out waiting for local metadata")
 	}
+}
+
+// findSpan returns the exported span with the given trace and span id, or nil.
+func findSpan(collector *otel.Collector, traceID, spanID string) *tracepb.Span {
+	for _, resourceSpans := range collector.GetSpans() {
+		for _, scopeSpans := range resourceSpans.GetScopeSpans() {
+			for _, span := range scopeSpans.GetSpans() {
+				if hex.EncodeToString(span.GetTraceId()) == traceID &&
+					hex.EncodeToString(span.GetSpanId()) == spanID {
+					return span
+				}
+			}
+		}
+	}
+
+	return nil
 }
