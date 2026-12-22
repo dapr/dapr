@@ -897,7 +897,8 @@ func (abe *Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.Acti
 }
 
 // AbandonWorkflowWorkItem implements backend.Backend. It gets called by durabletask-go when there is
-// an unexpected failure in the workflow orchestration execution pipeline.
+// an unexpected failure in the workflow orchestration execution pipeline, and when the work item's
+// turn ends first (see WorkflowWorkItem.Context).
 func (abe *Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 	if wi.Context != nil && wi.Context.Err() != nil {
 		// Its turn ended first, as when the workflow's key moved: expected.

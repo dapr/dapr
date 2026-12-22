@@ -256,7 +256,8 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	case completed := <-callback:
 		if !completed && ctx.Err() != nil {
 			// The turn ended, so the engine abandoned its work item (see
-			// wi.Context): the turn's end, not an engine abort.
+			// wi.Context), or aborted it as the turn ended: either way the
+			// turn's end, and the retry reloads from the store.
 			o.invalidateCachedState()
 			return todo.RunCompletedFalse, ctx.Err()
 		}
@@ -1385,6 +1386,16 @@ func (o *orchestrator) failUnstartableWorkflow(ctx context.Context, state *wfeng
 	return todo.RunCompletedTrue, nil
 }
 
+// generationExecutionID is the execution ID pinGenerationExecutionID gives
+// generation, continued as new from state's execution.
+func (o *orchestrator) generationExecutionID(state *wfenginestate.State, generation uint64) string {
+	seed := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
+	if seed == "" {
+		seed = o.actorID
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%s/%d", seed, generation)).String()
+}
+
 // pinGenerationExecutionID gives the generation the engine just started a
 // deterministic execution ID. The engine mints a random one per execution of
 // the turn, and a turn is at-least-once: it dispatches the new generation's
@@ -1397,11 +1408,7 @@ func (o *orchestrator) failUnstartableWorkflow(ctx context.Context, state *wfeng
 // and recreate starts a new chain, since its first generation carries a fresh
 // ID.
 func (o *orchestrator) pinGenerationExecutionID(state *wfenginestate.State, rs *backend.WorkflowRuntimeState) {
-	seed := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
-	if seed == "" {
-		seed = o.actorID
-	}
-	id := uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%s/%d", seed, state.Generation)).String()
+	id := o.generationExecutionID(state, state.Generation)
 	for _, e := range rs.GetNewEvents() {
 		if es := e.GetExecutionStarted(); es.GetWorkflowInstance() != nil {
 			es.WorkflowInstance.ExecutionId = wrapperspb.String(id)

@@ -65,9 +65,9 @@ type turnmoveslot struct {
 const (
 	// turnmoveslotSlots is daprd 0's maxConcurrentWorkflowInvocations, and
 	// the number of first turns held.
-	turnmoveslotSlots = 12
+	turnmoveslotSlots = 24
 	// turnmoveslotLater is the number of workflows started after the move.
-	turnmoveslotLater = 16
+	turnmoveslotLater = 24
 )
 
 func (m *turnmoveslot) Setup(t *testing.T) []framework.Option {
@@ -207,9 +207,9 @@ func (m *turnmoveslot) Run(t *testing.T, ctx context.Context) {
 		resp := held[id]
 		lock.Unlock()
 		sctx, scancel := context.WithTimeout(ctx, time.Second*5)
-		//nolint:errcheck
-		thub1.CompleteWorkflowTask(sctx, resp)
+		_, err = thub1.CompleteWorkflowTask(sctx, resp)
 		scancel()
+		require.NoError(t, err, "daprd 1 refused the held result of %s", id)
 	}
 
 	later := make([]string, turnmoveslotLater)
