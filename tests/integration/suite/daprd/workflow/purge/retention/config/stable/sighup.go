@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/log"
 	"github.com/dapr/dapr/tests/integration/framework/os"
@@ -101,11 +102,32 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 	workflowType := "dapr.internal.default." + appID + ".workflow"
 	retentionerType := "dapr.internal.default." + appID + ".retentioner"
 	sched := s.workflow.Scheduler()
+	// Signing turns mTLS on, and the scheduler then serves mTLS clients only.
+	var schedClient schedulerv1pb.SchedulerClient
+	if s.workflow.Signing() {
+		schedClient = sched.ClientMTLS(t, ctx, appID)
+	} else {
+		schedClient = sched.Client(t, ctx)
+	}
+	actorJobs := func(c require.TestingT, actorType string, id api.InstanceID) []*schedulerv1pb.NamedJob {
+		resp, err := schedClient.ListJobs(ctx, &schedulerv1pb.ListJobsRequest{
+			Metadata: &schedulerv1pb.JobMetadata{
+				Namespace: "default", AppId: appID,
+				Target: &schedulerv1pb.JobTargetMetadata{
+					Type: &schedulerv1pb.JobTargetMetadata_Actor{
+						Actor: &schedulerv1pb.TargetActorReminder{Type: actorType, Id: string(id)},
+					},
+				},
+			},
+		})
+		require.NoError(c, err)
+		return resp.GetJobs()
+	}
 	// retentionDueTime is the due time of an instance's retention reminder,
 	// empty when it has none.
-	retentionDueTime := func(id api.InstanceID) string {
-		jobs := sched.ListJobActors(t, ctx, "default", appID, retentionerType, string(id)).GetJobs()
-		assert.LessOrEqual(t, len(jobs), 1)
+	retentionDueTime := func(c require.TestingT, id api.InstanceID) string {
+		jobs := actorJobs(c, retentionerType, id)
+		assert.LessOrEqual(c, len(jobs), 1)
 		if len(jobs) == 0 {
 			return ""
 		}
@@ -123,10 +145,10 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 
 	var shortDue string
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		shortDue = retentionDueTime(short)
+		shortDue = retentionDueTime(c, short)
 		assert.NotEmpty(c, shortDue)
 	}, time.Second*10, time.Millisecond*10)
-	assert.Empty(t, retentionDueTime(keep), "retainForever schedules no purge")
+	assert.Empty(t, retentionDueTime(t, keep), "retainForever schedules no purge")
 
 	os.WriteFileTo(t, s.configFile, sighupAfter)
 	s.log.Reset()
@@ -140,12 +162,12 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 	// A stray new-event reminder on a terminal instance settles it again:
 	// its inbox is empty, so the actor re-creates the retention reminder.
 	for _, id := range []api.InstanceID{short, keep} {
-		_, err = sched.Client(t, ctx).ScheduleJob(ctx, sched.JobNowActor("new-event-resettle", "default", appID, workflowType, string(id)))
+		_, err = schedClient.ScheduleJob(ctx, sched.JobNowActor("new-event-resettle", "default", appID, workflowType, string(id)))
 		require.NoError(t, err)
 	}
 	for _, id := range []api.InstanceID{short, keep} {
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			for _, job := range sched.ListJobActors(t, ctx, "default", appID, workflowType, string(id)).GetJobs() {
+			for _, job := range actorJobs(c, workflowType, id) {
 				assert.NotEqual(c, "new-event-resettle", job.GetName())
 			}
 		}, time.Second*20, time.Millisecond*10, "the re-settle reminder was not consumed")
@@ -159,8 +181,8 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(after), "the reloaded TTL did not purge a new instance")
 
-	assert.Equal(t, shortDue, retentionDueTime(short), "the re-settle moved the deadline")
+	assert.Equal(t, shortDue, retentionDueTime(t, short), "the re-settle moved the deadline")
 	assert.Positive(t, rows(t, string(short)), "an instance was purged by a TTL reloaded after it completed")
-	assert.Empty(t, retentionDueTime(keep), "the re-settle scheduled a purge for a retainForever instance")
+	assert.Empty(t, retentionDueTime(t, keep), "the re-settle scheduled a purge for a retainForever instance")
 	assert.Positive(t, rows(t, string(keep)), "a retainForever instance was purged after a reload")
 }
