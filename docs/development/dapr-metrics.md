@@ -75,7 +75,7 @@ Dapr uses prometheus process and go collectors by default.
 * dapr_scheduler_concurrency_inflight: The number of job triggers currently in flight.
 * dapr_scheduler_concurrency_pending: The number of job triggers waiting on a concurrency slot.
 * dapr_scheduler_concurrency_throttled_total: The total number of job triggers throttled by concurrency limits.
-* dapr_scheduler_pull_backlog: The number of pull-dispatched triggers waiting for a free sidecar slot on this scheduler instance, by namespace, actor_type and priority_level.
+* dapr_scheduler_pull_backlog: The number of pull-dispatched triggers waiting on this scheduler instance, either because no sidecar has a free slot or because a concurrency limit for their actor type or activity name is full, by namespace, actor_type and priority_level.
 * dapr_scheduler_pull_inflight: The number of pull-dispatched triggers this scheduler instance handed to a sidecar and that have not finished, by namespace, actor_type and priority_level.
 * dapr_scheduler_pull_refused_total: The total number of pull-dispatched triggers a sidecar refused with NO_CAPACITY, by namespace and actor_type.
 * dapr_scheduler_placement_leader: Leadership status of the scheduler's placement service (1 for leader, 0 for not leader).
