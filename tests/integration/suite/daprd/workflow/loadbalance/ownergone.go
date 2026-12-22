@@ -36,9 +36,10 @@ func init() {
 // results to daprd 1, which forwards them to daprd 2, and then kills daprd 2.
 // Kept in daprd 2's memory, those results would die with it; written as report
 // rows, they reach daprd 0, which dispatched the activities, and every
-// workflow completes with no activity run twice. No daprd sends nudges, so
-// daprd 0 has none of the results before daprd 2 dies: it reads them from the
-// rows after.
+// workflow completes with no activity run twice. No daprd sends nudges, and
+// the results go out only once daprd 0 has opened the nudge stream of every
+// moved key, which reads its row once as it opens: daprd 0 reads the results
+// from the rows after daprd 2 died.
 type ownergone struct {
 	workflow *workflow.Workflow
 }
@@ -56,7 +57,16 @@ func (o *ownergone) Run(t *testing.T, ctx context.Context) {
 	route := &workflow.RouteComplete{Other: o.workflow.DaprN(1).GRPCConn(t, ctx)}
 	m := o.workflow.StartMovedActivities(t, ctx, route, instances)
 
+	activities := o.workflow.ActivityActorType(0)
+	before, _ := o.workflow.DaprN(0).ActiveActorCount(t, ctx, activities)
 	o.workflow.MoveKeys(t, ctx, 2)
+	// Before any result goes out, an executor actor on daprd 2 is active only
+	// for the nudge stream of a waiter on daprd 0 whose key moved there.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		left, _ := o.workflow.DaprN(0).ActiveActorCount(c, ctx, activities)
+		streams, _ := o.workflow.DaprN(2).ActiveActorCount(c, ctx, o.workflow.ExecutorActorType(2))
+		assert.Equal(c, before-left, streams, "every moved key's nudge stream is open")
+	}, 10*time.Second, 10*time.Millisecond)
 	m.Release()
 
 	// Every result was answered, so the ones whose key moved to daprd 2 are
@@ -66,13 +76,13 @@ func (o *ownergone) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(c, int32(instances), route.Answered.Load())
 	}, 10*time.Second, 10*time.Millisecond)
 	assert.Zero(t, route.Failed.Load())
-	read, pushed := o.workflow.RowReads(t, ctx)
-	require.Zero(t, read+pushed, "daprd 0 took no result before daprd 2 died")
+	readBefore, pushed := o.workflow.RowReads(t, ctx)
+	require.Zero(t, pushed)
 	o.workflow.DaprN(2).Kill(t)
 
 	m.WaitAllCompleted(t, ctx, 20*time.Second)
 	assert.Equal(t, int32(instances), m.Ran(), "no activity may run again")
-	read, pushed = o.workflow.RowReads(t, ctx)
-	assert.Positive(t, read, "taken from the rows daprd 2 wrote")
+	read, pushed := o.workflow.RowReads(t, ctx)
+	assert.Greater(t, read, readBefore, "taken from the rows daprd 2 wrote, after it died")
 	assert.Zero(t, pushed)
 }
