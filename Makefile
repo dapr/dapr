@@ -434,8 +434,8 @@ test-integration-dots: test-integration-deps
 ################################################################################
 # Target: lint                                                                 #
 ################################################################################
-# Please use golangci-lint version v2.10.1 , otherwise you might encounter errors.
-# You can download version v2.10.1 at https://github.com/golangci/golangci-lint/releases/tag/v2.10.1
+# Please use golangci-lint version v2.14.0 , otherwise you might encounter errors.
+# You can download version v2.14.0 at https://github.com/golangci/golangci-lint/releases/tag/v2.14.0
 .PHONY: lint
 lint: check-linter
 	$(GOLANGCI_LINT) run --build-tags=$(GOLANGCI_LINT_TAGS) --timeout=20m --max-same-issues 0 --max-issues-per-linter 0
@@ -460,7 +460,7 @@ MODFILES := $(shell find . -name go.mod)
 define modtidy-target
 .PHONY: modtidy-$(1)
 modtidy-$(1):
-	cd $(shell dirname $(1)); CGO_ENABLED=$(CGO) go mod tidy -compat=1.26.11; cd -
+	cd $(shell dirname $(1)); CGO_ENABLED=$(CGO) go mod tidy -compat=1.27.5; cd -
 endef
 
 # Generate modtidy target action for each go.mod file

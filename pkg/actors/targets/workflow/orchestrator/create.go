@@ -162,10 +162,6 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 		}
 	}
 
-	if o.activityResultAwaited.Load() {
-		return fmt.Errorf("a terminated workflow with ID '%s' is already awaiting an activity result", o.actorID)
-	}
-
 	// The parent re-dispatching the creation that produced this instance (a
 	// crash before it saved) is a replay, not a new workflow, and re-running
 	// the child would execute its activities twice. A pending completion is
@@ -185,6 +181,15 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 		}
 		return o.assertParentNotifyReminder(o.getExecutionStartedEvent(state).GetName())
 	}
+	// The instance ID is reused below, so refuse while an activity result of
+	// the completed instance is still outstanding: the new instance would
+	// receive it. This is checked after the same-parent replay above, which
+	// reuses nothing. Refusing the replay would fail the parent's turn on
+	// every retry if the awaited result never arrives.
+	if o.activityResultAwaited.Load() {
+		return fmt.Errorf("a terminated workflow with ID '%s' is already awaiting an activity result", o.actorID)
+	}
+
 	// A later execution of the parent the completion is owed to (it continued
 	// as new) drops that completion as a straggler, so its create is the
 	// acknowledgement: the reset below clears the marker. Waiting for the

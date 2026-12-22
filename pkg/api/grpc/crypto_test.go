@@ -15,10 +15,13 @@ package grpc
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -574,6 +577,68 @@ func TestCryptoAlpha1FailureDoesNotBlockClose(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "Close blocked on a goroutine leaked by the failed DecryptAlpha1 call")
 	}
+}
+
+func TestCryptoAlpha1ClientDisconnect(t *testing.T) {
+	compStore := compstore.New()
+	compStore.AddCryptoProvider("myvault", &daprt.FakeSubtleCrypto{})
+	fakeAPI := &api{
+		logger: apiServerLogger,
+		Universal: universal.New(universal.Options{
+			Logger:     apiServerLogger,
+			Resiliency: resiliency.New(nil),
+			CompStore:  compStore,
+		}),
+	}
+
+	lis := startDaprAPIServer(t, fakeAPI, "")
+	clientConn := createTestClient(lis)
+	defer clientConn.Close()
+	client := runtimev1pb.NewDaprClient(clientConn)
+
+	// Counts the goroutines of the encryption scheme that produce the output stream
+	processing := func() int {
+		buf := make([]byte, 16<<20)
+		return strings.Count(string(buf[:runtime.Stack(buf, true)]), "enc/v1.processSegments(")
+	}
+	baseline := processing()
+
+	// The client sends many segments, reads one response and goes away
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream, err := client.EncryptAlpha1(ctx)
+	require.NoError(t, err)
+
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		chunk := make([]byte, 256<<10)
+		for i := range uint64(128) {
+			req := &runtimev1pb.EncryptRequest{
+				Payload: &commonv1pb.StreamPayload{Seq: i, Data: chunk},
+			}
+			if i == 0 {
+				req.Options = &runtimev1pb.EncryptRequestOptions{
+					ComponentName:    "myvault",
+					KeyName:          "aes-passthrough",
+					KeyWrapAlgorithm: "AES",
+				}
+			}
+			if stream.Send(req) != nil {
+				return
+			}
+		}
+	}()
+
+	_, err = stream.Recv()
+	require.NoError(t, err)
+	// The header can arrive before the producer has started on the segments
+	require.Eventually(t, func() bool { return processing() > baseline }, 10*time.Second, 10*time.Millisecond)
+
+	cancel()
+	<-sendDone
+
+	require.Eventually(t, func() bool { return processing() <= baseline }, 10*time.Second, 10*time.Millisecond)
 }
 
 func cryptoSendRequest(stream grpc.ClientStream, send []runtimev1pb.CryptoRequests, recv runtimev1pb.CryptoResponses) ([]byte, error) {

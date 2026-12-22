@@ -469,7 +469,7 @@ func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginesta
 		}
 		log.Warnf("Workflow actor '%s': metadata row missing after save; the state was purged concurrently", o.actorID)
 		o.invalidateCachedState()
-		o.deactivate(o)
+		o.deactivate(o, deactivationReasonWorkflowDriven)
 		return fmt.Errorf("state purged after save: %w", api.ErrInstanceNotFound)
 	default:
 		state.SetMetadataETag(metaRes.ETag)
@@ -551,7 +551,7 @@ func (o *orchestrator) cleanupWorkflowStateInternal(ctx context.Context, state *
 		return err
 	}
 
-	o.deactivate(o)
+	o.deactivate(o, deactivationReasonWorkflowDriven)
 
 	return nil
 }
@@ -607,7 +607,7 @@ func (o *orchestrator) ometaFromState(rstate *backend.WorkflowRuntimeState, star
 
 // This method purges all the completed activity data from a workflow associated with the given actorID
 func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*internalsv1pb.ListStringValue) error {
-	defer o.deactivate(o)
+	defer o.deactivate(o, deactivationReasonWorkflowDriven)
 
 	log.Debugf("Workflow actor '%s': purging workflow state", o.actorID)
 
@@ -619,7 +619,7 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 		return api.ErrInstanceNotFound
 	}
 
-	if o.rstate.Stalled != nil {
+	if o.rstate.GetStalled() != nil {
 		return api.ErrStalled
 	}
 

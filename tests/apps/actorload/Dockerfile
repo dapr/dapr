@@ -1,4 +1,4 @@
-FROM golang:1.26.11
+FROM golang:1.27.5
 WORKDIR /actorload/
 COPY . .
 RUN make build
