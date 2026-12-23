@@ -502,7 +502,24 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 				statusOK := clientResp.StatusCode >= 200 && clientResp.StatusCode < 300
 				if isSse && req.HTTPResponseWriter() != nil && statusOK {
 					callerResponseWriter := req.HTTPResponseWriter()
+					// A writer shared by the attempts of an invocation gives
+					// each attempt its own, which stops writing once the
+					// attempt is over.
+					if aw, ok := callerResponseWriter.(attemptResponseWriter); ok {
+						callerResponseWriter = aw.ForAttempt(ctx)
+					}
 					copyHeader(callerResponseWriter.Header(), clientResp.Header)
+					// Send the status and headers before the first event,
+					// which can be a long time coming. Without a
+					// Content-Type, net/http works one out from the first
+					// bytes of the body, so the headers wait for those.
+					if f, ok := callerResponseWriter.(http.Flusher); ok && callerResponseWriter.Header().Get("Content-Type") != "" {
+						// WriteHeader runs the writer's hooks, such as the
+						// one that adds traceparent, before the flush
+						// commits the headers.
+						callerResponseWriter.WriteHeader(clientResp.StatusCode)
+						f.Flush()
+					}
 					reader := bufio.NewReader(clientResp.Body)
 					handlerErr = sse.FlushSSEResponse(ctx, callerResponseWriter, reader)
 					if handlerErr != nil {
@@ -580,6 +597,7 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 		diag.DefaultHTTPMonitoring.ClientRequestCompleted(ctx, channelReq.Method, req.Message().GetMethod(), strconv.Itoa(http.StatusInternalServerError), contentLength, elapsedMs)
 		return nil, err
 	}
+	rsp.WithUnknownLength(contentLength < 0)
 
 	diag.DefaultHTTPMonitoring.ClientRequestCompleted(ctx, channelReq.Method, req.Message().GetMethod(), strconv.Itoa(int(rsp.Status().GetCode())), contentLength, elapsedMs)
 
@@ -704,6 +722,12 @@ func (h *Channel) parseChannelResponse(channelResp *http.Response) (*invokev1.In
 		WithContentType(contentType)
 
 	return rsp, nil
+}
+
+// attemptResponseWriter is a caller's response writer that the attempts of
+// one invocation share, such as the HTTP API's for service invocation.
+type attemptResponseWriter interface {
+	ForAttempt(ctx context.Context) http.ResponseWriter
 }
 
 func copyHeader(dst http.Header, src http.Header) {

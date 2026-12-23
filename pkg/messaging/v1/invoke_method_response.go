@@ -32,6 +32,9 @@ type InvokeMethodResponse struct {
 	replayableRequest
 	r           *internalv1pb.InternalInvokeResponse
 	dataTypeURL string
+	// unknownLength is set when the app did not declare the body's length up
+	// front, as for a stream, whose first bytes may be a long time coming.
+	unknownLength bool
 }
 
 // NewInvokeMethodResponse returns new InvokeMethodResponse object with status.
@@ -55,6 +58,18 @@ func InternalInvokeResponse(pb *internalv1pb.InternalInvokeResponse) (*InvokeMet
 	}
 
 	return rsp, nil
+}
+
+// WithUnknownLength marks a body whose length the app did not declare up front.
+func (imr *InvokeMethodResponse) WithUnknownLength(unknown bool) *InvokeMethodResponse {
+	imr.unknownLength = unknown
+	return imr
+}
+
+// HasUnknownLength returns true if the app did not declare the body's length
+// up front, as for a stream.
+func (imr *InvokeMethodResponse) HasUnknownLength() bool {
+	return imr.unknownLength
 }
 
 // WithMessage sets InvokeResponse pb object to Message field.

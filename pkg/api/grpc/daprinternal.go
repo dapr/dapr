@@ -206,13 +206,15 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 
 	isSSERequest := sse.IsSSEGrpcRequest(chunk.GetRequest())
 
+	var sseWriter *streamResponseWriter
 	if isSSERequest {
-		req.WithHTTPResponseWriter(&streamResponseWriter{
+		sseWriter = &streamResponseWriter{
 			logger: a.logger,
 			stream: stream,
 			appID:  a.AppID(),
 			header: http.Header{},
-		})
+		}
+		req.WithHTTPResponseWriter(sseWriter)
 	}
 
 	// Submit the request to the app
@@ -228,6 +230,11 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 	}()
 
 	if isSSERequest {
+		if res == nil {
+			// The app's response was streamed to the caller. If it had no
+			// body, nothing has been sent yet: send its status and headers.
+			sseWriter.Flush()
+		}
 		return sse.HandleSSEGrpcResponse(res)
 	}
 
@@ -257,6 +264,19 @@ func (a *api) CallLocalStream(stream internalv1pb.ServiceInvocation_CallLocalStr
 	}
 
 	proto := &internalv1pb.InternalInvokeResponseStream{}
+
+	// The first bytes of a body of unknown length, such as a stream, can be a
+	// long time coming: send the status and headers on their own first. A body
+	// of known length goes out as before, in the same message as them.
+	if res.HasUnknownLength() {
+		proto.Response = resProto
+		resProto = nil
+		err = stream.SendMsg(proto)
+		if err != nil {
+			return fmt.Errorf("error sending message: %w", err)
+		}
+	}
+
 	var (
 		n    int
 		seq  uint64

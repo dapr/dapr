@@ -24,13 +24,14 @@ import (
 )
 
 type streamResponseWriter struct {
-	stream internalv1pb.ServiceInvocation_CallLocalStreamServer
-	header http.Header
-	buf    []byte
-	seq    uint64
-	status int
-	appID  string
-	logger logger.Logger
+	stream     internalv1pb.ServiceInvocation_CallLocalStreamServer
+	header     http.Header
+	buf        []byte
+	seq        uint64
+	status     int
+	headerSent bool
+	appID      string
+	logger     logger.Logger
 }
 
 func (lrw *streamResponseWriter) Write(b []byte) (int, error) {
@@ -42,29 +43,40 @@ func (lrw *streamResponseWriter) WriteHeader(statusCode int) {
 	lrw.status = statusCode
 }
 
+// Flush sends the data written since the last flush. The first flush sends
+// the status and headers too, even with no data, so that the caller gets them
+// before the first event.
 func (lrw *streamResponseWriter) Flush() {
-	r := &internalv1pb.InternalInvokeResponse{}
-
-	if lrw.seq == 0 {
-		r.Headers = internalv1pb.HTTPHeadersToInternalMetadata(lrw.header)
-		r.Status = &internalv1pb.Status{
-			Code: int32(codes.OK),
-		}
+	if lrw.headerSent && len(lrw.buf) == 0 {
+		return
 	}
 
-	err := lrw.stream.Send(&internalv1pb.InternalInvokeResponseStream{
-		Response: r,
-		Payload: &commonv1pb.StreamPayload{
+	msg := &internalv1pb.InternalInvokeResponseStream{
+		Response: &internalv1pb.InternalInvokeResponse{},
+	}
+
+	if !lrw.headerSent {
+		msg.Response.Headers = internalv1pb.HTTPHeadersToInternalMetadata(lrw.header)
+		msg.Response.Status = &internalv1pb.Status{
+			Code: int32(codes.OK),
+		}
+		lrw.headerSent = true
+	}
+
+	if len(lrw.buf) > 0 {
+		msg.Payload = &commonv1pb.StreamPayload{
 			Data: lrw.buf,
 			Seq:  lrw.seq,
-		},
-	})
+		}
+		lrw.seq++
+	}
+
+	err := lrw.stream.Send(msg)
 	if err != nil {
 		lrw.logger.Errorf("Stream flush error: %s", err)
 	}
 
 	lrw.buf = lrw.buf[:0]
-	lrw.seq++
 	lrw.status = 0
 }
 

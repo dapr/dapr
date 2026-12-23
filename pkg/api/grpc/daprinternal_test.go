@@ -17,7 +17,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
@@ -425,6 +428,111 @@ func TestCallLocalStream(t *testing.T) {
 
 		_, err = st.Recv()
 		assert.Equal(t, codes.Internal, status.Code(err))
+	})
+
+	// callLocalStream sends a request to a CallLocalStream whose app channel
+	// returns res, and returns the stream to read the response from.
+	callLocalStream := func(t *testing.T, res *invokev1.InvokeMethodResponse, metadata map[string][]string) internalv1pb.ServiceInvocation_CallLocalStreamClient {
+		t.Helper()
+		mockAppChannel := new(channelt.MockAppChannel)
+		mockAppChannel.
+			On(
+				"InvokeMethod",
+				mock.MatchedBy(matchContextInterface),
+				mock.AnythingOfType("*v1.InvokeMethodRequest"),
+			).
+			Return(res, nil)
+		fakeAPI := &api{
+			Universal: universal.New(universal.Options{
+				AppID: "fakeAPI",
+			}),
+			channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+		}
+		server, lis := startInternalServer(fakeAPI)
+		t.Cleanup(server.Stop)
+		clientConn := createTestClient(lis)
+		t.Cleanup(func() { clientConn.Close() })
+
+		// A deadline, so that a test whose response never comes fails
+		// rather than hangs.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		t.Cleanup(cancel)
+		st, err := internalv1pb.NewServiceInvocationClient(clientConn).CallLocalStream(ctx)
+		require.NoError(t, err)
+
+		md := map[string][]string{invokev1.DestinationIDHeader: {"fakeAPI"}}
+		maps.Copy(md, metadata)
+		request := invokev1.NewInvokeMethodRequest("method").
+			WithHTTPExtension(http.MethodGet, "").
+			WithMetadata(md)
+		t.Cleanup(func() { request.Close() })
+		require.NoError(t, st.Send(&internalv1pb.InternalInvokeRequestStream{
+			Request: request.Proto(),
+		}))
+		require.NoError(t, st.CloseSend())
+		return st
+	}
+
+	t.Run("a body of unknown length gets its status and headers sent before it", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() { pw.Close() })
+		res := invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil).
+			WithHTTPHeaders(map[string][]string{"X-Early": {"yes"}}).
+			WithRawData(pr).
+			WithUnknownLength(true)
+
+		st := callLocalStream(t, res, nil)
+
+		// The app has written no body yet.
+		first, err := st.Recv()
+		require.NoError(t, err)
+		assert.Equal(t, int32(http.StatusOK), first.GetResponse().GetStatus().GetCode())
+		assert.Equal(t, []string{"yes"}, first.GetResponse().GetHeaders()["X-Early"].GetValues())
+		assert.Nil(t, first.GetPayload())
+
+		_, err = pw.Write([]byte("data: 1\n\n"))
+		require.NoError(t, err)
+		require.NoError(t, pw.Close())
+
+		second, err := st.Recv()
+		require.NoError(t, err)
+		assert.Nil(t, second.GetResponse())
+		assert.Equal(t, "data: 1\n\n", string(second.GetPayload().GetData()))
+		assert.Equal(t, uint64(0), second.GetPayload().GetSeq())
+
+		_, err = st.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("a body of known length goes in the same message as the status and headers", func(t *testing.T) {
+		res := invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil).
+			WithRawDataString("hello")
+
+		st := callLocalStream(t, res, nil)
+
+		first, err := st.Recv()
+		require.NoError(t, err)
+		assert.Equal(t, int32(http.StatusOK), first.GetResponse().GetStatus().GetCode())
+		assert.Equal(t, "hello", string(first.GetPayload().GetData()))
+		assert.Equal(t, uint64(0), first.GetPayload().GetSeq())
+
+		_, err = st.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("an event stream with no body still gets its status and headers sent", func(t *testing.T) {
+		// A nil response means the app channel streamed the response through
+		// the response writer, here with no body at all.
+		st := callLocalStream(t, nil, map[string][]string{"Accept": {"text/event-stream"}})
+
+		first, err := st.Recv()
+		require.NoError(t, err)
+		require.NotNil(t, first.GetResponse().GetStatus())
+		assert.Equal(t, int32(codes.OK), first.GetResponse().GetStatus().GetCode())
+		assert.Nil(t, first.GetPayload())
+
+		_, err = st.Recv()
+		require.ErrorIs(t, err, io.EOF)
 	})
 }
 

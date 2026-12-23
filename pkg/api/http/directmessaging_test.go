@@ -15,9 +15,13 @@ limitations under the License.
 package http
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1141,6 +1145,347 @@ func TestFindTargetIDAndMethod(t *testing.T) {
 				t.Error("dapr-app-id is present in request headers and shouldn't be")
 			}
 		})
+	}
+}
+
+func TestV1DirectMessagingHeadersBeforeBody(t *testing.T) {
+	mockDirectMessaging := new(daprt.MockDirectMessaging)
+	fakeServer := newFakeHTTPServer()
+	testAPI := &api{
+		directMessaging: mockDirectMessaging,
+		universal: universal.New(universal.Options{
+			CompStore:  compstore.New(),
+			Resiliency: resiliency.New(nil),
+		}),
+	}
+	fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+	t.Cleanup(fakeServer.Shutdown)
+
+	invokeReturns := func(res *invokev1.InvokeMethodResponse) {
+		mockDirectMessaging.
+			On(
+				"Invoke",
+				mock.MatchedBy(matchContextInterface),
+				mock.MatchedBy(func(b string) bool { return b == "fakeAppID" }),
+				mock.AnythingOfType("*v1.InvokeMethodRequest"),
+			).
+			Return(res, nil).
+			Once()
+	}
+
+	for name, accept := range map[string]string{
+		"regular":      "*/*",
+		"event stream": "text/event-stream",
+	} {
+		t.Run(name+": the status and headers come before the body", func(t *testing.T) {
+			pr, pw := io.Pipe()
+			t.Cleanup(func() { pw.Close() })
+			invokeReturns(invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil).
+				WithHTTPHeaders(map[string][]string{"X-Early": {"yes"}}).
+				WithRawData(pr).
+				WithContentType("text/event-stream"))
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/v1.0/invoke/fakeAppID/method/fakeMethod", nil)
+			require.NoError(t, err)
+			req.Header.Set("Accept", accept)
+
+			type result struct {
+				resp *http.Response
+				err  error
+			}
+			resCh := make(chan result, 1)
+			go func() {
+				//nolint:bodyclose
+				resp, doErr := fakeServer.client.Do(req)
+				resCh <- result{resp, doErr}
+			}()
+
+			var res result
+			select {
+			case res = <-resCh:
+			case <-time.After(5 * time.Second):
+				pw.Close()
+				res = <-resCh
+				assert.Fail(t, "the status and headers waited for the body")
+			}
+			require.NoError(t, res.err)
+			defer res.resp.Body.Close()
+			assert.Equal(t, http.StatusOK, res.resp.StatusCode)
+			assert.Equal(t, "yes", res.resp.Header.Get("X-Early"))
+			assert.Equal(t, "text/event-stream", res.resp.Header.Get("Content-Type"))
+
+			go func() {
+				pw.Write([]byte("data: 1\n\n"))
+				pw.Close()
+			}()
+			body, err := io.ReadAll(res.resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, "data: 1\n\n", string(body))
+		})
+	}
+
+	t.Run("without a Content-Type it is still worked out from the body", func(t *testing.T) {
+		invokeReturns(invokev1.NewInvokeMethodResponse(http.StatusOK, "", nil).
+			WithRawDataString("<html><body>hello</body></html>"))
+
+		resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/fakeAppID/method/fakeMethod", nil, nil)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "text/html; charset=utf-8", resp.ContentType)
+		assert.Equal(t, "<html><body>hello</body></html>", string(resp.RawBody))
+	})
+}
+
+func TestV1DirectMessagingFailsAfterStatusWritten(t *testing.T) {
+	mockDirectMessaging := new(daprt.MockDirectMessaging)
+	fakeServer := newFakeHTTPServer()
+	testAPI := &api{
+		directMessaging: mockDirectMessaging,
+		universal: universal.New(universal.Options{
+			CompStore: compstore.New(),
+			// failingApp has a retry policy.
+			Resiliency: resiliency.FromConfigurations(logger.NewLogger("messaging.test"), testResiliency),
+		}),
+	}
+	fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+	t.Cleanup(fakeServer.Shutdown)
+
+	// As the app channel does for an event stream through the app's own
+	// sidecar: it writes the app's status and headers to the caller, then
+	// the app fails before its first event.
+	mockDirectMessaging.
+		On(
+			"Invoke",
+			mock.MatchedBy(matchContextInterface),
+			mock.MatchedBy(func(b string) bool { return b == "failingApp" }),
+			mock.AnythingOfType("*v1.InvokeMethodRequest"),
+		).
+		Run(func(args mock.Arguments) {
+			w := args.Get(2).(*invokev1.InvokeMethodRequest).HTTPResponseWriter()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+		}).
+		Return(nil, errors.New("the app closed the connection"))
+
+	resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/failingApp/method/fakeMethod", nil, nil, "Accept", "text/event-stream")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "text/event-stream", resp.ContentType)
+	// Neither a retry's events nor an error is added to the stream.
+	assert.Empty(t, string(resp.RawBody))
+	mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+}
+
+func TestV1DirectMessagingTimeoutAfterStatusWritten(t *testing.T) {
+	for name, appID := range map[string]string{
+		// failingApp has a retry policy and a 100ms timeout.
+		"with retries": "failingApp",
+		// timeoutApp has only the timeout.
+		"without retries": "timeoutApp",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mockDirectMessaging := new(daprt.MockDirectMessaging)
+			fakeServer := newFakeHTTPServer()
+			testAPI := &api{
+				directMessaging: mockDirectMessaging,
+				universal: universal.New(universal.Options{
+					CompStore:  compstore.New(),
+					Resiliency: resiliency.FromConfigurations(logger.NewLogger("messaging.test"), testResiliency),
+				}),
+			}
+			fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+			t.Cleanup(fakeServer.Shutdown)
+
+			// The app channel writes the status and headers of an event
+			// stream to the caller, and the attempt is still waiting for
+			// the first event when the timeout ends it.
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseApp := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(releaseApp)
+			lateWrite := make(chan error, 1)
+			mockDirectMessaging.
+				On(
+					"Invoke",
+					mock.MatchedBy(matchContextInterface),
+					mock.MatchedBy(func(b string) bool { return b == appID }),
+					mock.AnythingOfType("*v1.InvokeMethodRequest"),
+				).
+				Run(func(args mock.Arguments) {
+					w := args.Get(2).(*invokev1.InvokeMethodRequest).HTTPResponseWriter()
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+					<-release
+					_, err := w.Write([]byte("data: late\n\n"))
+					lateWrite <- err
+				}).
+				Return(nil, context.DeadlineExceeded)
+
+			resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/"+appID+"/method/fakeMethod", nil, nil, "Accept", "text/event-stream")
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, "text/event-stream", resp.ContentType)
+			// Neither a retry's events nor an error is added to the stream.
+			assert.Empty(t, string(resp.RawBody))
+			mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+
+			// The attempt the timeout gave up on writes only once the
+			// handler is done with the response, and that write is dropped.
+			releaseApp()
+			select {
+			case err := <-lateWrite:
+				require.ErrorIs(t, err, errResponseStarted)
+			case <-time.After(5 * time.Second):
+				require.Fail(t, "the abandoned attempt did not write")
+			}
+		})
+	}
+}
+
+func TestV1DirectMessagingTimedOutAttemptCannotStartResponse(t *testing.T) {
+	mockDirectMessaging := new(daprt.MockDirectMessaging)
+	fakeServer := newFakeHTTPServer()
+	testAPI := &api{
+		directMessaging: mockDirectMessaging,
+		universal: universal.New(universal.Options{
+			CompStore:  compstore.New(),
+			Resiliency: resiliency.FromConfigurations(logger.NewLogger("messaging.test"), testResiliency),
+		}),
+	}
+	fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+	t.Cleanup(fakeServer.Shutdown)
+
+	// failingApp has a 100ms timeout and one retry. The first attempt has
+	// the app's headers when the timeout ends it, and writes them, as the
+	// app channel does for an event stream, only once the retry is running.
+	retryStarted := make(chan struct{})
+	firstWrote := make(chan struct{})
+	matchApp := mock.MatchedBy(func(b string) bool { return b == "failingApp" })
+	mockDirectMessaging.
+		On("Invoke", mock.MatchedBy(matchContextInterface), matchApp, mock.AnythingOfType("*v1.InvokeMethodRequest")).
+		Run(func(args mock.Arguments) {
+			ctx := args.Get(0).(context.Context)
+			w := args.Get(2).(*invokev1.InvokeMethodRequest).HTTPResponseWriter()
+			if aw, ok := w.(interface {
+				ForAttempt(context.Context) http.ResponseWriter
+			}); ok {
+				w = aw.ForAttempt(ctx)
+			}
+			<-ctx.Done()
+			<-retryStarted
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			close(firstWrote)
+		}).
+		Return(nil, context.DeadlineExceeded).
+		Once()
+	mockDirectMessaging.
+		On("Invoke", mock.MatchedBy(matchContextInterface), matchApp, mock.AnythingOfType("*v1.InvokeMethodRequest")).
+		Run(func(mock.Arguments) {
+			close(retryStarted)
+			<-firstWrote
+		}).
+		Return(nil, errors.New("connection refused")).
+		Once()
+
+	resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/failingApp/method/fakeMethod", nil, nil, "Accept", "text/event-stream")
+	// The retry's error reaches the caller, not the empty response of the
+	// attempt that the timeout ended.
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Contains(t, string(resp.RawBody), "ERR_DIRECT_INVOKE")
+	mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 2)
+}
+
+func TestV1DirectMessagingLateSuccessAfterTimeout(t *testing.T) {
+	// timeoutApp has a 100ms timeout and no retries. Its attempt gets the
+	// app's response only after the handler has answered the timeout.
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseApp := func() { releaseOnce.Do(func() { close(release) }) }
+	invoked := make(chan struct{})
+	var calls atomic.Int32
+	directMessaging := invokeFunc(func(ctx context.Context, _ string, _ *invokev1.InvokeMethodRequest) (*invokev1.InvokeMethodResponse, error) {
+		calls.Add(1)
+		<-ctx.Done()
+		<-release
+		close(invoked)
+		return getFakeDirectMessageResponse(), nil
+	})
+
+	fakeServer := newFakeHTTPServer()
+	testAPI := &api{
+		directMessaging: directMessaging,
+		universal: universal.New(universal.Options{
+			CompStore:  compstore.New(),
+			Resiliency: resiliency.FromConfigurations(logger.NewLogger("messaging.test"), testResiliency),
+		}),
+	}
+
+	// Records a write to the caller's writer after the handler returned.
+	var handlerDone, lateWrite atomic.Bool
+	fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), &fakeHTTPServerOptions{
+		pipeline: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next.ServeHTTP(&afterHandlerWriter{ResponseWriter: w, done: &handlerDone, late: &lateWrite}, r)
+				handlerDone.Store(true)
+			})
+		},
+	})
+	t.Cleanup(fakeServer.Shutdown)
+	t.Cleanup(releaseApp)
+
+	resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/timeoutApp/method/fakeMethod", nil, nil)
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, int32(1), calls.Load())
+
+	releaseApp()
+	<-invoked
+	// The attempt now writes the app's response; none of it may reach the
+	// caller's writer.
+	assert.Never(t, lateWrite.Load, 500*time.Millisecond, 10*time.Millisecond)
+}
+
+// invokeFunc is a DirectMessaging that calls itself. Unlike the mock, it
+// does not read the request through reflection, which races with the
+// handler closing the request while an attempt the timeout gave up on
+// still runs.
+type invokeFunc func(ctx context.Context, targetAppID string, req *invokev1.InvokeMethodRequest) (*invokev1.InvokeMethodResponse, error)
+
+func (f invokeFunc) Invoke(ctx context.Context, targetAppID string, req *invokev1.InvokeMethodRequest) (*invokev1.InvokeMethodResponse, error) {
+	return f(ctx, targetAppID, req)
+}
+
+// afterHandlerWriter records, in late, a write after done is set, and does
+// not pass it on.
+type afterHandlerWriter struct {
+	http.ResponseWriter
+	done *atomic.Bool
+	late *atomic.Bool
+}
+
+func (a *afterHandlerWriter) WriteHeader(code int) {
+	if a.done.Load() {
+		a.late.Store(true)
+		return
+	}
+	a.ResponseWriter.WriteHeader(code)
+}
+
+func (a *afterHandlerWriter) Write(b []byte) (int, error) {
+	if a.done.Load() {
+		a.late.Store(true)
+		return len(b), nil
+	}
+	return a.ResponseWriter.Write(b)
+}
+
+func (a *afterHandlerWriter) Flush() {
+	if a.done.Load() {
+		a.late.Store(true)
+		return
+	}
+	if f, ok := a.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }
 

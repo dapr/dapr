@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/cenkalti/backoff/v4"
@@ -121,6 +122,13 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// For an event stream, the app channel can write the response straight
+	// to w. Once it has written the status, the response is the caller's:
+	// it can be neither retried nor replaced with an error.
+	sw := &startedWriter{ResponseWriter: w}
+	defer sw.finish()
+	w = sw
+
 	var policyDef *resiliency.PolicyDefinition
 	switch {
 	case strings.HasPrefix(targetID, "http://") || strings.HasPrefix(targetID, "https://"):
@@ -161,9 +169,25 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		},
 	)
 	success := atomic.Bool{}
+	// The context of the latest attempt, for the error that ended it.
+	var lastAttempt atomic.Pointer[context.Context]
 	// Since we don't want to return the actual error, we have to extract several things in order to construct our response.
 	resp, err := policyRunner(func(ctx context.Context) (*invokev1.InvokeMethodResponse, error) {
+		// An earlier attempt, which a timeout ended, may have started the
+		// response. Return what ended it, not that the response started.
+		if sw.started() {
+			if last := lastAttempt.Load(); last != nil && (*last).Err() != nil {
+				return nil, backoff.Permanent((*last).Err())
+			}
+			return nil, backoff.Permanent(errResponseStarted)
+		}
+		lastAttempt.Store(&ctx)
+		// This attempt's writes, which stop when it is over.
+		aw := sw.ForAttempt(ctx)
 		rResp, rErr := a.directMessaging.Invoke(ctx, targetID, req)
+		if rErr != nil && sw.started() {
+			return nil, backoff.Permanent(rErr)
+		}
 		if rErr != nil {
 			// Allowlist policies that are applied on the callee side can return a Permission Denied error.
 			// For everything else, treat it as a gRPC transport error
@@ -266,29 +290,41 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 
 		headers := rResp.Headers()
 		if len(headers) > 0 {
-			invokev1.InternalMetadataToHTTPHeader(r.Context(), headers, w.Header().Add)
+			invokev1.InternalMetadataToHTTPHeader(r.Context(), headers, aw.Header().Add)
 		}
 
 		if ct := rResp.ContentType(); ct != "" {
-			w.Header().Set("content-type", ct)
+			aw.Header().Set("content-type", ct)
 		}
 
 		if reader == nil {
 			reader = rResp.RawData()
 		}
 		isSSE := sse.IsSSEHttpRequest(r)
+		if isSSE {
+			sse.AddSSEHeaders(aw)
+		}
 
 		statusCode := int(rResp.Status().GetCode())
+		aw.WriteHeader(statusCode)
+
+		// Send the status and headers now, before the body, whose first
+		// bytes can be a long time coming in a stream. Without a
+		// Content-Type, net/http works one out from the first bytes of the
+		// body, so the headers wait for those.
+		flusher, canFlush := aw.(http.Flusher)
+		if canFlush && aw.Header().Get("Content-Type") != "" {
+			flusher.Flush()
+		}
 
 		if !isSSE {
-			w.WriteHeader(statusCode)
 			// Use a flushing writer to ensure each chunk is sent to the
 			// client immediately. Without this, Go's HTTP server buffers
 			// the response in a 4KB bufio.Writer, preventing true
 			// streaming for chunked responses.
-			dst := io.Writer(w)
-			if f, ok := w.(http.Flusher); ok {
-				dst = &flushWriter{w: w, f: f}
+			dst := io.Writer(aw)
+			if canFlush {
+				dst = &flushWriter{w: aw, f: flusher}
 			}
 			_, rErr = io.Copy(dst, reader)
 			if rErr != nil {
@@ -296,9 +332,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 				return nil, backoff.Permanent(rErr)
 			}
 		} else {
-			sse.AddSSEHeaders(w)
-			w.WriteHeader(statusCode)
-			sseErr := sse.FlushSSEResponse(r.Context(), w, reader)
+			sseErr := sse.FlushSSEResponse(r.Context(), aw, reader)
 			if sseErr != nil {
 				return nil, backoff.Permanent(sseErr)
 			}
@@ -331,10 +365,15 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An attempt that a timeout ended may still be running: stop its writes,
+	// and see whether it had started the response.
+	started := sw.finish()
+	w = sw.ResponseWriter
+
 	// Handle errors; successful operations are already complete
 	// If success is true, it means that headers have already been sent, so we can't send the error to the user, because:
 	// headers cannot be re-sent, and adding to response body may cause corrupted data to be sent
-	if success.Load() {
+	if success.Load() || started {
 		// For streaming requests with non-2xx responses, a CodeError is
 		// returned solely for circuit breaker accounting after the
 		// response was already successfully forwarded. Use debug level
@@ -343,6 +382,12 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &resCodeErr) {
 			log.Debugf("HTTP service invocation completed with non-success status: %v", err)
 		} else {
+			// An attempt that started the response itself, an event stream
+			// through the app's own sidecar, failed before it finished.
+			// Count it as the error it would have written.
+			if !success.Load() {
+				diagnostics.RecordErrorCode(messages.ErrDirectInvoke)
+			}
 			// Use Warn log here because it's the only way users are notified of the error
 			log.Warnf("HTTP service invocation failed to complete with error: %v", err)
 		}
@@ -524,6 +569,117 @@ func (fw *flushWriter) Write(p []byte) (n int, err error) {
 		fw.f.Flush()
 	}
 	return
+}
+
+// errResponseStarted stops a retry of an invocation whose response an
+// earlier attempt has started.
+var errResponseStarted = errors.New("the response to the caller has already started")
+
+// startedWriter is the caller's response writer during an invocation. The
+// app channel writes an event stream to it straight from the attempt, which
+// a resiliency timeout can give up on while it still runs. So it records,
+// safely across goroutines, whether the response has started, drops the
+// writes of an attempt that is over (see ForAttempt), and drops all writes
+// once the handler has finished with the response.
+type startedWriter struct {
+	http.ResponseWriter
+
+	lock     sync.Mutex
+	begun    bool
+	finished bool
+}
+
+func (s *startedWriter) Header() http.Header         { return s.header(context.Background()) }
+func (s *startedWriter) WriteHeader(code int)        { s.writeHeader(context.Background(), code) }
+func (s *startedWriter) Write(b []byte) (int, error) { return s.write(context.Background(), b) }
+func (s *startedWriter) Flush()                      { s.flush(context.Background()) }
+func (s *startedWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// ForAttempt returns the writer of one attempt, which drops its writes once
+// the attempt's context is done. The next attempt starts only after that,
+// so an attempt that a timeout ended cannot start the response once its
+// retry has begun. The app channel uses it for the event streams it writes.
+func (s *startedWriter) ForAttempt(ctx context.Context) http.ResponseWriter {
+	return &attemptWriter{s: s, ctx: ctx}
+}
+
+type attemptWriter struct {
+	s   *startedWriter
+	ctx context.Context
+}
+
+func (a *attemptWriter) Header() http.Header         { return a.s.header(a.ctx) }
+func (a *attemptWriter) WriteHeader(code int)        { a.s.writeHeader(a.ctx, code) }
+func (a *attemptWriter) Write(b []byte) (int, error) { return a.s.write(a.ctx, b) }
+func (a *attemptWriter) Flush()                      { a.s.flush(a.ctx) }
+func (a *attemptWriter) Unwrap() http.ResponseWriter { return a.s.ResponseWriter }
+
+// dropped returns, with s.lock held, why a write of the attempt with
+// context ctx is dropped, or nil if it is not.
+func (s *startedWriter) dropped(ctx context.Context) error {
+	if s.finished {
+		return errResponseStarted
+	}
+	return ctx.Err()
+}
+
+func (s *startedWriter) header(ctx context.Context) http.Header {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.dropped(ctx) != nil {
+		return http.Header{}
+	}
+	return s.ResponseWriter.Header()
+}
+
+func (s *startedWriter) writeHeader(ctx context.Context, code int) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.dropped(ctx) != nil {
+		return
+	}
+	if code >= http.StatusOK || code == http.StatusSwitchingProtocols {
+		s.begun = true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *startedWriter) write(ctx context.Context, b []byte) (int, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if err := s.dropped(ctx); err != nil {
+		return 0, err
+	}
+	s.begun = true
+	return s.ResponseWriter.Write(b)
+}
+
+func (s *startedWriter) flush(ctx context.Context) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.dropped(ctx) != nil {
+		return
+	}
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		s.begun = true
+		f.Flush()
+	}
+}
+
+// started reports whether the status has been written.
+func (s *startedWriter) started() bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.begun
+}
+
+// finish drops all later writes, and reports whether the status had been
+// written.
+func (s *startedWriter) finish() bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.finished = true
+	return s.begun
 }
 
 type codeError struct {
