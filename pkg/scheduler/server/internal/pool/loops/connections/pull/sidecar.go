@@ -134,7 +134,11 @@ func (d *Dispatcher) CloseStream(streamIDx uint64) {
 	for actorType, pools := range d.pools {
 		pools = slices.DeleteFunc(pools, func(p *pool) bool {
 			p.streams = slices.DeleteFunc(p.streams, func(idx uint64) bool { return idx == streamIDx })
-			return len(p.streams) == 0
+			if len(p.streams) > 0 {
+				return false
+			}
+			log.Debugf("Last stream %d of sidecar %s closed: it no longer offers pull slots for actor type %s (%d eligible sidecars)", streamIDx, p.sidecar, actorType, len(pools)-1)
+			return true
 		})
 		if len(pools) == 0 {
 			delete(d.pools, actorType)
