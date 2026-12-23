@@ -77,10 +77,10 @@ Read [writing-integration-test.md](tests/docs/writing-integration-test.md) befor
 go test -race -tags integration ./tests/integration -focus sentry
 ```
 
-- Select tests with `-focus`, not `-run`. It is a case-sensitive regular expression matched against the directory under `suite/` plus the struct name, for example `ports/daprd`.
+- Select tests with `-focus`, not `-run`. It is a regular expression, case-sensitive by default, matched against the directory under `suite/` plus the struct name, for example `ports/daprd`.
 - A focus that matches nothing still passes. Check that the tests you meant to run did run, for example by adding `-v` to a narrow focus.
 - Failures name a log file with the output of each process. Read it before changing the test.
-- Don't run two suites at once unless each has its own `DAPR_INTEGRATION_LOGS_DIR`.
+- Run one suite at a time on a machine, including across worktrees. Suites share the binaries and CRDs they build, so they can overwrite each other's.
 - To add a test, start from `tests/integration/suite/ports/daprd.go`. A new package must be imported by its parent package, or by `tests/integration/import.go` if it is directly under `suite/`, or it never runs.
 - Don't put shared helpers under `tests/integration/suite/`. Write them in-line, or add them to `tests/integration/framework/` when several tests need them, usually as a method on the process they drive.
 
@@ -97,9 +97,9 @@ These need a cluster and normally run in CI. See [running-e2e-test.md](tests/doc
 | `make format` | To run `gofumpt`, `goimports` and `go mod tidy` for all modules |
 | `make modtidy` | After changing dependencies |
 | `make init-proto`, then `make gen-proto` | After changing `dapr/proto/`. The `Makefile` has the required `protoc` version. |
-| `make code-generate` | After changing types in `pkg/apis/`. Then copy the CRDs to `charts/dapr/crds/`, as described in [developing-dapr.md](docs/development/developing-dapr.md). |
+| `make code-generate` | After changing types in `pkg/apis/`. Then copy the CRDs to `charts/dapr/crds/`, keeping the `conversion` section of `subscription.yaml`, as described in [developing-dapr.md](docs/development/developing-dapr.md). |
 
-Commit generated files with the change that needs them, and never edit them by hand.
+Commit generated files with the change that needs them, and don't edit them by hand. The one exception is the `conversion` section of `charts/dapr/crds/subscription.yaml`, which `controller-gen` doesn't produce.
 
 ## Code conventions
 
