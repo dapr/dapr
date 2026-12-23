@@ -89,4 +89,12 @@ func (f *flagerrors) Run(t *testing.T, ctx context.Context) {
 	f.logline2.EventuallyFoundAll(t)
 	f.logline3.EventuallyFoundAll(t)
 	f.logline4.EventuallyFoundAll(t)
+
+	// Each scheduler fails on its flags before it installs its signal handler,
+	// so the interrupt the framework's cleanup sends would kill one that has
+	// logged its error but not yet exited with code 1.
+	f.scheduler1.WaitUntilExit(t)
+	f.scheduler2.WaitUntilExit(t)
+	f.scheduler3.WaitUntilExit(t)
+	f.scheduler4.WaitUntilExit(t)
 }

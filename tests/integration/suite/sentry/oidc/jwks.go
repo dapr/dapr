@@ -291,10 +291,7 @@ func (c *customJWKSTest) testInvalidSentryJWKSSetup(t *testing.T, parentCtx cont
 			cctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 			defer cancel()
 			s.Run(t, cctx)
-
-			// Give the process a moment to validate config and exit.
-			time.Sleep(1 * time.Second)
-			s.Cleanup(t)
+			s.WaitUntilExit(t)
 		})
 	}
 }
