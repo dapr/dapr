@@ -45,7 +45,11 @@ func init() {
 // generation's execution ID is derived from the first's. The activity must run
 // again and the workflow complete: a retried dispatch that follows the first
 // run's cached success would run nothing and leave the workflow waiting. The
-// fast path is off, so no janitor dispatches the activity again.
+// fast path is off, so no janitor dispatches the activity again. Every turn
+// save is held (DAPR_WORKFLOW_TEST_TURN_SAVE_HOLD), so the first run's result
+// waits on the workflow actor's lock while the failing turn holds it, and is
+// judged before the retried turn takes the lock: unheld, the retried turn can
+// save first and the result is then admitted as the second generation's.
 type continueasnewsavefailed struct {
 	workflow *workflow.Workflow
 }
@@ -53,7 +57,10 @@ type continueasnewsavefailed struct {
 func (c *continueasnewsavefailed) Setup(t *testing.T) []framework.Option {
 	c.workflow = workflow.New(t,
 		workflow.WithFastPath(false),
-		workflow.WithDaprdOptions(0, daprd.WithExecOptions(exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_FAIL_TURN_SAVES", "1"))),
+		workflow.WithDaprdOptions(0, daprd.WithExecOptions(exec.WithEnvVars(t,
+			"DAPR_WORKFLOW_TEST_FAIL_TURN_SAVES", "1",
+			"DAPR_WORKFLOW_TEST_TURN_SAVE_HOLD", "2s",
+		))),
 	)
 
 	return []framework.Option{
