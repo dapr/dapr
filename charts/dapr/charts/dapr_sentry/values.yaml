@@ -33,6 +33,16 @@ tls:
   root:
     certPEM: ""
   trustDomain: cluster.local
+  # Algorithm of the root and issuer keys Sentry generates when no CA exists
+  # yet: ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, rsa-3072, rsa-4096,
+  # mldsa65 or mldsa87.
+  # Has no effect on an existing CA. Empty uses the Sentry default (ecdsa-p384).
+  # mldsa65 and mldsa87 (post-quantum ML-DSA) are not verified on Kubernetes:
+  # the API server must accept ML-DSA certificate chains to call the injector
+  # and operator webhooks. If it does not, the injector webhook's default
+  # failurePolicy (Ignore) means pods are created without a Dapr sidecar and
+  # no error is shown.
+  keyAlgorithm: ""
 
 jwt:
   # Enable JWT token issuance by Sentry
