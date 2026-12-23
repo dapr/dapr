@@ -37,6 +37,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors"
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
+	"github.com/dapr/dapr/pkg/actors/reminders"
 	"github.com/dapr/dapr/pkg/actors/table"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow"
@@ -47,6 +48,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/retentioner"
 	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
@@ -56,11 +58,12 @@ import (
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/backends/actors/pendingtracker"
+	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
+	schedule "github.com/dapr/dapr/pkg/runtime/wfengine/inprocess/schedule/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	staterrors "github.com/dapr/dapr/pkg/runtime/wfengine/state/errors"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/state/list"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
-	"github.com/dapr/dapr/utils"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
@@ -78,6 +81,7 @@ const (
 	ActivityNameLabelKey    = "activity"
 	ExecutorNameLabelKey    = "executor"
 	RetentionerNameLabelKey = "retentioner"
+	OrderingNameLabelKey    = "ordering"
 )
 
 type Options struct {
@@ -103,6 +107,25 @@ type Options struct {
 	WorkflowsRemoteActivityReminder bool
 	WorkflowsFastPath               bool
 
+	// WorkflowsStagedOperations is the WorkflowsStagedOperations preview feature:
+	// see fallback.go.
+	WorkflowsStagedOperations bool
+
+	// GracefulShutdownDuration is daprd's --dapr-graceful-shutdown-seconds.
+	// It bounds how long an activity result publish in flight at shutdown
+	// keeps its context.
+	GracefulShutdownDuration time.Duration
+	// ActivityDispatchPull resolves whether an activity name is
+	// pull-dispatched (Configuration spec.workflow activityDispatchMode and
+	// per-name overrides). Nil means never.
+	ActivityDispatchPull func(activityName string) bool
+	Priority             *config.WorkflowSpec
+
+	// MaxConcurrentActivityInvocations is the per-sidecar activity cap, the
+	// same value the engine's activity worker is limited to. 0 means no cap.
+	// It bounds the free slots reported for pull dispatch.
+	MaxConcurrentActivityInvocations int32
+
 	RetentionPolicy *config.WorkflowStateRetentionPolicy
 	Signer          *signer.Signer
 
@@ -122,6 +145,7 @@ type Actors struct {
 	activityActorType    string
 	retentionerActorType string
 	executorActorType    string
+	orderingActorType    string
 
 	pendingTasksBackend    *pendingtracker.Tracker
 	activityExecs          *activityExecutions
@@ -137,10 +161,24 @@ type Actors struct {
 	enableClusteredDeployment       bool
 	workflowsRemoteActivityReminder bool
 	workflowsFastPath               bool
+	fallbackHosts                   bool
+	gracefulShutdownDuration        time.Duration
+	activityDispatchPull            func(activityName string) bool
+	priority                        *config.WorkflowSpec
 	pendingCompletions              *pending.Pending
 
-	orchestrationWorkItemChan chan *backend.WorkflowWorkItem
-	activityWorkItemChan      chan *backend.ActivityWorkItem
+	// durables hands a completion call the Durable of the work item its
+	// result ended in; see completeDurably.
+	durables *todo.Durables
+
+	// activityCommitted counts activity work items handed to the engine and
+	// not yet completed or abandoned, against activityCap. See credits.go.
+	activityCap       int64
+	activityCommitted atomic.Int64
+	activityFree      notifier
+
+	turns                *turnQueue
+	activityWorkItemChan chan *backend.ActivityWorkItem
 
 	// lastEventNano is the highest external-event ingestion timestamp (unix
 	// nanoseconds) this backend has issued. It is used to hand out strictly
@@ -165,7 +203,24 @@ type Actors struct {
 	detachedLock         sync.Mutex
 	detached             *detached.Runner
 
+	// regCancel ends the context the actor factories of the current
+	// registration were built with. UnRegisterActors calls it once the types
+	// are unregistered, and Stop calls it so that their background work never
+	// outlives the backend.
+	regLock   sync.Mutex
+	regCancel context.CancelFunc
+
 	stopped atomic.Bool
+
+	// hostedCancel and executorCancel end the background work of the
+	// workflow and executor factories registered last under
+	// WorkflowsStagedOperations; see replaceCancel and retireTogether.
+	// Guarded by the engine's actor registration lock.
+	hostedCancel   context.CancelFunc
+	executorCancel context.CancelFunc
+	// hostedWakes cancels the local wakes of the workflow factory registered
+	// last; see SetLocalExecutor. Guarded by the same lock.
+	hostedWakes interface{ CancelWakes() }
 }
 
 var _ backend.Backend = (*Actors)(nil)
@@ -210,15 +265,19 @@ func (abe *Actors) redriveOverduePendingStart(id api.InstanceID) {
 }
 
 func New(opts Options) (*Actors, error) {
+	actorTypes := NewActorTypes(opts.Namespace, opts.AppID)
+
 	var pendingTasksBackend PendingTasksBackend
 	var pendingCompletions *pending.Pending
+	durables := todo.NewDurables()
 	if opts.EnableClusteredDeployment {
 		pendingCompletions = pending.New()
 		var err error
 		pendingTasksBackend, err = NewClusterTasksBackend(ClusterTasksBackendOptions{
 			Actors:            opts.Actors,
-			ExecutorActorType: todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + ExecutorNameLabelKey,
+			ExecutorActorType: actorTypes.Executor,
 			Pending:           pendingCompletions,
+			Durables:          durables,
 		})
 		if err != nil {
 			return nil, err
@@ -230,31 +289,43 @@ func New(opts Options) (*Actors, error) {
 	// Wrapped so pending completions can be cancelled while no executor is
 	// connected; see the pendingtracker package.
 	trackedPendingTasksBackend := pendingtracker.New(pendingTasksBackend)
+	if opts.WorkflowsStagedOperations {
+		// The engine reports every executor count change under the
+		// feature, and a fallback host registers with none.
+		trackedPendingTasksBackend.SetExecutorAvailable(false)
+	}
 
 	return &Actors{
-		appID:                     opts.AppID,
-		namespace:                 opts.Namespace,
-		workflowActorType:         todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + WorkflowNameLabelKey,
-		activityActorType:         todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + ActivityNameLabelKey,
-		executorActorType:         todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + ExecutorNameLabelKey,
-		retentionerActorType:      todo.ActorTypePrefix + opts.Namespace + utils.DotDelimiter + opts.AppID + utils.DotDelimiter + RetentionerNameLabelKey,
-		actors:                    opts.Actors,
-		resiliency:                opts.Resiliency,
-		pendingTasksBackend:       trackedPendingTasksBackend,
-		activityExecs:             newActivityExecutions(),
-		compStore:                 opts.ComponentStore,
-		orchestrationWorkItemChan: make(chan *backend.WorkflowWorkItem, 1),
-		activityWorkItemChan:      make(chan *backend.ActivityWorkItem, 1),
-		eventSink:                 opts.EventSink,
-		retentionPolicy:           opts.RetentionPolicy,
-		signer:                    opts.Signer,
-		maxRequestBodySize:        opts.MaxRequestBodySize,
-		workflowAccessPolicies:    opts.WorkflowAccessPolicies,
+		appID:                  opts.AppID,
+		namespace:              opts.Namespace,
+		workflowActorType:      actorTypes.Workflow,
+		activityActorType:      actorTypes.Activity,
+		executorActorType:      actorTypes.Executor,
+		retentionerActorType:   actorTypes.Retentioner,
+		orderingActorType:      actorTypes.Ordering,
+		actors:                 opts.Actors,
+		resiliency:             opts.Resiliency,
+		pendingTasksBackend:    trackedPendingTasksBackend,
+		activityExecs:          newActivityExecutions(),
+		durables:               durables,
+		compStore:              opts.ComponentStore,
+		turns:                  newTurnQueue(),
+		activityWorkItemChan:   make(chan *backend.ActivityWorkItem, 1),
+		eventSink:              opts.EventSink,
+		retentionPolicy:        opts.RetentionPolicy,
+		signer:                 opts.Signer,
+		maxRequestBodySize:     opts.MaxRequestBodySize,
+		workflowAccessPolicies: opts.WorkflowAccessPolicies,
 
 		enableClusteredDeployment:       opts.EnableClusteredDeployment,
 		workflowsRemoteActivityReminder: opts.WorkflowsRemoteActivityReminder,
 		workflowsFastPath:               opts.WorkflowsFastPath,
+		fallbackHosts:                   opts.WorkflowsStagedOperations,
+		gracefulShutdownDuration:        opts.GracefulShutdownDuration,
+		activityDispatchPull:            opts.ActivityDispatchPull,
+		priority:                        opts.Priority,
 		pendingCompletions:              pendingCompletions,
+		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
 	}, nil
 }
 
@@ -264,6 +335,38 @@ func (abe *Actors) RegisterActors(ctx context.Context) error {
 		return err
 	}
 
+	// The factories' background work lives as long as this registration, not
+	// as long as the worker stream or call that triggered it: the types stay
+	// registered while any other worker is connected. It takes no values from
+	// ctx, which can be that stream's. The runtime is ready once Table has
+	// returned, so the factories do not wait on the uncancelled context.
+	regCtx, regCancel := context.WithCancel(context.Background())
+	factories, err := workflow.Factories(regCtx, abe.factoryOptions())
+	if err != nil {
+		regCancel()
+		return err
+	}
+
+	if abe.enableClusteredDeployment {
+		ef, eerr := abe.executorFactory(regCtx)
+		if eerr != nil {
+			regCancel()
+			return eerr
+		}
+		factories = append(factories, ef)
+	}
+	abe.swapRegCancel(regCancel)
+
+	atable.RegisterActorTypes(table.RegisterActorTypeOptions{
+		Factories: factories,
+	})
+
+	return nil
+}
+
+// factoryOptions returns the options of the workflow actor factories. The
+// executor actor's factory is built apart, by executorFactory.
+func (abe *Actors) factoryOptions() workflow.Options {
 	actorTypeBuilder := common.NewActorTypeBuilder(abe.namespace)
 	oopts := orchestrator.Options{
 		AppID:                  abe.appID,
@@ -278,16 +381,18 @@ func (abe *Actors) RegisterActors(ctx context.Context) error {
 		MaxRequestBodySize:     abe.maxRequestBodySize,
 		WorkflowAccessPolicies: abe.workflowAccessPolicies,
 		FastPath:               abe.workflowsFastPath,
+		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
+		Priority:               abe.priority,
 		Scheduler: func(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 			log.Debugf("%s: scheduling workflow execution with durabletask engine", wi.InstanceID)
 
-			select {
-			case <-ctx.Done(): // <-- engine is shutting down or a caller timeout expired
-				return ctx.Err()
-			case abe.orchestrationWorkItemChan <- wi: // blocks until the engine is ready to process the work item
-				return nil
+			if err := abe.requireLocalExecutor(); err != nil {
+				return err
 			}
+
+			// Waits, in priority order, until the engine has a workflow slot.
+			return abe.turns.wait(ctx, wi)
 		},
 		EventSink:        abe.eventSink,
 		ActorTypeBuilder: actorTypeBuilder,
@@ -306,8 +411,22 @@ func (abe *Actors) RegisterActors(ctx context.Context) error {
 				wi.NewEvent.GetTaskScheduled().GetName(),
 				wi.NewEvent.GetEventId())
 
+			pull, _ := wi.Properties[todo.PullProperty].(bool)
+			if err := abe.requireLocalExecutor(); err != nil {
+				if pull {
+					// Nothing here can run it: the scheduler picks another
+					// sidecar instead of failing the trigger.
+					return actorerrors.ErrNoCapacity
+				}
+				return err
+			}
+			if !abe.reserveActivity(pull) {
+				return actorerrors.ErrNoCapacity
+			}
+
 			select {
 			case <-ctx.Done(): // engine is shutting down
+				abe.releaseActivity()
 				return ctx.Err()
 			case abe.activityWorkItemChan <- wi: // blocks until the engine is ready to process the work item
 				return nil
@@ -319,11 +438,15 @@ func (abe *Actors) RegisterActors(ctx context.Context) error {
 		Signer:                          abe.signer,
 		WorkflowsRemoteActivityReminder: abe.workflowsRemoteActivityReminder,
 		FastPath:                        abe.workflowsFastPath,
+		Fallback:                        abe.fallbackFunc(),
+		GracefulShutdownDuration:        abe.gracefulShutdownDuration,
+		DispatchPull:                    abe.activityDispatchPull,
+		ReceivedPriority:                abe.priority.ActivityReceivedPriority,
 		ExecutionHeld:                   abe.ActivityExecutionHeld,
 		RegisterResolver:                abe.RegisterActivityResolver,
 	}
 
-	opts := workflow.Options{
+	return workflow.Options{
 		Orchestrator: oopts,
 		Activity:     aopts,
 		Retentioner: retentioner.Options{
@@ -331,48 +454,61 @@ func (abe *Actors) RegisterActors(ctx context.Context) error {
 			WorkflowActorType: abe.workflowActorType,
 			ActorType:         abe.retentionerActorType,
 		},
+		Ordering: ordering.Options{
+			Actors:            abe.actors,
+			WorkflowActorType: abe.workflowActorType,
+			ActorType:         abe.orderingActorType,
+		},
 		WorkflowActorType:  abe.workflowActorType,
 		ActivityActorType:  abe.activityActorType,
 		RetentionActorType: abe.retentionerActorType,
-		ExecutorActorType:  abe.executorActorType,
 	}
-
-	if abe.enableClusteredDeployment {
-		opts.Executor = &executor.Options{
-			ActorType: abe.executorActorType,
-			Actors:    abe.actors,
-			Pending:   abe.pendingCompletions,
-		}
-	}
-
-	factories, err := workflow.Factories(ctx, opts)
-	if err != nil {
-		return err
-	}
-
-	atable.RegisterActorTypes(table.RegisterActorTypeOptions{
-		Factories: factories,
-	})
-
-	return nil
 }
 
 func (abe *Actors) UnRegisterActors(ctx context.Context) error {
 	table, err := abe.actors.Table(ctx)
 	if err != nil {
+		// The types are still registered: keep their background work, Stop
+		// or the next registration ends it.
 		return err
 	}
+
+	// Stop the factories' background work once the types are unregistered,
+	// so it still serves the turns HaltAll waits on.
+	defer abe.swapRegCancel(nil)
 
 	actorTypes := []string{
 		abe.workflowActorType,
 		abe.activityActorType,
 		abe.retentionerActorType,
+		abe.orderingActorType,
 	}
-	if abe.enableClusteredDeployment {
+	// Under WorkflowsStagedOperations the executor actor type is registered
+	// apart from the others; the table ignores it if it is not registered.
+	if abe.enableClusteredDeployment || abe.fallbackHosts {
 		actorTypes = append(actorTypes, abe.executorActorType)
 	}
 
 	return table.UnRegisterActorTypes(actorTypes...)
+}
+
+// swapRegCancel installs the cancel func of the current registration and
+// ends the previous registration's context, if any. A registration that
+// lands after Stop is ended at once: nothing else would cancel it. Stop sets
+// stopped before it takes regLock, so checking it under the lock cannot miss
+// it.
+func (abe *Actors) swapRegCancel(cancel context.CancelFunc) {
+	abe.regLock.Lock()
+	prev := abe.regCancel
+	abe.regCancel = cancel
+	if cancel != nil && abe.stopped.Load() {
+		abe.regCancel = nil
+		defer cancel()
+	}
+	abe.regLock.Unlock()
+	if prev != nil {
+		prev()
+	}
 }
 
 // requireActorStateStore gates the externally driven workflow operations
@@ -380,12 +516,66 @@ func (abe *Actors) UnRegisterActors(ctx context.Context) error {
 // configured the workflow actor types are not advertised to placement, so
 // routing would retry indefinitely instead of surfacing an error; fail fast
 // with the same error the state-reading paths return. The actor state store
-// can be hot reloaded, so this is evaluated per call.
-func (abe *Actors) requireActorStateStore() error {
+// can be hot reloaded, so this is evaluated per call. When
+// spec.workflow.stateStore binds this app's workflow actor types to another
+// state store, an operation on this app's workflows requires that store too,
+// so it fails with an error naming it before reaching the workflow actor. An
+// operation on another app's workflow (targetAppID) uses that app's store,
+// which its own sidecar resolves.
+func (abe *Actors) requireActorStateStore(targetAppID string) error {
 	if _, _, ok := abe.compStore.GetStateStoreActor(); !ok {
 		return messages.ErrActorRuntimeNotFound
 	}
+	if targetAppID != "" && targetAppID != abe.appID {
+		return nil
+	}
+	if _, _, err := abe.actors.StateStoreResolver().Resolve(abe.workflowActorType); err != nil {
+		return err
+	}
 	return nil
+}
+
+// noWorkerError rewrites the actor routing failures a workflow operation hits
+// while no workflow worker is connected for the target app. The workflow actor
+// types are hosted only while a worker holds an open work item stream (or an
+// MCP server is registered): placement then has no host for them, or a host
+// still named by a stale placement table has already unregistered them.
+func (abe *Actors) noWorkerError(err error, targetAppID string) error {
+	if err == nil {
+		return nil
+	}
+	actorType, terr := abe.targetWorkflowActorType(targetAppID)
+	if terr != nil || (!isActorNotRegisteredError(err, actorType) && !isActorNoAddressError(err, actorType) && !isReminderNotHostedError(err)) {
+		return err
+	}
+	if serr := abe.requireActorStateStore(targetAppID); serr != nil {
+		return serr
+	}
+	if targetAppID == "" {
+		targetAppID = abe.appID
+	}
+	return fmt.Errorf("%w for app '%s' (the app must be running with its workflow worker registered with its Dapr sidecar before workflows can be started, raised, terminated, purged or waited on; retry once it has connected): %w", wferrors.ErrNoWorkerConnected, targetAppID, err)
+}
+
+// isActorNotRegisteredError reports whether the host that placement routed to
+// does not register actorType. The two predicates below match on the actor
+// type, rather than the error type, because remote hosts return these errors
+// as wire strings, and so an error a remote workflow actor propagated from
+// another app (such as a child purge) is not attributed to the target.
+func isActorNotRegisteredError(err error, actorType string) bool {
+	return err != nil && strings.Contains(err.Error(), "actor type "+actorType+" not registered")
+}
+
+// isReminderNotHostedError reports whether a workflow actor that was still
+// active failed to create a reminder because its host unregistered the
+// workflow actor types mid call.
+func isReminderNotHostedError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), reminders.ErrReminderOpActorNotHosted.Error())
+}
+
+// isActorNoAddressError reports whether placement has no host for actorType.
+func isActorNoAddressError(err error, actorType string) bool {
+	return err != nil && strings.Contains(err.Error(), "did not find address for actor '"+actorType+"/")
 }
 
 // targetWorkflowActorType resolves the workflow actor type for a router
@@ -409,7 +599,7 @@ func (abe *Actors) targetWorkflowActorType(target string) (string, error) {
 // RerunWorkflowFromEvent implements backend.Backend and reruns a workflow from
 // a specific event ID.
 func (abe *Actors) RerunWorkflowFromEvent(ctx context.Context, req *backend.RerunWorkflowFromEventRequest) (api.InstanceID, error) {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(req.GetRouter().GetTargetAppID()); err != nil {
 		return "", err
 	}
 
@@ -428,6 +618,11 @@ func (abe *Actors) RerunWorkflowFromEvent(ctx context.Context, req *backend.Reru
 
 	if req.GetSourceInstanceID() == req.GetNewInstanceID() {
 		return "", status.Error(codes.InvalidArgument, "rerun workflow instance ID must be different from the original instance ID")
+	}
+	for _, id := range []string{req.GetSourceInstanceID(), req.GetNewInstanceID()} {
+		if err := schedule.CheckCreate(ctx, "", id); err != nil {
+			return "", err
+		}
 	}
 
 	// A router targeting another app means the source instance (and therefore
@@ -453,9 +648,10 @@ func (abe *Actors) RerunWorkflowFromEvent(ctx context.Context, req *backend.Reru
 		return "", err
 	}
 
-	_, err = engine.Call(ctx, areq)
+	res, err := engine.Call(ctx, areq)
+	markFallback(ctx, res)
 	if err != nil {
-		return "", err
+		return "", abe.noWorkerError(err, req.GetRouter().GetTargetAppID())
 	}
 
 	return api.InstanceID(req.GetNewInstanceID()), nil
@@ -467,7 +663,7 @@ func (abe *Actors) RerunWorkflowFromEvent(ctx context.Context, req *backend.Reru
 // request is saved into the actor's "inbox" and then executed via a reminder thread. If the app is
 // scaled out across multiple replicas, the actor might get assigned to a replicas other than this one.
 func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.CreateWorkflowInstanceRequest) error {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(req.GetStartEvent().GetRouter().GetTargetAppID()); err != nil {
 		return err
 	}
 
@@ -481,6 +677,23 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 		return errors.New("the ExecutionStartedEvent did not contain orchestration instance information")
 	} else {
 		workflowInstanceID = oi.GetInstanceId()
+		if err := schedule.CheckCreate(ctx, es.GetName(), workflowInstanceID); err != nil {
+			return err
+		}
+		// An explicit unspecified level is the same as no level.
+		if p := es.GetPriority(); p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+			if _, ok := config.PriorityLevelOf(p.GetPriorityLevel()); !ok {
+				return status.Errorf(codes.InvalidArgument, "unknown priority level %d: must be one of %s", p.GetPriorityLevel(), strings.Join(config.PriorityLevels, ", "))
+			}
+		}
+		if o := es.GetOrdering(); o != nil {
+			if err := ordering.ValidateKey(o.GetKey()); err != nil {
+				return err
+			}
+			if err := ordering.ValidatePolicy(o.GetOnPredecessorFailure()); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Stamp the local app as the source before marshalling, mirroring the
@@ -519,15 +732,27 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 	}
 
 	err = backoff.Retry(func() error {
-		_, eerr := router.Call(ctx, ireq)
+		res, eerr := router.Call(ctx, ireq)
+		markFallback(ctx, res)
 
-		status, ok := status.FromError(eerr)
-		if ok && (status.Code() == codes.FailedPrecondition ||
-			status.Code() == codes.Unavailable) {
+		// A host named by a stale placement table no longer registers the
+		// type: placement is about to drop it, so retry.
+		if errors.Is(eerr, actorerrors.ErrCreatingActor) || isActorNotRegisteredError(eerr, actorType) {
 			return eerr
 		}
 
-		if errors.Is(eerr, actorerrors.ErrCreatingActor) {
+		// No host serves the workflow actor type, so no worker is connected
+		// for the app. The router already spent its not-found retry budget.
+		if isActorNoAddressError(eerr, actorType) {
+			return backoff.Permanent(eerr)
+		}
+
+		// Aborted: a completed child refuses reuse of its ID until its
+		// parent acknowledges the completion.
+		status, ok := status.FromError(eerr)
+		if ok && (status.Code() == codes.FailedPrecondition ||
+			status.Code() == codes.Unavailable ||
+			status.Code() == codes.Aborted) {
 			return eerr
 		}
 
@@ -538,7 +763,7 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 	if err != nil {
 		// failed request to CREATE workflow, record count and latency metrics.
 		diag.DefaultWorkflowMonitoring.WorkflowOperationEvent(ctx, diag.CreateWorkflow, diag.StatusFailed, elapsed)
-		return err
+		return abe.noWorkerError(err, e.GetRouter().GetTargetAppID())
 	}
 	// successful request to CREATE workflow, record count and latency metrics.
 	diag.DefaultWorkflowMonitoring.WorkflowOperationEvent(ctx, diag.CreateWorkflow, diag.StatusSuccess, elapsed)
@@ -644,7 +869,7 @@ func (abe *Actors) getWorkflowMetadataRemote(ctx context.Context, id api.Instanc
 		if strings.HasSuffix(err.Error(), api.ErrInstanceNotFound.Error()) {
 			return nil, api.ErrInstanceNotFound
 		}
-		return nil, err
+		return nil, abe.noWorkerError(err, targetAppID)
 	}
 	if meta == nil {
 		return nil, api.ErrInstanceNotFound
@@ -654,8 +879,14 @@ func (abe *Actors) getWorkflowMetadataRemote(ctx context.Context, id api.Instanc
 
 // AbandonActivityWorkItem implements backend.Backend. It gets called by durabletask-go when there is
 // an unexpected failure in the workflow activity execution pipeline.
-func (*Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
+func (abe *Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
+	defer abe.releaseActivity()
+
 	log.Warnf("%s: aborting activity execution (::%d)", wi.InstanceID, wi.NewEvent.GetEventId())
+
+	// As for a workflow work item: a completion call waiting on this result
+	// sees the execution settle unsaved.
+	abe.fulfilActivityDurable(wi)
 
 	// Sending false signals the waiting activity actor to abort the activity execution.
 	if channel, ok := wi.Properties[todo.CallbackChannelProperty]; ok {
@@ -667,8 +898,13 @@ func (*Actors) AbandonActivityWorkItem(ctx context.Context, wi *backend.Activity
 
 // AbandonWorkflowWorkItem implements backend.Backend. It gets called by durabletask-go when there is
 // an unexpected failure in the workflow orchestration execution pipeline.
-func (*Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+func (abe *Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 	log.Warnf("%s: aborting workflow execution", wi.InstanceID)
+
+	// A result whose processing failed ends here rather than in
+	// CompleteWorkflowWorkItem; the completion call then waits to see the
+	// turn settle unsaved.
+	abe.fulfilDurable(wi)
 
 	// Sending false signals the waiting workflow actor to abort the workflow execution.
 	// TODO: @joshvanl: remove
@@ -681,7 +917,7 @@ func (*Actors) AbandonWorkflowWorkItem(ctx context.Context, wi *backend.Workflow
 
 // AddNewWorkflowEvent implements backend.Backend and sends the event e to the workflow actor identified by id.
 func (abe *Actors) AddNewWorkflowEvent(ctx context.Context, id api.InstanceID, e *backend.HistoryEvent) error {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(e.GetRouter().GetTargetAppID()); err != nil {
 		return err
 	}
 
@@ -725,13 +961,14 @@ func (abe *Actors) AddNewWorkflowEvent(ctx context.Context, id api.InstanceID, e
 	}
 
 	start := time.Now()
-	_, err = router.Call(ctx, req)
+	res, err := router.Call(ctx, req)
+	markFallback(ctx, res)
 
 	elapsed := diag.ElapsedSince(start)
 	if err != nil {
 		// failed request to ADD EVENT, record count and latency metrics.
 		diag.DefaultWorkflowMonitoring.WorkflowOperationEvent(ctx, diag.AddEvent, diag.StatusFailed, elapsed)
-		return err
+		return abe.noWorkerError(err, e.GetRouter().GetTargetAppID())
 	}
 	// successful request to ADD EVENT, record count and latency metrics.
 	diag.DefaultWorkflowMonitoring.WorkflowOperationEvent(ctx, diag.AddEvent, diag.StatusSuccess, elapsed)
@@ -759,14 +996,18 @@ func (abe *Actors) uniqueEventTimestamp() *timestamppb.Timestamp {
 }
 
 // CompleteActivityWorkItem implements backend.Backend
-func (*Actors) CompleteActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
+func (abe *Actors) CompleteActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
+	defer abe.releaseActivity()
+
+	abe.fulfilActivityDurable(wi)
 	// Sending true signals the waiting activity actor to complete the execution normally.
 	wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
 	return nil
 }
 
 // CompleteWorkflowWorkItem implements backend.Backend
-func (*Actors) CompleteWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+func (abe *Actors) CompleteWorkflowWorkItem(ctx context.Context, wi *backend.WorkflowWorkItem) error {
+	abe.fulfilDurable(wi)
 	// Sending true signals the waiting workflow actor to complete the execution normally.
 	wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
 	return nil
@@ -800,6 +1041,12 @@ func (abe *Actors) GetWorkflowRuntimeState(ctx context.Context, owi *backend.Wor
 
 func (abe *Actors) WatchWorkflowRuntimeStatus(ctx context.Context, id api.InstanceID, taskRouter *protos.TaskRouter, condition func(*backend.WorkflowMetadata) bool) error {
 	log.Debugf("Actor backend streaming WorkflowRuntimeStatus %s", id)
+
+	// The operation this watch follows was served by a fallback host: the
+	// instance does not change until it moves to a daprd with an executor.
+	if ServedByFallback(ctx) {
+		return nil
+	}
 
 	// A router targeting another app watches that app's workflow actor. This
 	// backs cross-app WaitForWorkflowStart/Completion (e.g. a cross-app
@@ -839,7 +1086,7 @@ func (abe *Actors) WatchWorkflowRuntimeStatus(ctx context.Context, id api.Instan
 		case strings.HasSuffix(err.Error(), api.ErrInstanceNotFound.Error()):
 			return api.ErrInstanceNotFound
 		case !targeterrors.IsStalled(err):
-			return err
+			return abe.noWorkerError(err, taskRouter.GetTargetAppID())
 		}
 
 		// A stalled actor rejects stream registrations while the stall turn
@@ -878,7 +1125,7 @@ func (abe *Actors) WatchWorkflowRuntimeStatus(ctx context.Context, id api.Instan
 // driver walks local descendants itself), so the remote delegation path
 // above already covers it and it needs no separate handling here.
 func (abe *Actors) PurgeWorkflowState(ctx context.Context, id api.InstanceID, router *protos.TaskRouter, recursive bool, force bool) (int, error) {
-	if err := abe.requireActorStateStore(); err != nil {
+	if err := abe.requireActorStateStore(router.GetTargetAppID()); err != nil {
 		return 0, err
 	}
 
@@ -940,7 +1187,7 @@ func (abe *Actors) purgeWorkflowRemote(ctx context.Context, id api.InstanceID, t
 			if strings.HasSuffix(err.Error(), api.ErrInstanceNotFound.Error()) {
 				return 0, api.ErrInstanceNotFound
 			}
-			return 0, err
+			return 0, abe.noWorkerError(err, targetAppID)
 		}
 		return 1, nil
 	}
@@ -963,7 +1210,7 @@ func (abe *Actors) purgeWorkflowRemote(ctx context.Context, id api.InstanceID, t
 		if strings.HasSuffix(err.Error(), api.ErrInstanceNotFound.Error()) {
 			return 0, api.ErrInstanceNotFound
 		}
-		return 0, err
+		return 0, abe.noWorkerError(err, targetAppID)
 	}
 
 	respProto := new(protos.PurgeInstancesResponse)
@@ -985,6 +1232,7 @@ func (abe *Actors) Start(ctx context.Context) error {
 // Stop implements backend.Backend
 func (abe *Actors) Stop(context.Context) error {
 	abe.stopped.Store(true)
+	abe.swapRegCancel(nil)
 	abe.detachedLock.Lock()
 	runner := abe.detached
 	abe.detached = nil
@@ -1035,13 +1283,12 @@ func (abe *Actors) loadInternalState(ctx context.Context, id api.InstanceID) (*s
 // NextWorkflowWorkItem implements backend.Backend
 func (abe *Actors) NextWorkflowWorkItem(ctx context.Context) (*backend.WorkflowWorkItem, error) {
 	// Wait for the workflow actor to signal us with some work to do
-	select {
-	case wi := <-abe.orchestrationWorkItemChan:
-		log.Debugf("Actor backend received a workflow task for workflow '%s'.", wi.InstanceID)
-		return wi, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	wi, err := abe.turns.next(ctx)
+	if err != nil {
+		return nil, err
 	}
+	log.Debugf("Actor backend received a workflow task for workflow '%s'.", wi.InstanceID)
+	return wi, nil
 }
 
 // NextActivityWorkItem implements backend.Backend
@@ -1073,38 +1320,91 @@ func (abe *Actors) SetExecutorAvailable(available bool) {
 	abe.pendingTasksBackend.SetExecutorAvailable(available)
 }
 
+// StartSweep flips executor connectivity to false and starts the sweep of
+// the pending tasks, which settled waits for; see the pendingtracker package.
+func (abe *Actors) StartSweep() (settled func()) {
+	return abe.pendingTasksBackend.StartSweep()
+}
+
 // CancelActivityTask implements backend.Backend.
 func (abe *Actors) CancelActivityTask(ctx context.Context, instanceID api.InstanceID, taskID int32) error {
-	return abe.callWithBackoff(ctx, func() error {
+	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
 		return abe.pendingTasksBackend.CancelActivityTask(ctx, instanceID, taskID)
-	})
+	}))
 }
 
 // CancelWorkflowTask implements backend.Backend.
 func (abe *Actors) CancelWorkflowTask(ctx context.Context, instanceID api.InstanceID) error {
-	return abe.callWithBackoff(ctx, func() error {
+	return ignoreUnknownTask(abe.callWithBackoff(ctx, func() error {
 		return abe.pendingTasksBackend.CancelWorkflowTask(ctx, instanceID)
-	})
+	}))
 }
 
-// CompleteActivityTask implements backend.Backend.
+// CompleteActivityTask implements backend.Backend. When the activity was
+// sent to a worker that advertised
+// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, it answers only once the
+// result is published to the parent workflow; see completeDurably and
+// fulfilActivityDurable.
 func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.ActivityResponse) error {
-	return abe.callWithBackoff(ctx, func() error {
+	key := common.ActivityActorID(response.GetInstanceId(), response.GetTaskId())
+	return abe.completeDurably(ctx, executor.TaskTypeActivity, key, response.GetCompletionToken(), func() error {
 		return abe.pendingTasksBackend.CompleteActivityTask(ctx, response)
 	})
 }
 
-// CompleteWorkflowTask implements backend.Backend.
+// CompleteWorkflowTask implements backend.Backend. It answers only once the
+// workflow turn computed from the response is saved; see completeDurably.
 func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
-	err := abe.callWithBackoff(ctx, func() error {
-		return abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
+	return abe.completeDurably(ctx, executor.TaskTypeWorkflow, response.GetInstanceId(), response.GetCompletionToken(), func() error {
+		err := abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
+		if err == nil {
+			abe.maybeDuplicateTurnCompletionForTest(response)
+		}
+		return err
 	})
-	if err == nil {
-		abe.maybeDuplicateTurnCompletionForTest(response)
+}
+
+// fulfilDurable hands the turn's Durable to the completion call whose result
+// the work item ended in.
+func (abe *Actors) fulfilDurable(wi *backend.WorkflowWorkItem) {
+	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
+		abe.durables.Fulfil(executor.TaskTypeWorkflow, string(wi.InstanceID), wi.CompletionToken, durable)
+	}
+}
+
+// fulfilActivityDurable hands the activity execution's Durable to the
+// completion call whose result the work item ended in, when the worker
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE on the stream the
+// activity was sent on.
+//
+// Without it the call is answered at once: the wait lasts until the parent
+// workflow takes the result, which can be behind a turn that waits for the
+// worker. A worker that runs activities and workflows on one bounded pool of
+// threads could then block every thread on answers that wait for each other.
+func (abe *Actors) fulfilActivityDurable(wi *backend.ActivityWorkItem) {
+	if !wi.CompletionWaitsForSave {
+		return
+	}
+	if durable, ok := wi.Properties[todo.DurableProperty].(*todo.Durable); ok {
+		key := common.ActivityActorID(string(wi.InstanceID), wi.NewEvent.GetEventId())
+		abe.durables.Fulfil(executor.TaskTypeActivity, key, wi.CompletionToken, durable)
+	}
+}
+
+func isUnknownTask(err error) bool {
+	return api.IsUnknownTaskIDError(err) || api.IsUnknownInstanceIDError(err)
+}
+
+func ignoreUnknownTask(err error) error {
+	if isUnknownTask(err) {
+		log.Warnf("Ignoring complete task which no longer exists: %s", err)
+		return nil
 	}
 	return err
 }
 
+// callWithBackoff retries fn until it succeeds, or fails with an error that
+// a retry cannot fix. An unknown task is returned as is.
 func (abe *Actors) callWithBackoff(ctx context.Context, fn func() error) error {
 	return backoff.Retry(func() error {
 		err := fn()
@@ -1113,11 +1413,7 @@ func (abe *Actors) callWithBackoff(ctx context.Context, fn func() error) error {
 		case err == nil:
 			return nil
 
-		case api.IsUnknownTaskIDError(err), api.IsUnknownInstanceIDError(err):
-			log.Warnf("Ignoring complete task which no longer exists: %s", err)
-			return nil
-
-		case errors.Is(err, local.ErrAmbiguousCompletion):
+		case isUnknownTask(err), errors.Is(err, local.ErrAmbiguousCompletion):
 			return backoff.Permanent(err)
 
 		case abe.stopped.Load():
@@ -1224,12 +1520,17 @@ func (abe *Actors) OnWorkflowTaskCompletion(request *protos.WorkflowRequest, cb 
 }
 
 func (abe *Actors) ListInstanceIDs(ctx context.Context, req *protos.ListInstanceIDsRequest) (*protos.ListInstanceIDsResponse, error) {
+	if err := abe.requireActorStateStore(abe.appID); err != nil {
+		return nil, err
+	}
+
 	resp, err := list.ListInstanceIDs(ctx, list.ListOptions{
-		ComponentStore:    abe.compStore,
-		Namespace:         abe.namespace,
+		StoreResolver:     abe.actors.StateStoreResolver(),
+		WorkflowActorType: abe.workflowActorType,
 		AppID:             abe.appID,
 		PageSize:          req.PageSize,
 		ContinuationToken: req.ContinuationToken,
+		IDPrefix:          req.GetInstanceIdPrefix(),
 	})
 	if err != nil {
 		return nil, err
@@ -1280,7 +1581,7 @@ func (abe *Actors) purgeWorkflow(ctx context.Context, id api.InstanceID) error {
 
 	_, err = router.Call(ctx, req)
 	if err != nil {
-		return err
+		return abe.noWorkerError(err, "")
 	}
 
 	return nil
@@ -1293,8 +1594,7 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 
 	// Evict the resident actors first: deactivation takes the turn lock, so
 	// the purge is ordered after any in-flight turn commits and the load
-	// below covers what that turn wrote. Nothing is left serving or writing
-	// from a cache of the purged state.
+	// below covers what that turn wrote.
 	abe.haltPurgedActors(ctx, id)
 
 	astate, err := abe.actors.State(ctx)
@@ -1306,11 +1606,12 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 	}
 
 	s, err := state.LoadWorkflowState(ctx, astate, id.String(), state.Options{
-		AppID:             abe.appID,
-		Namespace:         abe.namespace,
-		WorkflowActorType: abe.workflowActorType,
-		ActivityActorType: abe.activityActorType,
-		Signer:            abe.signer,
+		AppID:               abe.appID,
+		Namespace:           abe.namespace,
+		WorkflowActorType:   abe.workflowActorType,
+		ActivityActorType:   abe.activityActorType,
+		Signer:              abe.signer,
+		AllowMissingEntries: true,
 	})
 	if err != nil {
 		// Force purge is the escape hatch for instances that cannot be
@@ -1323,10 +1624,19 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 		}
 		log.Warnf("Force purging workflow '%s' whose state failed signature verification or signing configuration checks: %v", id.String(), err)
 	}
-
-	req, err := s.GetPurgeRequest(id.String())
-	if err != nil {
-		return err
+	// A force purged instance gives its ordering key back, in whatever
+	// status: a purged instance can never report that it completed.
+	if opts := s.OrderingOptions(); opts != nil {
+		router, rerr := abe.actors.Router(ctx)
+		if rerr != nil {
+			return rerr
+		}
+		if _, rerr = ordering.Call(ctx, router, abe.orderingActorType, ordering.DoneMethod, opts.GetKey(), ordering.DoneRequest{
+			Entry:   ordering.Entry{InstanceID: id.String(), CreateExecutionID: s.Ordering.GetCreateExecutionId()},
+			Outcome: ordering.OutcomePurged,
+		}); rerr != nil {
+			return rerr
+		}
 	}
 
 	reminders, err := abe.actors.Reminders(ctx)
@@ -1339,42 +1649,82 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 		return err
 	}
 
-	return concurrency.Join(ctx,
+	deleteReminders := []concurrency.Runner{
 		func(ctx context.Context) error {
-			return astate.TransactionalStateOperation(ctx, true, req, false)
-		},
-		func(ctx context.Context) error {
-			return sched.DeleteByActorID(ctx, &actorsapi.DeleteRemindersByActorIDRequest{
+			return common.DeleteRemindersWithRetry(ctx, sched, &actorsapi.DeleteRemindersByActorIDRequest{
 				ActorType:       abe.workflowActorType,
 				ActorID:         id.String(),
 				MatchIDAsPrefix: false,
 			})
 		},
 		func(ctx context.Context) error {
-			return sched.DeleteByActorID(ctx, &actorsapi.DeleteRemindersByActorIDRequest{
+			return common.DeleteRemindersWithRetry(ctx, sched, &actorsapi.DeleteRemindersByActorIDRequest{
 				ActorType:       abe.activityActorType,
 				ActorID:         id.String() + "::",
 				MatchIDAsPrefix: true,
 			})
 		},
 		func(ctx context.Context) error {
-			return sched.DeleteByActorID(ctx, &actorsapi.DeleteRemindersByActorIDRequest{
+			return common.DeleteRemindersWithRetry(ctx, sched, &actorsapi.DeleteRemindersByActorIDRequest{
 				ActorType:       abe.retentionerActorType,
 				ActorID:         id.String(),
 				MatchIDAsPrefix: false,
 			})
 		},
-	)
+	}
+
+	// No rows: the instance never existed, or an earlier purge deleted its
+	// rows but failed to delete its reminders. Remove whatever is left in the
+	// scheduler, so force purge stays the escape hatch for that state, and
+	// report the instance as not found.
+	if s == nil {
+		if err = concurrency.Join(ctx, deleteReminders...); err != nil {
+			return err
+		}
+		return api.ErrInstanceNotFound
+	}
+
+	req, err := s.GetPurgeRequest(id.String())
+	if err != nil {
+		return err
+	}
+
+	if err = concurrency.Join(ctx, append(deleteReminders, func(ctx context.Context) error {
+		return astate.TransactionalStateOperation(ctx, true, req, false)
+	})...); err != nil {
+		return err
+	}
+
+	// Evict again now the rows are gone: a call that reached the actor
+	// between the first eviction and the delete loaded the instance back into
+	// a cache. An actor activated from here on finds no state.
+	abe.haltPurgedActors(ctx, id)
+
+	return nil
 }
 
-// haltPurgedActors evicts this instance's workflow actor from this host,
-// through the actor itself so no table-wide lock is held while it waits
-// for an in-flight turn. Best effort: force purge is the escape hatch for
-// wedged instances, so a halt that cannot take the turn lock in time is
-// logged and the purge proceeds. Activity actors are left alone: their
-// result lands on a cold workflow actor that finds no state, and halting
-// them spawns claim guards that would write after the purge.
+// haltPurgedActors evicts this instance's workflow actor from this host and,
+// when placement hosts it on another daprd, from that daprd too: a force
+// purge runs wherever it was received, and an owner left resident keeps
+// serving the purged instance from its cache. Best effort: force purge is
+// the escape hatch for wedged instances, so a halt that cannot take the turn
+// lock in time is logged and the purge proceeds. Activity actors are left
+// alone: their result lands on a cold workflow actor that finds no state, and
+// halting them spawns claim guards that would write after the purge.
+// The two target different daprds, so they run side by side and share one
+// halt budget rather than adding up.
 func (abe *Actors) haltPurgedActors(ctx context.Context, id api.InstanceID) {
+	var wg sync.WaitGroup
+	wg.Go(func() { abe.haltLocalActor(ctx, id) })
+	wg.Go(func() { abe.evictRemoteActor(ctx, id) })
+	wg.Wait()
+}
+
+// haltLocalActor deactivates the workflow actor if it is resident on this
+// host, through the actor itself so no table-wide lock is held while it waits
+// for an in-flight turn. It runs whatever placement says: during a placement
+// change the actor can still be resident here while another daprd owns it.
+func (abe *Actors) haltLocalActor(ctx context.Context, id api.InstanceID) {
 	atable, err := abe.actors.Table(ctx)
 	if err != nil || atable == nil {
 		return
@@ -1382,14 +1732,72 @@ func (abe *Actors) haltPurgedActors(ctx context.Context, id api.InstanceID) {
 	if !atable.ActorExists(abe.workflowActorType, id.String()) {
 		return
 	}
-	target, err := atable.GetOrCreate(abe.workflowActorType, id.String())
+	target, err := atable.GetOrCreate(ctx, abe.workflowActorType, id.String())
 	if err != nil {
 		log.Warnf("Force purge of '%s': cannot resolve the workflow actor to evict: %v", id, err)
 		return
 	}
 	hctx, cancel := context.WithTimeout(ctx, forcePurgeHaltTimeout)
 	defer cancel()
-	if err := target.Deactivate(hctx); err != nil {
+	if wd, ok := target.(interface{ DeactivateWorkflowDriven(context.Context) error }); ok {
+		err = wd.DeactivateWorkflowDriven(hctx)
+	} else {
+		err = target.Deactivate(hctx)
+	}
+	if err != nil {
 		log.Warnf("Force purge of '%s': failed to halt the resident actor, stale in-memory state remains until the next write or idle reap: %v", id, err)
+	}
+}
+
+// evictRemoteActor asks the daprd placement names as the workflow actor's
+// owner to deactivate it, when that is another daprd. An owner that predates
+// the eviction method refuses it, and its cache stays until the next write or
+// idle reap, as before.
+func (abe *Actors) evictRemoteActor(ctx context.Context, id api.InstanceID) {
+	placement, err := abe.actors.Placement(ctx)
+	if err != nil {
+		log.Warnf("Force purge of '%s': cannot look up the workflow actor's owner to evict it: %v", id, err)
+		return
+	}
+	if placement == nil {
+		// No placement: no other daprd can host the actor.
+		return
+	}
+
+	hctx, cancel := context.WithTimeout(ctx, forcePurgeHaltTimeout)
+	defer cancel()
+
+	lar, _, lcancel, err := placement.LookupActor(hctx, &actorsapi.LookupActorRequest{
+		ActorType: abe.workflowActorType,
+		ActorID:   id.String(),
+	})
+	if lcancel != nil {
+		lcancel(nil)
+	}
+	if errors.Is(err, messages.ErrActorNoAddress) {
+		// No daprd hosts the workflow actor type, as with no worker connected
+		// and staged operations off: there is no cache to evict.
+		log.Debugf("Force purge of '%s': no daprd hosts the workflow actor, nothing to evict: %v", id, err)
+		return
+	}
+	if err != nil {
+		log.Warnf("Force purge of '%s': cannot look up the workflow actor's owner to evict it: %v", id, err)
+		return
+	}
+	if lar.Local {
+		return
+	}
+
+	router, err := abe.actors.Router(hctx)
+	if err != nil || router == nil {
+		log.Warnf("Force purge of '%s': cannot reach the workflow actor's owner to evict it: %v", id, err)
+		return
+	}
+
+	req := internalsv1pb.
+		NewInternalInvokeRequest(todo.EvictWorkflowMethod).
+		WithActor(abe.workflowActorType, id.String())
+	if _, err := router.Call(hctx, req); err != nil {
+		log.Warnf("Force purge of '%s': failed to evict the workflow actor on the daprd that owns it, stale in-memory state remains there until the next write or idle reap: %v", id, err)
 	}
 }

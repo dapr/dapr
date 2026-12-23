@@ -14,6 +14,7 @@ limitations under the License.
 package streamer
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -22,19 +23,47 @@ import (
 )
 
 type conn struct {
-	lock             sync.RWMutex
-	streamLock       sync.Mutex
-	stream           rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server
-	closeCh          chan struct{}
+	lock       sync.RWMutex
+	streamLock sync.Mutex
+	stream     rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server
+	closeCh    chan struct{}
+	// ready is closed once the initial response is sent.
+	ready            chan struct{}
 	closed           atomic.Bool
 	connectionID     rtpubsub.ConnectionID
 	publishResponses PublishResponses
+	// inFlight holds, per event id, a channel closed when the publish
+	// waiting on that id has finished. The client names the event it
+	// processed by id only, so a second publish with the same id must wait
+	// for the first to finish rather than take over its response channel.
+	inFlight map[string]chan struct{}
 }
 
-func (c *conn) registerPublishResponse(id string) (chan *rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1, func()) {
+func (c *conn) registerPublishResponse(ctx context.Context, id string) (chan *rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1, func(), error) {
 	ch := make(chan *rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1, 1)
+	done := make(chan struct{})
 
 	c.lock.Lock()
+
+	for {
+		earlier, ok := c.inFlight[id]
+		if !ok {
+			break
+		}
+		c.lock.Unlock()
+
+		select {
+		case <-earlier:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-c.closeCh:
+			return nil, nil, rtpubsub.ErrSubscriptionClosed
+		}
+
+		c.lock.Lock()
+	}
+
+	c.inFlight[id] = done
 
 	if c.publishResponses[id] == nil {
 		c.publishResponses[id] = make(ConnectionChannel)
@@ -53,15 +82,13 @@ func (c *conn) registerPublishResponse(id string) (chan *rtv1pb.SubscribeTopicEv
 			delete(c.publishResponses, id)
 		}
 
-		c.lock.Unlock()
-		// Ensure channel is closed to prevent goroutine leaks
-		select {
-		case <-ch: // drain if there's a value
-		default:
-		}
+		delete(c.inFlight, id)
 
-		close(ch)
-	}
+		c.lock.Unlock()
+		// ch is not closed: the receive loop may still hold it from a lookup
+		// it made before this cleanup, and a send on a closed channel panics.
+		close(done)
+	}, nil
 }
 
 func (c *conn) notifyPublishResponse(resp *rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1) {
@@ -74,5 +101,11 @@ func (c *conn) notifyPublishResponse(resp *rtv1pb.SubscribeTopicEventsRequestPro
 		return
 	}
 
-	ch <- resp
+	// ch holds the one response its publish reads, so a full ch means the
+	// client sent a second response for the same id.
+	select {
+	case ch <- resp:
+	default:
+		log.Warnf("dropping a duplicate publish response for id %s ConnectionID%d", resp.GetId(), c.connectionID)
+	}
 }

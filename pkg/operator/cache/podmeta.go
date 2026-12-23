@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -43,6 +44,14 @@ type PodMetadataCacheOptions struct {
 
 // daprAnnotationPrefix is the prefix of the annotations consumed off cached pods.
 const daprAnnotationPrefix = "dapr.io/"
+
+// NotTerminatedPods selects pods which have not run to completion. A Succeeded
+// or Failed (for example evicted) pod runs no sidecar, but its object and
+// annotations can outlive a rollout for a long time.
+var NotTerminatedPods = fields.AndSelectors(
+	fields.OneTermNotEqualSelector("status.phase", string(corev1.PodSucceeded)),
+	fields.OneTermNotEqualSelector("status.phase", string(corev1.PodFailed)),
+)
 
 // podMetaDevNull is the sinkhole for non-Dapr pods, coalescing them into a single
 // cached entry (they all share this name/namespace key).
@@ -75,7 +84,7 @@ func NewPodMetadataCache(podOpts PodMetadataCacheOptions) (ctrlcache.Cache, erro
 		HTTPClient: podOpts.HTTPClient,
 		Mapper:     podOpts.Mapper,
 		ByObject: map[client.Object]ctrlcache.ByObject{
-			PodMetadataPodGVKObject(): {Transform: podMetadataTransform},
+			PodMetadataPodGVKObject(): {Transform: podMetadataTransform, Field: NotTerminatedPods},
 		},
 	}
 	if len(podOpts.Namespace) > 0 {

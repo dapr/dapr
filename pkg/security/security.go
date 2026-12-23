@@ -15,20 +15,28 @@ package security
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 
-	"github.com/spiffe/go-spiffe/v2/spiffegrpc/grpccredentials"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/healthz"
@@ -44,6 +52,18 @@ import (
 )
 
 var log = logger.NewLogger("dapr.runtime.security")
+
+func init() {
+	// jwx v3 rejects RSA keys under 2048 bits, and fails a whole JWKS that holds
+	// one key it cannot parse. With these options small RSA keys parse, and a
+	// key in a set that still cannot be parsed is kept as a jwk.UnsupportedKey,
+	// so the rest of the set works. components-contrib's common/jwkcompat sets
+	// the same options.
+	jwk.Configure(
+		jwk.WithMinRSAModulusBits(0),
+		jwk.WithStrictKeySetParsing(false),
+	)
+}
 
 // Handler implements middleware for client and server connection security.
 //
@@ -64,7 +84,8 @@ type Handler interface {
 	ControlPlaneNamespace() string
 	CurrentTrustAnchors(context.Context) ([]byte, error)
 	WithSVIDContext(context.Context) context.Context
-	FetchJWT(ctx context.Context, audience string) (string, error)
+	// MintJWT mints a new JWT SVID for the audience from Sentry.
+	MintJWT(ctx context.Context, audience string) (string, error)
 
 	MTLSEnabled() bool
 	ID() spiffeid.ID
@@ -153,8 +174,8 @@ type Options struct {
 	JwtAudiences []string
 
 	// KeyAlgorithm selects the algorithm used for the workload's private key.
-	// When nil, defaults to Ed25519. Set to a pointer to
-	// spiffe.KeyAlgorithmRSA for components whose certificates are consumed by
+	// When nil, defaults to spiffe.DefaultKeyAlgorithm. Set to a pointer to
+	// an RSA algorithm for components whose certificates are consumed by
 	// the Kubernetes API server (i.e. admission webhook serving), since some
 	// cloud distributions reject Ed25519 keys for that purpose.
 	KeyAlgorithm *spiffe.KeyAlgorithm
@@ -200,9 +221,13 @@ func New(ctx context.Context, opts Options) (Provider, error) {
 	// Always request certificates from Sentry if mTLS is enabled or running in
 	// Kubernetes. In Kubernetes, Daprd always communicates mTLS with the control
 	// plane.
-	var spf *spiffe.SPIFFE
+	requestCerts := opts.MTLSEnabled || opts.Mode == modes.KubernetesMode
 	var trustAnchors trustanchors.Interface
-	if opts.MTLSEnabled || opts.Mode == modes.KubernetesMode {
+	if requestCerts {
+		if err = checkHybridKeyExchange(); err != nil {
+			return nil, err
+		}
+
 		trustAnchors = opts.OverrideTrustAnchors
 		if trustAnchors == nil {
 			if len(opts.TrustAnchors) > 0 && opts.TrustAnchorsFile != nil {
@@ -242,8 +267,20 @@ func New(ctx context.Context, opts Options) (Provider, error) {
 				})
 			}
 		}
+	}
 
+	sec := &security{
+		trustAnchors:            trustAnchors,
+		mtls:                    opts.MTLSEnabled,
+		controlPlaneTrustDomain: cptd,
+		controlPlaneNamespace:   opts.ControlPlaneNamespace,
+		identityDir:             opts.WriteIdentityToFile,
+		trustAnchorsFile:        opts.TrustAnchorsFile,
+	}
+
+	if requestCerts {
 		var reqFn spiffe.RequestSVIDFn
+		var jwtReqFn spiffe.RequestJWTSVIDFn
 		if opts.OverrideCertRequestFn != nil {
 			reqFn = opts.OverrideCertRequestFn
 		} else {
@@ -252,9 +289,18 @@ func New(ctx context.Context, opts Options) (Provider, error) {
 				return nil, err
 			}
 		}
-		spf = spiffe.New(spiffe.Options{
+		// The JWT request function dials Sentry with sec's X.509 SVID, which
+		// is only read once the identity has been fetched. It is built even
+		// when the certificate request is overridden, because the minted JWT
+		// SVID only depends on that identity.
+		jwtReqFn, err = newJWTRequestFn(opts, sec, cptd)
+		if err != nil {
+			return nil, err
+		}
+		sec.spiffe = spiffe.New(spiffe.Options{
 			Log:                 log,
 			RequestSVIDFn:       reqFn,
+			RequestJWTSVIDFn:    jwtReqFn,
 			WriteIdentityToFile: opts.WriteIdentityToFile,
 			TrustAnchors:        trustAnchors,
 			KeyAlgorithm:        opts.KeyAlgorithm,
@@ -266,15 +312,7 @@ func New(ctx context.Context, opts Options) (Provider, error) {
 	return &provider{
 		htarget: htarget,
 		readyCh: make(chan struct{}),
-		sec: &security{
-			trustAnchors:            trustAnchors,
-			spiffe:                  spf,
-			mtls:                    opts.MTLSEnabled,
-			controlPlaneTrustDomain: cptd,
-			controlPlaneNamespace:   opts.ControlPlaneNamespace,
-			identityDir:             opts.WriteIdentityToFile,
-			trustAnchorsFile:        opts.TrustAnchorsFile,
-		},
+		sec:     sec,
 	}, nil
 }
 
@@ -295,7 +333,18 @@ func (p *provider) Run(ctx context.Context) error {
 	}
 
 	return concurrency.NewRunnerManager(
-		p.sec.spiffe.Run,
+		func(ctx context.Context) error {
+			// A shutdown that interrupts the identity fetch, for example a
+			// signal while a SIGHUP restart starts, is not a failure: the
+			// cancelled gRPC call does not wrap context.Canceled.
+			if err := p.sec.spiffe.Run(ctx); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return err
+			}
+			return nil
+		},
 		p.sec.trustAnchors.Run,
 		func(ctx context.Context) error {
 			if err := p.sec.spiffe.Ready(ctx); err != nil {
@@ -338,7 +387,7 @@ func (s *security) GRPCDialOptionMTLS(appID spiffeid.ID) grpc.DialOption {
 	}
 
 	return grpc.WithTransportCredentials(
-		grpccredentials.MTLSClientCredentials(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(appID)),
+		credentials.NewTLS(hybridOnly(tlsconfig.MTLSClientConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(appID)))),
 	)
 }
 
@@ -352,15 +401,18 @@ func (s *security) GRPCServerOptionMTLS() grpc.ServerOption {
 	return grpc.Creds(
 		// TODO: It would be better if we could give a subset of trust domains in
 		// which this server authorizes.
-		grpccredentials.MTLSServerCredentials(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeAny()),
+		credentials.NewTLS(hybridOnly(tlsconfig.MTLSServerConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeAny()))),
 	)
 }
 
-// GRPCServerOptionNoClientAuth returns a gRPC server option which instruments
-// authentication of clients using the current trust anchors. Doesn't require
-// clients to present a certificate.
+// GRPCServerOptionNoClientAuth returns a gRPC server option which serves the
+// current signed certificate. Clients may present a certificate but are not
+// required to; a presented certificate is not verified, and is available to
+// handlers through credentials.TLSInfo for them to verify.
 func (s *security) GRPCServerOptionNoClientAuth() grpc.ServerOption {
-	return grpc.Creds(grpccredentials.TLSServerCredentials(s.spiffe.X509SVIDSource()))
+	cfg := hybridOnly(tlsconfig.TLSServerConfig(s.spiffe.X509SVIDSource()))
+	cfg.ClientAuth = tls.RequestClientCert
+	return grpc.Creds(credentials.NewTLS(cfg))
 }
 
 // GRPCDialOptionMTLSUnknownTrustDomain returns a gRPC dial option which
@@ -382,7 +434,7 @@ func (s *security) GRPCDialOptionMTLSUnknownTrustDomain(ns, appID string) grpc.D
 	}
 
 	return grpc.WithTransportCredentials(
-		grpccredentials.MTLSClientCredentials(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AdaptMatcher(matcher)),
+		credentials.NewTLS(hybridOnly(tlsconfig.MTLSClientConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AdaptMatcher(matcher)))),
 	)
 }
 
@@ -428,7 +480,7 @@ func (s *security) NetListenerID(lis net.Listener, id spiffeid.ID) net.Listener 
 		return lis
 	}
 	return tls.NewListener(lis,
-		tlsconfig.MTLSServerConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(id)),
+		hybridOnly(tlsconfig.MTLSServerConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(id))),
 	)
 }
 
@@ -436,13 +488,16 @@ func (s *security) NetListenerID(lis net.Listener, id spiffeid.ID) net.Listener 
 // signed client certificate. Authorizes server matches against the given
 // SPIFFE ID.
 func (s *security) NetDialerID(ctx context.Context, spiffeID spiffeid.ID, timeout time.Duration) func(string, string) (net.Conn, error) {
-	if !s.mtls {
-		return (&net.Dialer{Timeout: timeout, Cancel: ctx.Done()}).Dial
+	dial := (&net.Dialer{Timeout: timeout}).DialContext
+	if s.mtls {
+		dial = (&tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: timeout},
+			Config:    hybridOnly(tlsconfig.MTLSClientConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(spiffeID))),
+		}).DialContext
 	}
-	return (&tls.Dialer{
-		NetDialer: (&net.Dialer{Timeout: timeout, Cancel: ctx.Done()}),
-		Config:    tlsconfig.MTLSClientConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(spiffeID)),
-	}).Dial
+	return func(network, addr string) (net.Conn, error) {
+		return dial(ctx, network, addr)
+	}
 }
 
 // MTLSEnabled returns true if mTLS is enabled.
@@ -456,7 +511,83 @@ func (s *security) MTLSClientConfig(id spiffeid.ID) *tls.Config {
 		return nil
 	}
 
-	return tlsconfig.MTLSClientConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(id))
+	return hybridOnly(tlsconfig.MTLSClientConfig(s.spiffe.X509SVIDSource(), s.trustAnchors, tlsconfig.AuthorizeID(id)))
+}
+
+// hybridGroups are all hybrid groups Go supports, so a peer which prefers a
+// NIST curve hybrid can still negotiate. A variable so tests can make the
+// startup probe fail.
+var hybridGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
+
+// hybridOnly restricts a Dapr to Dapr TLS config to TLS 1.3 with a
+// post-quantum hybrid key exchange.
+func hybridOnly(cfg *tls.Config) *tls.Config {
+	groups := hybridGroups
+	cfg.MinVersion = tls.VersionTLS13
+	cfg.CurvePreferences = groups
+	// Go only reports "handshake failure" to both sides, so say why here.
+	cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		tls13 := slices.Contains(hello.SupportedVersions, tls.VersionTLS13)
+		if !tls13 || !slices.ContainsFunc(hello.SupportedCurves, func(c tls.CurveID) bool { return slices.Contains(groups, c) }) {
+			warnRefusedHello(hello, tls13)
+		}
+		return nil, nil
+	}
+	return cfg
+}
+
+// A refused ClientHello is logged before its sender is authenticated, so the
+// warning is limited to one per interval and to the first groups offered.
+var (
+	refusedHelloLogInterval = 10 * time.Second
+	lastRefusedHelloLog     atomic.Int64
+)
+
+const refusedHelloLogGroups = 16
+
+func warnRefusedHello(hello *tls.ClientHelloInfo, tls13 bool) {
+	now := time.Now().UnixNano()
+	last := lastRefusedHelloLog.Load()
+	if (last != 0 && now-last < int64(refusedHelloLogInterval)) || !lastRefusedHelloLog.CompareAndSwap(last, now) {
+		return
+	}
+
+	groups, more := hello.SupportedCurves, ""
+	if len(groups) > refusedHelloLogGroups {
+		more = fmt.Sprintf(" and %d more", len(groups)-refusedHelloLogGroups)
+		groups = groups[:refusedHelloLogGroups]
+	}
+	log.Warnf("Refusing TLS handshake from %s: Dapr mTLS requires TLS 1.3 with a post-quantum hybrid key exchange (peer built with Go 1.24 or later), peer offers TLS 1.3: %t, key exchange groups: %v%s. This warning is logged at most once every %s",
+		hello.Conn.RemoteAddr(), tls13, groups, more, refusedHelloLogInterval)
+}
+
+// checkHybridKeyExchange handshakes with itself in memory to fail fast when
+// this process cannot negotiate any hybrid group, for example a build whose
+// crypto module does not offer them. Otherwise every mTLS connection fails
+// later with a handshake error.
+func checkHybridKeyExchange() error {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Minute)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		return err
+	}
+
+	cliConn, srvConn := net.Pipe()
+	defer cliConn.Close()
+	defer srvConn.Close()
+	go tls.Server(srvConn, hybridOnly(&tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	})).Handshake()
+
+	//nolint:gosec
+	if err := tls.Client(cliConn, hybridOnly(&tls.Config{InsecureSkipVerify: true})).Handshake(); err != nil {
+		return fmt.Errorf("mTLS requires TLS 1.3 with a post-quantum hybrid key exchange, which this process cannot negotiate: %w", err)
+	}
+	return nil
 }
 
 // CurrentNamespace returns the namespace of this workload.
@@ -501,17 +632,27 @@ func (s *security) WithSVIDContext(ctx context.Context) context.Context {
 	return spiffecontext.WithSpiffe(ctx, s.spiffe)
 }
 
-func (s *security) FetchJWT(ctx context.Context, audience string) (string, error) {
+func (s *security) MintJWT(ctx context.Context, audience string) (string, error) {
 	if s.spiffe == nil {
 		return "", errors.New("SPIFFE JWT auth is configured but security is disabled")
 	}
-	jwtSource := s.spiffe.JWTSVIDSource()
-	if jwtSource == nil {
-		return "", errors.New("SPIFFE JWT source not available")
+	minter := s.spiffe.JWTSVIDMinter()
+	if minter == nil {
+		return "", errors.New("minting SPIFFE JWT SVIDs is not configured")
 	}
-	svid, err := jwtSource.FetchJWTSVID(ctx, jwtsvid.Params{Audience: audience})
+	svid, err := minter.MintJWTSVID(ctx, jwtsvid.Params{Audience: audience})
+	if status.Code(err) == codes.Unimplemented {
+		// Sentry is older than daprd and cannot mint on demand. Use the JWT SVID
+		// it issued with the X.509 SVID, for an audience requested at startup
+		// with --sentry-request-jwt-audiences.
+		cached, ferr := s.spiffe.JWTSVIDSource().FetchJWTSVID(ctx, jwtsvid.Params{Audience: audience})
+		if ferr != nil {
+			return "", fmt.Errorf("failed to mint SPIFFE JWT SVID: %w, and no JWT SVID was issued at startup for the audience: %w", err, ferr)
+		}
+		return cached.Marshal(), nil
+	}
 	if err != nil {
-		return "", fmt.Errorf("failed to fetch SPIFFE JWT SVID: %w", err)
+		return "", fmt.Errorf("failed to mint SPIFFE JWT SVID: %w", err)
 	}
 	return svid.Marshal(), nil
 }

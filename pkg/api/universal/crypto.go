@@ -18,8 +18,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
-
 	contribCrypto "github.com/dapr/components-contrib/crypto"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/resiliency"
@@ -33,7 +31,7 @@ type subtleWrapKeyRes struct {
 
 func (a *Universal) CryptoGetWrapKeyFn(ctx context.Context, componentName string, component contribCrypto.SubtleCrypto) encv1.WrapKeyFn {
 	return func(plaintextKeyBytes []byte, algorithm, keyName string, nonce []byte) (wrappedKey []byte, tag []byte, err error) {
-		plaintextKey, err := jwk.FromRaw(plaintextKeyBytes)
+		plaintextKey, err := contribCrypto.ImportJWK(plaintextKeyBytes)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to import key: %w", err)
 		}
@@ -59,11 +57,11 @@ func (a *Universal) CryptoGetWrapKeyFn(ctx context.Context, componentName string
 
 func (a *Universal) CryptoGetUnwrapKeyFn(ctx context.Context, componentName string, component contribCrypto.SubtleCrypto) encv1.UnwrapKeyFn {
 	return func(wrappedKey []byte, algorithm, keyName string, nonce, tag []byte) (plaintextKeyBytes []byte, err error) {
-		policyRunner := resiliency.NewRunner[jwk.Key](ctx,
+		policyRunner := resiliency.NewRunner[contribCrypto.JWK](ctx,
 			a.resiliency.ComponentOutboundPolicy(componentName, resiliency.Crypto),
 		)
 		start := time.Now()
-		plaintextKey, err := policyRunner(func(ctx context.Context) (jwk.Key, error) {
+		plaintextKey, err := policyRunner(func(ctx context.Context) (contribCrypto.JWK, error) {
 			return component.UnwrapKey(ctx, wrappedKey, algorithm, keyName, nonce, tag, nil)
 		})
 		elapsed := diag.ElapsedSince(start)
@@ -74,7 +72,7 @@ func (a *Universal) CryptoGetUnwrapKeyFn(ctx context.Context, componentName stri
 			return nil, err
 		}
 
-		err = plaintextKey.Raw(&plaintextKeyBytes)
+		err = contribCrypto.ExportJWK(plaintextKey, &plaintextKeyBytes)
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract key: %w", err)
 		}

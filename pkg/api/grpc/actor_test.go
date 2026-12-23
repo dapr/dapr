@@ -15,6 +15,8 @@ package grpc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,10 +27,15 @@ import (
 
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
+	"github.com/dapr/dapr/pkg/actors/router"
+	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	"github.com/dapr/dapr/pkg/actors/state"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
 	"github.com/dapr/dapr/pkg/api/universal"
+	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
+	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	runtimev1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
+	"github.com/dapr/dapr/pkg/resiliency"
 )
 
 func TestGetActorState(t *testing.T) {
@@ -144,6 +151,7 @@ func TestInvokeActorRejectsInternalActorType(t *testing.T) {
 	client := runtimev1pb.NewDaprClient(clientConn)
 
 	for _, actorType := range []string{
+		"dapr.internal",
 		"dapr.internal.default.fakeAPI.workflow",
 		"dapr.internal.default.fakeAPI.activity",
 		"dapr.internal.default.fakeAPI.executor",
@@ -158,6 +166,108 @@ func TestInvokeActorRejectsInternalActorType(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, codes.PermissionDenied, status.Code(err))
 			assert.Contains(t, err.Error(), "reserved for the Dapr workflow runtime")
+		})
+	}
+}
+
+// TestBareInternalActorTypeReserved checks that the bare actor type
+// "dapr.internal", with no trailing dot, is reserved on every actor API, not
+// only the types under the "dapr.internal." prefix.
+func TestBareInternalActorTypeReserved(t *testing.T) {
+	api := &api{
+		Universal: universal.New(universal.Options{
+			AppID:  "fakeAPI",
+			Actors: actorsfake.New(),
+		}),
+	}
+	lis := startDaprAPIServer(t, api, "")
+
+	clientConn := createTestClient(lis)
+	defer clientConn.Close()
+
+	client := runtimev1pb.NewDaprClient(clientConn)
+	const actorType = "dapr.internal"
+
+	calls := map[string]func(context.Context) error{
+		"GetActorState": func(ctx context.Context) error {
+			_, err := client.GetActorState(ctx, &runtimev1pb.GetActorStateRequest{ActorType: actorType, ActorId: "id", Key: "k"})
+			return err
+		},
+		"ExecuteActorStateTransaction": func(ctx context.Context) error {
+			_, err := client.ExecuteActorStateTransaction(ctx, &runtimev1pb.ExecuteActorStateTransactionRequest{ActorType: actorType, ActorId: "id"})
+			return err
+		},
+		"RegisterActorReminder": func(ctx context.Context) error {
+			_, err := client.RegisterActorReminder(ctx, &runtimev1pb.RegisterActorReminderRequest{ActorType: actorType, ActorId: "id", Name: "r"})
+			return err
+		},
+		"UnregisterActorReminder": func(ctx context.Context) error {
+			_, err := client.UnregisterActorReminder(ctx, &runtimev1pb.UnregisterActorReminderRequest{ActorType: actorType, ActorId: "id", Name: "r"})
+			return err
+		},
+		"RegisterActorTimer": func(ctx context.Context) error {
+			_, err := client.RegisterActorTimer(ctx, &runtimev1pb.RegisterActorTimerRequest{ActorType: actorType, ActorId: "id", Name: "t"})
+			return err
+		},
+		"UnregisterActorTimer": func(ctx context.Context) error {
+			_, err := client.UnregisterActorTimer(ctx, &runtimev1pb.UnregisterActorTimerRequest{ActorType: actorType, ActorId: "id", Name: "t"})
+			return err
+		},
+	}
+
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call(t.Context())
+			require.Error(t, err)
+			assert.Equal(t, codes.PermissionDenied, status.Code(err))
+			assert.Contains(t, err.Error(), "reserved for the Dapr workflow runtime")
+		})
+	}
+}
+
+func TestActorCallContextError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		code codes.Code
+	}{
+		"deadline exceeded":         {err: context.DeadlineExceeded, code: codes.DeadlineExceeded},
+		"wrapped deadline exceeded": {err: fmt.Errorf("failed to lookup actor: %w", context.DeadlineExceeded), code: codes.DeadlineExceeded},
+		// daprd cancels calls internally (dissemination, shutdown); the caller
+		// did not cancel, so that stays an internal error.
+		"wrapped canceled": {err: fmt.Errorf("failed to lookup actor: %w", context.Canceled), code: codes.Internal},
+		"other error":      {err: errors.New("boom"), code: codes.Internal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &api{
+				Universal: universal.New(universal.Options{
+					AppID:      "fakeAPI",
+					Resiliency: resiliency.New(nil),
+					Actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+						return routerfake.New().WithCallFn(func(context.Context, *internalv1pb.InternalInvokeRequest) (*internalv1pb.InternalInvokeResponse, error) {
+							return nil, tc.err
+						}), nil
+					}),
+				}),
+			}
+
+			lis := startDaprAPIServer(t, api, "")
+			conn := createTestClient(lis)
+			defer conn.Close()
+			_, err := runtimev1pb.NewDaprClient(conn).InvokeActor(t.Context(), &runtimev1pb.InvokeActorRequest{
+				ActorType: "mytype", ActorId: "1", Method: "foo",
+			})
+			assert.Equal(t, tc.code, status.Code(err), "InvokeActor: %v", err)
+
+			server, ilis := startInternalServer(api)
+			defer server.Stop()
+			iconn := createTestClient(ilis)
+			defer iconn.Close()
+			_, err = internalv1pb.NewServiceInvocationClient(iconn).CallActor(t.Context(), &internalv1pb.InternalInvokeRequest{
+				Ver:     internalv1pb.APIVersion_V1,
+				Actor:   &internalv1pb.Actor{ActorType: "mytype", ActorId: "1"},
+				Message: &commonv1pb.InvokeRequest{Method: "foo"},
+			})
+			assert.Equal(t, tc.code, status.Code(err), "CallActor: %v", err)
 		})
 	}
 }

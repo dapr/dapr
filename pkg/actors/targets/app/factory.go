@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"k8s.io/utils/clock"
 
 	"github.com/dapr/dapr/pkg/actors/api"
@@ -33,6 +34,7 @@ import (
 	"github.com/dapr/dapr/pkg/channel"
 	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
+	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
 	"github.com/dapr/kit/concurrency/slice"
 	"github.com/dapr/kit/events/queue"
@@ -117,8 +119,11 @@ func (f *factory) GetOrCreate(actorID string) targets.Interface {
 
 	a, ok := f.table.Load(actorID)
 	if !ok {
-		newApp := f.initApp(actorID)
-		a, _ = f.table.LoadOrStore(actorID, newApp)
+		var loaded bool
+		a, loaded = f.table.LoadOrStore(actorID, f.initApp(actorID))
+		if !loaded {
+			f.idlerQueue.Enqueue(a.(*app))
+		}
 	}
 
 	aa := a.(*app)
@@ -128,9 +133,10 @@ func (f *factory) GetOrCreate(actorID string) targets.Interface {
 
 func (f *factory) initApp(actorID string) *app {
 	app := &app{
-		actorID: actorID,
-		factory: f,
-		clock:   f.clock,
+		actorID:      actorID,
+		activationMD: &internalv1pb.ListStringValue{Values: []string{uuid.New().String()}},
+		factory:      f,
+		clock:        f.clock,
 		lock: lock.New(lock.Options{
 			ActorType:   f.actorType,
 			ConfigStore: f.reentrancy,
@@ -139,15 +145,23 @@ func (f *factory) initApp(actorID string) *app {
 
 	app.idleAt.Store(new(f.clock.Now().Add(f.idleTimeout)))
 
-	f.idlerQueue.Enqueue(app)
-
 	return app
 }
 
 func (f *factory) HaltAll(ctx context.Context) error {
 	f.lock.Lock()
 	defer f.lock.Unlock()
-	return f.haltActors(ctx, func(actorID string) bool {
+	return f.haltActors(ctx, true, func(actorID string) bool {
+		return false
+	})
+}
+
+// DeactivateAll halts every actor like HaltAll, without recording them as
+// rebalanced: they stay hosted here and reactivate on their next call.
+func (f *factory) DeactivateAll(ctx context.Context) error {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	return f.haltActors(ctx, false, func(actorID string) bool {
 		return false
 	})
 }
@@ -155,7 +169,7 @@ func (f *factory) HaltAll(ctx context.Context) error {
 func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorRequest) bool) error {
 	f.lock.Lock()
 	defer f.lock.Unlock()
-	return f.haltActors(ctx, func(actorID string) bool {
+	return f.haltActors(ctx, true, func(actorID string) bool {
 		return fn(&api.LookupActorRequest{
 			ActorType: f.actorType,
 			ActorID:   actorID,
@@ -163,7 +177,9 @@ func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorReq
 	})
 }
 
-func (f *factory) haltActors(ctx context.Context, fn func(string) bool) error {
+// haltActors halts the actors fn does not keep. rebalanced records each halt
+// in the rebalanced actors metric.
+func (f *factory) haltActors(ctx context.Context, rebalanced bool, fn func(string) bool) error {
 	var wg sync.WaitGroup
 	errs := slice.New[error]()
 
@@ -177,7 +193,7 @@ func (f *factory) haltActors(ctx context.Context, fn func(string) bool) error {
 		wg.Add(1)
 		go func(aa *app) {
 			defer wg.Done()
-			errs.Append(f.halt(ctx, aa))
+			errs.Append(f.halt(ctx, aa, rebalanced))
 		}(aa)
 
 		return true
@@ -212,16 +228,18 @@ func (f *factory) handleIdleActor(target *app) {
 
 	log.Debugf("Actor %s is idle, deactivating", target.Key())
 
-	if err := f.halt(ctx, target); err != nil {
+	if err := f.halt(ctx, target, true); err != nil {
 		log.Errorf("Failed to halt actor %s: %s", target.Key(), err)
 		return
 	}
 }
 
-func (f *factory) halt(ctx context.Context, app *app) error {
+func (f *factory) halt(ctx context.Context, app *app, rebalanced bool) error {
 	key := app.Key()
 
-	diag.DefaultMonitoring.ActorRebalanced(app.Type())
+	if rebalanced {
+		diag.DefaultMonitoring.ActorRebalanced(app.Type())
+	}
 
 	log.Debugf("Halting actor '%s'", key)
 

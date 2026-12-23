@@ -50,6 +50,7 @@ type exporter struct {
 	listenAddress string
 	logger        logger.Logger
 	htarget       healthz.Target
+	handlers      map[string]http.Handler
 }
 
 // New creates new metrics Exporter instance with given options.
@@ -62,6 +63,7 @@ func New(opts Options) Exporter {
 		enabled:       opts.Enabled,
 		port:          opts.Port,
 		listenAddress: opts.ListenAddress,
+		handlers:      opts.Handlers,
 	}
 }
 
@@ -110,13 +112,16 @@ func (e *exporter) Start(ctx context.Context) error {
 	// (etcd_*, grpc_*, go_*, process_*) on the metrics endpoint without ever
 	// registering on the default registry, keeping restarts of this exporter
 	// in the same process safe.
-	mux.Handle(defaultMetricsPath, promhttp.HandlerFor(
+	mux.Handle(http.MethodGet+" "+defaultMetricsPath, promhttp.HandlerFor(
 		prom.Gatherers{reg, prom.DefaultGatherer},
 		promhttp.HandlerOpts{
 			ErrorHandling: promhttp.ContinueOnError,
 			ErrorLog:      promErrorLogger{e.logger},
 		},
 	))
+	for path, handler := range e.handlers {
+		mux.Handle(http.MethodGet+" "+path, handler)
+	}
 
 	server := &http.Server{
 		Handler:     mux,
@@ -143,7 +148,14 @@ func (e *exporter) Start(ctx context.Context) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
-	return errors.Join(server.Shutdown(ctx), err, <-errCh)
+	serr := server.Shutdown(ctx)
+	if serr != nil {
+		// Clients control how long their requests stay in flight, so they must
+		// not be able to make shutdown fail. Close what is left and carry on.
+		e.logger.Warnf("metrics server did not shut down gracefully, closing remaining connections: %v", serr)
+		serr = server.Close()
+	}
+	return errors.Join(serr, err, <-errCh)
 }
 
 // promErrorLogger adapts the dapr logger to the promhttp.Logger interface.

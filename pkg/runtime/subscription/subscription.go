@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
+
 	contribContenttype "github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	contribpubsub "github.com/dapr/components-contrib/pubsub"
@@ -104,7 +106,7 @@ const (
 )
 
 func New(opts Options) (*Subscription, error) {
-	allowed := rtpubsub.IsOperationAllowed(opts.Topic, opts.PubSub, opts.PubSub.ScopedSubscriptions)
+	allowed := rtpubsub.IsSubscriptionAllowed(opts.Topic, opts.Route.Metadata, opts.PubSub)
 	if !allowed {
 		return nil, fmt.Errorf("subscription to topic '%s' on pubsub '%s' is not allowed", opts.Topic, opts.PubSubName)
 	}
@@ -203,6 +205,12 @@ func New(opts Options) (*Subscription, error) {
 			msgTopic = strings.Replace(msgTopic, s.namespace, "", 1)
 		}
 
+		if !rtpubsub.IsDeliveryAllowed(s.topic, msgTopic, s.pubsub) {
+			log.Debugf("dropping message from protected topic %s received by subscription to topic %s on pubsub %s", msgTopic, s.topic, name)
+			diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
+			return nil
+		}
+
 		rawPayload, err := metadata.IsRawPayload(route.Metadata)
 		if err != nil {
 			log.Errorf("error deserializing pubsub metadata: %s", err)
@@ -295,6 +303,13 @@ func New(opts Options) (*Subscription, error) {
 				return err
 			}
 
+			// A JSON `null` body (e.g. a Kafka tombstone) decodes without
+			// error into a nil map; allocate one so the tracing fallback
+			// below can write into it.
+			if cloudEvent == nil {
+				cloudEvent = make(map[string]any)
+			}
+
 			// fallback to message metadata to propagate the tracing information
 			if _, ok := cloudEvent[contribpubsub.TraceIDField]; !ok {
 				if traceid, ok := msg.Metadata[contribpubsub.TraceIDField]; ok {
@@ -365,17 +380,24 @@ func New(opts Options) (*Subscription, error) {
 		}
 
 		sm := &rtpubsub.SubscribedMessage{
-			CloudEvent:   cloudEvent,
-			Data:         data,
-			Topic:        msgTopic,
-			Metadata:     msg.Metadata,
-			Path:         routePath,
-			PubSub:       name,
-			SubscriberID: s.connectionID,
+			CloudEvent:        cloudEvent,
+			Data:              data,
+			Topic:             msgTopic,
+			SubscriptionTopic: s.topic,
+			Metadata:          msg.Metadata,
+			Path:              routePath,
+			PubSub:            name,
+			SubscriberID:      s.connectionID,
 		}
 		policyRunner := resiliency.NewRunner[any](ctx, policyDef)
 		_, err = policyRunner(func(ctx context.Context) (any, error) {
 			pErr := s.postman.Deliver(ctx, sm)
+			if errors.Is(pErr, rtpubsub.ErrSubscriptionClosed) {
+				// Retrying cannot reach a closed stream, and a later attempt,
+				// such as one an open circuit breaker rejects, would replace
+				// the closure that leaves the message for redelivery.
+				return nil, backoff.Permanent(pErr)
+			}
 
 			var rErr *rterrors.RetriableError
 			if errors.As(pErr, &rErr) {

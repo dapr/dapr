@@ -25,9 +25,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -209,7 +209,7 @@ func (j *jwks) signJWT(t *testing.T, jwkPriv jwk.Key, id string) []byte {
 		Build()
 	require.NoError(t, err)
 
-	signed, err := jwt.Sign(token, jwt.WithKey(jwa.EdDSA, jwkPriv))
+	signed, err := jwt.Sign(token, jwt.WithKey(jwa.EdDSA(), jwkPriv))
 	require.NoError(t, err)
 
 	return signed
@@ -222,7 +222,7 @@ func (j *jwks) genPrivateJWK(t *testing.T) (jwk.Key, []byte) {
 	_, privK, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	jwtSigningKeyPriv, err := jwk.FromRaw(privK)
+	jwtSigningKeyPriv, err := jwk.Import(privK)
 	require.NoError(t, err)
 
 	jwtSigningKeyPriv.Set("kid", "mykey")

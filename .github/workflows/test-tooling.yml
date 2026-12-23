@@ -25,13 +25,13 @@ jobs:
         os:
           - "ubuntu-latest"
           - "windows-latest"
-          # TODO: @joshvanl Upgrade to latest once dns is fixed.
-          - "macos-14"
+          # macos-14 retired 2026-11-02. TODO: @joshvanl Upgrade to latest once mDNS is fixed.
+          - "macos-15"
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     env:
-      GOLANGCILINT_VER: "v2.10.1" # Make sure to bump /.build-tools/cmd/check-lint-version_test.go
+      GOLANGCILINT_VER: "v2.14.0" # Make sure to bump /.build-tools/cmd/check-lint-version_test.go
 
     steps:
       - name: Checkout
@@ -47,8 +47,14 @@ jobs:
         working-directory: ./.build-tools
         run: go mod tidy
 
+      # install.sh needs unzip on Windows, which the windows-latest image no
+      # longer ships. The action unpacks the release itself.
       - name: Install Linter
-        run: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b "$(go env GOPATH)/bin" ${{ env.GOLANGCILINT_VER }} 
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: ${{ env.GOLANGCILINT_VER }}
+          install-only: true
+          skip-cache: true
 
       - name: Test
         working-directory: ./.build-tools

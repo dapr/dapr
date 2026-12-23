@@ -110,4 +110,28 @@ func TestGetByKey(t *testing.T) {
 			assert.Equal(t, connB, got)
 		}
 	})
+
+	t.Run("table is built on lookup, not on host changes", func(t *testing.T) {
+		t.Parallel()
+		i := newInstance()
+
+		addrA, addrB := "10.0.0.1:50002", "10.0.0.2:50002"
+		connA, connB := fakeLoop(), fakeLoop()
+		cancelA := i.add("t1", connA, &addrA)
+		i.add("t1", connB, &addrB)
+		assert.Nil(t, i.entries["t1"].table, "adding hosts must not build the table")
+
+		_, ok := i.getByKey("t1", "a")
+		require.True(t, ok)
+		table := i.entries["t1"].table
+		require.NotNil(t, table)
+		assert.True(t, table.Equal(rendezvous.New([]string{addrA, addrB})))
+
+		_, ok = i.getByKey("t1", "b")
+		require.True(t, ok)
+		assert.Same(t, table, i.entries["t1"].table, "unchanged host set must reuse the table")
+
+		cancelA()
+		assert.Nil(t, i.entries["t1"].table, "removing a host must only invalidate the table")
+	})
 }

@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
+	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 )
 
 // GetReminderRequest is the request object to get an existing reminder.
@@ -32,8 +33,6 @@ type GetReminderRequest struct {
 }
 
 // CreateReminderRequest is the request object to create a new reminder.
-//
-//nolint:recvcheck
 type CreateReminderRequest struct {
 	Name      string
 	ActorType string
@@ -50,6 +49,15 @@ type CreateReminderRequest struct {
 	// at the scheduler level. For activities this is the activity name, for
 	// workflows this is the workflow name.
 	ConcurrencyKey *string `json:"-"`
+
+	// Pull asks the scheduler to deliver the reminder to any sidecar hosting
+	// the actor type that has a free per-stream slot, to be executed there
+	// rather than on the placement owner. Used by pull-dispatched activities.
+	Pull bool `json:"-"`
+
+	// Order among waiting pull triggers.
+	PriorityLevel  schedulerv1pb.PriorityLevel `json:"-"`
+	FairnessWeight uint32                      `json:"-"`
 }
 
 // ActorKey returns the key of the actor for this reminder.
@@ -92,7 +100,7 @@ func (req *CreateReminderRequest) UnmarshalJSON(data []byte) error {
 		createReminderAlias: (*createReminderAlias)(req),
 	}
 
-	err := json.Unmarshal(data, &m)
+	err := json.Unmarshal(data, m)
 	if err != nil {
 		return err
 	}
@@ -110,8 +118,6 @@ func (req *CreateReminderRequest) UnmarshalJSON(data []byte) error {
 }
 
 // CreateTimerRequest is the request object to create a new timer.
-//
-//nolint:recvcheck
 type CreateTimerRequest struct {
 	Name      string
 	ActorType string
@@ -163,7 +169,7 @@ func (req *CreateTimerRequest) UnmarshalJSON(data []byte) error {
 		createTimerAlias: (*createTimerAlias)(req),
 	}
 
-	err := json.Unmarshal(data, &m)
+	err := json.Unmarshal(data, m)
 	if err != nil {
 		return err
 	}

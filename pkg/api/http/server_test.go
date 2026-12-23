@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -274,6 +275,21 @@ func TestUnescapeRequestParametersHandler(t *testing.T) {
 				"parameterName":          "actorType",
 				"parameterValue":         "my%20actor",
 				"expectedParameterValue": "my actor",
+			},
+			{
+				"parameterName":          binaryStoreFileNameParam,
+				"parameterValue":         "c++.txt",
+				"expectedParameterValue": "c++.txt",
+			},
+			{
+				"parameterName":          binaryStoreFileNameParam,
+				"parameterValue":         "file%20name.txt",
+				"expectedParameterValue": "file name.txt",
+			},
+			{
+				"parameterName":          binaryStoreFileNameParam,
+				"parameterValue":         "path%2Ffile.txt",
+				"expectedParameterValue": "path/file.txt",
 			},
 		}
 		srv := newServer()
@@ -545,5 +561,52 @@ func TestClose(t *testing.T) {
 		require.NoError(t, server.StartNonBlocking(t.Context()))
 		dapr_testing.WaitForListeningAddress(t, 5*time.Second, fmt.Sprintf("127.0.0.1:%d", port))
 		require.NoError(t, server.Close())
+	})
+
+	t.Run("test close does not wait for a connection that sent no request", func(t *testing.T) {
+		port, err := freeport.GetFreePort()
+		require.NoError(t, err)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		serverConfig := ServerConfig{
+			AppID:              "test",
+			HostAddress:        "127.0.0.1",
+			Port:               port,
+			APIListenAddresses: []string{"127.0.0.1"},
+			MaxRequestBodySize: 4 << 20,
+			ReadBufferSize:     4 << 10,
+		}
+		server := NewServer(NewServerOpts{
+			API:         &api{},
+			Config:      serverConfig,
+			TracingSpec: config.TracingSpec{},
+			MetricSpec:  config.MetricSpec{},
+			Middleware:  func(n http.Handler) http.Handler { return n },
+			APISpec:     config.APISpec{},
+		})
+		require.NoError(t, server.StartNonBlocking(t.Context()))
+		dapr_testing.WaitForListeningAddress(t, 5*time.Second, addr)
+
+		// What an HTTP client's pool holds after it dialed a connection that
+		// it then did not need.
+		unused, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		t.Cleanup(func() { unused.Close() })
+
+		// Connections are accepted in order, so once this request is answered
+		// the server has accepted the unused connection as well.
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/", nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+
+		start := time.Now()
+		require.NoError(t, server.Close())
+		assert.Less(t, time.Since(start), 2*time.Second)
+
+		require.NoError(t, unused.SetReadDeadline(time.Now().Add(5*time.Second)))
+		_, err = unused.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
 	})
 }

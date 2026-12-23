@@ -65,23 +65,24 @@ func New(ctx context.Context, opts Options) rtpubsub.AdapterStreamer {
 	}
 }
 
-func (s *streamer) Subscribe(stream rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server, req *rtv1pb.SubscribeTopicEventsRequestInitialAlpha1, connectionID rtpubsub.ConnectionID) error {
-	s.lock.Lock()
+func (s *streamer) Subscribe(stream rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server, req *rtv1pb.SubscribeTopicEventsRequestInitialAlpha1, connectionID rtpubsub.ConnectionID, start func() error) error {
 	key := s.StreamerKey(req.GetPubsubName(), req.GetTopic())
 
 	connection := &conn{
 		stream:           stream,
 		connectionID:     connectionID,
 		closeCh:          make(chan struct{}),
+		ready:            make(chan struct{}),
 		publishResponses: make(PublishResponses),
+		inFlight:         make(map[string]chan struct{}),
 	}
+
+	s.lock.Lock()
 	if s.subscribers[key] == nil {
 		s.subscribers[key] = make(Connections)
 	}
 
 	s.subscribers[key][connectionID] = connection
-
-	log.Infof("Subscribing to pubsub '%s' topic '%s' ConnectionID %d", req.GetPubsubName(), req.GetTopic(), connectionID)
 	s.lock.Unlock()
 
 	defer func() {
@@ -101,6 +102,26 @@ func (s *streamer) Subscribe(stream rtv1pb.Dapr_SubscribeTopicEventsAlpha1Server
 		}
 		s.lock.Unlock()
 	}()
+
+	// The connection is registered before the subscription starts, so a
+	// message delivered as soon as it starts finds it, and waits in Publish
+	// until the initial response is sent.
+	if err := start(); err != nil {
+		return err
+	}
+	connection.streamLock.Lock()
+	err := stream.Send(&rtv1pb.SubscribeTopicEventsResponseAlpha1{
+		SubscribeTopicEventsResponseType: &rtv1pb.SubscribeTopicEventsResponseAlpha1_InitialResponse{
+			InitialResponse: new(rtv1pb.SubscribeTopicEventsResponseInitialAlpha1),
+		},
+	})
+	connection.streamLock.Unlock()
+	if err != nil {
+		return err
+	}
+	close(connection.ready)
+
+	log.Infof("Subscribing to pubsub '%s' topic '%s' ConnectionID %d", req.GetPubsubName(), req.GetTopic(), connectionID)
 
 	// TODO: @joshvanl: remove after pubsub refactor.
 	errCh := make(chan error, 2)
@@ -173,17 +194,31 @@ func (s *streamer) recvLoop(
 
 // TODO: @joshvanl: move diagnostics.
 func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage) (*rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1, error) {
+	// Look the stream up by the topic it subscribed with, not the topic the
+	// message arrived on: they differ for pattern, wildcard and shared
+	// subscriptions.
 	s.lock.RLock()
-	key := s.StreamerKey(msg.PubSub, msg.Topic)
+	key := s.StreamerKey(msg.PubSub, msg.SubscriptionTopic)
 	connection, ok := s.subscribers[key][msg.SubscriberID]
 	s.lock.RUnlock()
 
+	// A stream that is gone or closing is a closed subscription, not a failed
+	// delivery: the subscription leaves the message for the broker to
+	// redeliver instead of settling it.
 	if !ok {
-		return nil, fmt.Errorf("no streamer subscribed to pubsub %q topic %q", msg.PubSub, msg.Topic)
+		return nil, fmt.Errorf("%w: no streamer subscribed to pubsub %q topic %q", rtpubsub.ErrSubscriptionClosed, msg.PubSub, msg.SubscriptionTopic)
 	}
 
 	if connection.closed.Load() {
 		return nil, rtpubsub.ErrSubscriptionClosed
+	}
+
+	select {
+	case <-connection.ready:
+	case <-connection.closeCh:
+		return nil, rtpubsub.ErrSubscriptionClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 
 	ctx, envelope, span, err := rtpubsub.GRPCEnvelopeFromSubscriptionMessage(ctx, msg, log, s.tracingSpec)
@@ -191,9 +226,16 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 		return nil, err
 	}
 
-	ch, cleanup := connection.registerPublishResponse(envelope.GetId())
-	if ch == nil {
-		return nil, fmt.Errorf("no client stream expecting publish response for id %s ConnectionID%d", envelope.GetId(), connection.connectionID)
+	if span != nil {
+		// Ending a span twice is a no-op, so the send path below still sets
+		// the status first; this only keeps the span ended on the early
+		// return.
+		defer span.End()
+	}
+
+	ch, cleanup, err := connection.registerPublishResponse(ctx, envelope.GetId())
+	if err != nil {
+		return nil, err
 	}
 	defer cleanup()
 
@@ -217,6 +259,13 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	}
 
 	if err != nil {
+		select {
+		case <-connection.closeCh:
+			return nil, rtpubsub.ErrSubscriptionClosed
+		case <-connection.stream.Context().Done():
+			return nil, rtpubsub.ErrSubscriptionClosed
+		default:
+		}
 		err = fmt.Errorf("error returned from app while processing pub/sub event %v: %w", msg.CloudEvent[contribpubsub.IDField], rterrors.NewRetriable(err))
 		log.Debug(err)
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
@@ -225,12 +274,19 @@ func (s *streamer) Publish(ctx context.Context, msg *rtpubsub.SubscribedMessage)
 	}
 
 	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-connection.closeCh:
-		return nil, errors.New("stream closed")
 	case resp := <-ch:
 		return resp, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-connection.closeCh:
+		err = rtpubsub.ErrSubscriptionClosed
+	}
+	// The client may have acked just before the stream closed.
+	select {
+	case resp := <-ch:
+		return resp, nil
+	default:
+		return nil, err
 	}
 }
 
