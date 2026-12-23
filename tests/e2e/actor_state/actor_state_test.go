@@ -81,10 +81,12 @@ func TestActorState(t *testing.T) {
 	require.NoError(t, err)
 
 	// Wait until the actor runtime is ready (placement leader found) by
-	// polling an actor state read with a throwaway actor ID
+	// polling an actor activation with a throwaway actor ID. The test app
+	// answers 200 whatever daprd returned, so only the empty body of a
+	// successful invocation shows the actor runtime is ready.
 	require.Eventually(t, func() bool {
-		_, code, errp := utils.HTTPGetWithStatus(fmt.Sprintf("%s/httpMyActorType/warmup-probe-myActorID", initActorURL))
-		return errp == nil && code == http.StatusOK
+		resp, code, errp := utils.HTTPGetWithStatus(fmt.Sprintf("%s/httpMyActorType/warmup-probe-myActorID", initActorURL))
+		return errp == nil && code == http.StatusOK && len(resp) == 0
 	}, 60*time.Second, time.Second, "actor runtime was not ready in time")
 
 	t.Run("http", func(t *testing.T) {
