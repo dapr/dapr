@@ -80,7 +80,13 @@ func (o *orchestrator) forkWorkflowHistory(ctx context.Context, request []byte, 
 		return false, status.Errorf(codes.PermissionDenied, "'%s': app '%s' cannot rerun the built-in workflow '%s'", o.actorID, callerAppID, ometa.GetName())
 	}
 
-	defer o.deactivate(o, deactivationReasonWorkflowDriven)
+	// A sender that still owes events stays active, so its delivery can
+	// record what it delivered.
+	defer func() {
+		if !o.owesSends() {
+			o.deactivate(o, deactivationReasonWorkflowDriven)
+		}
+	}()
 
 	fork := fork.New(fork.Options{
 		InstanceID:                 o.actorID,

@@ -183,9 +183,15 @@ type Actors struct {
 	// lastEventNano is the highest external-event ingestion timestamp (unix
 	// nanoseconds) this backend has issued. It is used to hand out strictly
 	// monotonic, process-unique timestamps to external events so that the
-	// inbox dedup (dedup.IsDuplicateExternalEvent, keyed on event name and
-	// timestamp) can tell two distinct concurrent RaiseEvent calls apart.
+	// inbox dedup (dedup.IsDuplicateExternalEvent, keyed on event name,
+	// timestamp and payload) can tell two distinct concurrent RaiseEvent
+	// calls apart.
 	lastEventNano atomic.Int64
+
+	// warnedSendAndContinue is set once the send-and-continue-as-new warning
+	// was logged. A held step is retried for up to the send timeout, so later
+	// ones go to debug.
+	warnedSendAndContinue atomic.Bool
 
 	// droppedCompletions counts the completion deliveries swallowed by the
 	// test-only DAPR_WORKFLOW_TEST_DROP_ACTIVITY_COMPLETIONS injection.
@@ -748,7 +754,8 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 		}
 
 		// Aborted: a completed child refuses reuse of its ID until its
-		// parent acknowledges the completion.
+		// parent acknowledges the completion, and a completed sender until
+		// its sent events are delivered.
 		status, ok := status.FromError(eerr)
 		if ok && (status.Code() == codes.FailedPrecondition ||
 			status.Code() == codes.Unavailable ||
@@ -1355,6 +1362,13 @@ func (abe *Actors) CompleteActivityTask(ctx context.Context, response *protos.Ac
 // CompleteWorkflowTask implements backend.Backend. It answers only once the
 // workflow turn computed from the response is saved; see completeDurably.
 func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.WorkflowResponse) error {
+	if sendsAndContinuesAsNew(response.GetActions()) {
+		if abe.warnedSendAndContinue.CompareAndSwap(false, true) {
+			log.Warnf("Workflow '%s' sent an event and continued as new in the same step: the event is dropped with the ContinueAsNew and never delivered. Send it in an earlier step.", response.GetInstanceId())
+		} else {
+			log.Debugf("Workflow '%s' sent an event and continued as new in the same step: the event is dropped with the ContinueAsNew and never delivered. Send it in an earlier step.", response.GetInstanceId())
+		}
+	}
 	return abe.completeDurably(ctx, executor.TaskTypeWorkflow, response.GetInstanceId(), response.GetCompletionToken(), func() error {
 		err := abe.pendingTasksBackend.CompleteWorkflowTask(ctx, response)
 		if err == nil {
@@ -1362,6 +1376,22 @@ func (abe *Actors) CompleteWorkflowTask(ctx context.Context, response *protos.Wo
 		}
 		return err
 	})
+}
+
+// sendsAndContinuesAsNew reports whether actions holds both a SendEvent and a
+// ContinueAsNew. durabletask-go discards the new generation's pending
+// messages when it applies the ContinueAsNew, so that SendEvent is lost.
+func sendsAndContinuesAsNew(actions []*protos.WorkflowAction) bool {
+	var sends, continues bool
+	for _, a := range actions {
+		if a.GetSendEvent() != nil {
+			sends = true
+		}
+		if a.GetCompleteWorkflow().GetWorkflowStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW {
+			continues = true
+		}
+	}
+	return sends && continues
 }
 
 // fulfilDurable hands the turn's Durable to the completion call whose result
@@ -1689,9 +1719,13 @@ func (abe *Actors) purgeWorkflowForce(ctx context.Context, id api.InstanceID) er
 		return err
 	}
 
-	if err = concurrency.Join(ctx, append(deleteReminders, func(ctx context.Context) error {
-		return astate.TransactionalStateOperation(ctx, true, req, false)
-	})...); err != nil {
+	// The rows go before the reminders: a purge whose delete fails keeps
+	// them, and the reminders that drive them, such as event-notify for
+	// sent events still owed.
+	if err = astate.TransactionalStateOperation(ctx, true, req, false); err != nil {
+		return err
+	}
+	if err = concurrency.Join(ctx, deleteReminders...); err != nil {
 		return err
 	}
 

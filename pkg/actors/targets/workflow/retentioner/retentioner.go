@@ -63,6 +63,8 @@ func (r *retentioner) InvokeReminder(ctx context.Context, reminder *actorapi.Rem
 	//   - ErrNotCompleted: the run was superseded by a fresh re-schedule
 	//     of the same deterministic ID that has not yet completed; the
 	//     fresh run will queue its own retention reminder on completion.
+	//     It is also returned for a run that completed but still owes sent
+	//     events; the delivery of the last one arms retention again.
 	//   - ErrStalled / targeterrors stalled: the run (or a superseding
 	//     re-schedule) is currently stalled. The stalled run, on its
 	//     next successful tick, will either complete and queue a fresh

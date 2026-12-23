@@ -97,6 +97,17 @@ func (f *Fake) List(ctx context.Context, req *api.ListRemindersRequest) ([]*api.
 	return f.listFn(ctx, req)
 }
 
+// WithSchedulerAsSelf makes Scheduler return this fake, so its functions
+// also serve calls made through the scheduler.
+func (f *Fake) WithSchedulerAsSelf() *Fake {
+	f.schedulerFn = func() (scheduler.Interface, error) { return f, nil }
+	return f
+}
+
+func (f *Fake) Close() error {
+	return nil
+}
+
 func (f *Fake) Scheduler() (scheduler.Interface, error) {
 	return f.schedulerFn()
 }

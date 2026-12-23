@@ -174,6 +174,7 @@ func TestIsDuplicateExternalEvent(t *testing.T) {
 		{name: "identical copy in history is a redelivery", event: eventRaisedAt("go", "x", t0), history: []*backend.HistoryEvent{eventRaisedAt("go", "x", t0)}, want: true},
 		{name: "identical copy in inbox is a redelivery", event: eventRaisedAt("go", "x", t0), inbox: []*backend.HistoryEvent{eventRaisedAt("go", "x", t0)}, want: true},
 		{name: "same name+payload but different timestamp is a distinct event", event: eventRaisedAt("go", "x", t1), history: []*backend.HistoryEvent{eventRaisedAt("go", "x", t0)}, want: false},
+		{name: "same name+timestamp but different payload is a distinct event", event: eventRaisedAt("go", "y", t0), history: []*backend.HistoryEvent{eventRaisedAt("go", "x", t0)}, want: false},
 		{name: "different name is distinct", event: eventRaisedAt("stop", "x", t0), history: []*backend.HistoryEvent{eventRaisedAt("go", "x", t0)}, want: false},
 		{name: "non-EventRaised event returns false", event: taskCompleted(1), history: []*backend.HistoryEvent{taskCompleted(1)}, want: false},
 		{name: "completion in history does not match an external event", event: eventRaisedAt("go", "x", t0), history: []*backend.HistoryEvent{taskCompleted(1)}, want: false},

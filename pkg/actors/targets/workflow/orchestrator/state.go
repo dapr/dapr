@@ -139,6 +139,10 @@ func (o *orchestrator) loadInternalState(ctx context.Context) (*wfenginestate.St
 // tamper marker + delete reminders) and refreshes the orchestrator's
 // cached state/runtime/metadata views with the new failed state.
 func (o *orchestrator) tombstoneTamperedState(ctx context.Context, opts wfenginestate.Options, prior *wfenginestate.State, cause error) (*wfenginestate.State, *backend.WorkflowMetadata, error) {
+	// Stop a running delivery before Tombstone, which saves the failure and
+	// then retries the reminder deletes. If Tombstone fails, the events stay
+	// owed and the next load detects the tampering again.
+	o.ended.Add(1)
 	failed, err := o.signing.Tombstone(ctx, o.actorState, opts, prior, cause)
 	if err != nil {
 		return nil, nil, err
@@ -357,6 +361,8 @@ func (o *orchestrator) loadStateForCreate(ctx context.Context) (*wfenginestate.S
 // janitor the purge deleted must be asserted again for the new instance.
 // Called from releaseReplacedInstance only. The caller holds the turn lock.
 func (o *orchestrator) resetForPurgedInstance() {
+	// A delivery still running sends the purged instance's events.
+	o.ended.Add(1)
 	o.activityResultAwaited.Store(false)
 	o.janitorAsserted.Store(false)
 	o.janitorRedispatched = nil
@@ -504,21 +510,26 @@ func (o *orchestrator) cleanupWorkflowStateInternal(ctx context.Context, state *
 		}
 	}()
 
+	// A force purge drops sent events a running delivery still holds, and
+	// the actor deactivates later, so a create could start a new execution
+	// while that delivery sends the old one's events.
+	o.ended.Add(1)
+
 	// This will create a request to purge everything.
 	req, err := state.GetPurgeRequest(o.actorID)
 	if err != nil {
 		return err
 	}
 
+	// The rows go before the reminders: a purge whose delete fails keeps
+	// them, and the reminders that drive them, such as event-notify for
+	// sent events still owed.
+	if err = o.actorState.TransactionalStateOperation(ctx, true, req, false); err != nil {
+		return err
+	}
+	rowsDeleted.Store(true)
+
 	runners := []concurrency.Runner{
-		func(ctx context.Context) error {
-			// This will do the purging
-			if terr := o.actorState.TransactionalStateOperation(ctx, true, req, false); terr != nil {
-				return terr
-			}
-			rowsDeleted.Store(true)
-			return nil
-		},
 		func(ctx context.Context) error {
 			return common.DeleteRemindersWithRetry(ctx, o.reminders, &actorsapi.DeleteRemindersByActorIDRequest{
 				ActorType:       o.actorType,
@@ -605,7 +616,13 @@ func (o *orchestrator) ometaFromState(rstate *backend.WorkflowRuntimeState, star
 
 // This method purges all the completed activity data from a workflow associated with the given actorID
 func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*internalsv1pb.ListStringValue) error {
-	defer o.deactivate(o, deactivationReasonWorkflowDriven)
+	// A purge refused while sent events are owed keeps the actor active, so a
+	// delivery in flight can still record what it delivered.
+	defer func() {
+		if !o.owesSends() {
+			o.deactivate(o, deactivationReasonWorkflowDriven)
+		}
+	}()
 
 	log.Debugf("Workflow actor '%s': purging workflow state", o.actorID)
 
@@ -616,7 +633,6 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if state == nil {
 		return api.ErrInstanceNotFound
 	}
-
 	if o.rstate.GetStalled() != nil {
 		return api.ErrStalled
 	}
@@ -628,6 +644,14 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
 		return api.ErrNotCompleted
 	}
+	// Sent events still owed would be lost with the outbox row, so every
+	// purge waits for them, a retention purge too: the delivery that empties
+	// the outbox arms retention again.
+	if state.HasOutbox() {
+		return fmt.Errorf("%d sent event(s) are not delivered yet: %w", len(state.Outbox()), api.ErrNotCompleted)
+	}
+	s, ok := meta[todo.MetadataPurgeRetentionCall]
+	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 	// A reminder that fired for a previous run of this instance ID is not
 	// this run's to act on, however it got past that run's reminder delete.
 	if o.retentionPurgeIsStale(meta, state) {
@@ -636,9 +660,6 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if err = o.ordering.Purged(ctx, state); err != nil {
 		return err
 	}
-
-	s, ok := meta[todo.MetadataPurgeRetentionCall]
-	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
 
 	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
 }

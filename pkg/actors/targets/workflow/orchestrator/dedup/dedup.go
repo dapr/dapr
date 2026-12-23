@@ -33,8 +33,12 @@ func IsDuplicateCompletion(e *backend.HistoryEvent, history, inbox []*backend.Hi
 	return dtdedup.IsPresent(history, kind, id) || dtdedup.IsPresent(inbox, kind, id)
 }
 
-// IsDuplicateExternalEvent reports whether e is an EventRaised that matches one already recorded in history or pending in the inbox (same event name and ingestion timestamp), i.e. a
-// redelivery of the same event rather than a distinct one.
+// IsDuplicateExternalEvent reports whether e is an EventRaised that matches
+// one already recorded in history or pending in the inbox (same event name,
+// timestamp and payload), i.e. a redelivery of the same event rather than a
+// distinct one. The payload is compared because a workflow's sent event
+// carries its sender's timestamp, which another sender's event of the same
+// name can share.
 func IsDuplicateExternalEvent(e *backend.HistoryEvent, history, inbox []*backend.HistoryEvent) bool {
 	er := e.GetEventRaised()
 	if er == nil {
@@ -47,7 +51,8 @@ func IsDuplicateExternalEvent(e *backend.HistoryEvent, history, inbox []*backend
 				continue
 			}
 			if xer.GetName() == er.GetName() &&
-				proto.Equal(x.GetTimestamp(), e.GetTimestamp()) {
+				proto.Equal(x.GetTimestamp(), e.GetTimestamp()) &&
+				proto.Equal(xer.GetInput(), er.GetInput()) {
 				return true
 			}
 		}

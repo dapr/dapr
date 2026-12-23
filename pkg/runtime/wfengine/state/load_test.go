@@ -203,6 +203,22 @@ func TestLoadWorkflowState_ConcurrentSaveMismatch(t *testing.T) {
 		return keys
 	}
 
+	t.Run("purge deletes the outbox of a state that fails verification", func(t *testing.T) {
+		t.Parallel()
+		var gets int
+		store := newStore(t, []attempt{{
+			meta: &backend.BackendWorkflowStateMetadata{HistoryLength: 1, SigningCertificateLength: 1, Generation: 1},
+			etag: ptr.Of("e1"),
+			bulk: map[string]api.BulkStateEntry{"history-000000": {Data: histBytes}, outboxKey: {Data: []byte("row")}},
+		}}, &gets)
+
+		got, lerr := LoadWorkflowState(t.Context(), store, actorID, testOpts())
+		var verifyErr *wferrors.VerificationError
+		require.ErrorAs(t, lerr, &verifyErr)
+		require.NotNil(t, got)
+		assert.Contains(t, purgeKeys(t, got), outboxKey)
+	})
+
 	allowMissing := testOpts()
 	allowMissing.AllowMissingEntries = true
 
