@@ -383,7 +383,7 @@ spec:
       emptyDir: {}
 ```
 
-The injector passes these values as `--log-file` and `--log-outputs`. When both are set, the logger merges their destinations. `logOutputs` can also contain multiple comma-separated destinations, such as `stdout,/var/log/dapr/app.log`.
+The injector passes these values as `--log-file` and `--log-outputs`. When both are set, the logger merges their destinations. `logOutputs` can also contain multiple comma-separated destinations, such as `stdout,/var/log/dapr/app.log`. The annotations and Helm values treat dollar signs literally, so a path containing `$(VAR)` is not expanded from the container environment.
 
 File destinations require a writable directory accessible to the container user. These settings do not create or mount volumes. Mount a writable volume at the destination; for application sidecars, use `dapr.io/volume-mounts-rw` to mount a volume already defined on the pod. A log-collection sidecar can mount the same volume to read the files.
 

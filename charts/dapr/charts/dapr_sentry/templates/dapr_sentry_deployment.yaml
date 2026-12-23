@@ -182,11 +182,11 @@ spec:
         - {{ .Values.logLevel }}
 {{- with .Values.logFile }}
         - "--log-file"
-        - {{ . | quote }}
+        - {{ . | replace "$" "$$" | quote }}
 {{- end }}
 {{- with .Values.logOutputs }}
         - "--log-outputs"
-        - {{ . | quote }}
+        - {{ . | replace "$" "$$" | quote }}
 {{- end }}
 {{- if eq .Values.global.logAsJson true }}
         - "--log-as-json"

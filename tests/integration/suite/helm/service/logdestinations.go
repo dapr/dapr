@@ -34,15 +34,23 @@ type logdestinations struct{ renders map[string]*helm.Helm }
 
 func (l *logdestinations) Setup(t *testing.T) []framework.Option {
 	l.renders = make(map[string]*helm.Helm)
-	options := make([]framework.Option, 0, 4)
-	for _, name := range []string{"defaults", "file", "outputs", "both"} {
+	options := make([]framework.Option, 0, 5)
+	for _, name := range []string{"defaults", "file", "outputs", "both", "literal environment reference"} {
 		var values []string
 		for _, component := range []string{"operator", "placement", "scheduler", "sentry", "sidecar_injector"} {
-			if name == "file" || name == "both" {
-				values = append(values, "dapr_"+component+".logFile="+strconv.Quote("/var/log/dapr/control plane.log"))
+			if name == "file" || name == "both" || name == "literal environment reference" {
+				file := "/var/log/dapr/control plane.log"
+				if name == "literal environment reference" {
+					file = "/var/log/$(SECRET)/control plane.log"
+				}
+				values = append(values, "dapr_"+component+".logFile="+strconv.Quote(file))
 			}
-			if name == "outputs" || name == "both" {
-				values = append(values, "dapr_"+component+".logOutputs="+strconv.Quote("stdout,/var/log/dapr/extra.log"))
+			if name == "outputs" || name == "both" || name == "literal environment reference" {
+				outputs := "stdout,/var/log/dapr/extra.log"
+				if name == "literal environment reference" {
+					outputs = "stdout,/var/log/$(SECRET)/extra.log"
+				}
+				values = append(values, "dapr_"+component+".logOutputs="+strconv.Quote(outputs))
 			}
 		}
 		rendered := helm.New(t, helm.WithSetJSON(values...))
@@ -80,8 +88,14 @@ func (l *logdestinations) Run(t *testing.T, _ context.Context) {
 						require.Greater(t, len(container.Args), index+1)
 						assert.Equal(t, expected, container.Args[index+1])
 					}
-					assertFlag("--log-file", "/var/log/dapr/control plane.log", name == "file" || name == "both")
-					assertFlag("--log-outputs", "stdout,/var/log/dapr/extra.log", name == "outputs" || name == "both")
+					file := "/var/log/dapr/control plane.log"
+					outputs := "stdout,/var/log/dapr/extra.log"
+					if name == "literal environment reference" {
+						file = "/var/log/$$(SECRET)/control plane.log"
+						outputs = "stdout,/var/log/$$(SECRET)/extra.log"
+					}
+					assertFlag("--log-file", file, name == "file" || name == "both" || name == "literal environment reference")
+					assertFlag("--log-outputs", outputs, name == "outputs" || name == "both" || name == "literal environment reference")
 				}
 			}
 			assert.ElementsMatch(t, []string{"dapr-operator", "dapr-placement-server", "dapr-scheduler-server", "dapr-sentry", "dapr-sidecar-injector"}, containers)
