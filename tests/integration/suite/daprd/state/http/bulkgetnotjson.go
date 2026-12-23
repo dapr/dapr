@@ -119,9 +119,10 @@ func (b *bulkgetnotjson) Run(t *testing.T, ctx context.Context) {
 				Error string          `json:"error"`
 			}
 			require.NoError(t, json.Unmarshal(body, &items), string(body))
-			require.Len(t, items, 4)
 
+			keys := make([]string, 0, len(items))
 			for _, item := range items {
+				keys = append(keys, item.Key)
 				switch item.Key {
 				case "object":
 					assert.JSONEq(t, `{"name":"dapr"}`, string(item.Data))
@@ -134,10 +135,9 @@ func (b *bulkgetnotjson) Run(t *testing.T, ctx context.Context) {
 				case "missing":
 					assert.Empty(t, item.Data)
 					assert.Empty(t, item.Error)
-				default:
-					assert.Fail(t, "unexpected key", item.Key)
 				}
 			}
+			assert.ElementsMatch(t, []string{"object", "text", "binary", "missing"}, keys)
 		})
 	}
 }
