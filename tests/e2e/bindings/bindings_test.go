@@ -232,38 +232,42 @@ func testBindingsForApp(app struct {
 		// act for http
 		httpPostWithAssert(t, fmt.Sprintf("%s/tests/send", outputExternalURL), body, http.StatusOK)
 
-		// Poll until all the messages have reached the corresponding input
-		// bindings; the sets converge to the asserted state
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			decodedResponse, ok := pollReceivedTopics(c, fmt.Sprintf("%s/tests/get_received_topics", inputExternalURL))
-			if !ok {
-				return
-			}
-			// Only the first message fails, all other messages are successfully consumed.
-			// nine messages succeed.
-			assert.Equal(c, testMessages[1:], decodedResponse.ReceivedMessages)
-			// one message fails.
-			assert.Equal(c, testMessages[0], decodedResponse.FailedMessage)
-			// routed binding will receive all messages
-			assert.Equal(c, testMessages[0:], decodedResponse.RoutedMessages)
-		}, bindingPropagationDelay*2*time.Second, time.Second, "messages did not reach the input bindings")
+		// This delay allows all the messages to reach corresponding input bindings.
+		time.Sleep(bindingPropagationDelay * time.Second)
+
+		// assert for HTTP
+		resp := httpPostWithAssert(t, fmt.Sprintf("%s/tests/get_received_topics", inputExternalURL), nil, http.StatusOK)
+
+		var decodedResponse receivedTopicsResponse
+		err = json.Unmarshal(resp, &decodedResponse)
+		require.NoError(t, err)
+
+		// Only the first message fails, all other messages are successfully consumed.
+		// nine messages succeed.
+		require.Equal(t, testMessages[1:], decodedResponse.ReceivedMessages)
+		// one message fails.
+		require.Equal(t, testMessages[0], decodedResponse.FailedMessage)
+		// routed binding will receive all messages
+		require.Equal(t, testMessages[0:], decodedResponse.RoutedMessages)
 
 		// act for gRPC
 		httpPostWithAssert(t, fmt.Sprintf("%s/tests/sendGRPC", outputExternalURL), body, http.StatusOK)
 
-		// Poll until all the messages have reached the corresponding input
-		// bindings; the sets converge to the asserted state
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			decodedResponse, ok := pollReceivedTopics(c, fmt.Sprintf("%s/tests/get_received_topics_grpc", outputExternalURL))
-			if !ok {
-				return
-			}
-			// Only the first message fails, all other messages are successfully consumed.
-			// nine messages succeed.
-			assert.Equal(c, testMessages[1:], decodedResponse.ReceivedMessages)
-			// one message fails.
-			assert.Equal(c, testMessages[0], decodedResponse.FailedMessage)
-		}, bindingPropagationDelay*2*time.Second, time.Second, "messages did not reach the input bindings")
+		// This delay allows all the messages to reach corresponding input bindings.
+		time.Sleep(bindingPropagationDelay * time.Second)
+
+		// assert for gRPC
+		resp = httpPostWithAssert(t, fmt.Sprintf("%s/tests/get_received_topics_grpc", outputExternalURL), nil, http.StatusOK)
+
+		// assert for gRPC
+		err = json.Unmarshal(resp, &decodedResponse)
+		require.NoError(t, err)
+
+		// Only the first message fails, all other messages are successfully consumed.
+		// nine messages succeed.
+		require.Equal(t, testMessages[1:], decodedResponse.ReceivedMessages)
+		// one message fails.
+		require.Equal(t, testMessages[0], decodedResponse.FailedMessage)
 	}
 }
 
@@ -272,18 +276,6 @@ func TestBindings(t *testing.T) {
 		app := bindingsApps[idx]
 		t.Run(app.suite, testBindingsForApp(app))
 	}
-}
-
-// pollReceivedTopics reads the received topics for one poll attempt. Failures
-// are reported on c, so the poll retries, and each attempt decodes into a fresh
-// value, so fields an app omits are never carried over from an earlier read.
-func pollReceivedTopics(c *assert.CollectT, url string) (receivedTopicsResponse, bool) {
-	var decoded receivedTopicsResponse
-	resp, code, err := utils.HTTPPostWithStatus(url, nil)
-	if !assert.NoError(c, err) || !assert.Equal(c, http.StatusOK, code) {
-		return decoded, false
-	}
-	return decoded, assert.NoError(c, json.Unmarshal(resp, &decoded))
 }
 
 func httpPostWithAssert(t *testing.T, url string, data []byte, status int) []byte {

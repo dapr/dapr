@@ -20,7 +20,6 @@ package activation
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -117,14 +116,8 @@ func TestActorActivation(t *testing.T) {
 	_, err := utils.HTTPGetNTimes(externalURL, numHealthChecks)
 	require.NoError(t, err)
 
-	// Wait until the actor runtime is ready (placement leader found) by
-	// polling an actor invocation with a throwaway actor ID. The test app
-	// answers 200 whatever daprd returned, so only the empty body of a
-	// successful invocation shows the actor runtime is ready.
-	require.Eventually(t, func() bool {
-		resp, code, errp := utils.HTTPPostWithStatus(fmt.Sprintf(actorInvokeURLFormat, externalURL, "warmup-probe"), []byte{})
-		return errp == nil && code == http.StatusOK && len(resp) == 0
-	}, 60*time.Second, time.Second, "actor invocation was not ready in time")
+	// Wait until runtime finds the leader of placements.
+	time.Sleep(15 * time.Second)
 
 	t.Run("Actor deactivates due to timeout.", func(t *testing.T) {
 		actorID := "100"
