@@ -502,6 +502,12 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 				statusOK := clientResp.StatusCode >= 200 && clientResp.StatusCode < 300
 				if isSse && req.HTTPResponseWriter() != nil && statusOK {
 					callerResponseWriter := req.HTTPResponseWriter()
+					// A writer shared by the attempts of an invocation gives
+					// each attempt its own, which stops writing once the
+					// attempt is over.
+					if aw, ok := callerResponseWriter.(attemptResponseWriter); ok {
+						callerResponseWriter = aw.ForAttempt(ctx)
+					}
 					copyHeader(callerResponseWriter.Header(), clientResp.Header)
 					// Send the status and headers before the first event,
 					// which can be a long time coming. Without a
@@ -716,6 +722,12 @@ func (h *Channel) parseChannelResponse(channelResp *http.Response) (*invokev1.In
 		WithContentType(contentType)
 
 	return rsp, nil
+}
+
+// attemptResponseWriter is a caller's response writer that the attempts of
+// one invocation share, such as the HTTP API's for service invocation.
+type attemptResponseWriter interface {
+	ForAttempt(ctx context.Context) http.ResponseWriter
 }
 
 func copyHeader(dst http.Header, src http.Header) {

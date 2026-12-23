@@ -848,6 +848,19 @@ type flushRecorder struct {
 	bodyWritten int
 }
 
+// attemptsWriter stands in for the HTTP API's writer for service
+// invocation, which gives each attempt a writer of its own.
+type attemptsWriter struct {
+	http.ResponseWriter
+	ctx     context.Context
+	attempt *flushRecorder
+}
+
+func (a *attemptsWriter) ForAttempt(ctx context.Context) http.ResponseWriter {
+	a.ctx = ctx
+	return a.attempt
+}
+
 func newFlushRecorder() *flushRecorder {
 	return &flushRecorder{
 		ResponseRecorder: httptest.NewRecorder(),
@@ -887,6 +900,27 @@ func TestInvokeMethodSSEHeadersBeforeBody(t *testing.T) {
 		t.Cleanup(func() { req.Close() })
 		return req
 	}
+
+	t.Run("an event stream goes to the writer of its attempt", func(t *testing.T) {
+		c := newChannel(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Write([]byte("data: hello\n\n"))
+		})
+
+		shared := httptest.NewRecorder()
+		aw := &attemptsWriter{ResponseWriter: shared, attempt: newFlushRecorder()}
+		attemptCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		_, err := c.InvokeMethod(attemptCtx, newRequest(t, aw), "")
+		require.NoError(t, err)
+		assert.Equal(t, "data: hello\n\n", aw.attempt.Body.String())
+		assert.Zero(t, shared.Body.Len())
+		// The attempt's writer is bound to the context of the attempt.
+		require.NotNil(t, aw.ctx)
+		cancel()
+		require.Error(t, aw.ctx.Err())
+	})
 
 	t.Run("the status and headers are flushed before the first event", func(t *testing.T) {
 		release := make(chan struct{})
