@@ -93,7 +93,7 @@ func (d *delayed) Run(t *testing.T, ctx context.Context) {
 	assert.JSONEq(t, `"late"`, target.resume(t, ctx))
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.False(c, d.workflow.HasOutbox(t, ctx, string(sender)))
+		assert.False(c, d.workflow.HasOutbox(c, ctx, string(sender)))
 	}, 20*time.Second, 100*time.Millisecond)
 	require.NoError(t, cl.PurgeWorkflowState(ctx, sender))
 }

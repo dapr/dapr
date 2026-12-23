@@ -21,6 +21,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
@@ -185,10 +188,11 @@ func (o *orchestrator) InvokeMethod(ctx context.Context, req *internalsv1pb.Inte
 func (o *orchestrator) InvokeReminder(ctx context.Context, reminder *actorapi.Reminder) error {
 	// Delivery takes the turn lock only to read and record the outbox, so it
 	// runs outside the lock below. One delivery runs at a time: while the
-	// background one runs, this fails so the scheduler fires it again.
+	// background one runs, this fails so the scheduler fires it again. The
+	// scheduler retries a FailedPrecondition without logging an error.
 	if reminder.Name == reminderNameEventNotify {
 		if !o.outboxBusy.CompareAndSwap(false, true) {
-			return fmt.Errorf("outbox delivery already running for workflow '%s'", o.actorID)
+			return status.Errorf(codes.FailedPrecondition, "outbox delivery already running for workflow '%s'", o.actorID)
 		}
 		err := o.drainOutbox(ctx, true)
 		o.outboxBusy.Store(false)

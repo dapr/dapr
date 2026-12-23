@@ -50,6 +50,14 @@ func IsInstanceNotFound(err error) bool {
 	return strings.HasSuffix(err.Error(), api.ErrInstanceNotFound.Error())
 }
 
+// IsMessageTooLarge reports a gRPC ResourceExhausted for a message over a
+// size limit, the sender's or the receiver's: the same request fails again.
+// Other ResourceExhausted errors, such as a full scheduler store, can clear.
+func IsMessageTooLarge(err error) bool {
+	return hasGRPCStatusCode(err, codes.ResourceExhausted) &&
+		strings.Contains(GRPCStatusMessage(err), "larger than max")
+}
+
 // hasGRPCStatusCode checks whether the error (possibly wrapped) contains the
 // given gRPC status code. Walks both single-error and multi-error chains.
 func hasGRPCStatusCode(err error, code codes.Code) bool {

@@ -46,11 +46,10 @@ import (
 // subtree using local actor invocations, with a single cross-app hop at each
 // app boundary.
 func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map[string]*internalsv1pb.ListStringValue) ([]byte, error) {
-	// A purge refused for owed sent events keeps the actor active, so a
+	// A purge refused while sent events are owed keeps the actor active, so a
 	// delivery in flight can still record what it delivered.
-	keep := false
 	defer func() {
-		if !keep {
+		if !o.owesSends() {
 			o.deactivate(o, deactivationReasonWorkflowDriven)
 		}
 	}()
@@ -78,8 +77,6 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 	}
 
 	if !force {
-		// Set before any refusal: a running sender owes its sends too.
-		keep = state.HasOutbox()
 		if o.rstate.GetStalled() != nil {
 			return nil, api.ErrStalled
 		}
@@ -87,7 +84,7 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 			return nil, api.ErrNotCompleted
 		}
 		if state.HasOutbox() {
-			return nil, api.ErrNotCompleted
+			return nil, fmt.Errorf("%d sent event(s) are not delivered yet: %w", len(state.Outbox()), api.ErrNotCompleted)
 		}
 	}
 

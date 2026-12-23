@@ -616,11 +616,10 @@ func (o *orchestrator) ometaFromState(rstate *backend.WorkflowRuntimeState, star
 
 // This method purges all the completed activity data from a workflow associated with the given actorID
 func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*internalsv1pb.ListStringValue) error {
-	// A purge refused for owed sent events keeps the actor active, so a
+	// A purge refused while sent events are owed keeps the actor active, so a
 	// delivery in flight can still record what it delivered.
-	keep := false
 	defer func() {
-		if !keep {
+		if !o.owesSends() {
 			o.deactivate(o, deactivationReasonWorkflowDriven)
 		}
 	}()
@@ -634,9 +633,6 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if state == nil {
 		return api.ErrInstanceNotFound
 	}
-	// Set before any refusal: a running sender owes its sends too.
-	keep = state.HasOutbox()
-
 	if o.rstate.GetStalled() != nil {
 		return api.ErrStalled
 	}
@@ -652,7 +648,7 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	// purge waits for them, a retention purge too: the delivery that empties
 	// the outbox arms retention again.
 	if state.HasOutbox() {
-		return api.ErrNotCompleted
+		return fmt.Errorf("%d sent event(s) are not delivered yet: %w", len(state.Outbox()), api.ErrNotCompleted)
 	}
 	s, ok := meta[todo.MetadataPurgeRetentionCall]
 	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"

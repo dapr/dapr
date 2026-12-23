@@ -92,8 +92,10 @@ func RaisedEvents(wi *protos.WorkItem) []*protos.EventRaisedEvent {
 
 // HasOutbox reports whether the store holds a SendEvent outbox row for
 // instance id.
-func (w *Workflow) HasOutbox(t *testing.T, ctx context.Context, id string) bool {
-	t.Helper()
+func (w *Workflow) HasOutbox(t require.TestingT, ctx context.Context, id string) bool {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
 	return slices.ContainsFunc(w.DB().StateKeys(t, ctx), func(k string) bool {
 		return strings.HasSuffix(k, "||"+id+"||send-event-outbox")
 	})

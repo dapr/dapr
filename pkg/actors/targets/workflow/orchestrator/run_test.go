@@ -2211,3 +2211,81 @@ func Test_handleRetention_staleRun(t *testing.T) {
 		assert.False(t, o.retentionPurgeIsStale(meta("run-1"), stateOf("", 1)), "a run without an ID cannot be judged")
 	})
 }
+
+// A turn that sends an event saves it in the outbox and starts its delivery
+// at once, without waiting for the event-notify reminder.
+func Test_runWorkflow_savedSendStartsDelivery(t *testing.T) {
+	const instanceID = "test-send-kick"
+
+	startEvent := &protos.HistoryEvent{
+		EventId: -1, Timestamp: timestamppb.Now(),
+		EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
+			Name:             "TestWorkflow",
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: instanceID},
+		}},
+	}
+	history := []*backend.HistoryEvent{
+		{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+		startEvent,
+	}
+	raised := &protos.HistoryEvent{
+		EventId: -1, Timestamp: timestamppb.Now(),
+		EventType: &protos.HistoryEvent_EventRaised{EventRaised: &protos.EventRaisedEvent{Name: "go"}},
+	}
+
+	wfState := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+	wfState.AddToInbox(raised)
+	for _, e := range history {
+		wfState.AddToHistory(e)
+	}
+
+	scheduler := func(_ context.Context, wi *backend.WorkflowWorkItem) error {
+		proto.Reset(wi.State)
+		proto.Merge(wi.State, &protos.WorkflowRuntimeState{
+			InstanceId: instanceID,
+			StartEvent: startEvent.GetExecutionStarted(),
+			OldEvents:  history,
+			NewEvents: []*protos.HistoryEvent{
+				{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+				raised,
+				{EventId: 0, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EventSent{EventSent: &protos.EventSentEvent{InstanceId: "b", Name: "ping"}}},
+			},
+		})
+		wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
+		return nil
+	}
+
+	var saves atomic.Int32
+	fact, err := New(t.Context(), Options{
+		AppID:             "testapp",
+		WorkflowActorType: "workflow",
+		ActivityActorType: "activity",
+		Scheduler:         scheduler,
+		ActorTypeBuilder:  common.NewActorTypeBuilder("default"),
+		Actors: fake.New().
+			WithReminders(func(context.Context) (actorreminders.Interface, error) {
+				return remindersfake.New(), nil
+			}).
+			WithState(func(context.Context) (actorstate.Interface, error) {
+				return statefake.New().WithTransactionalStateOperationFn(func(context.Context, bool, *actorapi.TransactionalRequest, bool) error {
+					saves.Add(1)
+					return nil
+				}), nil
+			}),
+	})
+	require.NoError(t, err)
+
+	o := fact.GetOrCreate(instanceID).(*orchestrator)
+	o.state = wfState
+	o.rstate = runtimestate.NewWorkflowRuntimeState(instanceID, nil, history)
+	o.ometa = o.ometaFromState(o.rstate, startEvent.GetExecutionStarted())
+	// No background delivery: the test only checks that the turn asks for one.
+	o.outboxBusy.Store(true)
+
+	_, err = o.runWorkflow(t.Context(), &actorapi.Reminder{Name: "new-event-test"})
+	require.NoError(t, err)
+
+	assert.Positive(t, saves.Load())
+	assert.True(t, o.state.HasOutbox(), "the sent event is saved in the outbox")
+	assert.True(t, o.outboxKicked.Load(), "the save starts a delivery")
+}

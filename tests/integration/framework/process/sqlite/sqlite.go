@@ -110,7 +110,7 @@ func (s *SQLite) Cleanup(t *testing.T) {
 }
 
 // GetConnection returns the connection to the SQLite database.
-func (s *SQLite) GetConnection(t *testing.T) *sql.DB {
+func (s *SQLite) GetConnection(t require.TestingT) *sql.DB {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	if s.conn != nil {
@@ -217,8 +217,10 @@ func (s *SQLite) CountStateKeys(t *testing.T, ctx context.Context, keyPrefix str
 // StateKeys returns every key stored in the state table, sorted. Keys are the
 // raw composite keys written by daprd, e.g. `appID||actorType||actorID||key`
 // for actor state.
-func (s *SQLite) StateKeys(t *testing.T, ctx context.Context) []string {
-	t.Helper()
+func (s *SQLite) StateKeys(t require.TestingT, ctx context.Context) []string {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
 
 	rows, err := s.GetConnection(t).QueryContext(ctx,
 		"SELECT key FROM "+s.tableName+" ORDER BY key")

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dapr/dapr/pkg/actors/router"
@@ -33,8 +34,8 @@ import (
 var log = logger.NewLogger("dapr.runtime.actors.targets.orchestrator.messages")
 
 // Messages dispatches outbound workflow runtime state messages (child
-// workflow creations and child workflow completion events) to their target
-// workflow actors.
+// workflow creations, child workflow completion events and events sent with
+// SendEvent) to their target workflow actors.
 type Messages struct {
 	AppID            string
 	Namespace        string
@@ -139,7 +140,7 @@ func (m *Messages) callStateMessage(ctx context.Context, msg proto.Message, hist
 
 	if historyEvent != nil && historyEvent.GetRouter() != nil {
 		router := historyEvent.GetRouter()
-		log.Debugf("Cross-app child workflow call: target appID=%s, source appID=%s", router.GetTargetAppID(), router.GetSourceAppID())
+		log.Debugf("Routing workflow message: target appID=%s, source appID=%s", router.GetTargetAppID(), router.GetSourceAppID())
 
 		switch msg := msg.(type) {
 		case *backend.CreateWorkflowInstanceRequest:
@@ -151,8 +152,8 @@ func (m *Messages) callStateMessage(ctx context.Context, msg proto.Message, hist
 			if msg.GetEventRaised() != nil {
 				// A SendEvent delivery goes to the target's app, which must be
 				// in this namespace: the actor types only name the local one.
-				if ns := router.TargetAppNamespace; ns != nil && *ns != m.Namespace {
-					log.Warnf("Workflow actor '%s': dropping event '%s' sent to workflow '%s': target namespace '%s' is not this app's namespace '%s'", m.ActorID, msg.GetEventRaised().GetName(), target, *ns, m.Namespace)
+				if ns := router.GetTargetAppNamespace(); ns != "" && ns != m.Namespace {
+					log.Warnf("Workflow actor '%s': dropping event '%s' sent to workflow '%s': target namespace '%s' is not this app's namespace '%s'", m.ActorID, msg.GetEventRaised().GetName(), target, ns, m.Namespace)
 					return nil
 				}
 				routeAppID = router.GetTargetAppID()
@@ -187,7 +188,11 @@ func (m *Messages) callStateMessage(ctx context.Context, msg proto.Message, hist
 		// exist drops the event rather than being retried. As for a child's
 		// completion, a PermissionDenied stays owed, since an access policy
 		// can be reloaded, and so does a stalled target, which can recover.
-		if historyEvent != nil && historyEvent.GetEventRaised() != nil && IsInstanceNotFound(err) {
+		// A request the target cannot accept, malformed or over a gRPC size
+		// limit, fails the same way on every retry: it is dropped too, so it
+		// does not block the later events to that target.
+		if historyEvent != nil && historyEvent.GetEventRaised() != nil &&
+			(IsInstanceNotFound(err) || hasGRPCStatusCode(err, codes.InvalidArgument) || IsMessageTooLarge(err)) {
 			log.Warnf("Workflow actor '%s': dropping event '%s' sent to workflow '%s': %v", m.ActorID, historyEvent.GetEventRaised().GetName(), target, err)
 			return nil
 		}

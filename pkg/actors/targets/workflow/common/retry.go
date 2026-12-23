@@ -107,9 +107,9 @@ type reminderDeleter interface {
 
 // DeleteRemindersWithRetry calls DeleteByActorID with the bounded backoff of
 // CreateReminderWithRetry and the same error classification; NotFound means
-// nothing is left to delete. A delete by actor ID is idempotent. Purge commits
-// the state rows and deletes the reminders concurrently, so a delete given up
-// on the first transient scheduler error (a connection reset after a network
+// nothing is left to delete. A delete by actor ID is idempotent. Purge deletes
+// the reminders once the state rows are deleted, so a delete given up on the
+// first transient scheduler error (a connection reset after a network
 // partition or a scheduler restart) fails a purge whose rows are already gone:
 // the caller can no longer retry it, and the reminders are orphaned.
 func DeleteRemindersWithRetry(ctx context.Context, r reminderDeleter, req *actorapi.DeleteRemindersByActorIDRequest) error {

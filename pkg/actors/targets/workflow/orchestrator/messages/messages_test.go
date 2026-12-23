@@ -16,6 +16,7 @@ package messages
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -99,8 +100,10 @@ func Test_CallAddEventStateMessage_ChildCompletionNotFoundIsTerminal(t *testing.
 
 // Test_CallAddEventStateMessage_SentEvent pins how a SendEvent delivery is
 // routed and which errors drop it: it goes to the target's app, a target
-// that does not exist drops the event instead of keeping it owed forever,
-// and a target that denies the sender or is stalled keeps it owed.
+// that does not exist or a request it can never accept (malformed, or over a
+// gRPC size limit) drops the event instead of keeping it owed forever, and a
+// target that denies the sender, is stalled or whose scheduler is full keeps
+// it owed.
 func Test_CallAddEventStateMessage_SentEvent(t *testing.T) {
 	t.Parallel()
 
@@ -158,8 +161,21 @@ func Test_CallAddEventStateMessage_SentEvent(t *testing.T) {
 		assert.Equal(t, "dapr.internal.default.app-b.workflow", *actorType)
 	})
 
+	t.Run("an empty namespace is delivered", func(t *testing.T) {
+		t.Parallel()
+		m, actorType := newMessages(nil)
+		msg := newMsg()
+		msg.HistoryEvent.Router.TargetAppNamespace = ptr.Of("")
+		res := m.CallAddEventStateMessage(t.Context(), []*backend.WorkflowRuntimeStateMessage{msg}, nil)
+		require.NoError(t, res.Err)
+		assert.Equal(t, "dapr.internal.default.app-b.workflow", *actorType)
+	})
+
 	for name, callErr := range map[string]error{
-		"instance not found": errors.New("failed to invoke method 'AddWorkflowEvent' on actor 'target-instance': no such instance exists"),
+		"instance not found":    errors.New("failed to invoke method 'AddWorkflowEvent' on actor 'target-instance': no such instance exists"),
+		"invalid argument":      status.Error(codes.InvalidArgument, "workflow actor 'target-instance': event type cannot be delivered to a workflow"),
+		"received over the max": fmt.Errorf("failed to invoke target: %w", status.Error(codes.ResourceExhausted, "grpc: received message larger than max (5000000 vs. 4194304)")),
+		"sent over the max":     status.Error(codes.ResourceExhausted, "trying to send message larger than max (5000000 vs. 4194304)"),
 	} {
 		t.Run(name+" drops the event", func(t *testing.T) {
 			t.Parallel()
@@ -173,6 +189,7 @@ func Test_CallAddEventStateMessage_SentEvent(t *testing.T) {
 		"permission denied": status.Error(codes.PermissionDenied, "workflow access policy denied"),
 		"stalled":           errors.New("failed to invoke method 'AddWorkflowEvent' on actor 'target-instance': " + api.ErrStalled.Error()),
 		"other errors":      errors.New("connection refused"),
+		"scheduler full":    status.Error(codes.ResourceExhausted, "etcdserver: mvcc: database space exceeded"),
 	} {
 		t.Run(name+" keeps the event owed", func(t *testing.T) {
 			t.Parallel()

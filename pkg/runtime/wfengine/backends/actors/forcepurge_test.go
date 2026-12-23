@@ -20,14 +20,23 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
+	actorreminders "github.com/dapr/dapr/pkg/actors/reminders"
+	remindersfake "github.com/dapr/dapr/pkg/actors/reminders/fake"
 	"github.com/dapr/dapr/pkg/actors/router"
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
+	actorstate "github.com/dapr/dapr/pkg/actors/state"
+	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/durabletask-go/backend"
 )
 
 // A force purge runs on the daprd that received it. When placement hosts the
@@ -104,4 +113,69 @@ func TestHaltPurgedActors_evictsRemoteOwner(t *testing.T) {
 		abe := &Actors{appID: appID, workflowActorType: actorType, actors: actorsfake.New()}
 		abe.haltPurgedActors(t.Context(), api.InstanceID(instanceID))
 	})
+}
+
+// A force purge whose row delete fails keeps the reminders too: they drive
+// the rows that stay, such as event-notify for sent events still owed.
+func TestPurgeWorkflowForce_keepsRemindersWhenDeleteFails(t *testing.T) {
+	const instanceID = "wf1"
+
+	st := wfenginestate.NewState(wfenginestate.Options{AppID: "myapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+	st.ApplyRuntimeStateChanges(&backend.WorkflowRuntimeState{NewEvents: []*backend.HistoryEvent{
+		{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_WorkflowStarted{WorkflowStarted: &protos.WorkflowStartedEvent{}}},
+		{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
+			Name: "sender", WorkflowInstance: &protos.WorkflowInstance{InstanceId: instanceID},
+		}}},
+	}})
+	req, err := st.GetSaveRequest(instanceID)
+	require.NoError(t, err)
+	etag := "1"
+	rows := map[string][]byte{}
+	for _, op := range req.Operations {
+		if u, ok := op.Request.(actorsapi.TransactionalUpsert); ok {
+			rows[u.Key] = u.Value.([]byte)
+		}
+	}
+
+	store := statefake.New().
+		WithGetFn(func(_ context.Context, req *actorsapi.GetStateRequest, _ bool) (*actorsapi.StateResponse, error) {
+			return &actorsapi.StateResponse{Data: rows[req.Key], ETag: &etag}, nil
+		}).
+		WithGetBulkFn(func(_ context.Context, req *actorsapi.GetBulkStateRequest, _ bool) (actorsapi.BulkStateResponse, error) {
+			res := actorsapi.BulkStateResponse{}
+			for _, k := range req.Keys {
+				if v, ok := rows[k]; ok {
+					res[k] = actorsapi.BulkStateEntry{Data: v, ETag: &etag}
+				}
+			}
+			return res, nil
+		}).
+		WithTransactionalStateOperationFn(func(context.Context, bool, *actorsapi.TransactionalRequest, bool) error {
+			return errors.New("state store unavailable")
+		})
+	var (
+		lock    sync.Mutex
+		deletes []string
+	)
+	rem := remindersfake.New().WithSchedulerAsSelf().
+		WithDeleteByActorID(func(_ context.Context, req *actorsapi.DeleteRemindersByActorIDRequest) error {
+			lock.Lock()
+			defer lock.Unlock()
+			deletes = append(deletes, req.ActorType)
+			return nil
+		})
+	abe := &Actors{
+		appID:                "myapp",
+		workflowActorType:    "workflow",
+		activityActorType:    "activity",
+		retentionerActorType: "retentioner",
+		actors: actorsfake.New().
+			WithState(func(context.Context) (actorstate.Interface, error) { return store, nil }).
+			WithReminders(func(context.Context) (actorreminders.Interface, error) { return rem, nil }),
+	}
+
+	require.ErrorContains(t, abe.purgeWorkflowForce(t.Context(), api.InstanceID(instanceID)), "state store unavailable")
+	lock.Lock()
+	defer lock.Unlock()
+	assert.Empty(t, deletes, "no reminder may be deleted while the rows stay")
 }

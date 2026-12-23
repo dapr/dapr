@@ -248,6 +248,13 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		o.invalidateCachedState()
 		return todo.RunCompletedFalse, ctx.Err()
 	case completed := <-callback:
+		// ContinueAsNew replaces the history the outbox points into, so it
+		// waits while sent events are owed. Checked first: an abandoned turn
+		// and a stall would both save the new generation.
+		if wi.State.GetContinuedAsNew() && state.HasOutbox() {
+			o.invalidateCachedState()
+			return todo.RunCompletedFalse, o.holdContinueAsNew(ctx, state)
+		}
 		if !completed {
 			// The engine abandoned this work item (e.g. MaxContinueAsNewCount
 			// exceeded, or the execution result was lost). The engine's
@@ -265,10 +272,6 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			// would leave the retry with an empty inbox and nothing to run.
 			// If no CAN progress was made (non-CAN failure), restore the
 			// pre-engine snapshot so the cached state stays consistent.
-			if wi.State.GetContinuedAsNew() && state.HasOutbox() {
-				o.invalidateCachedState()
-				return todo.RunCompletedFalse, o.holdContinueAsNew(ctx, state)
-			}
 			if wi.State.GetContinuedAsNew() {
 				canNewEvents := wi.State.GetNewEvents()
 				var startEvent *backend.HistoryEvent
@@ -371,11 +374,6 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		}
 	}()
 
-	// Before handleStalled: a stall saves the new generation's history,
-	// which the outbox does not point into.
-	if rs.GetContinuedAsNew() && state.HasOutbox() {
-		return todo.RunCompletedFalse, o.holdContinueAsNew(ctx, state)
-	}
 	if err = o.handleStalled(ctx, state, rs, durable); err != nil {
 		return todo.RunCompletedFalse, err
 	}
@@ -480,12 +478,8 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to assert the janitor before the terminal save: %w", err))
 		}
 	}
-	// Armed before the save, so a crash before the delivery after it still
-	// delivers. Its due time leaves that delivery time to finish first.
-	if hasEventSent(rs.GetNewEvents()) {
-		if err = o.assertEventNotifyReminder(time.Now().Add(outboxDeliveryTimeout)); err != nil {
-			return todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to arm the event-notify reminder before saving sent events: %w", err))
-		}
+	if err = o.armEventNotify(rs.GetNewEvents()); err != nil {
+		return todo.RunCompletedFalse, err
 	}
 	state.ApplyRuntimeStateChanges(rs)
 	state.ClearInbox()
@@ -834,12 +828,10 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	}
 	// A sent event is saved with the dispatched ones: the retry replays it
 	// and does not send it again, so this save records it in the outbox.
-	if hasEventSent(filtered) {
-		if err := o.assertEventNotifyReminder(time.Now().Add(outboxDeliveryTimeout)); err != nil {
-			// The engine already applied this turn to the cached runtime state.
-			o.invalidateCachedState()
-			return wferrors.NewRecoverable(fmt.Errorf("failed to arm the event-notify reminder before saving sent events: %w", err))
-		}
+	if err := o.armEventNotify(filtered); err != nil {
+		// The engine already applied this turn to the cached runtime state.
+		o.invalidateCachedState()
+		return err
 	}
 	rs.NewEvents = filtered
 	state.ApplyRuntimeStateChanges(rs)
@@ -1036,8 +1028,8 @@ func retentionTTL(p *config.WorkflowStateRetentionPolicy, status protos.Orchestr
 }
 
 // staleTurnDuplicate reports whether rs.NewEvents re-creates an operation
-// (task, timer, child workflow or sent event) whose creation event already exists in the
-// committed history with the same event ID.
+// (task, timer, child workflow or sent event) whose creation event already
+// exists in the committed history with the same event ID.
 func staleTurnDuplicate(state *wfenginestate.State, rs *backend.WorkflowRuntimeState) (string, int32, bool) {
 	kindOf := func(e *backend.HistoryEvent) string {
 		switch {

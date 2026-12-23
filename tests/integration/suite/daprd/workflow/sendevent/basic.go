@@ -82,7 +82,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 			assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus())
 		}
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.False(c, b.workflow.HasOutbox(t, ctx, string(sender)))
+			assert.False(c, b.workflow.HasOutbox(c, ctx, string(sender)))
 		}, 10*time.Second, 50*time.Millisecond)
 	})
 
@@ -100,7 +100,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 		assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus())
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.False(c, b.workflow.HasOutbox(t, ctx, string(self)))
+			assert.False(c, b.workflow.HasOutbox(c, ctx, string(self)))
 		}, 10*time.Second, 50*time.Millisecond)
 	})
 
@@ -115,7 +115,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 		assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus())
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.False(c, b.workflow.HasOutbox(t, ctx, string(sender)), "an event for a missing workflow is dropped")
+			assert.False(c, b.workflow.HasOutbox(c, ctx, string(sender)), "an event for a missing workflow is dropped")
 			// The row is empty because the delivery dropped the event, not
 			// because the send was never recorded.
 			assert.True(c, bytes.Contains(b.logline.StdoutBuffer(), []byte("dropping event 'ping' sent to workflow 'basic-nobody'")))

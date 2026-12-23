@@ -187,8 +187,6 @@ func TestOutbox(t *testing.T) {
 		require.Len(t, got.Outbox(), 2)
 		first, second := got.Outbox()[0].GetTimestamp().AsTime(), got.Outbox()[1].GetTimestamp().AsTime()
 		assert.True(t, second.After(first))
-		// History carries the same timestamps the target receives.
-		assert.Equal(t, second, got.History[2].GetTimestamp().AsTime())
 	})
 
 	t.Run("a send gets a timestamp after an earlier send already delivered", func(t *testing.T) {

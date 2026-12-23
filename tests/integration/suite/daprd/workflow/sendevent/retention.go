@@ -80,7 +80,7 @@ func (r *retention) Run(t *testing.T, ctx context.Context) {
 
 	assert.Equal(t, `"never"`, target.resume(t, ctx))
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.False(c, slices.ContainsFunc(r.workflow.DB().StateKeys(t, ctx), func(k string) bool {
+		assert.False(c, slices.ContainsFunc(r.workflow.DB().StateKeys(c, ctx), func(k string) bool {
 			return strings.Contains(k, "||"+string(sender)+"||")
 		}), "retention must purge the sender once its event is delivered")
 	}, 30*time.Second, 100*time.Millisecond)

@@ -54,7 +54,8 @@ func (o *orchestrator) createWorkflowReminder(ctx context.Context, reminderName 
 // (ctx-bounded) retry on Create. Use it only with a deterministic reminderName
 // so retries are idempotent overwrites-by-name. It exists for the inbox
 // wake-up (new-event) reminder, whose inbox row is already durable when this
-// is called: a bounded give-up would strand that row with no driver.
+// is called: a bounded give-up would strand that row with no driver. The
+// event-notify reminder that delivers the outbox uses it too.
 func (o *orchestrator) createWorkflowReminderForever(ctx context.Context, reminderName string, data proto.Message, start time.Time, targetAppID string, concurrencyKey *string) error {
 	actorType := o.actorTypeBuilder.Workflow(targetAppID)
 	req, err := o.buildReminderRequest(reminderName, data, start, actorType, concurrencyKey)
@@ -140,8 +141,10 @@ var janitorPeriod = common.JanitorPeriod
 
 // detachedReminderTimeout bounds a reminder create or delete that runs on the
 // actor's root context rather than a turn context (the parent-notify
-// reminder, the reap of an escalated run-activity reminder). Generous: the
-// operations are idempotent and each has a durable fallback.
+// reminder, the reap of an escalated run-activity reminder, the event-notify
+// reminder), and the store and scheduler calls the outbox delivery makes
+// under the turn lock. Generous: the operations are idempotent and each has
+// a durable fallback.
 const detachedReminderTimeout = 30 * time.Second
 
 // driveNewEvent is the single dispatch point for waking the workflow after a
@@ -357,7 +360,8 @@ func (o *orchestrator) buildReminderRequest(reminderName string, data proto.Mess
 
 // deleteAllReminders deletes all reminders for the workflow and its
 // activities. This is called when the workflow completes to ensure no orphan
-// reminders (e.g. unfired timers) remain in the scheduler.
+// reminders (e.g. unfired timers) remain in the scheduler. It is skipped while
+// sent events are owed, so the event-notify reminder keeps driving them.
 func (o *orchestrator) deleteAllReminders(ctx context.Context) error {
 	actorType := o.actorTypeBuilder.Workflow(o.appID)
 

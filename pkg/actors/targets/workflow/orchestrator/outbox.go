@@ -49,8 +49,9 @@ const outboxDeliveryTimeout = 5 * time.Second
 // events are still owed, so the scheduler retries it.
 const reminderNameEventNotify = "event-notify"
 
-// sendEventTimeout is how long a ContinueAsNew waits for the sends of earlier
-// turns to be delivered before the workflow is terminated.
+// sendEventTimeout is how long a send may stay owed before a workflow that
+// continues as new is terminated instead. It counts from the send, not from
+// the ContinueAsNew. The env override is for tests, not a supported setting.
 var sendEventTimeout = sync.OnceValue(func() time.Duration {
 	return common.EnvDurationOr("DAPR_WORKFLOW_SEND_EVENT_TIMEOUT", time.Hour)
 })
@@ -106,9 +107,10 @@ func (o *orchestrator) owesSends() bool {
 // drainOutbox delivers every sent event in the outbox and removes those the
 // target acknowledged or permanently rejected. It fails when an event it
 // tried to deliver is still owed; events another turn added meanwhile are
-// left to the delivery that turn's save starts. fromReminder says the event-notify reminder runs it. Otherwise
-// it runs after a turn's save, and deletes that reminder once the outbox is
-// empty, so the reminder fires only when a delivery did not finish.
+// left to the delivery that turn's save starts. fromReminder says the
+// event-notify reminder runs it. Otherwise it runs after a turn's save, and
+// deletes that reminder once the outbox is empty, so the reminder fires only
+// when a delivery did not finish.
 func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error {
 	if err := o.enter("outbox"); err != nil {
 		return err
@@ -170,6 +172,10 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 		return err
 	}
 	defer unlock()
+	// Turns and Deactivate wait on this lock: bound the store and scheduler
+	// calls made under it. A timeout leaves the events owed.
+	ctx, cancel := context.WithTimeout(ctx, detachedReminderTimeout)
+	defer cancel()
 	o.dropFallbackCache(ctx)
 	state, _, err := o.loadInternalState(ctx)
 	if err != nil || state == nil {
@@ -194,6 +200,7 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 	if err = o.retainOnceDelivered(ctx, state, rstate); err != nil {
 		return err
 	}
+	o.releaseCompleted(rstate)
 	// A turn that adds sends arms the reminder under this lock, so an empty
 	// outbox here owes nothing the reminder must drive.
 	if !fromReminder {
@@ -207,8 +214,8 @@ func (o *orchestrator) drainOutbox(ctx context.Context, fromReminder bool) error
 }
 
 // snapshotOutbox copies the outbox under the turn lock, and returns ended as
-// it stands for that copy, a load the snapshot made included. With fence, an empty
-// outbox is saved back before the reminder is acked: the save moves the
+// it stands for that copy, including a load the snapshot made. With fence, an
+// empty outbox is saved back before the reminder is acked: the save moves the
 // metadata row's ETag, so a turn save still in flight from a previous host
 // fails instead of landing sends after the ack, and its turn is retried.
 func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backend.HistoryEvent, uint64, error) {
@@ -217,6 +224,8 @@ func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backe
 		return nil, 0, err
 	}
 	defer unlock()
+	ctx, cancel := context.WithTimeout(ctx, detachedReminderTimeout)
+	defer cancel()
 	o.dropFallbackCache(ctx)
 	// A cached empty outbox may be stale: another host may have saved sends
 	// since. Reload, so the reminder is not acked off the stale cache.
@@ -235,8 +244,19 @@ func (o *orchestrator) snapshotOutbox(ctx context.Context, fence bool) ([]*backe
 		if err = o.retainOnceDelivered(ctx, state, rstate); err != nil {
 			return nil, 0, err
 		}
+		o.releaseCompleted(rstate)
 	}
 	return append([]*backend.HistoryEvent(nil), state.Outbox()...), o.ended.Load(), nil
+}
+
+// releaseCompleted drops the cached state of a completed workflow whose
+// outbox is now empty, as the turn that completes it does when it owes no
+// sends: nothing else needs the history, and later calls reload it. Called
+// under the turn lock.
+func (o *orchestrator) releaseCompleted(rstate *backend.WorkflowRuntimeState) {
+	if runtimestate.IsCompleted(rstate) {
+		o.invalidateCachedState()
+	}
 }
 
 // retainOnceDelivered arms retention again for a completed workflow whose
@@ -305,7 +325,7 @@ func (o *orchestrator) holdContinueAsNew(ctx context.Context, state *wfenginesta
 		EventId:   -1,
 		Timestamp: timestamppb.Now(),
 		EventType: &protos.HistoryEvent_ExecutionTerminated{
-			ExecutionTerminated: &protos.ExecutionTerminatedEvent{Input: wrapperspb.String(string(output))},
+			ExecutionTerminated: &protos.ExecutionTerminatedEvent{Input: wrapperspb.String(string(output)), Recurse: true},
 		},
 	})
 	if err = o.signAndSaveState(ctx, state); err != nil {
@@ -321,6 +341,19 @@ func (o *orchestrator) assertEventNotifyReminder(due time.Time) error {
 	ctx, cancel := context.WithTimeout(o.rootCtx, detachedReminderTimeout)
 	defer cancel()
 	return o.createWorkflowReminderForever(ctx, reminderNameEventNotify, nil, due, o.appID, nil)
+}
+
+// armEventNotify arms the event-notify reminder before a save that records
+// sent events, so a crash before the delivery after the save still delivers.
+// Its due time leaves that delivery time to finish first.
+func (o *orchestrator) armEventNotify(events []*backend.HistoryEvent) error {
+	if !hasEventSent(events) {
+		return nil
+	}
+	if err := o.assertEventNotifyReminder(time.Now().Add(outboxDeliveryTimeout)); err != nil {
+		return wferrors.NewRecoverable(fmt.Errorf("failed to arm the event-notify reminder before saving sent events: %w", err))
+	}
+	return nil
 }
 
 func hasEventSent(events []*backend.HistoryEvent) bool {

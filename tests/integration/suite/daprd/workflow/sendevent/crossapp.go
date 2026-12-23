@@ -67,6 +67,6 @@ func (c *crossapp) Run(t *testing.T, ctx context.Context) {
 	targetW.Answer(t, ctx, wi, workflow.CompleteAction(0, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED))
 
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
-		assert.False(col, c.workflow.HasOutbox(t, ctx, string(sender)))
+		assert.False(col, c.workflow.HasOutbox(col, ctx, string(sender)))
 	}, 10*time.Second, 50*time.Millisecond)
 }

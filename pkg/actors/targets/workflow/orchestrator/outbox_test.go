@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
@@ -149,7 +150,10 @@ func Test_eventNotifyReminder_oneDeliveryAtATime(t *testing.T) {
 	o := fact.GetOrCreate("wf-1").(*orchestrator)
 
 	o.outboxBusy.Store(true)
-	require.ErrorContains(t, o.InvokeReminder(t.Context(), &actorapi.Reminder{Name: reminderNameEventNotify}), "outbox delivery already running")
+	err = o.InvokeReminder(t.Context(), &actorapi.Reminder{Name: reminderNameEventNotify})
+	require.ErrorContains(t, err, "outbox delivery already running")
+	// The scheduler retries a FailedPrecondition without an error log.
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 	assert.True(t, o.outboxBusy.Load(), "the running delivery keeps the guard")
 }
 
@@ -417,6 +421,16 @@ func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 			todo.MetadataPurgeRetentionCall: {Values: []string{"true"}},
 		})
 		require.ErrorIs(t, err, api.ErrNotCompleted)
+		require.ErrorContains(t, err, "1 sent event(s) are not delivered yet")
+		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
+	})
+
+	t.Run("a recursive purge of a completed sender names the owed events", func(t *testing.T) {
+		t.Parallel()
+		o, _ := newOrch(t, false, false)
+		_, err := o.recursivePurgeWorkflowState(t.Context(), nil)
+		require.ErrorIs(t, err, api.ErrNotCompleted)
+		require.ErrorContains(t, err, "1 sent event(s) are not delivered yet")
 		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
 	})
 
@@ -433,6 +447,28 @@ func Test_owedSends_holdPurgeAndRecreate(t *testing.T) {
 		o, _ := newOrch(t, false, true)
 		_, err := o.recursivePurgeWorkflowState(t.Context(), nil)
 		require.ErrorIs(t, err, api.ErrNotCompleted)
+		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
+	})
+
+	t.Run("a recursive purge from a workflow that is not its parent keeps the actor active", func(t *testing.T) {
+		t.Parallel()
+		o, _ := newOrch(t, false, false)
+		_, err := o.recursivePurgeWorkflowState(t.Context(), map[string]*internalsv1pb.ListStringValue{
+			todo.MetadataSenderInstanceID: {Values: []string{"stranger"}},
+		})
+		require.ErrorIs(t, err, api.ErrInstanceNotFound)
+		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
+	})
+
+	t.Run("a rerun of a sender that owes events keeps the actor active", func(t *testing.T) {
+		t.Parallel()
+		o, _ := newOrch(t, false, false)
+		data, err := proto.Marshal(&backend.RerunWorkflowFromEventRequest{
+			SourceInstanceID: "wf-1",
+			NewInstanceID:    new("wf-2"),
+		})
+		require.NoError(t, err)
+		_, _ = o.forkWorkflowHistory(t.Context(), data, nil)
 		assert.Never(t, o.isRetired, 200*time.Millisecond, 10*time.Millisecond)
 	})
 
@@ -851,6 +887,104 @@ func Test_drainOutbox_deliversAfterReplacementInSnapshot(t *testing.T) {
 
 			require.NoError(t, o.drainOutbox(t.Context(), fromReminder))
 			assert.Equal(t, []string{"b"}, calls)
+		})
+	}
+}
+
+// Test_drainOutbox_boundsLockedStoreCalls pins that the store calls the
+// delivery makes under the turn lock carry a deadline, even when the delivery
+// runs on a context without one: a stalled store must not hold the lock that
+// turns and Deactivate wait on.
+func Test_drainOutbox_boundsLockedStoreCalls(t *testing.T) {
+	t.Parallel()
+
+	o := newDrainOrch(t, []*backend.HistoryEvent{sentTo(0, "b", "first", nil)}, func(*internalsv1pb.InternalInvokeRequest) error {
+		return nil
+	})
+	inner := o.actorState
+	var reads, saves, unbounded atomic.Int32
+	bounded := func(ctx context.Context) {
+		if _, ok := ctx.Deadline(); !ok {
+			unbounded.Add(1)
+		}
+	}
+	o.actorState = statefake.New().
+		WithGetFn(func(ctx context.Context, req *actorapi.GetStateRequest, lock bool) (*actorapi.StateResponse, error) {
+			reads.Add(1)
+			bounded(ctx)
+			return inner.Get(ctx, req, lock)
+		}).
+		WithGetBulkFn(func(ctx context.Context, req *actorapi.GetBulkStateRequest, lock bool) (actorapi.BulkStateResponse, error) {
+			reads.Add(1)
+			bounded(ctx)
+			return inner.GetBulk(ctx, req, lock)
+		}).
+		WithTransactionalStateOperationFn(func(ctx context.Context, ignoreHosted bool, req *actorapi.TransactionalRequest, lock bool) error {
+			saves.Add(1)
+			bounded(ctx)
+			return inner.TransactionalStateOperation(ctx, ignoreHosted, req, lock)
+		})
+
+	require.NoError(t, o.drainOutbox(context.Background(), false))
+	assert.Positive(t, reads.Load(), "snapshotOutbox loads the state")
+	assert.Positive(t, saves.Load(), "drainOutbox saves the emptied outbox")
+	assert.Zero(t, unbounded.Load())
+}
+
+// Test_holdContinueAsNew_terminatesChildrenOnTimeout pins that a workflow
+// terminated because its sends were not delivered in time terminates its
+// children too, as the terminate API does by default.
+func Test_holdContinueAsNew_terminatesChildrenOnTimeout(t *testing.T) {
+	t.Parallel()
+
+	send := sentTo(0, "b", "start", nil)
+	send.Timestamp = timestamppb.New(time.Now().Add(-2 * time.Hour))
+	o := newDrainOrch(t, []*backend.HistoryEvent{send}, func(*internalsv1pb.InternalInvokeRequest) error {
+		return errors.New("target app down")
+	})
+	unlock, err := o.contextLockMeasured(t.Context(), "test")
+	require.NoError(t, err)
+	defer unlock()
+	state, _, err := o.loadInternalState(t.Context())
+	require.NoError(t, err)
+
+	err = o.holdContinueAsNew(t.Context(), state)
+	require.Error(t, err)
+	assert.True(t, wferrors.IsRecoverable(err))
+	require.Len(t, state.Inbox, 1)
+	term := state.Inbox[0].GetExecutionTerminated()
+	require.NotNil(t, term)
+	assert.True(t, term.GetRecurse())
+}
+
+// Test_drainOutbox_releasesCompletedState pins that a delivery that empties
+// the outbox of a completed workflow drops its cached history, as the turn
+// that completes it does when it owes no sends. A running workflow keeps it.
+func Test_drainOutbox_releasesCompletedState(t *testing.T) {
+	t.Parallel()
+
+	completed := &backend.HistoryEvent{EventId: 1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionCompleted{
+		ExecutionCompleted: &protos.ExecutionCompletedEvent{WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED},
+	}}
+	for name, tc := range map[string]struct {
+		events   []*backend.HistoryEvent
+		released bool
+	}{
+		"completed": {[]*backend.HistoryEvent{sentTo(0, "b", "done", nil), completed}, true},
+		"running":   {[]*backend.HistoryEvent{sentTo(0, "b", "ping", nil)}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			o := newDrainOrch(t, tc.events, func(*internalsv1pb.InternalInvokeRequest) error {
+				return nil
+			})
+			require.NoError(t, o.drainOutbox(t.Context(), false))
+			if tc.released {
+				assert.Nil(t, o.state)
+				assert.Nil(t, o.rstate)
+			} else {
+				assert.NotNil(t, o.state)
+			}
 		})
 	}
 }
