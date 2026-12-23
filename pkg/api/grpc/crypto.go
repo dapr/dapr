@@ -194,7 +194,7 @@ func (a *api) cryptoProcessStream(stream grpc.ServerStream, reqProto runtimev1pb
 	// Start the encryption or decryption
 	// Errors here are synchronous and can be returned to the user right away
 	var (
-		out      io.Reader
+		out      io.ReadCloser
 		resProto runtimev1pb.CryptoResponses
 	)
 	switch o := opts.(type) {
@@ -213,6 +213,8 @@ func (a *api) cryptoProcessStream(stream grpc.ServerStream, reqProto runtimev1pb
 		a.logger.Debug(err)
 		return err
 	}
+	// If this method returns before reading everything, for example because the client went away, stop the goroutine that produces the output
+	defer out.Close()
 
 	// Get a buffer from the pool
 	buf := encv1.BufPool.Get().(*[]byte)

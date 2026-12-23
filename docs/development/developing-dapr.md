@@ -73,7 +73,7 @@ When modifying Dapr Kubernetes Custom Resource Definitions (such as `Component`,
    ```
 
    This runs `controller-gen` over `./pkg/apis/...` to update `zz_generated.deepcopy.go` files and output the generated CRD YAML files under `config/crd/bases/`.
-3. **Sync the Helm chart CRDs** by copying the updated CRD YAML definitions from `config/crd/bases/` into the corresponding files under `charts/dapr/crds/`.
+3. **Sync the Helm chart CRDs** by copying the updated CRD YAML definitions from `config/crd/bases/` into the corresponding files under `charts/dapr/crds/`. Keep the `conversion` section in `charts/dapr/crds/subscription.yaml`: it is maintained by hand and `controller-gen` doesn't produce it.
 4. **Regenerate protobuf code (if `.proto` files under `dapr/proto/` were changed)**:
 
    ```sh
@@ -98,7 +98,7 @@ This command will:
 - format, test and lint all the code 
 - check if you forgot to `git commit` something
 
-Note: To run linter locally, please use golangci-lint version v2.10.1, otherwise you might encounter errors. You can download version v2.10.1 [here](https://github.com/golangci/golangci-lint/releases/tag/v2.10.1).
+Note: To run linter locally, please use golangci-lint version v2.14.0, otherwise you might encounter errors. You can download version v2.14.0 [here](https://github.com/golangci/golangci-lint/releases/tag/v2.14.0).
 
 ## Debug Dapr
 
