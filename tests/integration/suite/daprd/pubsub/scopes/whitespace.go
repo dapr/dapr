@@ -70,6 +70,7 @@ func (w *whitespace) Setup(t *testing.T) []framework.Option {
 		{"multiline-scopes", "topic2"},
 		{"multiline-subscription", "topic1"},
 		{"multiline-subscription", "topic2"},
+		{"multiline-protected", "topic2"},
 	} {
 		fmt.Fprintf(&subYaml, `
 ---
@@ -134,6 +135,23 @@ spec:
  metadata:
  - name: subscriptionScopes
    value: "%[1]s=topic1;\n  %[2]s=topic2"
+---
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+ name: multiline-protected
+spec:
+ type: pubsub.in-memory
+ version: v1
+ metadata:
+ - name: protectedTopics
+   value: |
+     topic1,
+     topic2
+ - name: publishingScopes
+   value: "%[1]s=topic2"
+ - name: subscriptionScopes
+   value: "%[1]s=topic2"
 `, w.daprd1.AppID(), w.daprd2.AppID()), 0o600))
 
 	return []framework.Option{
@@ -148,8 +166,8 @@ func (w *whitespace) Run(t *testing.T, ctx context.Context) {
 	for _, daprd := range []*daprd.Daprd{w.daprd1, w.daprd2} {
 		meta, err := daprd.GRPCClient(t, ctx).GetMetadata(ctx, new(rtv1.GetMetadataRequest))
 		require.NoError(t, err)
-		assert.Len(t, meta.GetRegisteredComponents(), 4)
-		assert.Len(t, meta.GetSubscriptions(), 8)
+		assert.Len(t, meta.GetRegisteredComponents(), 5)
+		assert.Len(t, meta.GetSubscriptions(), 9)
 	}
 
 	newReq := func(pubsub, topic string) *rtv1.PublishEventRequest {
@@ -200,4 +218,10 @@ func (w *whitespace) Run(t *testing.T, ctx context.Context) {
 	req = newReq("multiline-subscription", "topic2")
 	w.sub.ExpectPublishNoReceive(t, ctx, w.daprd1, req)
 	w.sub.ExpectPublishReceive(t, ctx, w.daprd2, req)
+
+	// multiline-protected: topic2 is on the second line of protectedTopics,
+	// so only daprd1, which is scoped to it, may publish to it.
+	req = newReq("multiline-protected", "topic2")
+	w.sub.ExpectPublishReceive(t, ctx, w.daprd1, req)
+	w.sub.ExpectPublishError(t, ctx, w.daprd2, req)
 }
