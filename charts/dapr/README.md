@@ -372,3 +372,7 @@ metadata:
 The injector passes these values as `--log-file` and `--log-outputs`. When both are set, the logger merges their destinations. `logOutputs` can also contain multiple comma-separated destinations, such as `stdout,/var/log/dapr/app.log`.
 
 File destinations require a writable directory accessible to the container user. These settings do not create or mount volumes. Mount a writable volume at the destination; for application sidecars, use `dapr.io/volume-mounts-rw` to mount a volume already defined on the pod. A log-collection sidecar can mount the same volume to read the files.
+
+A file-only destination stops sending those Dapr logger records to the container's stdout. If your cluster collects Dapr logs from stdout, include `stdout` in `logOutputs` alongside the file destination or configure an approved file collector. Cluster operators should enforce their required destinations with an admission policy before allowing workload authors to set these annotations; the injector forwards annotation values without enforcing a cluster logging policy. Verify that records reach the intended collector after rollout.
+
+Use a dedicated log volume with sufficient space and a retention or rotation policy. In particular, do not put diagnostic log files on the Scheduler data volume or Placement Raft volume: unbounded logs can fill the storage needed for state writes. These settings do not configure log rotation or remove old log files.
