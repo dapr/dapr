@@ -471,11 +471,12 @@ func TestAPIToken(t *testing.T) {
 			// We use a low-level gRPC method to invoke a method as a stream (even unary methods are streams, internally)
 			stream, err := clientConn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/"+runtimev1pb.Dapr_ServiceDesc.ServiceName+"/InvokeActor")
 			require.NoError(t, err)
-			defer stream.CloseSend()
 
 			// Send a message in the stream since it will be waiting for our input
 			err = stream.SendMsg(&emptypb.Empty{})
 			require.NoError(t, err)
+			// A unary handler only runs once the client has half-closed the stream
+			require.NoError(t, stream.CloseSend())
 
 			// The request was invalid so we should get an error about the actor runtime (which means we passed the auth middleware and are hitting the API as expected)
 			var m any
@@ -532,11 +533,11 @@ func TestAPIToken(t *testing.T) {
 			// We use a low-level gRPC method to invoke a method as a stream (even unary methods are streams, internally)
 			stream, err := clientConn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/"+runtimev1pb.Dapr_ServiceDesc.ServiceName+"/InvokeActor")
 			require.NoError(t, err)
-			defer stream.CloseSend()
 
 			// Send a message in the stream since it will be waiting for our input
 			err = stream.SendMsg(&emptypb.Empty{})
 			require.NoError(t, err)
+			require.NoError(t, stream.CloseSend())
 
 			// We should get an Unauthenticated error
 			var m any
@@ -595,11 +596,11 @@ func TestAPIToken(t *testing.T) {
 			// We use a low-level gRPC method to invoke a method as a stream (even unary methods are streams, internally)
 			stream, err := clientConn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/"+runtimev1pb.Dapr_ServiceDesc.ServiceName+"/InvokeActor")
 			require.NoError(t, err)
-			defer stream.CloseSend()
 
 			// Send a message in the stream since it will be waiting for our input
 			err = stream.SendMsg(&emptypb.Empty{})
 			require.NoError(t, err)
+			require.NoError(t, stream.CloseSend())
 
 			// We should get an Unauthenticated error
 			var m any
@@ -2619,6 +2620,8 @@ func TestBaggageFromContext(t *testing.T) {
 }
 
 func TestBulkPublish(t *testing.T) {
+	var capturedEntries []pubsub.BulkMessageEntry
+
 	fakeAPI := &api{
 		logger: logger.NewLogger("test"),
 		Universal: universal.New(universal.Options{
@@ -2648,6 +2651,8 @@ func TestBulkPublish(t *testing.T) {
 							entries = append(entries, entry)
 						}
 					}
+				case "metadata-topic":
+					capturedEntries = req.Entries
 				}
 				// Mock simulates only partial failures or total success, so error is always nil.
 				return pubsub.BulkPublishResponse{FailedEntries: entries}, nil
@@ -2696,6 +2701,30 @@ func TestBulkPublish(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Empty(t, res.GetFailedEntries())
+	})
+
+	t.Run("request metadata reaches entry without its own metadata", func(t *testing.T) {
+		entriesWithAndWithoutMetadata := []*runtimev1pb.BulkPublishRequestEntry{
+			{EntryId: "1", Event: []byte("data1")},
+			{EntryId: "2", Event: []byte("data2"), Metadata: map[string]string{"partitionKey": "a"}},
+		}
+		res, err := client.BulkPublishEvent(t.Context(), &runtimev1pb.BulkPublishRequest{
+			PubsubName: "pubsub",
+			Topic:      "metadata-topic",
+			Entries:    entriesWithAndWithoutMetadata,
+			Metadata:   map[string]string{"ttlInSeconds": "300"},
+		})
+		require.NoError(t, err)
+		assert.Empty(t, res.GetFailedEntries())
+		require.Len(t, capturedEntries, 2)
+
+		// Entry "1" has no metadata of its own: request-level metadata must still reach it.
+		assert.Equal(t, "300", capturedEntries[0].Metadata["ttlInSeconds"])
+
+		// Entry "2" has its own metadata: request-level metadata is merged in without
+		// overriding the entry-level keys.
+		assert.Equal(t, "300", capturedEntries[1].Metadata["ttlInSeconds"])
+		assert.Equal(t, "a", capturedEntries[1].Metadata["partitionKey"])
 	})
 
 	t.Run("all failures from component", func(t *testing.T) {
@@ -3086,7 +3115,7 @@ func TestQueryState(t *testing.T) {
 		&state.QueryResponse{
 			Results: []state.QueryItem{
 				{
-					Key:  "1",
+					Key:  "fakeAPI||1",
 					Data: []byte(`{"a":"b"}`),
 				},
 			},

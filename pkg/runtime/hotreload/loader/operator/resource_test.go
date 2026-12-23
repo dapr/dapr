@@ -209,22 +209,18 @@ func newFakeStreamer() *fakeStreamer[componentsapi.Component] {
 	}
 }
 
-//nolint:unused
 func (f *fakeStreamer[T]) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	return f.listFn(ctx, opclient, ns)
 }
 
-//nolint:unused
 func (f *fakeStreamer[T]) close() error {
 	return f.closeFn()
 }
 
-//nolint:unused
 func (f *fakeStreamer[T]) recv(ctx context.Context) (*loader.Event[T], error) {
 	return f.recvFn(ctx)
 }
 
-//nolint:unused
 func (f *fakeStreamer[T]) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	return f.establishFn(ctx, opclient, ns)
 }

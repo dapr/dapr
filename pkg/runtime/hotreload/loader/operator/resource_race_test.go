@@ -155,7 +155,6 @@ func Test_operator_closeDuringReconnect(t *testing.T) {
 	}
 }
 
-//nolint:unused
 type racyStreamer struct {
 	current   *streamHandle
 	recvFails bool
@@ -167,12 +166,10 @@ type racyStreamer struct {
 	events []string
 }
 
-//nolint:unused
 type streamHandle struct {
 	ctx context.Context
 }
 
-//nolint:unused
 func (r *racyStreamer) record(e string) {
 	r.mu.Lock()
 	r.events = append(r.events, e)
@@ -188,12 +185,10 @@ func (r *racyStreamer) lastEvent() string {
 	return r.events[len(r.events)-1]
 }
 
-//nolint:unused
 func (r *racyStreamer) list(context.Context, operatorpb.OperatorClient, string) ([][]byte, error) {
 	return nil, nil
 }
 
-//nolint:unused
 func (r *racyStreamer) close() error {
 	r.closeCalls.Add(1)
 	r.record("close")
@@ -203,7 +198,6 @@ func (r *racyStreamer) close() error {
 	return nil
 }
 
-//nolint:unused
 func (r *racyStreamer) recv(context.Context) (*loader.Event[componentsapi.Component], error) {
 	h := r.current
 	if h == nil {
@@ -216,7 +210,6 @@ func (r *racyStreamer) recv(context.Context) (*loader.Event[componentsapi.Compon
 	return nil, h.ctx.Err()
 }
 
-//nolint:unused
 func (r *racyStreamer) establish(ctx context.Context, _ operatorpb.OperatorClient, _ string) error {
 	r.establishCalls.Add(1)
 	r.record("establish")

@@ -37,9 +37,11 @@ import (
 	"github.com/dapr/dapr/pkg/runtime/processor"
 	backendactors "github.com/dapr/dapr/pkg/runtime/wfengine/backends/actors"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/inprocess"
+	schedule "github.com/dapr/dapr/pkg/runtime/wfengine/inprocess/schedule/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/wfregistrar"
 	"github.com/dapr/dapr/pkg/security"
 	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/durabletask-go/backend/historysigning"
 	"github.com/dapr/kit/crypto/spiffe/signer"
 	"github.com/dapr/kit/logger"
 )
@@ -50,8 +52,8 @@ var (
 )
 
 // ReservedWorkflowNamePrefix is the prefix daprd uses for managed (in-process)
-// workflow names. The Universal API rejects user-supplied names with this prefix
-// and the gRPC executor routes names with this prefix to the in-process executor.
+// workflow names. The gRPC executor routes names with this prefix to the
+// in-process executor.
 const ReservedWorkflowNamePrefix = "dapr.internal."
 
 type Interface interface {
@@ -66,6 +68,9 @@ type Interface interface {
 	InProcessExecutor() *inprocess.Executor
 	ActivityActorType() string
 	WorkflowActorType() string
+	// ActivityFreeSlots returns how many more activities this sidecar can take
+	// before its activity cap, and a channel closed on the next change.
+	ActivityFreeSlots() (free uint32, changed <-chan struct{})
 }
 
 type Options struct {
@@ -163,6 +168,11 @@ func New(opts Options) (Interface, error) {
 		// is a misconfiguration. Signing requires mTLS for the SPIFFE identity
 		// used as the signing key.
 		return nil, errors.New("WorkflowHistorySigning feature flag is enabled but mTLS is not configured; workflow history signing requires mTLS to be active")
+	} else if _, err := historysigning.Sign(s, historysigning.SignOptions{RawEvents: [][]byte{nil}}); err != nil {
+		// Fail at startup rather than on the first workflow, for example when
+		// the workload key algorithm is not supported for history signing.
+		// The probe signs one empty event and stores nothing.
+		return nil, fmt.Errorf("WorkflowHistorySigning feature flag is enabled but the workload identity cannot sign workflow history: %w", err)
 	}
 
 	// Scheduler-enforced concurrency limits gate per job delivery, which
@@ -173,9 +183,19 @@ func New(opts Options) (Interface, error) {
 		log.Info("WorkflowsFastPath is enabled but scheduler-enforced workflow concurrency limits are configured; disabling the fast path so the limits are enforced")
 		fastPath = false
 	}
+	// Pull dispatch executes activities on whichever host the scheduler
+	// selects, so the fast path's local drives and janitor re-dispatches (which
+	// target the placement owner) would race the scheduler's delivery.
+	if fastPath && opts.Spec.HasPullActivityDispatch() {
+		log.Info("WorkflowsFastPath is enabled but pull activity dispatch is configured; disabling the fast path so activities are dispatched through the scheduler")
+		fastPath = false
+	}
+	if v := opts.Spec.GetMaxConcurrentActivityInvocations(); v != nil && opts.Spec.HasPullActivityDispatch() {
+		log.Infof("Pull activity dispatch is configured with %d activity slots per sidecar", *v)
+	}
 
 	// If no backend was initialized by the manager, create a backend backed by actors
-	abackend, err := backendactors.New(backendactors.Options{
+	bopts := backendactors.Options{
 		AppID:                  opts.AppID,
 		Namespace:              opts.Namespace,
 		Actors:                 opts.Actors,
@@ -192,7 +212,13 @@ func New(opts Options) (Interface, error) {
 		WorkflowsFastPath:               fastPath,
 		WorkflowsStagedOperations:       opts.WorkflowsStagedOperations,
 		GracefulShutdownDuration:        opts.GracefulShutdownDuration,
-	})
+		ActivityDispatchPull:            opts.Spec.ActivityDispatchPull,
+		Priority:                        opts.Spec,
+	}
+	if v := opts.Spec.GetMaxConcurrentActivityInvocations(); v != nil {
+		bopts.MaxConcurrentActivityInvocations = *v
+	}
+	abackend, err := backendactors.New(bopts)
 	if err != nil {
 		return nil, err
 	}
@@ -246,6 +272,7 @@ func New(opts Options) (Interface, error) {
 		backend.WithStreamSendTimeout(time.Second*10),
 		backend.WithStreamShutdownChannel(wfe.streamShutdownCh),
 		backend.WithHealthPingInterval(common.EnvDurationOr("DAPR_WORKFLOW_HEALTH_PING_INTERVAL", 0)),
+		backend.WithWorkflowScheduleHandler(schedule.NewHandler(abackend, opts.Namespace, opts.AppID)),
 	)
 	// Installed whatever this app's flag: the target app's flag decides
 	// whether an operation is staged, and a cross-app one may be staged on
@@ -590,6 +617,10 @@ func (wfe *engine) ActivityActorType() string {
 
 func (wfe *engine) WorkflowActorType() string {
 	return wfe.backend.WorkflowActorType()
+}
+
+func (wfe *engine) ActivityFreeSlots() (uint32, <-chan struct{}) {
+	return wfe.backend.ActivityFreeSlots()
 }
 
 func (wfe *engine) RuntimeMetadata() *runtimev1pb.MetadataWorkflows {

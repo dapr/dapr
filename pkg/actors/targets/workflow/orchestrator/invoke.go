@@ -31,6 +31,7 @@ import (
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/messages"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
@@ -51,6 +52,7 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 	// describes the path the method took.
 	_, unpin := o.pinFallback()
 	defer unpin()
+	o.dropFallbackCache(ctx)
 
 	method := req.GetMessage().GetMethod()
 	data := req.GetMessage().GetData().GetValue()
@@ -80,6 +82,12 @@ func (o *orchestrator) handleInvoke(ctx context.Context, req *internalsv1pb.Inte
 	}
 
 	if err := o.checkAccessPolicy(ctx, method, data, parsedAddEvent, nil, req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if err := o.checkParentCaller(parsedCreate, req.GetMetadata()); err != nil {
+		return nil, err
+	}
+	if err := o.checkScheduleCaller(parsedCreate, req.GetMetadata()); err != nil {
 		return nil, err
 	}
 
@@ -152,7 +160,7 @@ func (o *orchestrator) executeMethod(ctx context.Context, methodName string, met
 	case todo.ForkWorkflowHistory:
 		// The caller waits on the new instance, which may be hosted by
 		// another daprd.
-		served, err := o.forkWorkflowHistory(ctx, request)
+		served, err := o.forkWorkflowHistory(ctx, request, meta)
 		return nil, served, backoff.Permanent(err)
 
 	case todo.RerunWorkflowInstance:
@@ -179,17 +187,34 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 		reminder.Name == reminderNameParentNotify:
 		return o.runWorkflowFromReminder(ctx, reminder)
 
+	case ordering.IsRelease(reminder.Name):
+		// Judged on the stored state: the cache may trail the life the
+		// release is for.
+		o.invalidateCachedState()
+		state, _, err := o.loadInternalState(ctx)
+		if err != nil {
+			return err
+		}
+		if live, rerr := o.ordering.Release(ctx, reminder, state); !live || rerr != nil {
+			return rerr
+		}
+		return o.runWorkflowFromReminder(ctx, reminder)
+
 	case strings.HasPrefix(reminder.Name, common.ReminderPrefixActivityResult):
 		var ev backend.HistoryEvent
-		if err := proto.Unmarshal(reminder.Data.GetValue(), &ev); err != nil {
-			return fmt.Errorf("failed to unmarshal activity-result HistoryEvent: %w", err)
-		}
 		// The Scheduler lets any app in the namespace create a reminder
 		// under this name on this actor. Only an activity result belongs
 		// here, plus the child failure this app synthesises for itself
 		// (failTaskViaReminder): anything else (a raised event, a
 		// termination, a timer firing that the persistable inbox cannot
-		// hold) is acked and dropped, whoever sent it.
+		// hold, a payload that is no HistoryEvent at all) is acked and
+		// dropped, whoever sent it. Failing it instead would have the
+		// retry-forever policy refire it for good, since no retry can
+		// change what the payload is.
+		if err := proto.Unmarshal(reminder.Data.GetValue(), &ev); err != nil {
+			log.Warnf("Workflow actor '%s': dropping activity-result reminder '%s' from app '%s': payload is not a HistoryEvent: %v", o.actorID, reminder.Name, reminder.SourceAppID, err)
+			return nil
+		}
 		_, _, isResolution := activityResolution(&ev)
 		isChild := ev.GetChildWorkflowInstanceCompleted() != nil || ev.GetChildWorkflowInstanceFailed() != nil
 		ownChild := isChild && (reminder.SourceAppID == "" || reminder.SourceAppID == o.appID)
@@ -354,24 +379,27 @@ func (o *orchestrator) runJanitor(ctx context.Context, reminder *actorapi.Remind
 func (o *orchestrator) runWorkflowFromReminder(ctx context.Context, reminder *actorapi.Reminder) error {
 	completed, err := o.runWorkflow(ctx, reminder)
 	if o.rstate != nil && completed != todo.RunCompletedTrue && runtimestate.IsCompleted(o.rstate) {
-		// The workflow completed on THIS turn (which reports RunCompletedFalse
-		// because it consumed events). Release the cached state graph right here:
-		// the history is the heavy part of a resident completed actor, and
-		// dropping it in-turn frees the memory with no teardown machinery, no
-		// channel, and no race with the drive-loop reclaim handshake.
-		// The actor SHELL stays until swept by a follow-up empty-inbox ack that
-		// no other call waits behind, or by the factory's idle reaper;
-		// post-completion client calls (status, purge) reload the terminal
-		// state from the store.
+		// The state is terminal, but the turn did not report RunCompletedTrue:
+		// the work after the terminal save failed, and the driving reminder
+		// retries it. Release the cached state graph right here: the history is
+		// the heavy part of a resident completed actor, and dropping it in-turn
+		// frees the memory with no teardown machinery, no channel, and no race
+		// with the drive-loop reclaim handshake.
+		// The actor SHELL stays until a later turn reports RunCompletedTrue, or
+		// until the factory's idle reaper sweeps it; post-completion client
+		// calls (status, purge) reload the terminal state from the store.
 		o.invalidateCachedState()
 	}
 	if completed == todo.RunCompletedTrue && (o.rstate == nil || runtimestate.IsCompleted(o.rstate)) {
-		// Deactivate on empty-inbox acks only for terminal (or unknown-state)
-		// workflows. A live workflow acking an empty-inbox reminder (routine after
-		// batched turns) stays resident: its next event arrives shortly and the
-		// cached state saves a full history reload. Residency is bounded by the
-		// factory idle reaper; placement churn and host shutdown still halt
-		// resident actors.
+		// Deactivate terminal (or unknown-state) workflows: on the turn that
+		// completes the workflow, and on later empty-inbox acks. A call that
+		// got this actor from the table before the deactivation is refused as
+		// closed, and the built-in retry policy of the router calls the new
+		// actor at once. A live workflow acking an empty-inbox reminder
+		// (routine after batched turns) stays resident: its next event arrives
+		// shortly and the cached state saves a full history reload. Residency
+		// is bounded by the factory idle reaper; placement churn and host
+		// shutdown still halt resident actors.
 		if o.settled != nil && o.lockWaiters.Load() > 0 {
 			// The exception: while calls wait behind this ack, typically the
 			// rest of a fan-out's wake-ups, a settled terminal instance stays
@@ -379,7 +407,7 @@ func (o *orchestrator) runWorkflowFromReminder(ctx context.Context, reminder *ac
 			// ack without a full load.
 			o.invalidateCachedState()
 		} else {
-			defer o.deactivate(o)
+			defer o.deactivate(o, deactivationReasonWorkflowDriven)
 		}
 	}
 

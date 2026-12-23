@@ -1795,3 +1795,58 @@ func matchDaprRequestMethod(method string) any {
 		return true
 	})
 }
+
+func TestBulkSubscribeNativeDropsProtectedTopic(t *testing.T) {
+	comp := &mockSubscribePubSub{}
+	require.NoError(t, comp.Init(t.Context(), contribpubsub.Metadata{}))
+
+	respB, err := json.Marshal(contribpubsub.AppBulkResponse{AppResponses: []contribpubsub.AppBulkResponseEntry{{
+		EntryId: "0",
+		Status:  contribpubsub.Success,
+	}}})
+	require.NoError(t, err)
+
+	fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+		WithRawDataBytes(respB).
+		WithContentType("application/json")
+	defer fakeResp.Close()
+
+	mockAppChannel := new(channelt.MockAppChannel)
+	mockAppChannel.Init()
+	mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), mock.Anything).Return(fakeResp, nil)
+
+	ps, err := New(Options{
+		Resiliency: resiliency.New(log),
+		Postman: http.New(http.Options{
+			Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+		}),
+		PubSub: &pubsub.PubsubItem{
+			Component:           comp,
+			ProtectedTopics:     []string{"orders/payments"},
+			ScopedSubscriptions: []string{"orders/#"},
+		},
+		AppID:      TestRuntimeConfigID,
+		PubSubName: "bulkSubscribePubSub",
+		Topic:      "orders/#",
+		Route: pubsub.Subscription{
+			Rules:         []*pubsub.Rule{{Path: "orders"}},
+			Metadata:      map[string]string{"rawPayload": "true"},
+			BulkSubscribe: &pubsub.BulkSubscribe{Enabled: true},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { ps.Stop() })
+
+	require.True(t, comp.isBulkSubscribe)
+	handler := comp.bulkHandlers["orders/#"]
+	entries := []contribpubsub.BulkMessageEntry{{EntryId: "0", Event: []byte(`{"orderId":"1"}`)}}
+
+	resp, err := handler(t.Context(), &contribpubsub.BulkMessage{Topic: "orders/payments", Entries: entries})
+	require.NoError(t, err)
+	assert.Empty(t, resp)
+	mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 0)
+
+	_, err = handler(t.Context(), &contribpubsub.BulkMessage{Topic: "orders/new", Entries: entries})
+	require.NoError(t, err)
+	mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
+}

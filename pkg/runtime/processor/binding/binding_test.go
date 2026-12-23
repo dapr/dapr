@@ -25,14 +25,14 @@ import (
 func TestIsBindingOfDirection(t *testing.T) {
 	t.Run("no direction in metadata for input binding", func(t *testing.T) {
 		m := []common.NameValuePair{}
-		r := (new(binding)).isBindingOfDirection("input", m)
+		r := new(binding).isBindingOfDirection("input", m)
 
 		assert.True(t, r)
 	})
 
 	t.Run("no direction in metadata for output binding", func(t *testing.T) {
 		m := []common.NameValuePair{}
-		r := (new(binding)).isBindingOfDirection("output", m)
+		r := new(binding).isBindingOfDirection("output", m)
 
 		assert.True(t, r)
 	})
@@ -48,8 +48,8 @@ func TestIsBindingOfDirection(t *testing.T) {
 				},
 			},
 		}
-		r := (new(binding)).isBindingOfDirection("input", m)
-		f := (new(binding)).isBindingOfDirection("output", m)
+		r := new(binding).isBindingOfDirection("input", m)
+		f := new(binding).isBindingOfDirection("output", m)
 
 		assert.True(t, r)
 		assert.False(t, f)
@@ -66,8 +66,8 @@ func TestIsBindingOfDirection(t *testing.T) {
 				},
 			},
 		}
-		r := (new(binding)).isBindingOfDirection("output", m)
-		f := (new(binding)).isBindingOfDirection("input", m)
+		r := new(binding).isBindingOfDirection("output", m)
+		f := new(binding).isBindingOfDirection("input", m)
 
 		assert.True(t, r)
 		assert.False(t, f)
@@ -84,8 +84,8 @@ func TestIsBindingOfDirection(t *testing.T) {
 				},
 			},
 		}
-		r := (new(binding)).isBindingOfDirection("output", m)
-		f := (new(binding)).isBindingOfDirection("input", m)
+		r := new(binding).isBindingOfDirection("output", m)
+		f := new(binding).isBindingOfDirection("input", m)
 
 		assert.True(t, r)
 		assert.True(t, f)
@@ -102,7 +102,7 @@ func TestIsBindingOfDirection(t *testing.T) {
 				},
 			},
 		}
-		f := (new(binding)).isBindingOfDirection("input", m)
+		f := new(binding).isBindingOfDirection("input", m)
 		assert.False(t, f)
 	})
 
@@ -117,7 +117,7 @@ func TestIsBindingOfDirection(t *testing.T) {
 				},
 			},
 		}
-		f := (new(binding)).isBindingOfDirection("output", m)
+		f := new(binding).isBindingOfDirection("output", m)
 		assert.False(t, f)
 	})
 }

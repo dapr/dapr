@@ -91,6 +91,7 @@ import (
 	testtrace "github.com/dapr/dapr/pkg/testing/trace"
 	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/logger"
+	"github.com/dapr/kit/ptr"
 )
 
 const bufconnBufSize = 2 << 20 // 2MB
@@ -356,6 +357,8 @@ func TestPubSubEndpoints(t *testing.T) {
 }
 
 func TestBulkPubSubEndpoints(t *testing.T) {
+	var capturedEntries []pubsub.BulkMessageEntry
+
 	testAPI := &api{
 		healthz: healthz.New(),
 		universal: universal.New(universal.Options{
@@ -382,6 +385,9 @@ func TestBulkPubSubEndpoints(t *testing.T) {
 					return pubsub.BulkPublishResponse{}, runtimePubsub.NotFoundError{PubsubName: "errnotfound"}
 				case "errnotallowed":
 					return pubsub.BulkPublishResponse{}, runtimePubsub.NotAllowedError{Topic: req.Topic, ID: "test"}
+				case "metadatapubsub":
+					capturedEntries = req.Entries
+					return pubsub.BulkPublishResponse{}, nil
 				default:
 					return pubsub.BulkPublishResponse{}, nil
 				}
@@ -395,6 +401,7 @@ func TestBulkPubSubEndpoints(t *testing.T) {
 	testAPI.universal.CompStore().AddPubSub("errorpubsub", &runtimePubsub.PubsubItem{Component: &mock})
 	testAPI.universal.CompStore().AddPubSub("errnotfound", &runtimePubsub.PubsubItem{Component: &mock})
 	testAPI.universal.CompStore().AddPubSub("errnotallowed", &runtimePubsub.PubsubItem{Component: &mock})
+	testAPI.universal.CompStore().AddPubSub("metadatapubsub", &runtimePubsub.PubsubItem{Component: &mock})
 
 	fakeServer := func(t *testing.T) *fakeHTTPServer {
 		f := newFakeHTTPServer()
@@ -451,6 +458,28 @@ func TestBulkPubSubEndpoints(t *testing.T) {
 			// assert
 			assert.Equal(t, 204, resp.StatusCode, "failed to publish with %s", method)
 			assert.Equal(t, resBytes, resp.RawBody, "failed to match response on bulk publish")
+		}
+	})
+
+	t.Run("Bulk Publish request metadata reaches entry without metadata - 204", func(t *testing.T) {
+		apiPath := apiVersionV1alpha1 + "/publish/bulk/metadatapubsub/topic?metadata.ttlInSeconds=300"
+		testMethods := []string{"POST", "PUT"}
+		for _, method := range testMethods {
+			capturedEntries = nil
+			// act
+			resp := fakeServer(t).DoRequest(method, apiPath, reqBytes, nil)
+			// assert
+			assert.Equal(t, 204, resp.StatusCode, "failed to publish with %s", method)
+			require.Len(t, capturedEntries, len(bulkRequest))
+
+			// Entry "1" has no metadata of its own: request-level metadata must still reach it.
+			assert.Equal(t, "300", capturedEntries[0].Metadata["ttlInSeconds"])
+
+			// Entry "2" has its own metadata: request-level metadata is merged in without
+			// overriding the entry-level keys.
+			assert.Equal(t, "300", capturedEntries[1].Metadata["ttlInSeconds"])
+			assert.Equal(t, "mdVal1", capturedEntries[1].Metadata["md1"])
+			assert.Equal(t, "mdVal2", capturedEntries[1].Metadata["md2"])
 		}
 	})
 
@@ -1989,6 +2018,7 @@ func TestV1ActorEndpoints(t *testing.T) {
 
 	t.Run("Direct Message - 403 on reserved internal actor type", func(t *testing.T) {
 		for _, actorType := range []string{
+			"dapr.internal",
 			"dapr.internal.default.fakeAPI.workflow",
 			"dapr.internal.default.fakeAPI.activity",
 			"dapr.internal.default.fakeAPI.executor",
@@ -2126,13 +2156,18 @@ func TestV1MetadataEndpoint(t *testing.T) {
 		assert.Equal(t, 204, resp.StatusCode)
 	})
 
-	const expectedBody = `{"id":"xyz","runtimeVersion":"edge","components":[{"name":"MockComponent1Name","type":"mock.component1Type","version":"v1.0","capabilities":["mock.feat.MockComponent1Name"]},{"name":"MockComponent2Name","type":"mock.component2Type","version":"v1.0","capabilities":["mock.feat.MockComponent2Name"]}],"extended":{"daprRuntimeVersion":"edge","foo":"bar","test":"value"},"subscriptions":[{"pubsubname":"test","topic":"topic","rules":[{"path":"path"}],"deadLetterTopic":"dead","type":"PROGRAMMATIC"}],"httpEndpoints":[{"name":"MockHTTPEndpoint"}],"appConnectionProperties":{"port":5000,"protocol":"http","channelAddress":"1.2.3.4","maxConcurrency":10,"health":{"healthCheckPath":"/healthz","healthProbeInterval":"10s","healthProbeTimeout":"5s","healthThreshold":3}},"actorRuntime":{"runtimeStatus":"INITIALIZING","hostReady":false},"workflows":{"connectedWorkers":1}}`
+	// expectedBody is the response with the given extra fields of actorRuntime.
+	expectedBody := func(actorRuntime string) string {
+		return `{"id":"xyz","runtimeVersion":"edge","components":[{"name":"MockComponent1Name","type":"mock.component1Type","version":"v1.0","capabilities":["mock.feat.MockComponent1Name"]},{"name":"MockComponent2Name","type":"mock.component2Type","version":"v1.0","capabilities":["mock.feat.MockComponent2Name"]}],"extended":{"daprRuntimeVersion":"edge","foo":"bar","test":"value"},"subscriptions":[{"pubsubname":"test","topic":"topic","rules":[{"path":"path"}],"deadLetterTopic":"dead","type":"PROGRAMMATIC"}],"httpEndpoints":[{"name":"MockHTTPEndpoint"}],"appConnectionProperties":{"port":5000,"protocol":"http","channelAddress":"1.2.3.4","maxConcurrency":10,"health":{"healthCheckPath":"/healthz","healthProbeInterval":"10s","healthProbeTimeout":"5s","healthThreshold":3}},"actorRuntime":{"runtimeStatus":"INITIALIZING","hostReady":false` + actorRuntime + `},"workflows":{"connectedWorkers":1}}`
+	}
 
-	t.Run("Get Metadata", func(t *testing.T) {
+	getMetadata := func(t *testing.T, runtimeStatus *runtimev1pb.ActorRuntime) string {
+		t.Helper()
+
 		var called atomic.Int64
 		actors.WithRuntimeStatus(func() *runtimev1pb.ActorRuntime {
 			called.Add(1)
-			return new(runtimev1pb.ActorRuntime)
+			return runtimeStatus
 		})
 		resp := fakeServer(t).DoRequest("GET", "v1.0/metadata", nil, nil)
 
@@ -2145,8 +2180,25 @@ func TestV1MetadataEndpoint(t *testing.T) {
 		}
 
 		assert.Equal(t, 200, resp.StatusCode)
-		assert.JSONEq(t, expectedBody, string(resp.RawBody))
 		assert.Equal(t, int64(1), called.Load())
+		return string(resp.RawBody)
+	}
+
+	t.Run("Get Metadata", func(t *testing.T) {
+		body := getMetadata(t, new(runtimev1pb.ActorRuntime))
+		assert.JSONEq(t, expectedBody(""), body)
+		// Without bound state stores, the response has no stateStores field.
+		assert.NotContains(t, body, "stateStores")
+	})
+
+	t.Run("Get Metadata with bound actor state stores", func(t *testing.T) {
+		body := getMetadata(t, &runtimev1pb.ActorRuntime{
+			StateStores: []*runtimev1pb.ActorRuntimeStateStore{
+				{Name: "wallet-balance", ActorTypes: []string{"BalanceActor"}, Error: ptr.Of("the state store is not loaded")},
+				{Name: "wallet-transactions", ActorTypes: []string{"AuditActor", "TransactionActor"}, Usable: true},
+			},
+		})
+		assert.JSONEq(t, expectedBody(`,"stateStores":[{"name":"wallet-balance","actorTypes":["BalanceActor"],"usable":false,"error":"the state store is not loaded"},{"name":"wallet-transactions","actorTypes":["AuditActor","TransactionActor"],"usable":true}]`), body)
 	})
 }
 

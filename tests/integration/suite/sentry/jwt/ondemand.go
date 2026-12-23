@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jws"
-	jwxjwt "github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jws"
+	jwxjwt "github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid"
 	"github.com/stretchr/testify/assert"
@@ -116,17 +116,24 @@ func (o *ondemand) Run(t *testing.T, ctx context.Context) {
 		tkn2, err := jwxjwt.Parse([]byte(raw2), jwxjwt.WithKeySet(keySet))
 		require.NoError(t, err)
 
-		assert.Equal(t, issuer, tkn1.Issuer())
-		assert.Equal(t, appID, tkn1.Subject())
-		assert.Equal(t, []string{"https://api.anthropic.com"}, tkn1.Audience())
-		assert.Equal(t, 5*time.Minute, tkn1.Expiration().Sub(tkn1.IssuedAt()))
-		assert.NotEmpty(t, tkn1.JwtID())
-		assert.NotEqual(t, tkn1.JwtID(), tkn2.JwtID(), "each fetch must mint a new token")
+		iss1, _ := tkn1.Issuer()
+		sub1, _ := tkn1.Subject()
+		aud1, _ := tkn1.Audience()
+		exp1, _ := tkn1.Expiration()
+		iat1, _ := tkn1.IssuedAt()
+		jti1, _ := tkn1.JwtID()
+		jti2, _ := tkn2.JwtID()
+		assert.Equal(t, issuer, iss1)
+		assert.Equal(t, appID, sub1)
+		assert.Equal(t, []string{"https://api.anthropic.com"}, aud1)
+		assert.Equal(t, 5*time.Minute, exp1.Sub(iat1))
+		assert.NotEmpty(t, jti1)
+		assert.NotEqual(t, jti1, jti2, "each fetch must mint a new token")
 
 		msg, err := jws.Parse([]byte(raw1))
 		require.NoError(t, err)
 		require.Len(t, msg.Signatures(), 1)
-		kid := msg.Signatures()[0].ProtectedHeaders().KeyID()
+		kid, _ := msg.Signatures()[0].ProtectedHeaders().KeyID()
 		require.NotEmpty(t, kid)
 		_, ok = keySet.LookupKeyID(kid)
 		assert.True(t, ok, "kid must be in Sentry's JWKS")
@@ -142,8 +149,16 @@ func (o *ondemand) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 		tkn, err := jwxjwt.Parse([]byte(resp.GetJwt()), jwxjwt.WithKeySet(keySet))
 		require.NoError(t, err)
-		assert.Equal(t, []string{"a", "b"}, tkn.Audience())
-		assert.Equal(t, 24*time.Hour, tkn.Expiration().Sub(tkn.IssuedAt()))
+		aud, _ := tkn.Audience()
+		assert.Equal(t, []string{"a", "b"}, aud)
+		// The TTL is also capped at the client certificate's remaining
+		// lifetime: 24h minus the time since the certificate was signed, in
+		// whole seconds.
+		exp, _ := tkn.Expiration()
+		iat, _ := tkn.IssuedAt()
+		ttl := exp.Sub(iat)
+		assert.LessOrEqual(t, ttl, 24*time.Hour)
+		assert.Greater(t, ttl, 24*time.Hour-30*time.Second)
 
 		_, err = client.FetchJWTSVID(ctx, &sentryv1pb.FetchJWTSVIDRequest{})
 		assert.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)

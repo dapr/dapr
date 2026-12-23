@@ -42,6 +42,9 @@ import (
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
+// testETag is the etag the fake state store hands back in these tests.
+const testETag = "etag"
+
 // createHarness captures every state save and reminder create in a single
 // ordered operation log so tests can assert save-before-create ordering.
 type createHarness struct {
@@ -61,6 +64,15 @@ type createHarness struct {
 	// getErr, when non-nil, is returned by the reminders Get fake: the
 	// scheduler could not be reached to check the reminder.
 	getErr error
+
+	// storedMeta, when set, answers metadata-row reads until the first save:
+	// what the store holds for an instance primed into the cache, or nil
+	// data for one deleted underneath it.
+	storedMeta func() (*actorapi.StateResponse, error)
+	// storedBulk answers bulk reads: the rows a reload loads.
+	storedBulk actorapi.BulkStateResponse
+	// refreshErr, when set, fails the metadata read after a save.
+	refreshErr error
 
 	orch *orchestrator
 }
@@ -102,11 +114,25 @@ func newCreateHarness(t *testing.T, instanceID string) *createHarness {
 			// No stored state until the first save: fresh instance. After a
 			// save the metadata row exists, as the post-save etag refresh
 			// expects.
+			if !h.saved && h.storedMeta != nil && req.Key == wfenginestate.MetadataKey {
+				return h.storedMeta()
+			}
+			if h.saved && h.refreshErr != nil && req.Key == wfenginestate.MetadataKey {
+				return nil, h.refreshErr
+			}
 			if h.saved && req.Key == wfenginestate.MetadataKey {
-				etag := "etag"
+				etag := testETag
 				return &actorapi.StateResponse{Data: []byte{1}, ETag: &etag}, nil
 			}
 			return &actorapi.StateResponse{}, nil
+		}).
+		WithGetBulkFn(func(context.Context, *actorapi.GetBulkStateRequest, bool) (actorapi.BulkStateResponse, error) {
+			h.lock.Lock()
+			defer h.lock.Unlock()
+			if h.storedBulk == nil {
+				return actorapi.BulkStateResponse{}, nil
+			}
+			return h.storedBulk, nil
 		}).
 		WithTransactionalStateOperationFn(func(context.Context, bool, *actorapi.TransactionalRequest, bool) error {
 			h.lock.Lock()
@@ -172,6 +198,8 @@ func (h *createHarness) primePendingStart(savedStart *backend.HistoryEvent, extr
 	}
 
 	h.orch.state = state
+	cachedID := executionIDOf(h.orch.getExecutionStartedEvent(state))
+	h.orch.cachedExecutionID = &cachedID
 	h.orch.rstate = runtimestate.NewWorkflowRuntimeState(h.orch.actorID, nil, nil)
 	h.orch.ometa = h.orch.ometaFromState(h.orch.rstate, savedStart.GetExecutionStarted())
 	return state
@@ -203,6 +231,32 @@ func Test_scheduleWorkflowStart_savesBeforeReminderCreate(t *testing.T) {
 
 	require.Len(t, h.orch.state.Inbox, 1)
 	assert.NotNil(t, h.orch.state.Inbox[0].GetExecutionStarted())
+}
+
+// Test_createWorkflowInstance_sinkGetsStartTags proves the event sink is handed
+// the run's start-event tags on the save that creates the run, before any of
+// its code has run, so a view written from that first save can carry them.
+func Test_createWorkflowInstance_sinkGetsStartTags(t *testing.T) {
+	const instanceID = "test-start-tags"
+
+	h := newCreateHarness(t, instanceID)
+	var (
+		gotMeta *backend.WorkflowMetadata
+		gotTags map[string]string
+	)
+	h.orch.eventSink = func(ometa *backend.WorkflowMetadata, tags map[string]string) {
+		gotMeta, gotTags = ometa, tags
+	}
+
+	tags := map[string]string{"team": "payments"}
+	start := startEventFor(instanceID, time.Now(), func(es *protos.ExecutionStartedEvent) {
+		es.Tags = tags
+	})
+	require.NoError(t, h.orch.createWorkflowInstance(t.Context(), createRequest(start)))
+
+	require.NotNil(t, gotMeta, "the save that creates the run reaches the sink")
+	assert.Equal(t, instanceID, gotMeta.GetInstanceId())
+	assert.Equal(t, tags, gotTags)
 }
 
 func Test_scheduleWorkflowStart_honorsScheduledStartTimestamp(t *testing.T) {
@@ -520,6 +574,8 @@ func Test_createWorkflowInstance_completedChildWithPendingNotification(t *testin
 		})
 		state.SetParentNotifyPending(true)
 		h.orch.state = state
+		cachedID := executionIDOf(h.orch.getExecutionStartedEvent(state))
+		h.orch.cachedExecutionID = &cachedID
 		h.orch.rstate = runtimestate.NewWorkflowRuntimeState(h.orch.actorID, nil, state.History)
 		h.orch.ometa = h.orch.ometaFromState(h.orch.rstate, start.GetExecutionStarted())
 		return h
@@ -545,6 +601,33 @@ func Test_createWorkflowInstance_completedChildWithPendingNotification(t *testin
 		assert.Equal(t, []string{"save", "create:" + reminderNameParentNotify}, h.ops,
 			"a parent re-dispatching the creation never committed it, so a delivered completion was dropped: re-arm and re-send, do not re-run the child")
 		assert.True(t, h.orch.state.ParentNotifyPending)
+	})
+
+	// The child completed while one of its activity results was still
+	// outstanding. The parent re-dispatching the creation of this child (its
+	// turn was retried before it was saved) reuses nothing, so the guard
+	// against reusing the instance ID must not refuse it. Refused, the
+	// parent's turn fails on every retry while the result never arrives.
+	t.Run("the creating parent's replay is a no-op while an activity result is awaited", func(t *testing.T) {
+		h := prime(t)
+		h.orch.activityResultAwaited.Store(true)
+		incoming := startEventFor(instanceID, time.Now(), parentWithExec("exec-a"))
+		require.NoError(t, h.orch.createWorkflowInstance(t.Context(), createRequest(incoming)))
+		assert.True(t, h.orch.activityResultAwaited.Load(), "the replay settled no result")
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Empty(t, h.ops, "no reset, no new start")
+	})
+
+	t.Run("a later execution of the parent cannot recreate the id while an activity result is awaited", func(t *testing.T) {
+		h := prime(t)
+		h.orch.activityResultAwaited.Store(true)
+		incoming := startEventFor(instanceID, time.Now(), parentWithExec("exec-b"))
+		require.Error(t, h.orch.createWorkflowInstance(t.Context(), createRequest(incoming)))
+		assert.True(t, h.orch.state.ParentNotifyPending)
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Empty(t, h.ops)
 	})
 
 	t.Run("a later execution of the parent recreates the id, acknowledging the completion", func(t *testing.T) {
@@ -847,6 +930,8 @@ func (h *createHarness) primeHistory(events ...*backend.HistoryEvent) *wfengines
 		state.AddToHistory(e)
 	}
 	h.orch.state = state
+	cachedID := executionIDOf(h.orch.getExecutionStartedEvent(state))
+	h.orch.cachedExecutionID = &cachedID
 	h.orch.rstate = runtimestate.NewWorkflowRuntimeState(h.orch.actorID, nil, state.History)
 	h.orch.ometa = h.orch.ometaFromState(h.orch.rstate, events[0].GetExecutionStarted())
 	return state
@@ -990,6 +1075,40 @@ func Test_createWorkflowInstance_enforceUniqueSameExecutionRetry(t *testing.T) {
 	})
 }
 
+func Test_createWorkflowInstance_enforceUniqueCompletedChild(t *testing.T) {
+	const instanceID = "test-unique-child"
+
+	uniqueRequest := func(e *backend.HistoryEvent) *backend.CreateWorkflowInstanceRequest {
+		return &backend.CreateWorkflowInstanceRequest{StartEvent: e, EnforceUniqueInstanceId: true}
+	}
+
+	start := startEventFor(instanceID, time.Now().Add(-time.Minute), withExecutionID("child-1", parentWithExec("exec-a")))
+
+	t.Run("the creating parent's retry is not refused", func(t *testing.T) {
+		h := newCreateHarness(t, instanceID)
+		h.primeHistory(start, completedEvent())
+		require.NoError(t, h.orch.createWorkflowInstance(t.Context(), uniqueRequest(start)))
+
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Equal(t, []string{"save", "create:" + reminderNameParentNotify}, h.ops,
+			"the retry must not reset the child, and still owes the parent its completion")
+	})
+
+	t.Run("another workflow is refused", func(t *testing.T) {
+		h := newCreateHarness(t, instanceID)
+		h.primeHistory(start, completedEvent())
+		incoming := startEventFor(instanceID, time.Now(), withExecutionID("child-2"))
+		err := h.orch.createWorkflowInstance(t.Context(), uniqueRequest(incoming))
+		require.Error(t, err)
+		assert.Equal(t, codes.AlreadyExists, status.Code(err))
+
+		h.lock.Lock()
+		defer h.lock.Unlock()
+		assert.Empty(t, h.ops)
+	})
+}
+
 func Test_createWorkflowInstance_completedChildSameExecutionNotifiesParent(t *testing.T) {
 	const instanceID = "test-retry-child"
 
@@ -1026,6 +1145,28 @@ func Test_isSameExecutionRetry(t *testing.T) {
 			h := newCreateHarness(t, "test-same-exec")
 			state := h.primePendingStart(startEventFor("test-same-exec", time.Now(), withExecutionID(tc.saved)))
 			assert.Equal(t, tc.want, h.orch.isSameExecutionRetry(state, es(tc.incoming)))
+		})
+	}
+}
+
+// A start event without a workflow instance, or naming a parent without one,
+// is refused before anything is stored: running it would crash the engine.
+func Test_createWorkflowInstance_refusesMissingWorkflowInstance(t *testing.T) {
+	const instanceID = "test-missing-instance"
+
+	for name, mutate := range map[string]func(*protos.ExecutionStartedEvent){
+		"no workflow instance": func(es *protos.ExecutionStartedEvent) {
+			es.WorkflowInstance = nil
+		},
+		"parent without a workflow instance": func(es *protos.ExecutionStartedEvent) {
+			es.ParentInstance = &protos.ParentInstanceInfo{TaskScheduledId: 1}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCreateHarness(t, instanceID)
+			err := h.orch.createWorkflowInstance(t.Context(), createRequest(startEventFor(instanceID, time.Now(), mutate)))
+			require.ErrorContains(t, err, "missing workflow instance")
+			assert.Empty(t, h.ops)
 		})
 	}
 }

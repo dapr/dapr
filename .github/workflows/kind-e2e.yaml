@@ -193,6 +193,7 @@ jobs:
 
     - name: Build and push Dapr
       run: |
+        make go-mod-download-retry
         make build-linux
         make docker-build
         make docker-push-retry

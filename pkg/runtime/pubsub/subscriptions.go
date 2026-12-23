@@ -90,13 +90,18 @@ type (
 	}
 
 	SubscribedMessage struct {
-		CloudEvent   map[string]any
-		Data         []byte
-		Topic        string
-		Metadata     map[string]string
-		Path         string
-		PubSub       string
-		SubscriberID ConnectionID
+		CloudEvent map[string]any
+		Data       []byte
+		// Topic is the topic the message arrived on.
+		Topic string
+		// SubscriptionTopic is the topic the subscription was created with. It
+		// differs from Topic when the component delivers on a concrete topic,
+		// for example for a pattern, wildcard or shared subscription.
+		SubscriptionTopic string
+		Metadata          map[string]string
+		Path              string
+		PubSub            string
+		SubscriberID      ConnectionID
 	}
 )
 

@@ -50,6 +50,12 @@ const (
 	// running out of time or a placement service restarting, so it must not
 	// move the authority.
 	absenceConfirmations = 3
+	// maxPendingRefreshes is how many consecutive refreshes may finish
+	// without answering every request while newly reported addresses are
+	// still presumed to be a placement service. The addresses are client
+	// supplied, so a client can keep reporting one more before every
+	// refresh completes; past the bound only the detection decides.
+	maxPendingRefreshes = 2
 )
 
 type Options struct {
@@ -96,10 +102,12 @@ type Handoff struct {
 	misses   int
 	// reqGen counts refresh requests and doneGen the last request a
 	// finished probe answered. pendingAdd is set while a new address
-	// awaits its first probe.
-	reqGen     uint64
-	doneGen    uint64
-	pendingAdd bool
+	// awaits its first probe, and pendingRefreshes counts the consecutive
+	// refreshes finished since without answering every request.
+	reqGen           uint64
+	doneGen          uint64
+	pendingAdd       bool
+	pendingRefreshes int
 	// advertised is set once a placement leader was broadcast. A
 	// reappearing placement service clears it.
 	advertised bool
@@ -271,6 +279,13 @@ func (h *Handoff) refreshDetection(ctx context.Context) {
 	h.doneGen = startGen
 	if h.doneGen == h.reqGen {
 		h.pendingAdd = false
+		h.pendingRefreshes = 0
+	} else if h.pendingAdd {
+		// One more address arrived while probing. The presumption ends
+		// after maxPendingRefreshes such refreshes, which a recomputation
+		// must pick up.
+		h.pendingRefreshes++
+		changed = changed || h.pendingRefreshes == maxPendingRefreshes
 	}
 	h.lock.Unlock()
 	if changed {
@@ -417,11 +432,13 @@ func (h *Handoff) SetAdvertised() {
 
 // PlacementPresent reports whether a placement service exists: the informer
 // sees a pod, the detection sights one, or a newly reported address is
-// unprobed before any leader was broadcast.
+// unprobed before any leader was broadcast, for at most
+// maxPendingRefreshes refreshes.
 func (h *Handoff) PlacementPresent() bool {
 	h.lock.RLock()
 	defer h.lock.RUnlock()
-	return h.podPresent || h.detected || (h.reqGen != h.doneGen && !h.advertised && h.pendingAdd)
+	return h.podPresent || h.detected ||
+		(h.reqGen != h.doneGen && !h.advertised && h.pendingAdd && h.pendingRefreshes < maxPendingRefreshes)
 }
 
 // PlacementConfirmed reports whether a placement service was observed: the

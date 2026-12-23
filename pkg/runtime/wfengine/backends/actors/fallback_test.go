@@ -24,10 +24,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
 	"github.com/dapr/dapr/pkg/actors/table"
 	"github.com/dapr/dapr/pkg/actors/targets/fake"
 	"github.com/dapr/dapr/pkg/runtime/compstore"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -59,12 +61,20 @@ func TestFallbackSchedulerFailsFast(t *testing.T) {
 		opts := abe.factoryOptions()
 		require.ErrorIs(t, opts.Orchestrator.Scheduler(t.Context(), wi), errNoLocalExecutor)
 		require.ErrorIs(t, opts.Activity.Scheduler(t.Context(), ai), errNoLocalExecutor)
+
+		// A pull delivery is refused, so the scheduler picks another sidecar.
+		pai := &backend.ActivityWorkItem{InstanceID: "wf1", NewEvent: &protos.HistoryEvent{}, Properties: map[string]any{todo.PullProperty: true}}
+		require.ErrorIs(t, opts.Activity.Scheduler(t.Context(), pai), actorerrors.ErrNoCapacity)
 	})
 
 	t.Run("with a local executor a turn is queued", func(t *testing.T) {
 		abe, _ := newFallbackTestBackend(t, true, false)
 		abe.SetExecutorAvailable(true)
 		opts := abe.factoryOptions()
+		go func() {
+			_, err := abe.NextWorkflowWorkItem(t.Context())
+			assert.NoError(t, err)
+		}()
 		require.NoError(t, opts.Orchestrator.Scheduler(t.Context(), wi))
 		require.NoError(t, opts.Activity.Scheduler(t.Context(), ai))
 	})
@@ -73,8 +83,7 @@ func TestFallbackSchedulerFailsFast(t *testing.T) {
 		abe, _ := newFallbackTestBackend(t, false, false)
 		abe.SetExecutorAvailable(false)
 		opts := abe.factoryOptions()
-		// The channel holds one work item; the second waits for the engine.
-		require.NoError(t, opts.Orchestrator.Scheduler(t.Context(), wi))
+		// A turn waits until the engine takes it.
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		require.ErrorIs(t, opts.Orchestrator.Scheduler(ctx, wi), context.DeadlineExceeded)

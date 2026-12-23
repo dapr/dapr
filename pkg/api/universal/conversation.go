@@ -222,10 +222,7 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 	var llmMessages []*llms.MessageContent
 	for _, input := range req.GetInputs() {
 		for _, message := range input.GetMessages() {
-			var (
-				langchainMsg llms.MessageContent
-				scrubbed     []string
-			)
+			var langchainMsg llms.MessageContent
 
 			if message.GetMessageTypes() == nil {
 				err = messages.ErrConversationInvalidParams.WithFormat(req.GetName(), "message type cannot be nil")
@@ -242,14 +239,11 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 				// scrub inputs
 				for _, content := range msg.OfDeveloper.GetContent() {
 					text := content.GetText()
-					if input.GetScrubPii() {
-						scrubbed, err = scrubber.ScrubTexts([]string{text})
-						if err != nil {
-							err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
-							a.logger.Debug(err)
-							return &runtimev1pb.ConversationResponseAlpha2{}, err
-						}
-						text = scrubbed[0]
+					text, err = scrubText(scrubber, input.GetScrubPii(), text)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
 					}
 					parts = append(parts, llms.TextContent{
 						Text: text,
@@ -269,14 +263,11 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 				// scrub inputs
 				for _, content := range msg.OfSystem.GetContent() {
 					text := content.GetText()
-					if input.GetScrubPii() {
-						scrubbed, err = scrubber.ScrubTexts([]string{text})
-						if err != nil {
-							err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
-							a.logger.Debug(err)
-							return &runtimev1pb.ConversationResponseAlpha2{}, err
-						}
-						text = scrubbed[0]
+					text, err = scrubText(scrubber, input.GetScrubPii(), text)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
 					}
 					parts = append(parts, llms.TextContent{
 						Text: text,
@@ -294,14 +285,11 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 				// scrub inputs
 				for _, content := range msg.OfUser.GetContent() {
 					text := content.GetText()
-					if input.GetScrubPii() {
-						scrubbed, err = scrubber.ScrubTexts([]string{text})
-						if err != nil {
-							err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
-							a.logger.Debug(err)
-							return &runtimev1pb.ConversationResponseAlpha2{}, err
-						}
-						text = scrubbed[0]
+					text, err = scrubText(scrubber, input.GetScrubPii(), text)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
 					}
 					parts = append(parts, llms.TextContent{
 						Text: text,
@@ -315,18 +303,24 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 
 			case *runtimev1pb.ConversationMessage_OfAssistant:
 				var parts []llms.ContentPart
+				if reasoning := msg.OfAssistant.GetReasoning(); reasoning != "" {
+					reasoning, err = scrubText(scrubber, input.GetScrubPii(), reasoning)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
+					}
+					parts = append(parts, conversation.ReasoningContent{Text: reasoning})
+				}
 				for _, content := range msg.OfAssistant.GetContent() {
 					text := content.GetText()
 
 					// scrub inputs
-					if input.GetScrubPii() {
-						scrubbed, err = scrubber.ScrubTexts([]string{text})
-						if err != nil {
-							err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
-							a.logger.Debug(err)
-							return &runtimev1pb.ConversationResponseAlpha2{}, err
-						}
-						text = scrubbed[0]
+					text, err = scrubText(scrubber, input.GetScrubPii(), text)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
 					}
 					parts = append(parts, llms.TextContent{
 						Text: text,
@@ -373,14 +367,11 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 					text := content.GetText()
 
 					// scrub inputs
-					if input.GetScrubPii() {
-						scrubbed, err = scrubber.ScrubTexts([]string{text})
-						if err != nil {
-							err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
-							a.logger.Debug(err)
-							return &runtimev1pb.ConversationResponseAlpha2{}, err
-						}
-						text = scrubbed[0]
+					text, err = scrubText(scrubber, input.GetScrubPii(), text)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
 					}
 
 					textParts = append(textParts, text)
@@ -434,6 +425,15 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 		}
 		maxTokens := req.GetMaxTokens()
 		request.MaxTokens = &maxTokens
+	}
+	if req.ReasoningEffort != nil {
+		reasoningEffort := strings.TrimSpace(req.GetReasoningEffort())
+		if reasoningEffort == "" {
+			err = messages.ErrConversationInvalidParams.WithFormat(req.GetName(), "reasoning_effort must not be empty when set")
+			a.logger.Debug(err)
+			return nil, err
+		}
+		request.ReasoningEffort = &reasoningEffort
 	}
 	toolChoice := req.GetToolChoice()
 	tools := req.GetTools()
@@ -537,17 +537,24 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 				// handle text result
 				if choice.Message.Content != "" {
 					content := choice.Message.Content
-					if req.GetScrubPii() {
-						var scrubbed []string
-						scrubbed, err = scrubber.ScrubTexts([]string{content})
-						if err != nil {
-							err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
-							a.logger.Debug(err)
-							return &runtimev1pb.ConversationResponseAlpha2{}, err
-						}
-						content = scrubbed[0]
+					content, err = scrubText(scrubber, req.GetScrubPii(), content)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
 					}
 					resultMessage.Content = content
+				}
+
+				if choice.Message.Reasoning != "" {
+					var reasoning string
+					reasoning, err = scrubText(scrubber, req.GetScrubPii(), choice.Message.Reasoning)
+					if err != nil {
+						err = messages.ErrConversationInvoke.WithFormat(req.GetName(), err.Error())
+						a.logger.Debug(err)
+						return &runtimev1pb.ConversationResponseAlpha2{}, err
+					}
+					resultMessage.Reasoning = &reasoning
 				}
 
 				// handle tool call results for user to then execute locally
@@ -589,6 +596,18 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 	}
 
 	return response, nil
+}
+
+// scrubText returns text with PII scrubbed when enabled, and unchanged otherwise.
+func scrubText(scrubber piiscrubber.Scrubber, enabled bool, text string) (string, error) {
+	if !enabled {
+		return text, nil
+	}
+	scrubbed, err := scrubber.ScrubTexts([]string{text})
+	if err != nil {
+		return "", err
+	}
+	return scrubbed[0], nil
 }
 
 func convertUsageForResponse(usage *conversation.Usage) *runtimev1pb.ConversationResultAlpha2CompletionUsage {

@@ -23,8 +23,10 @@ import (
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -36,7 +38,11 @@ import (
 
 var log = logger.NewLogger("dapr.runtime.actors.targets.orchestrator")
 
-type EventSink func(*backend.WorkflowMetadata)
+// EventSink is handed a workflow's metadata after every save of its state,
+// the one that creates it included, with the tags of its ExecutionStarted
+// event, which the metadata does not carry. tags is the event's own map and
+// must not be modified.
+type EventSink func(ometa *backend.WorkflowMetadata, tags map[string]string)
 
 type orchestrator struct {
 	*factory
@@ -48,6 +54,11 @@ type orchestrator struct {
 	ometa  *backend.WorkflowMetadata
 
 	activityResultAwaited atomic.Bool
+	// cachedExecutionID is the execution ID of the instance the cache last
+	// held as the store held it, nil when it held none, so a load after the
+	// cache was dropped can tell whether the store still holds that instance.
+	// See cacheDurable and releaseReplacedInstance.
+	cachedExecutionID *string
 	// pinnedFallback holds the fallback state read once at the start of an
 	// invoked method, nil outside one (see pinFallback).
 	pinnedFallback atomic.Pointer[bool]
@@ -124,6 +135,7 @@ type orchestrator struct {
 
 	signing  *signing.Signing
 	messages *messages.Messages
+	ordering *ordering.Ordering
 }
 
 type streamFn struct {
@@ -134,6 +146,12 @@ type streamFn struct {
 
 // InvokeMethod implements actors.InternalActor
 func (o *orchestrator) InvokeMethod(ctx context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+	// An eviction deactivates this actor, which waits for every registered
+	// invocation to finish, so it must not register itself as one.
+	if req.GetMessage().GetMethod() == todo.EvictWorkflowMethod {
+		return o.evict(ctx, req)
+	}
+
 	if err := o.enter("method"); err != nil {
 		return nil, fmt.Errorf("failed to invoke method for workflow '%s': %w", o.actorID, err)
 	}
@@ -167,6 +185,7 @@ func (o *orchestrator) InvokeReminder(ctx context.Context, reminder *actorapi.Re
 	}
 	defer unlock()
 
+	o.dropFallbackCache(ctx)
 	return o.handleReminder(ctx, reminder)
 }
 
@@ -221,10 +240,14 @@ func (o *orchestrator) InvokeStream(ctx context.Context, req *internalsv1pb.Inte
 	}
 	defer o.wg.Done()
 
+	o.holdStreamUntilRetiredForTest(ctx)
+
 	unlock, err := o.contextLockMeasured(ctx, "stream")
 	if err != nil {
-		return fmt.Errorf("failed to invoke reminder for workflow '%s': %w", o.actorID, err)
+		return fmt.Errorf("failed to invoke stream for workflow '%s': %w", o.actorID, err)
 	}
+
+	o.dropFallbackCache(ctx)
 
 	var ok bool
 	ok, err = o.handleStream(ctx, req, stream, unlock)
@@ -246,8 +269,56 @@ func (o *orchestrator) enter(kind string) error {
 	return nil
 }
 
+// isRetired reports whether Deactivate has run.
+func (o *orchestrator) isRetired() bool {
+	o.retireLock.Lock()
+	defer o.retireLock.Unlock()
+	return o.retired
+}
+
+// holdStreamsForTest is a test-only fault injection: the first
+// DAPR_WORKFLOW_TEST_HOLD_STREAMS_UNTIL_RETIRED streams wait until Deactivate
+// retires the actor, and only then take its lock, so the lock refuses them as
+// closed. This makes a stream always lose the race with the deactivation
+// that follows a completed workflow. Not a supported production knob.
+var holdStreamsForTest = common.TestBudget("DAPR_WORKFLOW_TEST_HOLD_STREAMS_UNTIL_RETIRED")
+
+func (o *orchestrator) holdStreamUntilRetiredForTest(ctx context.Context) {
+	if !holdStreamsForTest() {
+		return
+	}
+	log.Warnf("TEST INJECTION: holding the stream of workflow '%s' until the actor is retired", o.actorID)
+	t := time.NewTicker(time.Millisecond)
+	defer t.Stop()
+	for !o.isRetired() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+type deactivationReason int
+
+const (
+	deactivationReasonActorLifecycle deactivationReason = iota
+	deactivationReasonWorkflowDriven
+)
+
 // DeactivateActor implements actors.InternalActor
 func (o *orchestrator) Deactivate(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonActorLifecycle)
+}
+
+// DeactivateWorkflowDriven deactivates the actor for a workflow-driven reason
+// (such as force purge), closing active streams without marking them as
+// transient actor-lifecycle interruptions.
+func (o *orchestrator) DeactivateWorkflowDriven(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonWorkflowDriven)
+}
+
+func (o *orchestrator) deactivateWithReason(ctx context.Context, reason deactivationReason) error {
 	unlock, err := o.lock.ContextLock(ctx)
 	if targeterrors.IsStalled(err) {
 		// The actor is parked in the stall hold; wake it so its invocation
@@ -255,20 +326,37 @@ func (o *orchestrator) Deactivate(ctx context.Context) error {
 		o.lock.ReleaseStall()
 		unlock, err = o.lock.ContextLock(ctx)
 	}
+	// A retired object's lock is closed but free, so a second caller either
+	// takes it or is refused as closed, at random. Either way the teardown
+	// ran already, and the table may hold a fresh actor under this ID by
+	// now: deactivating again is a no-op.
 	if err != nil {
+		if o.isRetired() {
+			return nil
+		}
 		return fmt.Errorf("failed to deactivate workflow '%s': %w", o.actorID, err)
 	}
 	defer unlock()
 
+	if o.isRetired() {
+		return nil
+	}
+
 	o.table.Delete(o.actorID)
 	o.invalidateCachedState()
-	o.lock.Close()
+	// Mark retired before closing the lock: a concurrent Deactivate refused
+	// as closed must see the actor as retired, not report a failure.
 	o.retireLock.Lock()
 	o.retired = true
 	o.retireLock.Unlock()
+	o.lock.Close()
 	o.foldFlush()
+	closeErr := targeterrors.NewClosed("deactivated")
+	if reason == deactivationReasonActorLifecycle {
+		closeErr = targeterrors.NewClosedUnavailable("deactivated")
+	}
 	for _, stream := range o.streamFns {
-		stream.errCh <- targeterrors.NewClosed("deactivated")
+		stream.errCh <- closeErr
 	}
 	clear(o.streamFns)
 	o.signing.Reset()

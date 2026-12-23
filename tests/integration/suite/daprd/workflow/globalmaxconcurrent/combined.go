@@ -15,7 +15,6 @@ package globalmaxconcurrent
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,56 +67,44 @@ spec:
 func (c *combined) Run(t *testing.T, ctx context.Context) {
 	c.workflow.WaitUntilRunning(t, ctx)
 
-	var limitedInside atomic.Int64
-	var unlimitedInside atomic.Int64
-	limitedDoneCh := make(chan struct{})
-	unlimitedDoneCh := make(chan struct{})
+	limited := newInside()
+	unlimited := newInside()
+	defer limited.releaseAll()
+	defer unlimited.releaseAll()
 
 	for i := range 2 {
 		c.workflow.RegistryN(i).AddWorkflowN("combined", func(ctx *task.WorkflowContext) (any, error) {
-			l1 := ctx.CallActivity("limited")
-			l2 := ctx.CallActivity("limited")
-			u1 := ctx.CallActivity("unlimited")
-			u2 := ctx.CallActivity("unlimited")
+			l1 := ctx.CallActivity("limited", task.WithActivityInput(activityKey(ctx, 1)))
+			l2 := ctx.CallActivity("limited", task.WithActivityInput(activityKey(ctx, 2)))
+			u1 := ctx.CallActivity("unlimited", task.WithActivityInput(activityKey(ctx, 3)))
+			u2 := ctx.CallActivity("unlimited", task.WithActivityInput(activityKey(ctx, 4)))
 			require.NoError(t, l1.Await(nil))
 			require.NoError(t, l2.Await(nil))
 			require.NoError(t, u1.Await(nil))
 			require.NoError(t, u2.Await(nil))
 			return nil, nil
 		})
-		c.workflow.RegistryN(i).AddActivityN("limited", func(ctx task.ActivityContext) (any, error) {
-			limitedInside.Add(1)
-			<-limitedDoneCh
-			return nil, nil
-		})
-		c.workflow.RegistryN(i).AddActivityN("unlimited", func(ctx task.ActivityContext) (any, error) {
-			unlimitedInside.Add(1)
-			<-unlimitedDoneCh
-			return nil, nil
-		})
+		c.workflow.RegistryN(i).AddActivityN("limited", enterActivity(limited))
+		c.workflow.RegistryN(i).AddActivityN("unlimited", enterActivity(unlimited))
 	}
 
-	client0 := c.workflow.BackendClientN(t, ctx, 0)
-	client1 := c.workflow.BackendClientN(t, ctx, 1)
+	clients := c.workflow.BackendClients(t, ctx)
 
-	_, err := client0.ScheduleNewWorkflow(ctx, "combined", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "combined", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
+	for _, cl := range clients {
+		_, err := cl.ScheduleNewWorkflow(ctx, "combined", api.WithStartTime(time.Now()))
+		require.NoError(t, err)
+	}
 
 	// With global limit 3 and "limited" per-name limit 1:
 	// - Only 1 "limited" activity should run (per-name gate)
 	// - Up to 2 "unlimited" activities fill the remaining global slots
 	// - Total concurrent = 3 (global gate)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(3), limitedInside.Load()+unlimitedInside.Load())
-		assert.LessOrEqual(c, limitedInside.Load(), int64(1))
+		assert.Equal(c, 3, limited.count()+unlimited.count())
+		assert.LessOrEqual(c, limited.count(), 1)
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(3), limitedInside.Load()+unlimitedInside.Load())
-	assert.LessOrEqual(t, limitedInside.Load(), int64(1))
-
-	close(limitedDoneCh)
-	close(unlimitedDoneCh)
+	assert.Equal(t, 3, limited.count()+unlimited.count())
+	assert.LessOrEqual(t, limited.count(), 1)
 }
