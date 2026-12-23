@@ -15,7 +15,6 @@ package globalmaxconcurrent
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,40 +55,33 @@ func (n *nolimit) Setup(t *testing.T) []framework.Option {
 func (n *nolimit) Run(t *testing.T, ctx context.Context) {
 	n.workflow.WaitUntilRunning(t, ctx)
 
-	var inside atomic.Int64
-	doneCh := make(chan struct{})
+	in := newInside()
+	defer in.releaseAll()
 
 	for i := range 2 {
 		n.workflow.RegistryN(i).AddWorkflowN("nolimit", func(ctx *task.WorkflowContext) (any, error) {
 			ids := make([]task.Task, 5)
 			for j := range ids {
-				ids[j] = ctx.CallActivity("work")
+				ids[j] = ctx.CallActivity("work", task.WithActivityInput(activityKey(ctx, j)))
 			}
 			for _, id := range ids {
 				require.NoError(t, id.Await(nil))
 			}
 			return nil, nil
 		})
-		n.workflow.RegistryN(i).AddActivityN("work", func(ctx task.ActivityContext) (any, error) {
-			inside.Add(1)
-			<-doneCh
-			return nil, nil
-		})
+		n.workflow.RegistryN(i).AddActivityN("work", enterActivity(in))
 	}
 
-	client0 := n.workflow.BackendClientN(t, ctx, 0)
-	client1 := n.workflow.BackendClientN(t, ctx, 1)
+	clients := n.workflow.BackendClients(t, ctx)
 
 	// Schedule workflows on both instances. 2 workflows x 5 activities = 10.
-	_, err := client0.ScheduleNewWorkflow(ctx, "nolimit", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "nolimit", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
+	for _, cl := range clients {
+		_, err := cl.ScheduleNewWorkflow(ctx, "nolimit", api.WithStartTime(time.Now()))
+		require.NoError(t, err)
+	}
 
 	// All 10 activities should start without any throttling.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(10), inside.Load())
+		assert.Equal(c, 10, in.count())
 	}, time.Second*20, time.Millisecond*10)
-
-	close(doneCh)
 }

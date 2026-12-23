@@ -49,18 +49,17 @@ func (r *timer) Run(t *testing.T, ctx context.Context) {
 		}))
 
 		const id = api.InstanceID("timer")
-		before := time.Now()
 		m.StartWith(t, ctx, 0, "timer", stagedops.StatusRunning, id)
-		started := time.Now()
+		gone := time.Now()
 		mgmt := m.Mgmt(t, ctx, 0)
 
 		// StartWith returns once the worker is gone; that must be before the
-		// timer is due, or this checks nothing. The timer is scheduled no
-		// earlier than before.
-		require.Less(t, started.Sub(before), timerDelay/2)
+		// timer is due, or this checks nothing.
+		due := stagedops.TimerDue(t, ctx, mgmt, id)
+		require.Truef(t, gone.Before(due), "the worker left %s after the timer came due", gone.Sub(due))
 
 		// Past the timer, with a margin for it to fire.
-		time.Sleep(time.Until(started.Add(timerDelay + time.Second*5)))
+		time.Sleep(time.Until(due.Add(time.Second * 5)))
 		assert.Equal(t, stagedops.StatusRunning, stagedops.StatusOf(ctx, mgmt, id))
 
 		m.Connect(t, ctx, 0)
