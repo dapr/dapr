@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -127,8 +128,39 @@ func (e *encryption) Run(t *testing.T, ctx context.Context) {
 		require.NoError(t, err)
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 		body, err := io.ReadAll(resp.Body)
-		assert.Equal(t, "value1", string(body))
+		assert.Equal(t, `"value1"`, string(body))
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
+	})
+
+	t.Run("valid encrypted transaction and bulk get", func(t *testing.T) {
+		e.daprd.HTTPPost(t, ctx, "/v1.0/state/mystore/transaction", strings.NewReader(`{"operations": [
+			{"operation": "upsert", "request": {"key": "key2", "value": {"name": "dapr"}}},
+			{"operation": "upsert", "request": {"key": "key3", "value": ["a", "b"]}}
+		]}`), http.StatusNoContent)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, postURL+"/bulk", strings.NewReader(`{"keys": ["key1", "key2", "key3"]}`))
+		require.NoError(t, err)
+		resp, err := httpClient.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		var items []struct {
+			Key   string          `json:"key"`
+			Data  json.RawMessage `json:"data"`
+			Error string          `json:"error"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&items))
+		require.NoError(t, resp.Body.Close())
+
+		got := make(map[string]string, len(items))
+		for _, item := range items {
+			assert.Empty(t, item.Error, item.Key)
+			got[item.Key] = string(item.Data)
+		}
+		assert.Equal(t, map[string]string{
+			"key1": `"value1"`,
+			"key2": `{"name":"dapr"}`,
+			"key3": `["a","b"]`,
+		}, got)
 	})
 }
