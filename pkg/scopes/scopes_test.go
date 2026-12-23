@@ -82,7 +82,7 @@ func TestGetAllowedTopics(t *testing.T) {
 		},
 	}
 	for _, item := range allowedTests {
-		assert.Equal(t, GetAllowedTopics(item.Metadata), item.Target)
+		assert.Equal(t, item.Target, GetAllowedTopics(item.Metadata), item.Msg)
 	}
 }
 
@@ -160,7 +160,7 @@ func TestGetProtectedTopics(t *testing.T) {
 		},
 	}
 	for _, item := range protectedTests {
-		assert.Equal(t, GetProtectedTopics(item.Metadata), item.Target)
+		assert.Equal(t, item.Target, GetProtectedTopics(item.Metadata), item.Msg)
 	}
 }
 
@@ -293,13 +293,20 @@ func TestGetScopedTopics(t *testing.T) {
 			Metadata: map[string]string{
 				"subscriptionScopes": "appid1=   ; appid2=topic2",
 			},
-			Target: []string{},
-			Msg:    "pass, empty topic list returns empty slice",
+			Target: []string{""},
+			Msg:    "pass, blank topic list denies all topics",
+		},
+		{
+			Scope: "subscriptionScopes",
+			AppID: "appid1",
+			Metadata: map[string]string{
+				"subscriptionScopes": "appid1=;appid2=topic2",
+			},
+			Target: []string{""},
+			Msg:    "pass, empty topic list denies all topics",
 		},
 	}
 	for _, item := range scopedTests {
-		assert.Equal(t,
-			GetScopedTopics(item.Scope, item.AppID, item.Metadata),
-			item.Target)
+		assert.Equal(t, item.Target, GetScopedTopics(item.Scope, item.AppID, item.Metadata), item.Msg)
 	}
 }

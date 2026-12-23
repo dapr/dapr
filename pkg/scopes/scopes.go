@@ -32,18 +32,14 @@ func findParamInMetadata(param string, metadata map[string]string) (string, bool
 // Component properties.
 func GetScopedTopics(scope, appID string, metadata map[string]string) []string {
 	var (
-		existM = map[string]struct{}{}
-		topics = []string{}
+		existM  = map[string]struct{}{}
+		topics  = []string{}
+		matched bool
 	)
 
 	if val, ok := findParamInMetadata(scope, metadata); ok && val != "" {
 		apps := strings.SplitSeq(val, appsSeparator)
 		for a := range apps {
-			a = strings.TrimSpace(a)
-			if a == "" {
-				continue
-			}
-
 			appTopics := strings.Split(a, appSeparator)
 			if len(appTopics) < 2 {
 				continue
@@ -53,6 +49,7 @@ func GetScopedTopics(scope, appID string, metadata map[string]string) []string {
 			if app != appID {
 				continue
 			}
+			matched = true
 
 			tempTopics := strings.SplitSeq(appTopics[1], topicSeparator)
 			for tempTopic := range tempTopics {
@@ -68,6 +65,14 @@ func GetScopedTopics(scope, appID string, metadata map[string]string) []string {
 			}
 		}
 	}
+
+	// "app1=" lists the app with no topics, which denies it every topic.
+	// IsOperationAllowed treats an empty list as "no scope", so keep one
+	// empty entry that no real topic name can match.
+	if matched && len(topics) == 0 {
+		return []string{""}
+	}
+
 	return topics
 }
 

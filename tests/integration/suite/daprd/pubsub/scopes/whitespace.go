@@ -68,6 +68,8 @@ func (w *whitespace) Setup(t *testing.T) []framework.Option {
 		{"empty-allowed", "topic2"},
 		{"multiline-scopes", "topic1"},
 		{"multiline-scopes", "topic2"},
+		{"multiline-subscription", "topic1"},
+		{"multiline-subscription", "topic2"},
 	} {
 		fmt.Fprintf(&subYaml, `
 ---
@@ -121,6 +123,17 @@ spec:
    value: "%[1]s=topic1;\n  %[2]s=topic2"
  - name: publishingScopes
    value: "%[1]s=topic1, ;\n  %[2]s=topic2"
+---
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+ name: multiline-subscription
+spec:
+ type: pubsub.in-memory
+ version: v1
+ metadata:
+ - name: subscriptionScopes
+   value: "%[1]s=topic1;\n  %[2]s=topic2"
 `, w.daprd1.AppID(), w.daprd2.AppID()), 0o600))
 
 	return []framework.Option{
@@ -135,15 +148,15 @@ func (w *whitespace) Run(t *testing.T, ctx context.Context) {
 	for _, daprd := range []*daprd.Daprd{w.daprd1, w.daprd2} {
 		meta, err := daprd.GRPCClient(t, ctx).GetMetadata(ctx, new(rtv1.GetMetadataRequest))
 		require.NoError(t, err)
-		assert.Len(t, meta.GetRegisteredComponents(), 3)
-		assert.Len(t, meta.GetSubscriptions(), 6)
+		assert.Len(t, meta.GetRegisteredComponents(), 4)
+		assert.Len(t, meta.GetSubscriptions(), 8)
 	}
 
 	newReq := func(pubsub, topic string) *rtv1.PublishEventRequest {
 		return &rtv1.PublishEventRequest{PubsubName: pubsub, Topic: topic, Data: []byte(`{"status": "completed"}`)}
 	}
 
-	// whitespace-allowed: topic1 and topic2 are allowed; topic3 is not. Trailing comma does not create empty topic.
+	// whitespace-allowed: topic1 and topic2 are allowed; topic3 is not.
 	req := newReq("whitespace-allowed", "topic1")
 	w.sub.ExpectPublishReceive(t, ctx, w.daprd1, req)
 	w.sub.ExpectPublishReceive(t, ctx, w.daprd2, req)
@@ -176,5 +189,15 @@ func (w *whitespace) Run(t *testing.T, ctx context.Context) {
 	req = newReq("multiline-scopes", "topic2")
 	// daprd1 is not allowed to publish to topic2
 	w.sub.ExpectPublishError(t, ctx, w.daprd1, req)
+	w.sub.ExpectPublishReceive(t, ctx, w.daprd2, req)
+
+	// multiline-subscription:
+	// Both apps can publish, and only the app scoped to each topic receives it.
+	req = newReq("multiline-subscription", "topic1")
+	w.sub.ExpectPublishReceive(t, ctx, w.daprd1, req)
+	w.sub.ExpectPublishNoReceive(t, ctx, w.daprd2, req)
+
+	req = newReq("multiline-subscription", "topic2")
+	w.sub.ExpectPublishNoReceive(t, ctx, w.daprd1, req)
 	w.sub.ExpectPublishReceive(t, ctx, w.daprd2, req)
 }
