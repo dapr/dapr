@@ -339,6 +339,7 @@ jobs:
       - name: Build Dapr and its Docker images
         if: env.TEST_PREFIX != ''
         run: |
+          make go-mod-download-retry
           make build
           if [ "${{ env.TARGET_OS }}" = "linux" ] && [ "${{ env.TARGET_ARCH }}" != "arm" ]; then
             # For Linux, we use images based on Mariner

@@ -29,8 +29,6 @@ type httpEndpoints struct {
 
 // The go linter does not yet understand that these functions are being used by
 // the generic operator.
-//
-//nolint:unused
 func (h *httpEndpoints) list(ctx context.Context, opclient operatorpb.OperatorClient, ns string) ([][]byte, error) {
 	resp, err := opclient.ListHTTPEndpoints(ctx, &operatorpb.ListHTTPEndpointsRequest{
 		Namespace: ns,
@@ -42,7 +40,6 @@ func (h *httpEndpoints) list(ctx context.Context, opclient operatorpb.OperatorCl
 	return resp.GetHttpEndpoints(), nil
 }
 
-//nolint:unused
 func (h *httpEndpoints) close() error {
 	if h.Operator_HTTPEndpointUpdateClient != nil {
 		return h.CloseSend()
@@ -50,7 +47,6 @@ func (h *httpEndpoints) close() error {
 	return nil
 }
 
-//nolint:unused
 func (h *httpEndpoints) recv(context.Context) (*loader.Event[httpendpointapi.HTTPEndpoint], error) {
 	event, err := h.Recv()
 	if err != nil {
@@ -68,7 +64,6 @@ func (h *httpEndpoints) recv(context.Context) (*loader.Event[httpendpointapi.HTT
 	}, nil
 }
 
-//nolint:unused
 func (h *httpEndpoints) establish(ctx context.Context, opclient operatorpb.OperatorClient, ns string) error {
 	stream, err := opclient.HTTPEndpointUpdate(ctx, &operatorpb.HTTPEndpointUpdateRequest{
 		Namespace: ns,

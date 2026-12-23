@@ -77,9 +77,8 @@ func (r *rerun) Run(t *testing.T, ctx context.Context) {
 
 	// The control proves the app-wide 1s policy is live before the rerun
 	// is checked.
+	// No completion wait: the control can be purged before the wait registers.
 	ctrl, err := cl.ScheduleNewWorkflow(ctx, "other")
-	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, ctrl)
 	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(ctrl), "the app-wide completed TTL did not purge the control")
 

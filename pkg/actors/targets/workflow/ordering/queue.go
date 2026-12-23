@@ -52,10 +52,6 @@ type Entry struct {
 	WorkflowName      string                       `json:"name,omitempty"`
 	DueTime           *time.Time                   `json:"due,omitempty"`
 	Policy            protos.OrderingFailurePolicy `json:"policy,omitempty"`
-	// PriorityLevel and FairnessWeight are what the instance was started
-	// with, for the priority of its release.
-	PriorityLevel  protos.PriorityLevel `json:"level,omitempty"`
-	FairnessWeight uint32               `json:"weight,omitempty"`
 }
 
 // Outcome is how an instance came to no longer hold or wait for its key.

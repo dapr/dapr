@@ -34,34 +34,30 @@ import (
 	"github.com/dapr/durabletask-go/backend"
 )
 
-// childStartPriority is the parent's resolved priority, given to its children.
-// With no resolver the children get a copy of the parent's start value.
+// childStartPriority is the parent's entry, else its start level. The child's
+// app applies its own default.
 func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *protos.Priority {
-	if o.workflowPriority == nil {
-		if es.GetPriority() == nil {
-			return nil
-		}
-		return proto.Clone(es.GetPriority()).(*protos.Priority)
-	}
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
-	level, weight := o.workflowPriority(es.GetName(), startLevel, es.GetPriority().GetFairnessWeight())
-	return priorityOf(level, weight)
+	level, _ := o.priority.WorkflowSentPriority(es.GetName(), startLevel, 0)
+	return priorityOf(level)
 }
 
-// priorityOf is the durabletask form of a resolved level name and weight,
-// nil when both are unset.
-func priorityOf(level string, weight uint32) *protos.Priority {
-	if level == "" && weight == 0 {
+// turnPriority is the workflow's resolved priority, which orders its turns
+// waiting for a workflow slot.
+func (o *orchestrator) turnPriority(es *protos.ExecutionStartedEvent) todo.TurnPriority {
+	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
+	tp := todo.TurnPriority{Name: es.GetName()}
+	tp.Level, tp.Weight = o.priority.WorkflowPriority(tp.Name, startLevel, 0)
+	return tp
+}
+
+// priorityOf is the durabletask form of a resolved level name, nil when unset.
+// The weight is not sent: each app takes it from its own Configuration.
+func priorityOf(level string) *protos.Priority {
+	if level == "" {
 		return nil
 	}
-	p := new(protos.Priority)
-	if level != "" {
-		p.PriorityLevel = config.PriorityLevelEnum(level).Enum()
-	}
-	if weight > 0 {
-		p.FairnessWeight = &weight
-	}
-	return p
+	return &protos.Priority{PriorityLevel: config.PriorityLevelEnum(level).Enum()}
 }
 
 func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, priority *protos.Priority, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {

@@ -41,8 +41,8 @@ func (i *invalid) Setup(t *testing.T) []framework.Option {
 	cases := []struct{ spec, log string }{
 		{
 			spec: `
-    dispatchMode: sticky`,
-			log: "invalid workflow dispatchMode",
+    activityDispatchMode: sticky`,
+			log: "invalid workflow activityDispatchMode",
 		},
 		{
 			spec: `

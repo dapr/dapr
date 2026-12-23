@@ -98,7 +98,7 @@ func TestConnectionPool(t *testing.T) {
 		require.Equal(t, int32(0), cp.connections[0].referenceCount)
 		require.False(t, conns[0].Closed)
 		require.NotNil(t, cp.connections[0].idleSince.Load())
-		require.Equal(t, clock.Now(), *(cp.connections[0].idleSince.Load()))
+		require.Equal(t, clock.Now(), *cp.connections[0].idleSince.Load())
 	})
 
 	t.Run("two connections", func(t *testing.T) {
@@ -289,7 +289,7 @@ func TestConnectionPool(t *testing.T) {
 
 			require.Equal(t, int32(grpcMaxConcurrentStreams), cp.connections[0].referenceCount)
 			require.Equal(t, int32(0), cp.connections[1].referenceCount)
-			require.Equal(t, clock.Now(), *(cp.connections[1].idleSince.Load()))
+			require.Equal(t, clock.Now(), *cp.connections[1].idleSince.Load())
 
 			// Calling purge should not remove any connection
 			cp.Purge()
@@ -321,14 +321,14 @@ func TestConnectionPool(t *testing.T) {
 			require.Len(t, cp.connections, 1)
 			require.Equal(t, conns[0], cp.connections[0].conn)
 			require.Equal(t, int32(0), cp.connections[0].referenceCount)
-			require.Equal(t, idleStart, *(cp.connections[0].idleSince.Load()))
+			require.Equal(t, idleStart, *cp.connections[0].idleSince.Load())
 
 			// Calling purge should not remove any connection
 			cp.Purge()
 
 			require.Len(t, cp.connections, 1)
 			require.Equal(t, int32(0), cp.connections[0].referenceCount)
-			require.Equal(t, idleStart, *(cp.connections[0].idleSince.Load()))
+			require.Equal(t, idleStart, *cp.connections[0].idleSince.Load())
 
 			// Wait 15 seconds (more than expiration time)
 			clockMock.Step(15 * time.Second)
@@ -356,7 +356,7 @@ func TestConnectionPool(t *testing.T) {
 
 			cp.Release(conns[0])
 			require.Equal(t, int32(0), cp.connections[0].referenceCount)
-			require.Equal(t, clock.Now(), *(cp.connections[0].idleSince.Load()))
+			require.Equal(t, clock.Now(), *cp.connections[0].idleSince.Load())
 
 			clockMock.Step(15 * time.Second)
 			cp.Purge()

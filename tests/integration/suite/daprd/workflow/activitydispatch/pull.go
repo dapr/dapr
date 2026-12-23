@@ -34,7 +34,7 @@ func init() {
 	suite.Register(new(pull))
 }
 
-// pull asserts that with dispatchMode pull and one activity slot per sidecar,
+// pull asserts that with activityDispatchMode pull and one slot per sidecar,
 // a fan-out of three activities lands on three different replicas: one each,
 // which consistent hashing does not guarantee.
 type pull struct {
@@ -50,8 +50,7 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 1
-    maxConcurrentWorkflowInvocations: 10
-    dispatchMode: pull
+    activityDispatchMode: pull
 `
 	p.workflow = workflow.New(t,
 		workflow.WithDaprds(3),

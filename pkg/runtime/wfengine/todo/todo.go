@@ -29,6 +29,9 @@ const (
 	// backend refuses it, instead of queueing it, when the sidecar has no free
 	// activity slot.
 	PullProperty = "dapr.pull"
+	// TurnPriorityProperty is the resolved TurnPriority of a workflow work
+	// item, which orders it among the turns waiting for a workflow slot.
+	TurnPriorityProperty = "dapr.turnpriority"
 
 	CreateWorkflowInstanceMethod      = "CreateWorkflowInstance"
 	AddWorkflowEventMethod            = "AddWorkflowEvent"
@@ -113,3 +116,12 @@ const (
 	RunCompletedFalse RunCompleted = false
 	RunCompletedTrue  RunCompleted = true
 )
+
+// TurnPriority is the resolved priority of a workflow turn: its workflow
+// name, level name and fairness weight. An empty level is normal and a zero
+// weight is 1.
+type TurnPriority struct {
+	Name   string
+	Level  string
+	Weight uint32
+}

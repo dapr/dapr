@@ -111,7 +111,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	for _, e := range state.Inbox {
 		if es := e.GetExecutionStarted(); es != nil {
 			esHistoryEvent = e
-			if esHistoryEvent.Router == nil {
+			if esHistoryEvent.GetRouter() == nil {
 				// Set the source app ID for cross-app routing in durabletask-go
 				esHistoryEvent.Router = &protos.TaskRouter{
 					SourceAppID: o.appID,
@@ -180,12 +180,14 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		NewEvents:  newEvents,
 		RetryCount: -1, // TODO
 		State:      rs,
-		Properties: make(map[string]any, 1),
+		Properties: make(map[string]any, 3),
 	}
 
 	wi.IncomingHistory = state.IncomingHistory
 
-	workflowName := o.getExecutionStartedEvent(state).GetName()
+	started := o.getExecutionStartedEvent(state)
+	workflowName := started.GetName()
+	wi.Properties[todo.TurnPriorityProperty] = o.turnPriority(started)
 	if done, committed, perr := o.guardPayloadSize(ctx, state, rs, folded, workflowName); done {
 		foldedCommitted = committed
 		return todo.RunCompletedFalse, perr
@@ -410,8 +412,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 
-		started := o.getExecutionStartedEvent(state)
-		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation, started.GetName(), started.GetPriority()); err != nil {
+		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation, o.getExecutionStartedEvent(state).GetName()); err != nil {
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 	}
@@ -793,7 +794,7 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	// ApplyRuntimeStateChanges. This works because ApplyRuntimeStateChanges
 	// reads rs.NewEvents by reference (via GetNewEvents()) and appends
 	// directly to state.History. It does not copy or retain the slice.
-	origNewEvents := rs.NewEvents
+	origNewEvents := rs.GetNewEvents()
 	filtered := origNewEvents[:0:0]
 	for _, e := range origNewEvents {
 		if isDispatchableEvent(e) {

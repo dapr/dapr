@@ -15,6 +15,7 @@ package sentry
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -48,6 +49,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/exec"
 	"github.com/dapr/dapr/tests/integration/framework/process/ports"
 	cryptopem "github.com/dapr/kit/crypto/pem"
+	kitspiffe "github.com/dapr/kit/crypto/spiffe"
 )
 
 type Sentry struct {
@@ -92,8 +94,16 @@ func New(t *testing.T, fopts ...Option) *Sentry {
 		if opts.trustDomain != nil {
 			td = *opts.trustDomain
 		}
-		// Generate key for X.509 certificates
-		_, x509RootKey, err := ed25519.GenerateKey(rand.Reader)
+		// Generate key for X.509 certificates. With a CA key algorithm, both
+		// the root and issuer keys are generated with it.
+		var x509RootKey crypto.Signer
+		var keyAlg kitspiffe.KeyAlgorithm
+		var err error
+		if opts.caKeyAlgorithm != nil {
+			keyAlg, err = kitspiffe.ParseKeyAlgorithm(*opts.caKeyAlgorithm)
+		} else {
+			_, x509RootKey, err = ed25519.GenerateKey(rand.Reader)
+		}
 		require.NoError(t, err)
 
 		// Generate key for JWT signing
@@ -102,6 +112,7 @@ func New(t *testing.T, fopts ...Option) *Sentry {
 
 		x509bundle, err := bundle.GenerateX509(bundle.OptionsX509{
 			X509RootKey:      x509RootKey,
+			KeyAlgorithm:     keyAlg,
 			TrustDomain:      td,
 			AllowedClockSkew: time.Second * 5,
 			OverrideCATTL:    nil, // Use default CA TTL
@@ -189,6 +200,9 @@ func New(t *testing.T, fopts ...Option) *Sentry {
 		if opts.jwt.keyID != nil {
 			args = append(args, "-jwt-key-id="+*opts.jwt.keyID)
 		}
+		if opts.jwt.signingAlgorithm != nil {
+			args = append(args, "-jwt-signing-algorithm="+*opts.jwt.signingAlgorithm)
+		}
 	} else {
 		require.Nil(t, opts.jwt.issuer, "jwtIssuer must be nil when JWT is not enabled")
 		require.False(t, opts.jwt.jwtIssuerFromOIDC, "jwtIssuerFromOIDC must be false when JWT is not enabled")
@@ -235,6 +249,10 @@ func New(t *testing.T, fopts ...Option) *Sentry {
 
 	if opts.trustDomain != nil {
 		args = append(args, "-trust-domain="+*opts.trustDomain)
+	}
+
+	if opts.caKeyAlgorithm != nil {
+		args = append(args, "-ca-key-algorithm="+*opts.caKeyAlgorithm)
 	}
 
 	if opts.mode != nil {

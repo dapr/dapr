@@ -36,7 +36,7 @@ func init() {
 }
 
 // configentrywins checks a workflow's config entry level beats the start value's
-// level, while the start value still sets the weight the entry leaves out.
+// level, and the default's weight fills in the weight the entry leaves out.
 type configentrywins struct {
 	workflow *workflow.Workflow
 }
@@ -53,7 +53,6 @@ spec:
     maxConcurrentWorkflowInvocations: 10
     maxConcurrentActivityInvocations: 10
     activityDispatchMode: pull
-    dispatchMode: pull
     priority:
       default:
         priorityLevel: high
@@ -88,7 +87,7 @@ func (s *configentrywins) Run(t *testing.T, ctx context.Context) {
 	client := s.workflow.BackendClient(t, ctx)
 
 	id, err := client.ScheduleNewWorkflow(ctx, "wf",
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_NORMAL, 4))
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_NORMAL))
 	require.NoError(t, err)
 
 	sched := s.workflow.SchedulerClientN(t, ctx, 0)
@@ -96,9 +95,9 @@ func (s *configentrywins) Run(t *testing.T, ctx context.Context) {
 		jobs, listErr := s.workflow.ListActivityReminders(ctx, sched, 0)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// wf's config entry low overrides the start value normal, and the start value's weight 4 applies bc it was not set in config override.
+			// wf's config entry low overrides the start value normal, and the default's weight 2 fills in.
 			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_LOW, meta.GetPriority().GetLevel())
-			assert.Equal(col, uint32(4), meta.GetPriority().GetFairnessWeight())
+			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 
