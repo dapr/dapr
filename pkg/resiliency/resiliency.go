@@ -437,9 +437,14 @@ func (r *Resiliency) decodePolicies(c *resiliencyV1alpha.Resiliency) (err error)
 	policies := c.Spec.Policies
 
 	for name, t := range policies.Timeouts {
-		if r.timeouts[name], err = parseDuration(t); err != nil {
+		var timeout time.Duration
+		if timeout, err = parseDuration(t); err != nil {
 			return fmt.Errorf("invalid duration %q, %s: %w", name, t, err)
 		}
+		if timeout < 0 {
+			return fmt.Errorf("invalid duration %q, %s: timeout must not be negative", name, t)
+		}
+		r.timeouts[name] = timeout
 	}
 
 	for name, t := range policies.Retries {
@@ -478,7 +483,13 @@ func (r *Resiliency) decodePolicies(c *resiliencyV1alpha.Resiliency) (err error)
 			return err
 		}
 		if err = config.Decode(m, &cb); err != nil {
-			return fmt.Errorf("invalid retry configuration %q: %w", name, err)
+			return fmt.Errorf("invalid circuit breaker configuration %q: %w", name, err)
+		}
+		if cb.Interval < 0 {
+			return fmt.Errorf("invalid circuit breaker configuration %q: interval must not be negative", name)
+		}
+		if cb.Timeout < 0 {
+			return fmt.Errorf("invalid circuit breaker configuration %q: timeout must not be negative", name)
 		}
 		cb.Name = name
 		cb.Initialize(r.log)
