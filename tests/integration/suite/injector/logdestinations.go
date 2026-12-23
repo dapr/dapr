@@ -66,6 +66,7 @@ func (l *logdestinations) Run(t *testing.T, ctx context.Context) {
 		{name: "file", annotations: map[string]string{"dapr.io/log-file": "/var/log/dapr/app log.log"}, file: "/var/log/dapr/app log.log"},
 		{name: "outputs", annotations: map[string]string{"dapr.io/log-outputs": "stdout,/var/log/dapr/app.log"}, outputs: "stdout,/var/log/dapr/app.log"},
 		{name: "both", annotations: map[string]string{"dapr.io/log-file": "/var/log/dapr/app log.log", "dapr.io/log-outputs": "stdout,/var/log/dapr/app.log"}, file: "/var/log/dapr/app log.log", outputs: "stdout,/var/log/dapr/app.log"},
+		{name: "literal environment reference", annotations: map[string]string{"dapr.io/log-file": "/var/log/$(SECRET)/app.log", "dapr.io/log-outputs": "stdout,/var/log/$(SECRET)/app.log"}, file: "/var/log/$$(SECRET)/app.log", outputs: "stdout,/var/log/$$(SECRET)/app.log"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			annotations := map[string]string{"dapr.io/enabled": "true", "dapr.io/app-id": "dapr-app"}

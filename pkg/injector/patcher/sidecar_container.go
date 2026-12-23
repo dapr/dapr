@@ -147,10 +147,10 @@ func (c *SidecarConfig) getSidecarContainer(opts getSidecarContainerOpts) (*core
 	}
 
 	if c.LogFile != "" {
-		args = append(args, "--log-file", c.LogFile)
+		args = append(args, "--log-file", strings.ReplaceAll(c.LogFile, "$", "$$"))
 	}
 	if c.LogOutputs != "" {
-		args = append(args, "--log-outputs", c.LogOutputs)
+		args = append(args, "--log-outputs", strings.ReplaceAll(c.LogOutputs, "$", "$$"))
 	}
 
 	if c.LogAsJSON {

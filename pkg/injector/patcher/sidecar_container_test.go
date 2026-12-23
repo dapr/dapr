@@ -1434,6 +1434,14 @@ func TestGetSidecarContainer(t *testing.T) {
 			assert.Equal(t, "stdout,/var/log/dapr/app.log", container.Args[index+1])
 			assert.NotContains(t, container.Args, "--log-file")
 		}},
+		{name: "literal environment references", annotations: map[string]string{annotations.KeyLogFile: "/var/log/$(SECRET)/app.log", annotations.KeyLogOutputs: "stdout,/var/log/$(SECRET)/app.log"}, assertFn: func(t *testing.T, container *corev1.Container) {
+			fileIndex := slices.Index(container.Args, "--log-file")
+			outputIndex := slices.Index(container.Args, "--log-outputs")
+			require.NotEqual(t, -1, fileIndex)
+			require.NotEqual(t, -1, outputIndex)
+			assert.Equal(t, "/var/log/$$(SECRET)/app.log", container.Args[fileIndex+1])
+			assert.Equal(t, "stdout,/var/log/$$(SECRET)/app.log", container.Args[outputIndex+1])
+		}},
 		{name: "combined with JSON logging", annotations: map[string]string{annotations.KeyLogFile: "/var/log/dapr/app.log", annotations.KeyLogOutputs: "stderr", annotations.KeyLogAsJSON: "true"}, assertFn: func(t *testing.T, container *corev1.Container) {
 			fileIndex := slices.Index(container.Args, "--log-file")
 			outputIndex := slices.Index(container.Args, "--log-outputs")
