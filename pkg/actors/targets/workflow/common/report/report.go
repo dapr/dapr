@@ -53,8 +53,9 @@ const opTimeout = 10 * time.Second
 // this version does not know are kept when it rewrites the row.
 type Row struct {
 	Reports []Report
-	// Refusals are the reports of the key that did not fit beside Reports,
-	// oldest first. See SaveReport.
+	// Refusals are the reports of the key that were not saved, oldest
+	// first: those that did not fit beside Reports (see SaveReport), and
+	// every report with no completion token (see SaveMiss).
 	Refusals []Refusal
 
 	version uint32
@@ -62,25 +63,12 @@ type Row struct {
 }
 
 // Report is one saved report: the ActivityResponse as the worker sent it,
-// its time (see SavedAt), and the dispatches of the key that waited for a
-// result as it came: those whose nudge streams were attached to the key's
-// owner (see executor.MetadataDispatch). A report with no completion token is
-// given to no other dispatch.
+// and its time (see SavedAt).
 type Report struct {
-	Response   []byte
-	SavedMs    int64
-	Dispatches []string
+	Response []byte
+	SavedMs  int64
 
 	unknown protoreflect.RawFields
-}
-
-// maxDispatches bounds the dispatches a report keeps: a key has one dispatch
-// at a time, and briefly more as one replaces another.
-const maxDispatches = 8
-
-// For reports whether the report was received while dispatch waited for it.
-func (r Report) For(dispatch string) bool {
-	return dispatch != "" && slices.Contains(r.Dispatches, dispatch)
 }
 
 // SavedAt is when a daprd first received the report from its worker
@@ -90,9 +78,10 @@ func (r Report) SavedAt() time.Time {
 	return time.UnixMilli(r.SavedMs)
 }
 
-// Refusal is a report that did not fit its row: the time of the refused
+// Refusal is a report that its row did not save: the time of the refused
 // report, as SavedAt, and the completion token it carried, which names its
-// dispatch ("" when it carried none), as RefusalToken records it.
+// dispatch ("" when it carried none, as every report SaveMiss records), as
+// RefusalToken records it.
 type Refusal struct {
 	At    time.Time
 	Token string
@@ -126,7 +115,7 @@ const rowVersion = 1
 func Encode(row Row) ([]byte, error) {
 	pb := &internalsv1pb.ActivityReportRow{Version: max(row.version, rowVersion)}
 	for _, r := range row.Reports {
-		rp := &internalsv1pb.ActivityReport{Response: r.Response, Saved: timestamppb.New(r.SavedAt()), Dispatches: r.Dispatches}
+		rp := &internalsv1pb.ActivityReport{Response: r.Response, Saved: timestamppb.New(r.SavedAt())}
 		if len(r.unknown) > 0 {
 			rp.ProtoReflect().SetUnknown(r.unknown)
 		}
@@ -166,7 +155,7 @@ func Decode(b []byte) (Row, error) {
 		row.unknown = u
 	}
 	for _, rp := range pb.GetReports() {
-		r := Report{Response: rp.GetResponse(), SavedMs: rp.GetSaved().AsTime().UnixMilli(), Dispatches: rp.GetDispatches()}
+		r := Report{Response: rp.GetResponse(), SavedMs: rp.GetSaved().AsTime().UnixMilli()}
 		if u := rp.ProtoReflect().GetUnknown(); len(u) > 0 {
 			r.unknown = u
 		}
@@ -225,8 +214,7 @@ func (s *Store) state(ctx context.Context) (state.Interface, error) {
 const writeAttempts = 3
 
 // SaveReport adds response, first received at received, to the row of the
-// activity actor actorID, with dispatches, the dispatches that waited for it
-// (see Report), and returns the report as the row holds it. A report
+// activity actor actorID, and returns the report as the row holds it. A report
 // that does not fit beside the ones the row holds is not saved: no stored
 // report is dropped for it, so a genuine result is never lost to a late stale
 // one, nor to a newer one. The row records the refusal instead, and SaveReport
@@ -237,7 +225,7 @@ const writeAttempts = 3
 // transactional state store in components-contrib honours the first-write
 // option in a transaction), so two daprds writing at once, as the key's former
 // and new owner can during a move, cannot overwrite each other's reports.
-func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte, received time.Time, dispatches []string) (Report, error) {
+func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte, received time.Time) (Report, error) {
 	if len(response) > rowBytes {
 		response = tooLargeResponse(response)
 	}
@@ -256,26 +244,17 @@ func (s *Store) SaveReport(ctx context.Context, actorID string, response []byte,
 		// The same report again, as a retried call, a handoff or a later
 		// dispatch of a deterministic tokenless activity sends it, is kept
 		// once, so that repeats cannot push other reports out of the row,
-		// with the later of its receive times and the dispatches of both:
-		// a dispatcher reads only reports received since its dispatch, and a
-		// re-save of an old copy does not make it look new.
+		// with the later of its receive times: a dispatcher reads only
+		// reports received since its dispatch, and a re-save of an old copy
+		// does not make it look new.
 		report := Report{Response: response, SavedMs: received.UnixMilli()}
 		others := slices.DeleteFunc(slices.Clone(row.Reports), func(r Report) bool {
 			if !bytes.Equal(r.Response, response) {
 				return false
 			}
 			report.SavedMs = max(report.SavedMs, r.SavedMs)
-			report.Dispatches = slices.Clone(r.Dispatches)
 			return true
 		})
-		for _, d := range dispatches {
-			if !slices.Contains(report.Dispatches, d) {
-				report.Dispatches = append(report.Dispatches, d)
-			}
-		}
-		if n := len(report.Dispatches); n > maxDispatches {
-			report.Dispatches = report.Dispatches[n-maxDispatches:]
-		}
 		now := time.Now()
 		kept, ok := makeRoom(others, len(response), now)
 		if !ok {
@@ -363,6 +342,45 @@ func (s *Store) Load(ctx context.Context, actorID string) (*Row, *string, error)
 		return nil, res.ETag, nil
 	}
 	return &row, res.ETag, nil
+}
+
+// SaveMiss records, in the row of the activity actor actorID, a report with
+// no completion token that the key's owner received at received, as a
+// refusal with no token: the report itself is never saved. The engine takes
+// a result with no token for whichever dispatch of the key waits, so a saved
+// one could be read by a later dispatch, as the next generation's after a
+// continue-as-new. The owner gives such a result only to the dispatches
+// waiting on it as it comes; the refusal tells a dispatch that may have
+// missed it to run its activity again.
+func (s *Store) SaveMiss(ctx context.Context, actorID string, received time.Time) error {
+	var err error
+	for range writeAttempts {
+		var cur *Row
+		var etag *string
+		cur, etag, err = s.Load(ctx, actorID)
+		if err != nil {
+			return err
+		}
+		var row Row
+		if cur != nil {
+			row = *cur
+		}
+		row.Refusals = addRefusal(row.Refusals, Refusal{At: time.UnixMilli(received.UnixMilli())})
+		if err = s.upsert(ctx, actorID, row, etag); err == nil {
+			return nil
+		}
+		var etagErr *contribstate.ETagError
+		if errors.As(err, &etagErr) && etagErr.Kind() == contribstate.ETagMismatch {
+			continue
+		}
+		if etag == nil {
+			if now, _, lerr := s.Load(ctx, actorID); lerr == nil && now != nil {
+				continue
+			}
+		}
+		return err
+	}
+	return err
 }
 
 // Remove takes report out of the row of the activity actor actorID, once the

@@ -31,10 +31,11 @@ func init() {
 }
 
 // tokenlessmove is completionmove with a worker that sends its results without
-// their completion token, as the JS worker does. Such a result is given only
-// to a dispatch whose nudge stream was attached to the key's owner as it came
-// (see ownergone), so the results go out once every moved key's stream is
-// open.
+// their completion token, as the JS worker does. The key's owner writes no
+// such result to a row: it pushes it on the nudge streams attached as it
+// comes, and a dispatch that may have missed it runs its activity again. So
+// the results go out once every moved key's stream is open, and no activity
+// runs again.
 type tokenlessmove struct {
 	workflow *workflow.Workflow
 }
@@ -63,5 +64,5 @@ func (c *tokenlessmove) Run(t *testing.T, ctx context.Context) {
 
 	m.WaitAllCompleted(t, ctx, 15*time.Second)
 	assert.Equal(t, int32(instances), m.Ran(), "no activity may run again")
-	c.workflow.AssertReportRows(t, ctx, 1)
+	c.workflow.AssertTokenlessPushed(t, ctx, 1)
 }

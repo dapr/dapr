@@ -162,6 +162,20 @@ func (w *Workflow) AssertReportRows(t *testing.T, ctx context.Context, reporter 
 	}, 10*time.Second, 100*time.Millisecond)
 }
 
+// AssertTokenlessPushed asserts that daprd reporter had results with no
+// completion token and no waiter for them, which it pushed on the nudge
+// streams attached and never wrote to a row, and that daprd 0 took results
+// pushed on its nudge streams: the moved keys' path ran.
+func (w *Workflow) AssertTokenlessPushed(t *testing.T, ctx context.Context, reporter int) {
+	t.Helper()
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Positive(c, w.DaprN(reporter).Metrics(c, ctx).SumWithLabels(
+			"dapr_runtime_workflow_completion_route_count", "route:report_tokenless", "task_type:activity"))
+		assert.Positive(c, w.DaprN(0).Metrics(c, ctx).SumWithLabels(
+			"dapr_runtime_workflow_completion_route_count", "route:orphan_push", "task_type:activity"))
+	}, 10*time.Second, 100*time.Millisecond)
+}
+
 // RowReads returns how many results daprd 0 took from reads of report rows,
 // and how many as they were pushed on its nudge streams.
 func (w *Workflow) RowReads(t assert.TestingT, ctx context.Context) (read, pushed float64) {

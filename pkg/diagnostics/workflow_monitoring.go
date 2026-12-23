@@ -155,23 +155,27 @@ const (
 	// had no waiter for is then also counted when it is written as a report
 	// row (CompletionRouteReportRow), or when it did not fit its row, which
 	// recorded a refusal so that the activity runs again
-	// (CompletionRouteReportRefused).
+	// (CompletionRouteReportRefused), or, with no completion token, when it
+	// was pushed to the waiters attached as it came and recorded as a
+	// refusal with no result (CompletionRouteReportTokenless).
 	// A waiter whose key's owner is, or was, another daprd
 	// (CompletionRouteWaitOrphan) takes its result as the owner pushes it on
 	// the waiter's nudge stream (CompletionRouteOrphanPush), or from a read
 	// of its report row (CompletionRouteOrphanReport). A result with no
-	// completion token that it cannot tell is its own is refused instead,
-	// and the activity runs again (CompletionRouteOrphanUnproven).
-	CompletionRouteWaitLocal      = "wait_local"
-	CompletionRouteWaitWatch      = "wait_watch"
-	CompletionRouteWaitOrphan     = "wait_orphan"
-	CompletionRouteCompleteLocal  = "complete_local"
-	CompletionRouteCompleteActor  = "complete_actor"
-	CompletionRouteReportRow      = "report_row"
-	CompletionRouteReportRefused  = "report_refused"
-	CompletionRouteOrphanPush     = "orphan_push"
-	CompletionRouteOrphanReport   = "orphan_report"
-	CompletionRouteOrphanUnproven = "orphan_unproven"
+	// completion token that it may have missed, as it was not attached as
+	// the result came, makes its activity run again
+	// (CompletionRouteOrphanMissed).
+	CompletionRouteWaitLocal       = "wait_local"
+	CompletionRouteWaitWatch       = "wait_watch"
+	CompletionRouteWaitOrphan      = "wait_orphan"
+	CompletionRouteCompleteLocal   = "complete_local"
+	CompletionRouteCompleteActor   = "complete_actor"
+	CompletionRouteReportRow       = "report_row"
+	CompletionRouteReportRefused   = "report_refused"
+	CompletionRouteReportTokenless = "report_tokenless"
+	CompletionRouteOrphanPush      = "orphan_push"
+	CompletionRouteOrphanReport    = "orphan_report"
+	CompletionRouteOrphanMissed    = "orphan_missed"
 )
 
 type workflowMetrics struct {
@@ -223,9 +227,11 @@ type workflowMetrics struct {
 	// actor is here, else wait_watch (a workflow waiter) or wait_orphan (an
 	// activity waiter, which reads its report row). report_row counts the
 	// results written as report rows, report_refused those that did not fit
-	// their rows, whose activities run again, orphan_report those taken
-	// from rows, and orphan_unproven the results with no completion token
-	// that a waiter could not tell were its own, whose activities run again.
+	// their rows, whose activities run again, report_tokenless the results
+	// with no completion token, which are pushed to the waiters attached and
+	// never written, orphan_report those taken from rows, and orphan_missed
+	// the waiters that may have missed a result with no completion token,
+	// whose activities run again.
 	// In steady state completions take the wait_local/complete_*
 	// routes; sustained wait_watch or wait_orphan indicates broken
 	// co-location (e.g. placement churn or legacy-format reminders).

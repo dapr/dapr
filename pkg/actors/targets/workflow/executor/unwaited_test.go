@@ -98,7 +98,6 @@ func Test_completeUnwaited_writesRow(t *testing.T) {
 	require.NotNil(t, row)
 	require.Len(t, row.Reports, 1)
 	assert.Equal(t, resultOf("result"), row.Reports[0].Response)
-	assert.Empty(t, row.Reports[0].Dispatches, "no dispatch waited for it")
 	assert.Len(t, e.completeCh, 1)
 }
 
@@ -125,7 +124,7 @@ func Test_completeUnwaited_writeFails(t *testing.T) {
 	e, st := newUnwaitedExecutor(t)
 	st.Fail = errors.New("store down")
 
-	req := unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("result"))
+	req := unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("result"))
 	_, err := e.InvokeMethod(t.Context(), req)
 	require.ErrorContains(t, err, "store down")
 	assert.Empty(t, e.completeCh)
@@ -133,8 +132,7 @@ func Test_completeUnwaited_writeFails(t *testing.T) {
 }
 
 // A nudge stream gets every report written as a row for its key, with its
-// save time and the dispatches that waited for it, which the row records:
-// the stream's own. It holds no watch lock: it takes no copy parked for a
+// save time. It holds no watch lock: it takes no copy parked for a
 // waiter of an older daprd.
 func Test_watchNudge(t *testing.T) {
 	e, _ := newUnwaitedExecutor(t)
@@ -147,7 +145,6 @@ func Test_watchNudge(t *testing.T) {
 		ended <- e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
 			MetadataTaskType: {TaskTypeActivity},
 			MetadataNudge:    {headerTrue},
-			MetadataDispatch: {"d1"},
 		}), func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
 			nudges <- res
 			return false, nil
@@ -178,10 +175,9 @@ func Test_watchNudge(t *testing.T) {
 			assert.Equal(t, headerTrue, header(n, MetadataReportRow))
 			assert.Equal(t, headerTrue, header(n, MetadataNudgeOpen))
 			assert.Equal(t, resultOf(data), n.GetMessage().GetData().GetValue())
-			assert.Equal(t, []string{"d1"}, n.GetHeaders()[MetadataDispatch].GetValues())
+			assert.Empty(t, header(n, MetadataTokenless))
 			reports := rowOf(t, e).Reports
 			assert.Equal(t, strconv.FormatInt(reports[len(reports)-1].SavedMs, 10), header(n, MetadataSavedMs))
-			assert.Equal(t, []string{"d1"}, reports[len(reports)-1].Dispatches)
 		case <-time.After(5 * time.Second):
 			require.FailNow(t, "no nudge")
 		}
@@ -324,7 +320,7 @@ func Test_completeUnwaited_closedDuringWrite(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("result")))
+		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("result")))
 		done <- err
 	}()
 	select {
@@ -580,7 +576,7 @@ func Test_watchNudgeMissesNone(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 
 	complete := func(data string) {
-		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte(data)))
+		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf(data)))
 		require.NoError(t, err)
 	}
 	complete("one")
@@ -604,7 +600,7 @@ func Test_completeUnwaited_writeEndsOnClose(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("x")))
+		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("x")))
 		done <- err
 	}()
 	<-blocked
@@ -626,12 +622,12 @@ func Test_complete_rejectedWritesRow(t *testing.T) {
 	e, _ := newUnwaitedExecutor(t)
 	defer e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(pending.Result) bool { return false })()
 
-	res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("other dispatch")))
+	res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("other dispatch")))
 	require.NoError(t, err)
 	assert.Equal(t, headerTrue, header(res, MetadataReportRow))
 	reports := rowOf(t, e).Reports
 	require.Len(t, reports, 1)
-	assert.Equal(t, []byte("other dispatch"), reports[0].Response)
+	assert.Equal(t, resultOf("other dispatch"), reports[0].Response)
 }
 
 // A result-only claim takes nothing from this version's executor actor: what
@@ -679,13 +675,13 @@ func Test_complete_rejectedWrittenBeforeDeactivation(t *testing.T) {
 		}
 	}()
 
-	res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("other dispatch")))
+	res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("other dispatch")))
 	require.NoError(t, err)
 	assert.Equal(t, headerTrue, header(res, MetadataReportRow))
 	row, _, err := report.New(st.Actors(), unwaitedActivityType).Load(t.Context(), unwaitedKey)
 	require.NoError(t, err)
 	require.NotNil(t, row)
-	assert.Equal(t, []byte("other dispatch"), row.Reports[0].Response)
+	assert.Equal(t, resultOf("other dispatch"), row.Reports[0].Response)
 }
 
 // A claim that comes while a result with no waiter is being written does not
@@ -710,7 +706,7 @@ func Test_completeUnwaited_writeNotCutByIdleDeactivation(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("result")))
+		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("result")))
 		done <- err
 	}()
 	require.Eventually(t, func() bool {
@@ -740,47 +736,49 @@ func Test_completeUnwaited_writeNotCutByIdleDeactivation(t *testing.T) {
 // the row does not record the stream's dispatch for it. A report that comes
 // once the stream is attached is sent, and records it.
 func Test_watchNudge_attachAfterWrite(t *testing.T) {
-	e, _ := newUnwaitedExecutor(t)
-	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(activityResult("", "early")))
-	require.NoError(t, err)
+	for name, result := range map[string]func(string) []byte{
+		"with a token": resultOf,
+		"no token":     func(out string) []byte { return activityResult("", out) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := newUnwaitedExecutor(t)
+			_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(result("early")))
+			require.NoError(t, err)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	nudges := make(chan *internalsv1pb.InternalInvokeResponse, 2)
-	go func() {
-		_ = e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
-			MetadataTaskType: {TaskTypeActivity},
-			MetadataNudge:    {headerTrue},
-			MetadataDispatch: {"later"},
-		}), func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
-			nudges <- res
-			return false, nil
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			nudges := make(chan *internalsv1pb.InternalInvokeResponse, 2)
+			go func() {
+				_ = e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
+					MetadataTaskType: {TaskTypeActivity},
+					MetadataNudge:    {headerTrue},
+				}), func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
+					nudges <- res
+					return false, nil
+				})
+			}()
+			select {
+			case n := <-nudges:
+				assert.Equal(t, headerTrue, header(n, MetadataNudgeOpen))
+				assert.Empty(t, header(n, MetadataReportRow), "every attach first says it is open")
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "no hello")
+			}
+			select {
+			case n := <-nudges:
+				require.FailNow(t, "a result that came before the stream attached was sent", "%v", n)
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			_, err = e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(result("late")))
+			require.NoError(t, err)
+			select {
+			case n := <-nudges:
+				assert.Equal(t, result("late"), n.GetMessage().GetData().GetValue())
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "a result that came while the stream was attached was not sent")
+			}
 		})
-	}()
-	select {
-	case n := <-nudges:
-		assert.Equal(t, headerTrue, header(n, MetadataNudgeOpen))
-		assert.Empty(t, header(n, MetadataReportRow), "every attach first says it is open")
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "no hello")
-	}
-	select {
-	case n := <-nudges:
-		require.FailNow(t, "a report written before the stream attached was sent", "%v", n)
-	case <-time.After(200 * time.Millisecond):
-	}
-	reports := rowOf(t, e).Reports
-	require.Len(t, reports, 1)
-	assert.Empty(t, reports[0].Dispatches)
-
-	_, err = e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(activityResult("", "late")))
-	require.NoError(t, err)
-	select {
-	case n := <-nudges:
-		assert.Equal(t, activityResult("", "late"), n.GetMessage().GetData().GetValue())
-		assert.Equal(t, []string{"later"}, n.GetHeaders()[MetadataDispatch].GetValues())
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "a report written while the stream was attached was not sent")
 	}
 }
 
@@ -812,11 +810,11 @@ func Test_completeUnwaited_parksForOlderWatcherWithNudge(t *testing.T) {
 		return e.nudgeWatchers == 1 && len(e.watchLock) == 1
 	}, 5*time.Second, time.Millisecond)
 
-	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("result")))
+	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("result")))
 	require.NoError(t, err)
 	select {
 	case data := <-watched:
-		assert.Equal(t, []byte("result"), data)
+		assert.Equal(t, resultOf("result"), data)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "the older watch stream did not get the result")
 	}
@@ -943,9 +941,9 @@ func Test_complete_keepsReceiveTime(t *testing.T) {
 // A result received before the dispatch waiting here, by more than the clock
 // skew allowed, as a copy handed off long after can be, is not given to its
 // waiter, whose engine would take a result with no completion token for any
-// dispatch: it is written as a row with its receive time, which the dispatch
-// skips, and no copy of it is kept. A result received since goes to the
-// waiter.
+// dispatch: the row records it as a refusal with its receive time, which the
+// dispatch skips, and no copy of it is kept. A result received since goes to
+// the waiter.
 func Test_complete_predatesDispatch(t *testing.T) {
 	e, _ := newUnwaitedExecutor(t)
 	dispatched := time.Now()
@@ -964,18 +962,19 @@ func Test_complete_predatesDispatch(t *testing.T) {
 		MetadataForwarded:  {forwardedValue},
 		MetadataHandoffs:   {"1"},
 		MetadataReceivedMs: {strconv.FormatInt(received.UnixMilli(), 10)},
-	}).WithData([]byte("earlier dispatch's")))
+	}).WithData(activityResult("", "earlier dispatch's")))
 	require.NoError(t, err)
 	assert.Empty(t, got, "not given to the waiter")
-	reports := rowOf(t, e).Reports
-	require.Len(t, reports, 1)
-	assert.Equal(t, received.UnixMilli(), reports[0].SavedMs)
+	row := rowOf(t, e)
+	assert.Empty(t, row.Reports)
+	require.Len(t, row.Refusals, 1)
+	assert.Equal(t, received.UnixMilli(), row.Refusals[0].At.UnixMilli())
 	assert.Empty(t, e.completeCh)
 
-	completeActivity(t, e, "this dispatch's")
+	completeActivity(t, e, string(activityResult("", "this dispatch's")))
 	select {
 	case data := <-got:
-		assert.Equal(t, "this dispatch's", data)
+		assert.Equal(t, string(activityResult("", "this dispatch's")), data)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "a result received since the dispatch was not given to its waiter")
 	}
@@ -1113,12 +1112,12 @@ func Test_completeUnwaited_handoffParkedWhenRowFails(t *testing.T) {
 		MetadataTaskType:  {TaskTypeActivity},
 		MetadataForwarded: {forwardedValue},
 		MetadataHandoffs:  {"1"},
-	}).WithData([]byte("handed off")))
+	}).WithData(resultOf("handed off")))
 	require.NoError(t, err)
 	require.Len(t, e.completeCh, 1)
 	assert.Empty(t, header(<-e.completeCh, MetadataRowed))
 
-	_, err = e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("from a worker")))
+	_, err = e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("from a worker")))
 	require.Error(t, err)
 	assert.Empty(t, e.completeCh)
 }
@@ -1131,7 +1130,7 @@ func Test_rejected_closedDuringWrite(t *testing.T) {
 	e, st := newUnwaitedExecutor(t)
 	t.Cleanup(e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(pending.Result) bool { return false }))
 	st.BeforeWrite = func() { e.deactivate(false) }
-	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData([]byte("other dispatch")))
+	_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(resultOf("other dispatch")))
 	require.Error(t, err)
 	assert.True(t, targeterrors.IsClosed(err), err)
 }
@@ -1147,14 +1146,15 @@ func Test_completeUnwaited_refusedSaysSo(t *testing.T) {
 	}
 	st.Put(unwaitedActivityType, unwaitedKey, "report", report.Row{Reports: full})
 
-	res := completeActivity(t, e, "does not fit")
+	res := completeActivity(t, e, string(resultOf("does not fit")))
 	assert.Equal(t, headerTrue, header(res, MetadataReportRow))
 	assert.Equal(t, headerTrue, header(res, MetadataRefused))
 }
 
-// attachNudge attaches a nudge stream of dispatch to e until the test ends or
-// the returned func is called, and waits until it has.
-func attachNudge(t *testing.T, e *executor, dispatch string) context.CancelFunc {
+// attachNudge attaches a nudge stream to e until the test ends or the returned
+// func is called, and waits until it has. The stream's responses go to
+// nudges, when it is not nil.
+func attachNudge(t *testing.T, e *executor, nudges chan<- *internalsv1pb.InternalInvokeResponse) context.CancelFunc {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -1165,8 +1165,12 @@ func attachNudge(t *testing.T, e *executor, dispatch string) context.CancelFunc 
 		_ = e.InvokeStream(ctx, unwaitedReq(MethodWatchComplete, map[string][]string{
 			MetadataTaskType: {TaskTypeActivity},
 			MetadataNudge:    {headerTrue},
-			MetadataDispatch: {dispatch},
-		}), func(*internalsv1pb.InternalInvokeResponse) (bool, error) { return false, nil })
+		}), func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
+			if nudges != nil {
+				nudges <- res
+			}
+			return false, nil
+		})
 	}()
 	require.Eventually(t, func() bool {
 		e.mu.Lock()
@@ -1183,27 +1187,104 @@ func attachNudge(t *testing.T, e *executor, dispatch string) context.CancelFunc 
 	}
 }
 
-// A report records the dispatches whose nudge streams are attached as its
-// result comes: the dispatches that waited for it. A handed-off result came
-// long before, and records none. A result the waiter here rejects records
-// them too.
-func Test_completeUnwaited_recordsDispatches(t *testing.T) {
-	t.Run("the streams attached", func(t *testing.T) {
+// A result with no completion token is never written to a row: the row
+// records a refusal with no token and no result, at the time the result was
+// received, and the result is pushed, marked as such, to the nudge streams
+// attached, after the refusal is written. A handed-off one is pushed to no
+// stream. One the waiter here would reject is not written either.
+func Test_completeTokenless(t *testing.T) {
+	t.Run("pushed to the streams attached", func(t *testing.T) {
 		e, _ := newUnwaitedExecutor(t)
-		attachNudge(t, e, "d1")
-		detach := attachNudge(t, e, "d2")
-		completeActivity(t, e, string(activityResult("", "first")))
-		detach()
-		completeActivity(t, e, string(activityResult("", "second")))
-		reports := rowOf(t, e).Reports
-		require.Len(t, reports, 2)
-		assert.Equal(t, []string{"d1", "d2"}, reports[0].Dispatches)
-		assert.Equal(t, []string{"d1"}, reports[1].Dispatches)
+		nudges := make(chan *internalsv1pb.InternalInvokeResponse, 4)
+		attachNudge(t, e, nudges)
+		attachNudge(t, e, nudges)
+		for range 2 {
+			<-nudges
+		}
+		received := time.UnixMilli(time.Now().Add(-time.Second).UnixMilli())
+		res, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{
+			MetadataTaskType:   {TaskTypeActivity},
+			MetadataReceivedMs: {strconv.FormatInt(received.UnixMilli(), 10)},
+		}).WithData(activityResult("", "result")))
+		require.NoError(t, err)
+		assert.Equal(t, headerTrue, header(res, MetadataReportRow))
+		assert.Equal(t, headerTrue, header(res, MetadataTokenless))
+		assert.Empty(t, header(res, MetadataRefused))
+
+		row := rowOf(t, e)
+		require.NotNil(t, row)
+		assert.Empty(t, row.Reports, "never written")
+		require.Len(t, row.Refusals, 1)
+		assert.True(t, received.Equal(row.Refusals[0].At))
+		assert.Empty(t, row.Refusals[0].Token)
+
+		for range 2 {
+			select {
+			case n := <-nudges:
+				assert.Equal(t, headerTrue, header(n, MetadataTokenless))
+				assert.Equal(t, headerTrue, header(n, MetadataReportRow))
+				assert.Equal(t, strconv.FormatInt(received.UnixMilli(), 10), header(n, MetadataSavedMs))
+				assert.Equal(t, activityResult("", "result"), n.GetMessage().GetData().GetValue())
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "not pushed")
+			}
+		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		assert.Empty(t, e.completeCh, "no copy kept with no watcher")
+		assert.Empty(t, e.waiting)
+	})
+
+	t.Run("pushed after the refusal is written", func(t *testing.T) {
+		e, st := newUnwaitedExecutor(t)
+		nudges := make(chan *internalsv1pb.InternalInvokeResponse, 2)
+		attachNudge(t, e, nudges)
+		<-nudges
+		st.BeforeWrite = func() {
+			select {
+			case n := <-nudges:
+				assert.Fail(t, "pushed before the refusal was written", "%v", n)
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		completeActivity(t, e, string(activityResult("", "result")))
+		select {
+		case <-nudges:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "not pushed")
+		}
+	})
+
+	t.Run("no stream", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		res := completeActivity(t, e, string(activityResult("", "result")))
+		assert.Equal(t, headerTrue, header(res, MetadataTokenless))
+		row := rowOf(t, e)
+		assert.Empty(t, row.Reports)
+		assert.Len(t, row.Refusals, 1)
+	})
+
+	t.Run("refusal not written", func(t *testing.T) {
+		e, st := newUnwaitedExecutor(t)
+		nudges := make(chan *internalsv1pb.InternalInvokeResponse, 2)
+		attachNudge(t, e, nudges)
+		<-nudges
+		st.Fail = errors.New("store down")
+		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(activityResult("", "result")))
+		require.Error(t, err, "the sender retries")
+		select {
+		case n := <-nudges:
+			assert.Equal(t, activityResult("", "result"), n.GetMessage().GetData().GetValue(), "pushed all the same")
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "not pushed")
+		}
 	})
 
 	t.Run("handed off", func(t *testing.T) {
 		e, _ := newUnwaitedExecutor(t)
-		attachNudge(t, e, "d1")
+		nudges := make(chan *internalsv1pb.InternalInvokeResponse, 2)
+		attachNudge(t, e, nudges)
+		<-nudges
 		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{
 			MetadataTaskType:   {TaskTypeActivity},
 			MetadataForwarded:  {forwardedValue},
@@ -1211,20 +1292,37 @@ func Test_completeUnwaited_recordsDispatches(t *testing.T) {
 			MetadataReceivedMs: {strconv.FormatInt(time.Now().UnixMilli(), 10)},
 		}).WithData(activityResult("", "handed off")))
 		require.NoError(t, err)
-		reports := rowOf(t, e).Reports
-		require.Len(t, reports, 1)
-		assert.Empty(t, reports[0].Dispatches)
+		row := rowOf(t, e)
+		assert.Empty(t, row.Reports)
+		assert.Len(t, row.Refusals, 1)
+		select {
+		case n := <-nudges:
+			require.FailNow(t, "a handed-off result was pushed", "%v", n)
+		case <-time.After(200 * time.Millisecond):
+		}
 	})
 
-	t.Run("rejected", func(t *testing.T) {
+	// One the waiter here did not take, as its wait settled, is only
+	// recorded as a refusal, for a dispatch elsewhere whose result it was:
+	// it is most likely a repeat of the result that waiter took.
+	t.Run("only a refusal when rejected", func(t *testing.T) {
 		e, _ := newUnwaitedExecutor(t)
-		t.Cleanup(e.pending.RegisterDispatchCallback(PendingKey(TaskTypeActivity, unwaitedKey), nil, func(pending.Result) bool { return false }))
-		attachNudge(t, e, "d1")
-		res := completeActivity(t, e, string(activityResult("", "rejected")))
+		nudges := make(chan *internalsv1pb.InternalInvokeResponse, 2)
+		attachNudge(t, e, nudges)
+		<-nudges
+		res, err := e.rejected(t.Context(), unwaitedReq(MethodComplete, map[string][]string{MetadataTaskType: {TaskTypeActivity}}).WithData(activityResult("", "rejected")))
+		require.NoError(t, err)
 		assert.Equal(t, headerTrue, header(res, MetadataReportRow))
-		reports := rowOf(t, e).Reports
-		require.Len(t, reports, 1)
-		assert.Equal(t, []string{"d1"}, reports[0].Dispatches)
+		assert.Equal(t, headerTrue, header(res, MetadataTokenless))
+		row := rowOf(t, e)
+		require.NotNil(t, row)
+		assert.Empty(t, row.Reports)
+		assert.Len(t, row.Refusals, 1)
+		select {
+		case n := <-nudges:
+			require.FailNow(t, "a rejected result was pushed", "%v", n)
+		case <-time.After(200 * time.Millisecond):
+		}
 	})
 }
 
@@ -1238,7 +1336,7 @@ func Test_completeUnwaited_tokenlessCopy(t *testing.T) {
 		e, _ := newUnwaitedExecutor(t)
 		res := completeActivity(t, e, string(activityResult("", "result")))
 		assert.Equal(t, headerTrue, header(res, MetadataReportRow))
-		assert.Len(t, rowOf(t, e).Reports, 1)
+		assert.Empty(t, rowOf(t, e).Reports)
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		assert.Empty(t, e.completeCh)
@@ -1295,6 +1393,22 @@ func Test_completeUnwaited_tokenlessCopy(t *testing.T) {
 		defer e.mu.Unlock()
 		require.Len(t, e.completeCh, 1, "kept for the watcher that holds watchLock")
 		assert.Equal(t, activityResult("", "result"), (<-e.completeCh).GetMessage().GetData().GetValue())
+	})
+
+	t.Run("not for a watcher when handed off", func(t *testing.T) {
+		e, _ := newUnwaitedExecutor(t)
+		e.watchLock <- struct{}{}
+		_, err := e.InvokeMethod(t.Context(), unwaitedReq(MethodComplete, map[string][]string{
+			MetadataTaskType:   {TaskTypeActivity},
+			MetadataForwarded:  {forwardedValue},
+			MetadataHandoffs:   {"1"},
+			MetadataReceivedMs: {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+		}).WithData(activityResult("", "handed off")))
+		require.NoError(t, err)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		assert.Empty(t, e.completeCh, "a handed-off result came long before, and waited for no watcher here")
+		assert.Empty(t, e.waiting)
 	})
 
 	t.Run("not handed off", func(t *testing.T) {

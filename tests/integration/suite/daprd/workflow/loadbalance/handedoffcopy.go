@@ -42,10 +42,10 @@ func init() {
 // back to the daprd where a later dispatch of its key waits, whose engine
 // accepts a result with no token for any dispatch. Each workflow's first
 // generation runs its activity on daprd 0, whose worker reports without
-// tokens to daprd 1, where about half of the keys moved: daprd 1 writes those
-// results as rows, which daprd 0 takes. An owner keeps no copy of a result
-// with no token for which no waiter of an older daprd waits, so daprd 1 keeps
-// none, and there is none to hand off. Within the clock skew a dispatch
+// tokens to daprd 1, where about half of the keys moved: daprd 1 pushes those
+// results on daprd 0's nudge streams, and writes none of them. An owner keeps
+// no copy of a result with no token for which no waiter of an older daprd
+// waits, so daprd 1 keeps none, and there is none to hand off. Within the clock skew a dispatch
 // allows, the workflows continue as new and schedule the same task again,
 // which runs on daprd 1 for the keys there. A worker on daprd 2 moves some of
 // those keys from daprd 1, and back when it leaves. No workflow completes
@@ -130,10 +130,10 @@ func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 		assert.GreaterOrEqual(c, first.Load(), int32(instances))
 	}, 20*time.Second, 10*time.Millisecond)
 
-	// The moved keys' first results are written as rows on daprd 1, which
-	// daprd 0 takes. They go out once every moved key's nudge stream is open:
-	// a result with no token is given only to a dispatch that waited for it
-	// as it came.
+	// The moved keys' first results are pushed by daprd 1 on daprd 0's
+	// nudge streams. They go out once every moved key's nudge stream is
+	// open: a result with no token goes only to the streams attached as it
+	// comes.
 	activities := h.workflow.ActivityActorType(0)
 	before, _ := h.workflow.DaprN(0).ActiveActorCount(t, ctx, activities)
 	h.workflow.MoveKeys(t, ctx, 1)
@@ -146,14 +146,15 @@ func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int32(instances), route.Answered.Load())
 	}, 10*time.Second, 50*time.Millisecond)
-	h.workflow.AssertReportRows(t, ctx, 1)
+	h.workflow.AssertTokenlessPushed(t, ctx, 1)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for _, id := range ids {
 			if row := h.workflow.ReadReportRow(t, ctx, id); row != nil {
 				assert.Empty(c, row.Reports, id)
+				assert.Empty(c, row.Refusals, id)
 			}
 		}
-	}, 10*time.Second, 100*time.Millisecond, "a first result was not taken from its row")
+	}, 10*time.Second, 100*time.Millisecond, "a first result was written to its row, or its refusal stayed")
 
 	for _, id := range ids {
 		require.NoError(t, cl.RaiseEvent(ctx, id, "go"))

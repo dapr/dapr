@@ -93,9 +93,12 @@ type executor struct {
 	nudged        chan struct{}
 	nudgeGen      uint64
 	nudgeWatchers int
-	// lastReport is the report row write behind nudgeGen, which nudge
-	// streams carry. Guarded by mu.
-	lastReport report.Report
+	// lastReport is the report behind nudgeGen, which nudge streams carry:
+	// written to the report row, or, with lastTokenless, a result with no
+	// completion token, which is only pushed (see completeTokenless).
+	// Guarded by mu.
+	lastReport    report.Report
+	lastTokenless bool
 	// taken holds the completion tokens of the results that the key's
 	// dispatcher took from its report row, whose copies are not kept; see
 	// dropTaken. Guarded by mu.
@@ -107,9 +110,6 @@ type executor struct {
 	// parkWhenFree). The actor is not idle while one does, and a retirement
 	// hands them off with what is parked. Guarded by mu.
 	waiting []*internalsv1pb.InternalInvokeResponse
-	// streams counts the attached nudge streams by the dispatch they name
-	// (MetadataDispatch). Guarded by mu.
-	streams map[string]int
 	// legacyWatch counts the result watchers of daprds that predate report
 	// rows that let go of watchLock, so that a copy is kept only for the
 	// watcher that waited as its result came (see keepCopyLocked). It moves
@@ -651,7 +651,7 @@ func (e *executor) InvokeStream(ctx context.Context,
 	switch req.GetMessage().GetMethod() {
 	case MethodWatchComplete:
 		if metadataTrue(req.GetMetadata(), MetadataNudge) {
-			return e.watchNudge(ctx, req, stream)
+			return e.watchNudge(ctx, stream)
 		}
 		return e.watchComplete(ctx, req, stream)
 	default:

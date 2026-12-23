@@ -183,7 +183,7 @@ func TestSaveTooLargeBecomesFailure(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	saved, err := s.SaveReport(t.Context(), "k", big, time.Now(), nil)
+	saved, err := s.SaveReport(t.Context(), "k", big, time.Now())
 	require.NoError(t, err)
 	assert.Less(t, len(saved.Response), 1024)
 	var resp protos.ActivityResponse
@@ -413,7 +413,7 @@ func TestSaveKeepsReceiveTime(t *testing.T) {
 	}})
 
 	received := now.Add(-10 * time.Minute)
-	r, err := s.SaveReport(t.Context(), "k", []byte("old copy"), received, nil)
+	r, err := s.SaveReport(t.Context(), "k", []byte("old copy"), received)
 	require.NoError(t, err)
 	assert.Equal(t, received.UnixMilli(), r.SavedMs)
 	row, _, err := s.Load(t.Context(), "k")
@@ -436,7 +436,7 @@ func TestSaveRepeatSavedAnew(t *testing.T) {
 		{Response: []byte("other"), SavedMs: old + 1},
 	}})
 
-	r, err := s.SaveReport(t.Context(), "k", []byte("same"), time.Now(), nil)
+	r, err := s.SaveReport(t.Context(), "k", []byte("same"), time.Now())
 	require.NoError(t, err)
 	assert.Greater(t, r.SavedMs, old+1)
 	row, _, err := s.Load(t.Context(), "k")
@@ -445,43 +445,9 @@ func TestSaveRepeatSavedAnew(t *testing.T) {
 	assert.Equal(t, []byte("other"), row.Reports[0].Response)
 	assert.Equal(t, r, row.Reports[1])
 
-	again, err := s.SaveReport(t.Context(), "k", []byte("same"), time.UnixMilli(old), nil)
+	again, err := s.SaveReport(t.Context(), "k", []byte("same"), time.UnixMilli(old))
 	require.NoError(t, err)
 	assert.Equal(t, r.SavedMs, again.SavedMs, "the later receive time stays")
-}
-
-// A report records the dispatches that waited for it, which a row keeps
-// through a rewrite. A report received again keeps the dispatches of both,
-// the earlier first, and at most the last eight. Only a dispatch it records
-// is one it is for.
-func TestSaveReportDispatches(t *testing.T) {
-	st := reporttest.New()
-	s := report.New(st.Actors(), actorType)
-
-	r, err := s.SaveReport(t.Context(), "k", []byte("same"), time.Now(), []string{"a"})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"a"}, r.Dispatches)
-	assert.True(t, r.For("a"))
-	assert.False(t, r.For("b"))
-	assert.False(t, r.For(""))
-
-	r, err = s.SaveReport(t.Context(), "k", []byte("same"), time.Now(), []string{"b", "a"})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"a", "b"}, r.Dispatches)
-
-	_, err = s.SaveReport(t.Context(), "k", []byte("other"), time.Now(), nil)
-	require.NoError(t, err)
-	row, _, err := s.Load(t.Context(), "k")
-	require.NoError(t, err)
-	require.Len(t, row.Reports, 2)
-	assert.Equal(t, []string{"a", "b"}, row.Reports[0].Dispatches)
-	assert.Empty(t, row.Reports[1].Dispatches)
-
-	more := []string{"c", "d", "e", "f", "g", "h", "i"}
-	r, err = s.SaveReport(t.Context(), "k", []byte("same"), time.Now(), more)
-	require.NoError(t, err)
-	assert.Equal(t, append([]string{"b"}, more...), r.Dispatches, "the last eight")
-	assert.False(t, r.For("a"))
 }
 
 // A row written by a later version, with a field and a version this one does
@@ -542,7 +508,7 @@ func TestRemoveKeepsUnknownFields(t *testing.T) {
 // save saves response to key's row as received now.
 func save(t *testing.T, s *report.Store, key string, response []byte) error {
 	t.Helper()
-	_, err := s.SaveReport(t.Context(), key, response, time.Now(), nil)
+	_, err := s.SaveReport(t.Context(), key, response, time.Now())
 	return err
 }
 
@@ -565,7 +531,7 @@ func TestSaveKeepsEveryTokenlessRefusal(t *testing.T) {
 		return b
 	}
 	for i, response := range [][]byte{[]byte("first"), []byte("second"), tokened("a"), tokened("b")} {
-		_, err := s.SaveReport(t.Context(), "k", response, now.Add(time.Duration(i)*time.Second), nil)
+		_, err := s.SaveReport(t.Context(), "k", response, now.Add(time.Duration(i)*time.Second))
 		require.ErrorIs(t, err, report.ErrRefused)
 	}
 	row, _, err := s.Load(t.Context(), "k")
@@ -613,7 +579,7 @@ func TestRefusalBoundsLongToken(t *testing.T) {
 	long := strings.Repeat("t", 64*1024)
 	b, err := proto.Marshal(&protos.ActivityResponse{CompletionToken: long})
 	require.NoError(t, err)
-	_, err = s.SaveReport(t.Context(), "k", b, now, nil)
+	_, err = s.SaveReport(t.Context(), "k", b, now)
 	require.ErrorIs(t, err, report.ErrRefused)
 	row, _, err := s.Load(t.Context(), "k")
 	require.NoError(t, err)
@@ -621,4 +587,47 @@ func TestRefusalBoundsLongToken(t *testing.T) {
 	assert.Equal(t, report.RefusalToken(long), row.Refusals[0].Token)
 	assert.LessOrEqual(t, len(row.Refusals[0].Token), 256)
 	assert.Equal(t, "short", report.RefusalToken("short"))
+}
+
+// A report with no completion token is recorded as a refusal with no token
+// and its receive time, beside the reports the row holds, and is never
+// saved: a later dispatch of the key cannot read it.
+func TestSaveMiss(t *testing.T) {
+	st := reporttest.New()
+	s := report.New(st.Actors(), actorType)
+	received := time.UnixMilli(time.Now().UnixMilli())
+
+	require.NoError(t, s.SaveMiss(t.Context(), "k", received))
+	row, _, err := s.Load(t.Context(), "k")
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	assert.Empty(t, row.Reports)
+	require.Len(t, row.Refusals, 1)
+	assert.True(t, received.Equal(row.Refusals[0].At))
+	assert.Empty(t, row.Refusals[0].Token)
+
+	require.NoError(t, save(t, s, "k", []byte("tokened")))
+	require.NoError(t, s.SaveMiss(t.Context(), "k", received.Add(time.Second)))
+	row, _, err = s.Load(t.Context(), "k")
+	require.NoError(t, err)
+	require.Len(t, row.Reports, 1)
+	assert.Equal(t, []byte("tokened"), row.Reports[0].Response)
+	require.Len(t, row.Refusals, 2)
+	assert.True(t, received.Add(time.Second).Equal(row.Refusals[1].At))
+}
+
+// Two daprds recording a miss of a key at once: both stay.
+func TestSaveMissConcurrent(t *testing.T) {
+	st := reporttest.New()
+	st.PlainFirstWriteConflict = true
+	s := report.New(st.Actors(), actorType)
+	now := time.UnixMilli(time.Now().UnixMilli())
+	st.BeforeWrite = func() {
+		require.NoError(t, s.SaveMiss(t.Context(), "k", now))
+	}
+	require.NoError(t, s.SaveMiss(t.Context(), "k", now.Add(time.Second)))
+
+	row, _, err := s.Load(t.Context(), "k")
+	require.NoError(t, err)
+	require.Len(t, row.Refusals, 2)
 }

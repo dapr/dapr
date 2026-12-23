@@ -527,7 +527,8 @@ func Test_onCompletion(t *testing.T) {
 }
 
 // A result its row refused is counted as report_refused, not report_row: its
-// activity runs again.
+// activity runs again. A result with no completion token, never written, is
+// counted as report_tokenless.
 func TestCompleteActivityTaskCountsRefusedRoute(t *testing.T) {
 	routes := routeCounts(t)
 	st := reporttest.New()
@@ -540,8 +541,10 @@ func TestCompleteActivityTaskCountsRefusedRoute(t *testing.T) {
 	}
 	st.Put(activityType, common.ActivityActorID("a13", 1), "report", report.Row{Reports: full})
 
-	require.NoError(t, be.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "a13", TaskId: 1, Result: wrapperspb.String("does not fit")}))
-	require.NoError(t, be.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "a14", TaskId: 1, Result: wrapperspb.String("fits")}))
+	require.NoError(t, be.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "a13", TaskId: 1, CompletionToken: "t1", Result: wrapperspb.String("does not fit")}))
+	require.NoError(t, be.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "a14", TaskId: 1, CompletionToken: "t2", Result: wrapperspb.String("fits")}))
+	require.NoError(t, be.CompleteActivityTask(t.Context(), &protos.ActivityResponse{InstanceId: "a15", TaskId: 1, Result: wrapperspb.String("no token")}))
 	assert.Equal(t, int64(1), routes(diag.CompletionRouteReportRefused))
 	assert.Equal(t, int64(1), routes(diag.CompletionRouteReportRow))
+	assert.Equal(t, int64(1), routes(diag.CompletionRouteReportTokenless))
 }

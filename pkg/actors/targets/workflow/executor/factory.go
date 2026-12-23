@@ -149,10 +149,11 @@ func (f *factory) initExecutor(a any, actorID string) *executor {
 	act.watchLock = make(chan struct{}, 1)
 	act.nudged = make(chan struct{})
 	act.nudgeGen = 0
+	act.lastReport = report.Report{}
+	act.lastTokenless = false
 	act.nudgeWatchers = 0
 	act.waiting = nil
 	act.taken = nil
-	act.streams = nil
 	act.legacyWatch = 0
 
 	return act

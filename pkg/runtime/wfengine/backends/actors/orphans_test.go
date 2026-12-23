@@ -467,7 +467,7 @@ func TestOrphans_nudgeDelivers(t *testing.T) {
 	wi := orphanWorkItem("wf1", 3)
 	key := orphanKey(wi)
 	require.NoError(t, save(t, ot.reports, key, []byte("another dispatch's")))
-	r, err := ot.reports.SaveReport(t.Context(), key, reportOf(wi, "result"), time.Now(), nil)
+	r, err := ot.reports.SaveReport(t.Context(), key, reportOf(wi, "result"), time.Now())
 	require.NoError(t, err)
 
 	ot.lock.Lock()
@@ -1251,6 +1251,23 @@ func TestOrphans_sweepClaimsNothing(t *testing.T) {
 	assert.Empty(t, ot.callsMade())
 }
 
+// A dispatch whose key never left this daprd gets its results from its
+// waiter here: a refusal with no token is never its own, whatever its age,
+// as one a repeat of an earlier dispatch's result left.
+func TestOrphans_sweepTokenlessNotOwn(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	item, got := ot.tokenlessWaiter(t, wi)
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, ot.clock))
+	ot.advance(sweepAge)
+	assert.Equal(t, 1, ot.checkDue(t))
+	ot.advance(missGrace)
+	ot.checkDue(t)
+	_, failed := got()
+	assert.Zero(t, failed)
+	assert.Len(t, ot.refusalsOf(t, item.key), 1)
+}
+
 // Every hello reads the row once at once: the first, as the owner's executor
 // actor can have been activated after the report was written, and each one
 // the actor router sends when it re-establishes the stream within one stream
@@ -1368,6 +1385,14 @@ func TestOrphans_refusalFailsOwnDispatch(t *testing.T) {
 			ot.o.markOrphaned(key, nil)
 			ot.advance(orphanFirstCheck)
 			ot.checkDue(t)
+			if tc.ref == "" {
+				// The push of a result with no token may follow its
+				// refusal: the dispatch waits for missGrace first.
+				_, cancelled := state()
+				assert.Zero(t, cancelled)
+				ot.advance(missGrace)
+				ot.checkDue(t)
+			}
 			_, cancelled := state()
 			assert.Equal(t, tc.failed, cancelled == 1)
 			row, _, err := ot.reports.Load(t.Context(), key)
@@ -1458,8 +1483,13 @@ func TestOrphans_takenTellsOwner(t *testing.T) {
 				Result:          wrapperspb.String(tc.out),
 			})
 			require.NoError(t, err)
-			r, err := ot.reports.SaveReport(t.Context(), key, b, time.Now(), nil)
-			require.NoError(t, err)
+			r := report.Report{Response: b, SavedMs: time.Now().UnixMilli()}
+			push := tokenlessNudgeOf(b, r.SavedMs)
+			if tc.token != "" {
+				r, err = ot.reports.SaveReport(t.Context(), key, b, time.Now())
+				require.NoError(t, err)
+				push = nudgeOf(r)
+			}
 			ot.lock.Lock()
 			ot.stream = func(ctx context.Context, cb func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
 				if tc.hello {
@@ -1468,7 +1498,7 @@ func TestOrphans_takenTellsOwner(t *testing.T) {
 					}
 				}
 				if tc.push {
-					if _, cerr := cb(nudgeOf(r)); cerr != nil {
+					if _, cerr := cb(push); cerr != nil {
 						return cerr
 					}
 				}
@@ -1617,7 +1647,7 @@ func TestOrphans_refusalKeptUntilWaiterRegisters(t *testing.T) {
 // save saves response to key's row as received now.
 func save(t *testing.T, s *report.Store, key string, response []byte) error {
 	t.Helper()
-	_, err := s.SaveReport(t.Context(), key, response, time.Now(), nil)
+	_, err := s.SaveReport(t.Context(), key, response, time.Now())
 	return err
 }
 
@@ -1856,9 +1886,16 @@ func TestPurgeReportRows_readAgainInDueOrder(t *testing.T) {
 // it takes, and how many times its wait failed.
 func (ot *orphanTest) tokenlessWaiter(t *testing.T, wi *backend.ActivityWorkItem) (*orphanItem, func() ([]string, int)) {
 	t.Helper()
-	key := orphanKey(wi)
 	ot.o.track(wi)
 	ot.o.started(wi)
+	return ot.tokenlessWaiterOf(t, wi)
+}
+
+// tokenlessWaiterOf registers the waiter of tokenlessWaiter for wi, which
+// is tracked.
+func (ot *orphanTest) tokenlessWaiterOf(t *testing.T, wi *backend.ActivityWorkItem) (*orphanItem, func() ([]string, int)) {
+	t.Helper()
+	key := orphanKey(wi)
 	var lock sync.Mutex
 	var got []string
 	var failed int
@@ -1884,103 +1921,280 @@ func (ot *orphanTest) tokenlessWaiter(t *testing.T, wi *backend.ActivityWorkItem
 	}
 }
 
-// A report with no completion token is given only to a dispatch that the row
-// records as waiting for it as it came: the engine would take it for any
-// dispatch of the key, and another cannot tell it from an earlier one's, as
-// a result that an earlier generation's dispatch took from the row already.
-// Such a dispatch's wait fails, so that the activity runs again, and the
-// report goes from the row, so that the dispatch that runs it again does not
-// refuse it too. A report with a token is delivered, as the engine checks it.
-func TestOrphans_tokenless(t *testing.T) {
-	for name, tc := range map[string]struct {
-		report     func(wi *backend.ActivityWorkItem) []byte
-		dispatches func(item *orphanItem) []string
-		delivered  bool
-	}{
-		"recorded for the dispatch": {
-			report:     func(wi *backend.ActivityWorkItem) []byte { return tokenlessReportOf(wi, "result") },
-			dispatches: func(item *orphanItem) []string { return []string{"earlier", item.id} },
-			delivered:  true,
-		},
-		"recorded for another": {
-			report:     func(wi *backend.ActivityWorkItem) []byte { return tokenlessReportOf(wi, "result") },
-			dispatches: func(*orphanItem) []string { return []string{"earlier"} },
-		},
-		"recorded for none": {
-			report:     func(wi *backend.ActivityWorkItem) []byte { return tokenlessReportOf(wi, "result") },
-			dispatches: func(*orphanItem) []string { return nil },
-		},
-		"with a token": {
-			report:     func(wi *backend.ActivityWorkItem) []byte { return reportOf(wi, "result") },
-			dispatches: func(*orphanItem) []string { return nil },
-			delivered:  true,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Run("read from the row", func(t *testing.T) {
-				ot := newOrphanTest(t)
-				wi := orphanWorkItem("wf1", 3)
-				item, got := ot.tokenlessWaiter(t, wi)
-				_, err := ot.reports.SaveReport(t.Context(), item.key, tc.report(wi), ot.clock, tc.dispatches(item))
-				require.NoError(t, err)
-				ot.o.markOrphaned(item.key, nil)
-				ot.advance(orphanFirstCheck)
-				ot.checkDue(t)
+// tokenlessNudgeOf is the push of a result with no completion token, data,
+// that the key's owner received at ms (see executor.completeTokenless).
+func tokenlessNudgeOf(data []byte, ms int64) *internalsv1pb.InternalInvokeResponse {
+	n := nudgeOf(report.Report{Response: data, SavedMs: ms})
+	n.Headers[executor.MetadataTokenless] = &internalsv1pb.ListStringValue{Values: []string{"true"}}
+	return n
+}
 
-				outs, failed := got()
-				if tc.delivered {
-					assert.Equal(t, []string{"result"}, outs)
-					assert.Zero(t, failed)
-				} else {
-					assert.Empty(t, outs)
-					assert.Equal(t, 1, failed, "its wait failed")
-				}
-				assert.Empty(t, ot.rowOutputs(t, wi), "gone from the row")
-			})
+// refusalsOf returns the refusals of key's row.
+func (ot *orphanTest) refusalsOf(t *testing.T, key string) []report.Refusal {
+	t.Helper()
+	row, _, err := ot.reports.Load(t.Context(), key)
+	require.NoError(t, err)
+	if row == nil {
+		return nil
+	}
+	return row.Refusals
+}
 
-			t.Run("pushed on the nudge stream", func(t *testing.T) {
-				ot := newOrphanTest(t)
-				wi := orphanWorkItem("wf1", 3)
-				item, got := ot.tokenlessWaiter(t, wi)
-				ot.o.lock.Lock()
-				ot.o.runCtx = t.Context()
-				ot.o.lock.Unlock()
-				r, err := ot.reports.SaveReport(t.Context(), item.key, tc.report(wi), ot.clock, tc.dispatches(item))
-				require.NoError(t, err)
-				n := nudgeOf(r)
-				if len(r.Dispatches) > 0 {
-					n.Headers[executor.MetadataDispatch] = &internalsv1pb.ListStringValue{Values: r.Dispatches}
-				}
-				ot.o.nudged(item, n)
+// A result with no completion token that the key's owner pushes goes to the
+// dispatch whose stream it was pushed on, which removes the refusal recorded
+// for it from the row once it takes it, and never fails on that refusal.
+func TestOrphans_tokenlessPushed(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	item, got := ot.tokenlessWaiter(t, wi)
+	ot.o.lock.Lock()
+	ot.o.runCtx = t.Context()
+	ot.o.lock.Unlock()
+	at := time.UnixMilli(ot.clock.UnixMilli())
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, at))
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, at.Add(time.Second)))
 
-				outs, failed := got()
-				assert.Zero(t, failed, "a push fails no wait")
-				if tc.delivered {
-					assert.Equal(t, []string{"result"}, outs)
-					return
-				}
-				assert.Empty(t, outs)
-				ot.o.lock.Lock()
-				next := item.next
-				ot.o.lock.Unlock()
-				assert.Equal(t, ot.clock, next, "the row is read at once")
-			})
-		})
+	ot.o.nudged(item, tokenlessNudgeOf(tokenlessReportOf(wi, "result"), at.UnixMilli()))
+	outs, failed := got()
+	assert.Equal(t, []string{"result"}, outs)
+	assert.Zero(t, failed)
+	refusals := ot.refusalsOf(t, item.key)
+	require.Len(t, refusals, 1, "the refusal of the result taken went")
+	assert.True(t, at.Add(time.Second).Equal(refusals[0].At))
+}
+
+// A result with no completion token is never read from a row: no owner of
+// this version writes one there, and the engine would take it for whichever
+// dispatch of the key waits.
+func TestOrphans_tokenlessRowSkipped(t *testing.T) {
+	ot := newOrphanTest(t)
+	wi := orphanWorkItem("wf1", 3)
+	item, got := ot.tokenlessWaiter(t, wi)
+	ot.st.Put(orphanTestActivityType, item.key, "report", report.Row{Reports: []report.Report{{Response: tokenlessReportOf(wi, "result"), SavedMs: ot.clock.UnixMilli()}}})
+	ot.o.markOrphaned(item.key, nil)
+	ot.advance(orphanFirstCheck)
+	ot.checkDue(t)
+	outs, failed := got()
+	assert.Empty(t, outs)
+	assert.Zero(t, failed)
+}
+
+// A refusal with no token, which the key's owner records for a result with
+// no completion token, fails the wait of a dispatch that does not know it is
+// not its own, once: the result may have reached the owner while the
+// dispatch's stream was not attached, so the activity runs again. The
+// refusal goes, so that the dispatch that runs it again does not fail on it
+// too. Before the waiter registers, it stays for a later check.
+func TestOrphans_tokenlessMissed(t *testing.T) {
+	t.Run("fails the wait once", func(t *testing.T) {
+		routes := routeCounts(t)
+		ot := newOrphanTest(t)
+		wi := orphanWorkItem("wf1", 3)
+		item, got := ot.tokenlessWaiter(t, wi)
+		require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, ot.clock))
+		ot.o.markOrphaned(item.key, nil)
+		ot.advance(orphanFirstCheck)
+		ot.checkDue(t)
+		_, failed := got()
+		assert.Zero(t, failed, "its push may follow the refusal")
+		ot.advance(missGrace - time.Millisecond)
+		ot.checkDue(t)
+		_, failed = got()
+		assert.Zero(t, failed)
+		ot.advance(time.Millisecond)
+		require.Equal(t, 1, ot.checkDue(t), "checked again once missGrace has passed")
+		outs, failed := got()
+		assert.Empty(t, outs)
+		assert.Equal(t, 1, failed)
+		assert.Empty(t, ot.refusalsOf(t, item.key))
+		assert.Equal(t, int64(1), routes(diag.CompletionRouteOrphanMissed))
+	})
+
+	t.Run("before registration", func(t *testing.T) {
+		ot := newOrphanTest(t)
+		wi := orphanWorkItem("wf1", 3)
+		ot.o.track(wi)
+		key := orphanKey(wi)
+		require.NoError(t, ot.reports.SaveMiss(t.Context(), key, ot.clock))
+		ot.o.markOrphaned(key, nil)
+		ot.advance(orphanFirstCheck)
+		ot.checkDue(t)
+		assert.Len(t, ot.refusalsOf(t, key), 1)
+	})
+
+	t.Run("one made before the dispatch", func(t *testing.T) {
+		ot := newOrphanTest(t)
+		wi := orphanWorkItem("wf1", 3)
+		item, got := ot.tokenlessWaiter(t, wi)
+		require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, ot.clock.Add(-time.Hour)))
+		ot.o.markOrphaned(item.key, nil)
+		ot.advance(orphanFirstCheck)
+		ot.checkDue(t)
+		ot.advance(missGrace)
+		ot.checkDue(t)
+		_, failed := got()
+		assert.Zero(t, failed)
+	})
+
+	// The owner records the refusal before it pushes the result: a check
+	// that reads the row between the two waits for the push, which the
+	// dispatch takes, and does not fail on the refusal.
+	t.Run("its push follows the refusal", func(t *testing.T) {
+		ot := newOrphanTest(t)
+		wi := orphanWorkItem("wf1", 3)
+		item, got := ot.tokenlessWaiter(t, wi)
+		ot.o.lock.Lock()
+		ot.o.runCtx = t.Context()
+		ot.o.lock.Unlock()
+		at := time.UnixMilli(ot.clock.Add(time.Second).UnixMilli())
+		require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, at))
+		ot.o.markOrphaned(item.key, nil)
+		ot.advance(orphanFirstCheck)
+		ot.checkDue(t)
+		ot.o.nudged(item, tokenlessNudgeOf(tokenlessReportOf(wi, "its own"), at.UnixMilli()))
+		ot.advance(missGrace)
+		ot.checkDue(t)
+		outs, failed := got()
+		assert.Equal(t, []string{"its own"}, outs)
+		assert.Zero(t, failed)
+		assert.Empty(t, ot.refusalsOf(t, item.key), "the dispatch that took it removed its refusal")
+	})
+}
+
+// openStream has the nudge streams of ot say hello, and stay open.
+func (ot *orphanTest) openStream() {
+	ot.lock.Lock()
+	defer ot.lock.Unlock()
+	ot.stream = func(ctx context.Context, cb func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+		if _, err := cb(helloOf()); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
 	}
 }
 
-// A report that the dispatch's waiter does not wait for yet, as one tracked
-// but not registered, is not refused: it stays in the row for a later check.
-func TestOrphans_tokenlessBeforeRegistration(t *testing.T) {
+// A dispatch whose key's owner is elsewhere as its waiter registers holds its
+// work item until its nudge stream is open and it has read the row since.
+// The refusals with no token that the row held then are not its own, whose
+// worker had not run: it does not fail on them, as the rerun of a dispatch
+// whose wait failed does not on the result of that dispatch's worker, which
+// still ran. One recorded after the hold fails its wait.
+func TestOrphans_holdUntilStreamOpen(t *testing.T) {
+	ot := newOrphanTest(t)
+	ot.openStream()
+	ot.startRun(t)
+	wi := orphanWorkItem("wf1", 3)
+	item, got := ot.tokenlessWaiter(t, wi)
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, ot.clock))
+
+	ot.o.markOrphaned(item.key, item)
+	start := time.Now()
+	ot.o.hold(t.Context(), item)
+	assert.Less(t, time.Since(start), streamHold, "released as the stream opened")
+	ot.o.lock.Lock()
+	assert.True(t, item.streamOpen)
+	assert.False(t, item.holding)
+	ot.o.lock.Unlock()
+
+	ot.o.check(t.Context(), item)
+	_, failed := got()
+	assert.Zero(t, failed, "the refusal the row held as it held its work item is not its own")
+	assert.Len(t, ot.refusalsOf(t, item.key), 1)
+
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, ot.clock.Add(time.Second)))
+	ot.o.check(t.Context(), item)
+	_, failed = got()
+	assert.Zero(t, failed, "its push may follow the refusal")
+	ot.advance(missGrace)
+	ot.o.check(t.Context(), item)
+	_, failed = got()
+	assert.Equal(t, 1, failed, "a refusal recorded since is")
+}
+
+// A dispatch whose stream does not open, as to an owner that predates nudge
+// streams, holds its work item for streamHold, and reads the row itself.
+func TestOrphans_holdBounded(t *testing.T) {
+	ot := newOrphanTest(t)
+	ot.startRun(t)
+	wi := orphanWorkItem("wf1", 3)
+	item, got := ot.tokenlessWaiter(t, wi)
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, ot.clock))
+
+	ot.o.markOrphaned(item.key, item)
+	start := time.Now()
+	ot.o.hold(t.Context(), item)
+	assert.GreaterOrEqual(t, time.Since(start), streamHold)
+
+	ot.o.check(t.Context(), item)
+	_, failed := got()
+	assert.Zero(t, failed, "the refusal the row held as it held its work item is not its own")
+}
+
+// A dispatch whose key is here as its waiter registers, or that has no
+// stream, holds nothing.
+func TestOrphans_holdOnlyOrphaned(t *testing.T) {
+	ot := newOrphanTest(t)
+	ot.startRun(t)
+	wi := orphanWorkItem("wf1", 3)
+	item, _ := ot.tokenlessWaiter(t, wi)
+	start := time.Now()
+	ot.o.hold(t.Context(), item)
+	ot.o.hold(t.Context(), nil)
+	assert.Less(t, time.Since(start), streamHold)
+}
+
+// The results with no completion token pushed to a dispatch are not missed:
+// it does not fail on their refusals, whether it took them or not, as one
+// pushed while it held its work item.
+func TestOrphans_tokenlessPushedKnown(t *testing.T) {
 	ot := newOrphanTest(t)
 	wi := orphanWorkItem("wf1", 3)
 	ot.o.track(wi)
+	ot.o.started(wi)
 	key := orphanKey(wi)
-	require.NoError(t, save(t, ot.reports, key, tokenlessReportOf(wi, "result")))
-	ot.o.markOrphaned(key, nil)
-	ot.advance(orphanFirstCheck)
-	ot.checkDue(t)
-	assert.Equal(t, []string{"result"}, ot.rowOutputs(t, wi))
+	ot.o.lock.Lock()
+	item := ot.o.items[key]
+	ot.o.runCtx = t.Context()
+	ot.o.lock.Unlock()
+	at := time.UnixMilli(ot.clock.UnixMilli())
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), key, at))
+	ot.o.nudged(item, tokenlessNudgeOf(tokenlessReportOf(wi, "an earlier worker's"), at.UnixMilli()))
+
+	_, got := ot.tokenlessWaiterOf(t, wi)
+	ot.o.check(t.Context(), item)
+	_, failed := got()
+	assert.Zero(t, failed)
+}
+
+// A result with no completion token pushed while the dispatch holds its work
+// item is another dispatch's, as no worker has run this one's: it is not
+// delivered, its refusal stays in the row for the dispatch that may have
+// missed it, and this dispatch does not fail on it.
+func TestOrphans_tokenlessPushedHolding(t *testing.T) {
+	ot := newOrphanTest(t)
+	ot.startRun(t)
+	wi := orphanWorkItem("wf1", 3)
+	item, got := ot.tokenlessWaiter(t, wi)
+	at := time.UnixMilli(ot.clock.UnixMilli())
+	require.NoError(t, ot.reports.SaveMiss(t.Context(), item.key, at))
+
+	ot.o.lock.Lock()
+	item.holding = true
+	ot.o.lock.Unlock()
+	ot.o.nudged(item, tokenlessNudgeOf(tokenlessReportOf(wi, "an earlier worker's"), at.UnixMilli()))
+	results, failed := got()
+	assert.Empty(t, results, "a result pushed as it held its work item is not its own")
+	assert.Zero(t, failed)
+	assert.Len(t, ot.refusalsOf(t, item.key), 1)
+
+	ot.o.lock.Lock()
+	item.holding = false
+	ot.o.lock.Unlock()
+	ot.o.check(t.Context(), item)
+	results, failed = got()
+	assert.Empty(t, results)
+	assert.Zero(t, failed, "the refusal of a result pushed to it is not missed")
 }
 
 // An owner of release 1.19 parks a result it was handed without the marks
@@ -2097,11 +2311,7 @@ func TestOrphans_replacedStillDelivered(t *testing.T) {
 		ot.o.lock.Lock()
 		ot.o.runCtx = t.Context()
 		ot.o.lock.Unlock()
-		r, err := ot.reports.SaveReport(t.Context(), item.key, tokenlessReportOf(first, "result"), ot.clock, []string{item.id})
-		require.NoError(t, err)
-		n := nudgeOf(r)
-		n.Headers[executor.MetadataDispatch] = &internalsv1pb.ListStringValue{Values: r.Dispatches}
-		ot.o.nudged(item, n)
+		ot.o.nudged(item, tokenlessNudgeOf(tokenlessReportOf(first, "result"), ot.clock.UnixMilli()))
 		outs, failed := got()
 		assert.Equal(t, []string{"result"}, outs)
 		assert.Zero(t, failed)

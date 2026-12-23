@@ -287,21 +287,24 @@ func New(opts Options) (*Actors, error) {
 		pendingCompletions = pending.New()
 		reports = report.New(opts.Actors, actorTypes.Activity)
 		var onNonLocal func(string, any)
+		var holdNonLocal func(context.Context, any)
 		var dispatchOf func(string) any
 		if !testLegacyActivityWaiters() {
 			orphanWaiters = newOrphans(opts.Actors, actorTypes.Executor, pendingCompletions, reports)
 			onNonLocal = orphanWaiters.markOrphaned
+			holdNonLocal = orphanWaiters.hold
 			dispatchOf = orphanWaiters.dispatchOf
 		}
 		var err error
 		pendingTasksBackend, err = NewClusterTasksBackend(ClusterTasksBackendOptions{
-			Actors:             opts.Actors,
-			ExecutorActorType:  actorTypes.Executor,
-			Pending:            pendingCompletions,
-			Durables:           durables,
-			OnNonLocalActivity: onNonLocal,
-			CheckDelivery:      activityExecs.checkDelivery,
-			DispatchOf:         dispatchOf,
+			Actors:               opts.Actors,
+			ExecutorActorType:    actorTypes.Executor,
+			Pending:              pendingCompletions,
+			Durables:             durables,
+			OnNonLocalActivity:   onNonLocal,
+			HoldNonLocalActivity: holdNonLocal,
+			CheckDelivery:        activityExecs.checkDelivery,
+			DispatchOf:           dispatchOf,
 		})
 		if err != nil {
 			return nil, err

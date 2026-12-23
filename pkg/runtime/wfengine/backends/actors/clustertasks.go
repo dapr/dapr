@@ -52,6 +52,11 @@ type ClusterTasksBackendOptions struct {
 	// the key's owner cannot reach it.
 	OnNonLocalActivity func(key string, dispatch any)
 
+	// HoldNonLocalActivity, when set, is called after OnNonLocalActivity,
+	// before the engine sends the activity's work item to a worker, and
+	// returns once the dispatch may go out (see orphans.hold).
+	HoldNonLocalActivity func(ctx context.Context, dispatch any)
+
 	// CheckDelivery runs deliver, which hands an activity result to the
 	// engine, and reports whether the engine took it. Nil takes every
 	// delivery as taken.
@@ -85,6 +90,7 @@ type ClusterTasksBackend struct {
 	durables          *todo.Durables
 
 	onNonLocal    func(key string, dispatch any)
+	holdNonLocal  func(ctx context.Context, dispatch any)
 	checkDelivery func(key string, deliver func()) bool
 	dispatchOf    func(key string) any
 
@@ -118,6 +124,7 @@ func NewClusterTasksBackend(opts ClusterTasksBackendOptions) (*ClusterTasksBacke
 		pending:           opts.Pending,
 		durables:          opts.Durables,
 		onNonLocal:        opts.OnNonLocalActivity,
+		holdNonLocal:      opts.HoldNonLocalActivity,
 		checkDelivery:     opts.CheckDelivery,
 		dispatchOf:        opts.DispatchOf,
 	}, nil
@@ -212,7 +219,12 @@ func (be *ClusterTasksBackend) completeTask(ctx context.Context, taskType, key, 
 	// the answer does not carry the durable header.
 	if v, ok := res.GetHeaders()[executor.MetadataReportRow]; ok && len(v.GetValues()) > 0 && v.GetValues()[0] == metadataTrue {
 		route := diag.CompletionRouteReportRow
-		if v := res.GetHeaders()[executor.MetadataRefused].GetValues(); len(v) > 0 && v[0] == metadataTrue {
+		switch {
+		case firstHeader(res, executor.MetadataTokenless) == metadataTrue:
+			// No completion token: pushed to the waiters attached, and
+			// recorded with no result.
+			route = diag.CompletionRouteReportTokenless
+		case firstHeader(res, executor.MetadataRefused) == metadataTrue:
 			// The row recorded a refusal: the activity runs again.
 			route = diag.CompletionRouteReportRefused
 		}
@@ -419,6 +431,9 @@ func (be *ClusterTasksBackend) onActivityCompletion(ctx context.Context, key str
 	if !be.executorLocal(ctx, key) {
 		if be.onNonLocal != nil {
 			be.onNonLocal(key, dispatch)
+		}
+		if be.holdNonLocal != nil {
+			be.holdNonLocal(ctx, dispatch)
 		}
 		return deregister
 	}

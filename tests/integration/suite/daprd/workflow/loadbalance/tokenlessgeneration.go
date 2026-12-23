@@ -41,9 +41,11 @@ func init() {
 // dispatch on two daprds, each with a worker that sends no completion token
 // and whose reports go to the other daprd. The second generation schedules
 // the same activity, under the same key, a moment after the first one's
-// result came. A result with no token is given only to the dispatch that
-// waited for it as it came: never to the second generation's dispatch, whose
-// workflow would complete with the first generation's result. No key moves.
+// result came. The key's owner writes no result with no token to a row: it
+// pushes it on the nudge streams attached as it comes, which a dispatch whose
+// key's owner is another daprd opens before its work item goes out. So the
+// second generation's dispatch never takes the first one's result, which
+// would complete its workflow with it. No key moves.
 type tokenlessgeneration struct {
 	workflow *workflow.Workflow
 }

@@ -30,9 +30,10 @@ message ActivityReportRow {
   // empty value, which a state store can take for no value at all.
   uint32 version = 2;
 
-  // refusals are the reports of the key that did not fit beside the reports
-  // the row holds, and were not saved. Each fails the wait of the dispatch it
-  // belongs to, so that its activity runs again.
+  // refusals are the reports of the key that were not saved: those that did
+  // not fit beside the reports the row holds, and every report with no
+  // completion token, which a row never holds. Each fails the wait of the
+  // dispatch it belongs to, so that its activity runs again.
   repeated ActivityReportRefusal refusals = 3;
 }
 
@@ -45,12 +46,6 @@ message ActivityReport {
   // millisecond, or when it was saved if its sender sent no such time. A
   // re-save keeps the later of the two.
   google.protobuf.Timestamp saved = 2;
-
-  // dispatches are the dispatches of the key whose nudge streams were
-  // attached to the key's owner when the report reached it: the dispatches
-  // that waited for a result as it came. A report without a completion token
-  // is given only to one of them; see orphans.verdict.
-  repeated string dispatches = 3;
 }
 
 // ActivityReportRefusal is a report that was refused.

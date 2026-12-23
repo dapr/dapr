@@ -42,13 +42,13 @@ func init() {
 // dispatch on two daprds of this version, daprds 1 and 2, each with a worker
 // that sends no completion token and whose reports go to the other one. A
 // first generation's result often reaches its waiter through the key's
-// owner, as a report row. Then a release daprd, daprd 0, joins with a worker,
-// and placement moves about a third of the keys to it. The release keeps a
-// result handed off with a key without the marks that say it is a copy of a
-// result in a row, and gives it to the next dispatch of the key, as its own:
-// so a daprd of this version keeps no copy with no token that no waiter of
-// the release waited for as it came, and hands none off. Every workflow's
-// second generation then completes with its own result.
+// owner, which pushes it on the waiter's nudge stream. Then a release daprd,
+// daprd 0, joins with a worker, and placement moves about a third of the keys
+// to it. The release keeps a result handed off with a key, and gives it to
+// the next dispatch of the key, as its own: so a daprd of this version keeps
+// no copy with no token that no waiter of the release waited for as it came,
+// and hands none off. Every workflow's second generation then completes with
+// its own result.
 type tokenlesscopy struct {
 	workflow *workflow.Workflow
 }
@@ -141,10 +141,10 @@ func (c *tokenlesscopy) Run(t *testing.T, ctx context.Context) {
 		}
 	}, 20*time.Second, 100*time.Millisecond)
 	assert.Positive(t, c.workflow.DaprN(1).Metrics(t, ctx).SumWithLabels(
-		"dapr_runtime_workflow_completion_route_count", "route:report_row", "task_type:activity")+
+		"dapr_runtime_workflow_completion_route_count", "route:report_tokenless", "task_type:activity")+
 		c.workflow.DaprN(2).Metrics(t, ctx).SumWithLabels(
-			"dapr_runtime_workflow_completion_route_count", "route:report_row", "task_type:activity"),
-		"no first generation's result was written as a report row")
+			"dapr_runtime_workflow_completion_route_count", "route:report_tokenless", "task_type:activity"),
+		"no first generation's result reached the owner of its key with no waiter there")
 
 	// daprd 0 joins: once daprds 1 and 2 have halted the workflow actors of
 	// the keys that moved, they have retired the executor actors of the keys
