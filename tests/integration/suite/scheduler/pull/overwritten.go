@@ -82,7 +82,7 @@ func (o *overwritten) Run(t *testing.T, ctx context.Context) {
 	require.Equal(t, "run", again.GetName())
 	stream.Result(again.GetId(), schedulerv1.WatchJobsRequestResultStatus_SUCCESS)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 0.0, o.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_inflight", "app_id:"+appID), 0)
+		assert.InDelta(c, 0.0, o.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_inflight", "actor_type:"+actorType), 0)
 		// The cron counts the first delivery's trigger as in flight until it
 		// is answered, even though it drops the answer for an old version.
 		inFlight, _ := o.scheduler.ScalingGauges(c, ctx, namespace, appID)

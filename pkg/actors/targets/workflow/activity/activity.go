@@ -95,10 +95,14 @@ func (a *activity) ID() string {
 // "<instanceID>::<taskID>::<generation>". The instance ID may itself contain
 // the separator, so the last two components are cut.
 func (a *activity) workflowID() (string, error) {
-	if i := strings.LastIndex(a.actorID, common.ActivityIDSeparator); i >= 0 {
-		if j := strings.LastIndex(a.actorID[:i], common.ActivityIDSeparator); j >= 0 {
-			return a.actorID[:j], nil
+	return workflowIDOf(a.actorID)
+}
+
+func workflowIDOf(actorID string) (string, error) {
+	if i := strings.LastIndex(actorID, common.ActivityIDSeparator); i >= 0 {
+		if j := strings.LastIndex(actorID[:i], common.ActivityIDSeparator); j >= 0 {
+			return actorID[:j], nil
 		}
 	}
-	return "", fmt.Errorf("invalid activity actor ID: '%s'", a.actorID)
+	return "", fmt.Errorf("invalid activity actor ID: '%s'", actorID)
 }

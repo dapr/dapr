@@ -57,7 +57,7 @@ func (s *parkedclaim) Run(t *testing.T, ctx context.Context) {
 	s.scheduler.WaitUntilSidecarsConnected(t, ctx, 1)
 	schedule("pull-1", "instance1::0")
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 1.0, s.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_backlog", "app_id:"+appID), 0)
+		assert.InDelta(c, 1.0, s.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType), 0)
 	}, time.Second*10, time.Millisecond*10)
 
 	running := s.scheduler.WatchJobsStream(t, ctx, sidecar("addr-1", free(0), reminder("instance1::0", "pull-1")))

@@ -67,7 +67,7 @@ func (s *claimgate) Run(t *testing.T, ctx context.Context) {
 	require.Equal(t, "running", stream.Recv().GetName())
 	schedule("waiting", "waiting::1::0")
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.InDelta(c, 1.0, s.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_workflow_activity_backlog", "app_id:"+appID), 0)
+		assert.InDelta(c, 1.0, s.scheduler.Metrics(t, ctx).SumWithLabels("dapr_scheduler_pull_backlog", "actor_type:"+actorType), 0)
 	}, time.Second*10, time.Millisecond*10)
 
 	schedule("claimed", "claimed::1::0")

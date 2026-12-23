@@ -122,6 +122,10 @@ message JobMetadata {
   // priority orders a pull-dispatched trigger while it waits for a free slot
   // on the scheduler instance. Unset means NORMAL and weight 1.
   optional JobPriority priority = 6;
+
+  // group_key round robins waiting pull triggers of one concurrency_key, ex:
+  // the workflow instance ID of an activity. Unset means the actor ID.
+  optional string group_key = 7;
 }
 
 // JobPriority orders pull-dispatched triggers waiting for a free slot on the
