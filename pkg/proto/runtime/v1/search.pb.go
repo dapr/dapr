@@ -1384,7 +1384,6 @@ type SearchQuery struct {
 	// every document in the index, subject to filter.
 	//
 	// Types that are assignable to Kind:
-	//
 	//	*SearchQuery_Text
 	//	*SearchQuery_Native
 	Kind   isSearchQuery_Kind `protobuf_oneof:"kind"`

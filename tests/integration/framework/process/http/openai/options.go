@@ -13,7 +13,7 @@ limitations under the License.
 
 package openai
 
-import "github.com/lestrrat-go/jwx/v2/jwk"
+import "github.com/lestrrat-go/jwx/v3/jwk"
 
 type options struct {
 	keySet jwk.Set

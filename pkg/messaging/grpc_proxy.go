@@ -220,6 +220,9 @@ func (p *proxy) intercept(ctx context.Context, fullName string, fromApp bool) (c
 		}
 
 		outCtx := metadata.NewOutgoingContext(ctx, mdCopy)
+		if p.telemetryFn != nil {
+			outCtx = p.telemetryFn(outCtx)
+		}
 		if p.appendAppTokenFn != nil {
 			outCtx = p.appendAppTokenFn(outCtx)
 		}
@@ -236,7 +239,9 @@ func (p *proxy) intercept(ctx context.Context, fullName string, fromApp bool) (c
 	conn, teardown, cErr := p.connectionFactory(outCtx, target.address, target.id, target.namespace,
 		grpc.WithDefaultCallOptions(grpc.CallContentSubtype((&codec.Proxy{}).Name())),
 	)
-	outCtx = p.telemetryFn(outCtx)
+	if p.telemetryFn != nil {
+		outCtx = p.telemetryFn(outCtx)
+	}
 
 	pt := &grpcProxy.ProxyTarget{
 		ID:        target.id,

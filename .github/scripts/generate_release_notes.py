@@ -25,7 +25,7 @@ from github import Github
 releaseIssueRegex = "^v(.*) Release Planning$"
 releaseNoteRegex = "^RELEASE NOTE:(.*)$"
 majorReleaseRegex = "^([0-9]+\.[0-9]+)\.[0-9]+.*$"
-milestoneRegex = "https://github.com/dapr/(.+)/milestone/([0-9]+)"
+milestoneRegex = "https://github.com/dapr/([^/]+)/milestone/([0-9]+)"
 
 githubToken = os.getenv("GITHUB_TOKEN")
 
@@ -128,7 +128,7 @@ for filename in os.listdir(os.path.join(os.getcwd(), 'docs/release_notes')):
                issuesOrPRsPreviouslyReleased[m] = True
 
 # get all milestones
-repoMilestonePairs = re.findall(milestoneRegex, issue.body)
+repoMilestonePairs = list(dict.fromkeys(re.findall(milestoneRegex, issue.body)))
 issuesOrPRs = []
 for repoMilestonePair in repoMilestonePairs:
     repo = g.get_repo(f"dapr/{repoMilestonePair[0]}")

@@ -71,7 +71,7 @@ func (o *orchestrator) recursivePurgeWorkflowState(ctx context.Context, meta map
 	}
 
 	if !force {
-		if o.rstate.Stalled != nil {
+		if o.rstate.GetStalled() != nil {
 			return nil, api.ErrStalled
 		}
 		if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
