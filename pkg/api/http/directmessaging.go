@@ -248,7 +248,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 					statusCode:  int(resStatus.GetCode()),
 					msg:         msg,
 					contentType: rResp.ContentType(),
-				})
+				}).WithRetryAfterHeader(rResp.Headers().Get("Retry-After"))
 			}
 			reader = io.MultiReader(bytes.NewReader(msg), reader)
 			errorBodyTooLarge = true
