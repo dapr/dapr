@@ -41,6 +41,9 @@ func (h *autoRegistration) Setup(t *testing.T) []framework.Option {
 		app.WithHandlerFunc("/orders/{orderID}", func(w http.ResponseWriter, _ *http.Request) {
 			fmt.Fprint(w, "OK")
 		}),
+		app.WithHandlerFunc("/orders/{orderID}/", func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, "OK")
+		}),
 	)
 
 	h.daprd = daprd.New(t,
@@ -79,6 +82,16 @@ func (h *autoRegistration) Run(t *testing.T, ctx context.Context) {
 
 			count := int(metrics["dapr_http_server_request_count|app_id:myapp|method:GET|path:/v1.0/invoke/{app_id}/method/orders/{orderID}|status:200"])
 			assert.Equal(c, 2, count, "Expected 2 aggregated requests")
+		}, time.Second*10, time.Millisecond*10)
+	})
+
+	t.Run("a trailing slash matches the rule without it", func(t *testing.T) {
+		h.daprd.HTTPGet2xx(t, ctx, "/v1.0/invoke/myapp/method/orders/9999/")
+
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			metrics := h.daprd.Metrics(c, ctx).All()
+			assert.Equal(c, 3, int(metrics["dapr_http_server_request_count|app_id:myapp|method:GET|path:/v1.0/invoke/{app_id}/method/orders/{orderID}|status:200"]))
+			assert.Equal(c, 3, int(metrics["dapr_http_client_completed_count|app_id:myapp|method:GET|path:/orders/{orderID}|status:200"]))
 		}, time.Second*10, time.Millisecond*10)
 	})
 }

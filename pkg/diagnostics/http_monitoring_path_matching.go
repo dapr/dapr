@@ -99,6 +99,16 @@ func (pm *pathMatching) match(path string) (string, bool) {
 
 	_, pattern := pm.mux.Handler(req)
 
+	// A trailing slash is ignored when only the path without it matches a
+	// rule, so "/orders/5/" is counted under "/orders/{id}" like "/orders/5".
+	// A rule that ends in "/" still matches the path as it is.
+	if (pattern == "" || pattern == "/") && len(cleanPath) > 1 && strings.HasSuffix(cleanPath, "/") {
+		req.URL.Path = strings.TrimSuffix(cleanPath, "/")
+		if _, p := pm.mux.Handler(req); p != "" && p != "/" && p != cleanPath {
+			pattern = p
+		}
+	}
+
 	if pattern == "/" && pm.returnRawPath {
 		return cleanPath, true
 	}

@@ -110,6 +110,7 @@ func (r *aclbypass) Setup(t *testing.T) []framework.Option {
 						Namespace:     "default",
 						AppOperationActions: []configapi.AppOperationAction{
 							{Operation: "/public", HTTPVerb: []string{"*"}, Action: "allow"},
+							{Operation: "/orders/*", HTTPVerb: []string{"*"}, Action: "allow"},
 						},
 					},
 				},
@@ -249,6 +250,38 @@ func (r *aclbypass) Run(t *testing.T, ctx context.Context) {
 		sent, body, status := invoke(t, "public%25/../unauthorized")
 		assert.Equalf(t, http.StatusForbidden, status,
 			"caller sent: %s, callee received: %s — should resolve to /unauthorized and be denied by ACL", sent, body)
+	})
+
+	// Trailing slash (dapr/dapr#7686): the ACL must evaluate the exact
+	// same normalized method the app receives, trailing slash included.
+	t.Run("allowed path with trailing slash still allowed", func(t *testing.T) {
+		sent, body, status := invoke(t, "public/")
+		assert.Equalf(t, http.StatusOK, status, "caller sent: %s, callee received: %s", sent, body)
+		assert.Contains(t, body, "public")
+	})
+
+	t.Run("traversal into allowed path with trailing slash is allowed", func(t *testing.T) {
+		sent, body, status := invoke(t, "admin/../public/")
+		assert.Equalf(t, http.StatusOK, status,
+			"caller sent: %s, callee received: %s, should resolve to /public/ and be allowed", sent, body)
+	})
+
+	t.Run("double traversal into allowed path with trailing slash is allowed", func(t *testing.T) {
+		sent, body, status := invoke(t, "admin/../../public/")
+		assert.Equalf(t, http.StatusOK, status,
+			"caller sent: %s, callee received: %s, should resolve to /public/ and be allowed", sent, body)
+	})
+
+	t.Run("wildcard allow matches with and without a trailing slash", func(t *testing.T) {
+		for method, want := range map[string]int{
+			"orders/5":   http.StatusOK,
+			"orders/5/":  http.StatusOK,
+			"orders/5/6": http.StatusForbidden,
+			"admin/../":  http.StatusForbidden,
+		} {
+			sent, body, status := invoke(t, method)
+			assert.Equalf(t, want, status, "caller sent: %s, callee received: %s", sent, body)
+		}
 	})
 
 	// Prove the callee was NEVER invoked with an "unauthorized" method

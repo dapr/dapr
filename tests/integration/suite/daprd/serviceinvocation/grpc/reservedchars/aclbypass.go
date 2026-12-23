@@ -109,6 +109,7 @@ func (r *aclbypass) Setup(t *testing.T) []framework.Option {
 						Namespace:     "default",
 						AppOperationActions: []configapi.AppOperationAction{
 							{Operation: "/public", HTTPVerb: []string{"*"}, Action: "allow"},
+							{Operation: "/orders/*", HTTPVerb: []string{"*"}, Action: "allow"},
 						},
 					},
 				},
@@ -268,6 +269,38 @@ func (r *aclbypass) Run(t *testing.T, ctx context.Context) {
 		body, code := invoke(t, "admin%2Fsecret%2F..%2F..%2Fpublic")
 		assert.Equalf(t, codes.Internal, code,
 			"should NOT be allowed — %%2F must not be decoded by ACL: callee received: %s", body)
+	})
+
+	// Trailing slash (dapr/dapr#7686): the ACL must evaluate the exact
+	// same normalized method the app receives, trailing slash included.
+	t.Run("allowed path with trailing slash still allowed", func(t *testing.T) {
+		body, code := invoke(t, "/public/")
+		assert.Equal(t, codes.OK, code)
+		assert.Contains(t, body, "public")
+	})
+
+	t.Run("traversal into allowed path with trailing slash is allowed", func(t *testing.T) {
+		body, code := invoke(t, "/admin/../public/")
+		assert.Equalf(t, codes.OK, code,
+			"should resolve to /public/ and be allowed: callee received: %s", body)
+	})
+
+	t.Run("double traversal into allowed path with trailing slash is allowed", func(t *testing.T) {
+		body, code := invoke(t, "/admin/../../public/")
+		assert.Equalf(t, codes.OK, code,
+			"should resolve to /public/ and be allowed: callee received: %s", body)
+	})
+
+	t.Run("wildcard allow matches with and without a trailing slash", func(t *testing.T) {
+		for method, want := range map[string]codes.Code{
+			"orders/5":   codes.OK,
+			"orders/5/":  codes.OK,
+			"orders/5/6": codes.Internal,
+			"admin/../":  codes.Internal,
+		} {
+			body, code := invoke(t, method)
+			assert.Equalf(t, want, code, "method %q, callee received: %s", method, body)
+		}
 	})
 
 	// Prove the callee's /unauthorized handler was NEVER reached by any

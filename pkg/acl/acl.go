@@ -239,6 +239,14 @@ func isOperationAllowedByAccessControlPolicy(spiffeID *spiffe.Parsed, inputOpera
 		inputOperation = "/" + inputOperation
 	}
 
+	// Rules match with or without one trailing slash: "/admin/*" must deny
+	// "/admin/secret/" as it denies "/admin/secret", where the trie would see
+	// an extra, empty segment. Traversal is already resolved by the caller, so
+	// this is the only difference from the operation the app receives.
+	if len(inputOperation) > 1 {
+		inputOperation = strings.TrimSuffix(inputOperation, "/")
+	}
+
 	operations := []string{inputOperation}
 	if isHTTP {
 		decoded, stripped, ok := canonicalHTTPOperation(inputOperation)

@@ -20,7 +20,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
@@ -69,7 +71,8 @@ func (b *basicproxy) Run(t *testing.T, ctx context.Context) {
 	b.daprd1.WaitUntilRunning(t, ctx)
 	b.daprd2.WaitUntilRunning(t, ctx)
 
-	client := testpb.NewTestServiceClient(b.daprd1.GRPCConn(t, ctx))
+	conn := b.daprd1.GRPCConn(t, ctx)
+	client := testpb.NewTestServiceClient(conn)
 	ctx = metadata.AppendToOutgoingContext(ctx, "dapr-app-id", b.daprd2.AppID())
 	_, err := client.Ping(ctx, new(testpb.PingRequest))
 	require.NoError(t, err)
@@ -81,5 +84,16 @@ func (b *basicproxy) Run(t *testing.T, ctx context.Context) {
 		require.Equal(t, md.Get("dapr-caller-app-id")[0], b.daprd1.AppID())
 	case <-time.After(10 * time.Second):
 		assert.Fail(t, "timed out waiting for metadata")
+	}
+
+	// Service invocation keeps a trailing slash on a method, but no gRPC full
+	// method name has one, so the proxy refuses it rather than pass it on.
+	err = conn.Invoke(ctx, testpb.TestService_Ping_FullMethodName+"/", new(testpb.PingRequest), new(testpb.PingResponse))
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	select {
+	case <-b.ch:
+		assert.Fail(t, "app received a method with a trailing slash")
+	default:
 	}
 }
