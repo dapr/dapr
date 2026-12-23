@@ -146,6 +146,13 @@ func (c *SidecarConfig) getSidecarContainer(opts getSidecarContainerOpts) (*core
 		args = append(args, "--app-binding-options-timeout", *c.AppBindingOptionsTimeout)
 	}
 
+	if c.LogFile != "" {
+		args = append(args, "--log-file", strings.ReplaceAll(c.LogFile, "$", "$$"))
+	}
+	if c.LogOutputs != "" {
+		args = append(args, "--log-outputs", strings.ReplaceAll(c.LogOutputs, "$", "$$"))
+	}
+
 	if c.LogAsJSON {
 		args = append(args, "--log-as-json")
 	}

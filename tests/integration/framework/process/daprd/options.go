@@ -60,6 +60,8 @@ type options struct {
 	features                   []string
 	placementAddresses         []string
 	logLevel                   string
+	logFile                    string
+	logOutputs                 string
 	mode                       string
 	enableMTLS                 bool
 	sentryAddress              string
@@ -110,6 +112,18 @@ func WithNamespace(namespace string) Option {
 
 func WithLogLineStdout(ll *logline.LogLine) Option {
 	return WithExecOptions(exec.WithStdout(ll.Stdout()))
+}
+
+func WithLogFile(path string) Option {
+	return func(o *options) {
+		o.logFile = path
+	}
+}
+
+func WithLogOutputs(outputs string) Option {
+	return func(o *options) {
+		o.logOutputs = outputs
+	}
 }
 
 func WithExit1() Option {
