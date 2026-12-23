@@ -316,6 +316,46 @@ func TestInternalMetadataToGrpcMetadata(t *testing.T) {
 	})
 }
 
+func TestInternalMetadataEmptyValues(t *testing.T) {
+	// A peer can send an InternalInvokeRequest whose metadata entries have no
+	// values; they must be skipped rather than indexed.
+	emptyMD := map[string]*internalv1pb.ListStringValue{
+		"content-type":   {},
+		"traceparent":    {},
+		"tracestate":     {},
+		"grpc-trace-bin": {},
+		"baggage":        {Values: []string{}},
+		"custom-header":  nil,
+	}
+
+	ctx := t.Context()
+
+	t.Run("IsGRPCProtocol", func(t *testing.T) {
+		assert.False(t, IsGRPCProtocol(emptyMD))
+	})
+
+	// Trace headers are always (re)generated from the context span, so only
+	// check that the empty entries themselves are not forwarded.
+	notForwarded := []string{"content-type", "baggage", "custom-header"}
+
+	t.Run("InternalMetadataToGrpcMetadata", func(t *testing.T) {
+		convertedMD := InternalMetadataToGrpcMetadata(ctx, emptyMD, true)
+		for _, k := range notForwarded {
+			assert.NotContains(t, convertedMD, k)
+		}
+	})
+
+	t.Run("InternalMetadataToHTTPHeader", func(t *testing.T) {
+		saved := map[string][]string{}
+		InternalMetadataToHTTPHeader(ctx, emptyMD, func(k, v string) {
+			saved[k] = append(saved[k], v)
+		})
+		for _, k := range notForwarded {
+			assert.NotContains(t, saved, k)
+		}
+	})
+}
+
 func TestErrorFromHTTPResponseCode(t *testing.T) {
 	t.Run("OK", func(t *testing.T) {
 		// act

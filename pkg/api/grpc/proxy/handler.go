@@ -46,6 +46,7 @@ func RegisterService(server *grpc.Server, director StreamDirector, getPolicyFn g
 	streamer := &handler{
 		director:    director,
 		getPolicyFn: getPolicyFn,
+		fromApp:     true,
 	}
 	fakeDesc := &grpc.ServiceDesc{
 		ServiceName: serviceName,
@@ -68,12 +69,15 @@ func RegisterService(server *grpc.Server, director StreamDirector, getPolicyFn g
 // backends. It should be used as a `grpc.UnknownServiceHandler`.
 //
 // This can *only* be used if the `server` also uses grpcproxy.CodecForServer() ServerOption.
-func TransparentHandler(director StreamDirector, getPolicyFn getPolicyFn, connFactory DirectorConnectionFactory, maxMessageBodySize int) grpc.StreamHandler {
+//
+// fromApp is true when the server only receives requests from the local app.
+func TransparentHandler(director StreamDirector, getPolicyFn getPolicyFn, connFactory DirectorConnectionFactory, maxMessageBodySize int, fromApp bool) grpc.StreamHandler {
 	streamer := &handler{
 		director:           director,
 		getPolicyFn:        getPolicyFn,
 		connFactory:        connFactory,
 		maxRequestBodySize: maxMessageBodySize,
+		fromApp:            fromApp,
 	}
 	return streamer.handler
 }
@@ -83,6 +87,7 @@ type handler struct {
 	getPolicyFn        getPolicyFn
 	connFactory        DirectorConnectionFactory
 	maxRequestBodySize int
+	fromApp            bool
 }
 
 // handler is where the real magic of proxying happens.
@@ -100,9 +105,11 @@ func (s *handler) handler(srv any, serverStream grpc.ServerStream) error {
 	v := md[diagConsts.GRPCProxyAppIDKey]
 
 	// The app id check is handled in the StreamDirector. If we don't have it here, we just use a NoOp policy since we know the request is impossible.
+	// On the internal server the request comes from another daprd and the header is whatever the peer sent: it is not the destination of a call made by the local app,
+	// so it must not label the service invocation metrics (every distinct value would otherwise add time series that are never released).
 	var policyDef *resiliency.PolicyDefinition
 	var grpcDestinationAppID string
-	if len(v) == 0 || s.getPolicyFn == nil {
+	if len(v) == 0 || s.getPolicyFn == nil || !s.fromApp {
 		policyDef = resiliency.NoOp{}.EndpointPolicy("", "")
 	} else {
 		policyDef = s.getPolicyFn(ctx, v[0], fullMethodName)

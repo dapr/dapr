@@ -31,11 +31,17 @@ import (
 )
 
 // ErrUnknownTaskScheduledID marks a completion whose task scheduled id is
-// absent from signed history or records a different invocation (ids restart
-// after ContinueAsNew). Not proof of tampering: ContinueAsNew resets history
-// and a store fault can roll back a save after dispatch. Callers should drop
-// the event like the unsigned path does, not tombstone.
+// absent from signed history, records a different invocation (ids restart
+// after ContinueAsNew), or was attested by an app other than the one the
+// recorded invocation was dispatched to. Not proof of tampering: ContinueAsNew
+// resets history and a store fault can roll back a save after dispatch.
+// Callers should drop the event like the unsigned path does, not tombstone.
 var ErrUnknownTaskScheduledID = errors.New("completion does not correspond to a task scheduled in signed history")
+
+// ErrSignerNotDispatchTarget marks a completion attested by an app other than
+// the one its task was dispatched to. It is forged: the task's real result is
+// still in flight. Always wrapped together with ErrUnknownTaskScheduledID.
+var ErrSignerNotDispatchTarget = errors.New("attestation signer is not the dispatch target app")
 
 // VerifyInboxAttestation validates an attestation on an inbound completion
 // event, absorbs the signer certificate into the state's ext-sigcert table for
@@ -158,7 +164,8 @@ type verifyChildOptions struct {
 }
 
 func (s *Signing) verifyChild(ctx context.Context, opts verifyChildOptions) error {
-	created := opts.state.FindHistoryEventByID(opts.taskID).GetChildWorkflowInstanceCreated()
+	createdEvent := opts.state.FindHistoryEventByID(opts.taskID)
+	created := createdEvent.GetChildWorkflowInstanceCreated()
 	if created == nil {
 		return fmt.Errorf("child completion: %w (task %d)", ErrUnknownTaskScheduledID, opts.taskID)
 	}
@@ -193,6 +200,9 @@ func (s *Signing) verifyChild(ctx context.Context, opts verifyChildOptions) erro
 		return fmt.Errorf("child attestation terminalStatus %v does not match enclosing event (%v)",
 			payload.GetTerminalStatus(), opts.expectedStatus)
 	}
+	if err := s.verifySignerIsDispatchTarget(createdEvent, opts.certDER); err != nil {
+		return fmt.Errorf("child completion for task %d: %w: %w", opts.taskID, ErrUnknownTaskScheduledID, err)
+	}
 
 	if !chainOfTrustVerifiedExternally {
 		s.cacheCertChainTrust(certDigest, opts.certDER)
@@ -216,7 +226,8 @@ type verifyActivityOptions struct {
 }
 
 func (s *Signing) verifyActivity(ctx context.Context, opts verifyActivityOptions) error {
-	scheduled := opts.state.FindHistoryEventByID(opts.taskID).GetTaskScheduled()
+	scheduledEvent := opts.state.FindHistoryEventByID(opts.taskID)
+	scheduled := scheduledEvent.GetTaskScheduled()
 	if scheduled == nil {
 		return fmt.Errorf("activity completion: %w (task %d)", ErrUnknownTaskScheduledID, opts.taskID)
 	}
@@ -252,6 +263,9 @@ func (s *Signing) verifyActivity(ctx context.Context, opts verifyActivityOptions
 		return fmt.Errorf("activity attestation terminalStatus %v does not match enclosing event (%v)",
 			payload.GetTerminalStatus(), opts.expectedStatus)
 	}
+	if err := s.verifySignerIsDispatchTarget(scheduledEvent, opts.certDER); err != nil {
+		return fmt.Errorf("activity completion for task %d: %w: %w", opts.taskID, ErrUnknownTaskScheduledID, err)
+	}
 
 	if !chainOfTrustVerifiedExternally {
 		s.cacheCertChainTrust(certDigest, opts.certDER)
@@ -259,6 +273,25 @@ func (s *Signing) verifyActivity(ctx context.Context, opts verifyActivityOptions
 
 	if _, err := opts.state.AddExternalCert(payload.GetSignerCertDigest(), opts.certDER); err != nil {
 		return fmt.Errorf("activity attestation: failed to absorb signer cert for task %d: %w", opts.taskID, err)
+	}
+	return nil
+}
+
+// verifySignerIsDispatchTarget binds the attestation's signer to the app the
+// scheduling event in signed history dispatched the task to, defaulting to
+// this workflow's own app. Chain of trust alone only proves the signer holds
+// some Sentry-issued identity; without this check any workload could attest a
+// result for another app's task with its own SVID. The namespace is always
+// this workflow's: dispatch never leaves it, whatever namespace the router
+// names. Same guarantee as VerifyCertAppIdentity on propagated history chunks
+// and verifyCertAppIdentity on this workflow's own history signatures.
+func (s *Signing) verifySignerIsDispatchTarget(scheduledEvent *backend.HistoryEvent, certDER []byte) error {
+	expectedAppID := scheduledEvent.GetRouter().GetTargetAppID()
+	if expectedAppID == "" {
+		expectedAppID = s.AppID
+	}
+	if err := historysigning.VerifyCertAppIdentity(certDER, expectedAppID, s.Namespace); err != nil {
+		return fmt.Errorf("%w '%s' in namespace '%s': %w", ErrSignerNotDispatchTarget, expectedAppID, s.Namespace, err)
 	}
 	return nil
 }

@@ -80,10 +80,13 @@ func (a *api) CallLocal(ctx context.Context, in *internalv1pb.InternalInvokeRequ
 	if err != nil {
 		statusCode = int32(codes.Internal)
 		return nil, status.Errorf(codes.Internal, messages.ErrChannelInvoke, err)
-	} else {
-		statusCode = res.Status().GetCode()
+	}
+	if res == nil {
+		statusCode = int32(codes.Internal)
+		return nil, status.Errorf(codes.Internal, messages.ErrChannelInvoke, errors.New("no response received from stream"))
 	}
 	defer res.Close()
+	statusCode = res.Status().GetCode()
 
 	return res.ProtoWithData()
 }

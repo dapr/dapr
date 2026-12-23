@@ -44,7 +44,7 @@ type fastpath struct {
 func (f *fastpath) Setup(t *testing.T) []framework.Option {
 	f.logline = logline.New(t,
 		logline.WithStdoutLineContains(
-			"WorkflowsFastPath is enabled but pull activity dispatch is configured; disabling the fast path",
+			"WorkflowsFastPath is enabled but pull dispatch is configured; disabling the fast path",
 		),
 	)
 
@@ -58,7 +58,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 2
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
 `),
 			daprd.WithLogLineStdout(f.logline),
 		),

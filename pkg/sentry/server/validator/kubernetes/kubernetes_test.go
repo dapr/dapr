@@ -16,6 +16,9 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -28,10 +31,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	core "k8s.io/client-go/testing"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	configapi "github.com/dapr/dapr/pkg/apis/configuration/v1alpha1"
+	"github.com/dapr/dapr/pkg/healthz"
 	sentryv1pb "github.com/dapr/dapr/pkg/proto/sentry/v1"
 	"github.com/dapr/dapr/pkg/sentry/server/images"
 )
@@ -1571,4 +1576,44 @@ func Test_isControlPlaneService(t *testing.T) {
 			assert.Equal(t, test.exp, isControlPlaneService(test.name))
 		})
 	}
+}
+
+func Test_New(t *testing.T) {
+	t.Run("token review and pod clients should not be rate limited", func(t *testing.T) {
+		// The cache's REST mapper discovers the Pod resource on construction.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api":
+				assert.NoError(t, json.NewEncoder(w).Encode(metav1.APIVersions{Versions: []string{"v1"}}))
+			case "/api/v1":
+				assert.NoError(t, json.NewEncoder(w).Encode(metav1.APIResourceList{
+					GroupVersion: "v1",
+					APIResources: []metav1.APIResource{{Name: "pods", Namespaced: true, Kind: "Pod"}},
+				}))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		val, err := New(Options{
+			RestConfig:     &rest.Config{Host: srv.URL},
+			SentryID:       spiffeid.RequireFromString("spiffe://example.test/ns/dapr-system/dapr-sentry"),
+			ControlPlaneNS: "dapr-system",
+			Healthz:        healthz.New(),
+		})
+		require.NoError(t, err)
+		k, ok := val.(*kubernetes)
+		require.True(t, ok)
+
+		for name, rc := range map[string]rest.Interface{
+			"auth": k.auth.RESTClient(),
+			"pods": k.pods.RESTClient(),
+		} {
+			limiter := rc.(*rest.RESTClient).GetRateLimiter()
+			require.NotNil(t, limiter, name)
+			assert.InDelta(t, float32(math.MaxFloat32), limiter.QPS(), 0, name)
+		}
+	})
 }

@@ -257,7 +257,14 @@ func (s *Server) Run(ctx context.Context) error {
 			log.Info("Shutting down OIDC HTTP server")
 			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			return server.Shutdown(sctx)
+			if err := server.Shutdown(sctx); err != nil {
+				// Clients control how long their requests stay in flight, so
+				// they must not be able to make shutdown (and with it a
+				// credentials reload) fail. Close what is left and carry on.
+				log.Warnf("OIDC HTTP server did not shut down gracefully, closing remaining connections: %v", err)
+				return server.Close()
+			}
+			return nil
 		},
 	).Run(ctx)
 }

@@ -18,6 +18,8 @@ import (
 	"errors"
 
 	"github.com/dapr/durabletask-go/backend"
+
+	"github.com/dapr/dapr/pkg/actors/reserved"
 )
 
 const (
@@ -54,6 +56,8 @@ const (
 	// on the execution-claim record so a body live on the previous owner is
 	// deferred to (WorkflowsFastPath). Ignored by older hosts.
 	MetadataActivityJanitorRedispatch = "janitorRedispatch"
+	MetadataActivityPriorityLevel     = "priorityLevel"
+	MetadataActivityFairnessWeight    = "fairnessWeight"
 	MetadataPurgeRetentionCall        = "PurgeRetentionCall"
 	MetadataPurgeForce                = "PurgeForce"
 	// Set on a WaitForRuntimeStatus call to request that a terminal workflow
@@ -76,8 +80,12 @@ const (
 	// completion delivered after the workflow continued as new is dropped:
 	// task IDs restart with each generation.
 	MetadataParentExecutionID = "ParentExecutionID"
+	// MetadataSenderAppID carries the app ID of the workflow terminating or
+	// purging its children, so a child can check the sender is its parent
+	// when the call carries no mTLS caller identity.
+	MetadataSenderAppID = "SenderAppID"
 
-	ActorTypePrefix = "dapr.internal."
+	ActorTypePrefix = reserved.InternalActorTypePrefix
 
 	// ActivityReminderName is the per-activity-actor execution reminder name.
 	// Shared so the orchestrator can reap an escalated reminder whose task

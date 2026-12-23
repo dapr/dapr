@@ -55,6 +55,12 @@ type namespaces struct {
 	loop          loop.Interface[loops.EventNamespace]
 	authorizer    *authorizer.Authorizer
 
+	// closing holds, per namespace (string to chan struct{}), a channel which is closed once the
+	// disseminator previously serving that namespace has finished shutting
+	// down. A new disseminator for the same namespace does not start before
+	// the previous one has gone.
+	closing sync.Map
+
 	wg sync.WaitGroup
 }
 
@@ -105,7 +111,19 @@ func (n *namespaces) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 			Namespace:                   ns,
 		})
 
+		// The previous disseminator of this namespace may still be shutting
+		// down in the background. Do not run alongside it, so that its
+		// teardown (metrics reset, stream closes) cannot interleave with ours.
+		var closing chan struct{}
+		if v, loaded := n.closing.LoadAndDelete(ns); loaded {
+			closing, _ = v.(chan struct{})
+		}
+
 		n.wg.Go(func() {
+			if closing != nil {
+				<-closing
+			}
+
 			err := loop.Run(ctx)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				log.Errorf("Error running namespaces loop: %v", err)
@@ -139,10 +157,25 @@ func (n *namespaces) handleCloseStream(closeStream *loops.ConnCloseStream) error
 
 	if dissLoop.connections == 0 {
 		delete(n.disseminators, closeStream.Namespace)
-		dissLoop.loop.Close(&loops.Shutdown{
-			Error: closeStream.Error,
+
+		// Close only returns once the disseminator has handled every event
+		// still in its queue, whose length is up to the clients of that
+		// namespace. Tear it down in the background rather than blocking this
+		// loop, which serves every namespace.
+		closing := make(chan struct{})
+		n.closing.Store(closeStream.Namespace, closing)
+		n.wg.Go(func() {
+			// Remove the entry once done, so that a namespace which never
+			// comes back does not leave one behind.
+			defer func() {
+				close(closing)
+				n.closing.CompareAndDelete(closeStream.Namespace, closing)
+			}()
+			dissLoop.loop.Close(&loops.Shutdown{
+				Error: closeStream.Error,
+			})
+			disseminator.LoopFactory.CacheLoop(dissLoop.loop)
 		})
-		disseminator.LoopFactory.CacheLoop(dissLoop.loop)
 	}
 
 	return nil

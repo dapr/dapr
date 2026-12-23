@@ -16,6 +16,7 @@ package connections
 import (
 	"testing"
 
+	"github.com/diagridio/go-etcd-cron/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -386,4 +387,44 @@ func TestHandleConcurrencyRelease_ReleasesAllGatesBeforeDraining(t *testing.T) {
 	assert.Equal(t, 0, primary.pendingLen())
 	assert.Equal(t, uint32(1), primary.current)
 	assert.Equal(t, uint32(1), named.current)
+}
+
+// TestSchedulerInfoUpdate_UnchangedViewSkipsDrain asserts that republishing
+// the cluster view the loop already holds does not walk the pending queues,
+// while a changed view does.
+func TestSchedulerInfoUpdate_UnchangedViewSkipsDrain(t *testing.T) {
+	t.Parallel()
+
+	const actorType = "dapr.internal.default.myapp.activity"
+
+	gate := &concurrencyGate{globalLimit: 2, current: 1}
+	c := &connections{
+		streamPool:       store.New(),
+		concurrencyGates: map[string]*concurrencyGate{actorType: gate},
+		streamGateKeys:   make(map[uint64][]string),
+		schedulerCount:   2,
+		schedulerIdx:     1,
+	}
+	c.pull = c.newPull()
+
+	// No stream serves the actor type, so a walk that reaches the pending
+	// trigger resolves it undeliverable; an untouched queue keeps it.
+	var results []api.TriggerResponseResult
+	req := makeTriggerRequest(actorType, "a1", "")
+	req.ResultFn = func(result api.TriggerResponseResult) {
+		results = append(results, result)
+	}
+	require.True(t, gate.enqueue(req))
+
+	c.handleSchedulerInfoUpdate(&loops.SchedulerInfoUpdate{Count: 2, Idx: 1})
+	assert.Empty(t, results, "an unchanged view must not drain pending queues")
+	assert.Equal(t, 1, gate.pendingLen())
+	assert.Equal(t, uint32(2), c.schedulerCount)
+	assert.Equal(t, uint32(1), c.schedulerIdx)
+
+	c.handleSchedulerInfoUpdate(&loops.SchedulerInfoUpdate{Count: 1, Idx: 0})
+	assert.Equal(t, []api.TriggerResponseResult{api.TriggerResponseResult_UNDELIVERABLE}, results)
+	assert.Equal(t, 0, gate.pendingLen())
+	assert.Equal(t, uint32(1), c.schedulerCount)
+	assert.Equal(t, uint32(0), c.schedulerIdx)
 }

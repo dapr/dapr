@@ -56,8 +56,10 @@ type Options struct {
 	// Idle is called when the last unresolved pull trigger has resolved.
 	Idle func()
 
-	// MaxParked bounds the parked pull triggers per actor type. A trigger
-	// beyond it is resolved FAILED, so its failure policy retries it later.
+	// MaxParked bounds the parked pull triggers per actor type. At the bound a
+	// new trigger is resolved FAILED, unless it outranks a parked trigger of a
+	// lower level, which is evicted and resolved FAILED in its place. The
+	// failure policy retries either one later.
 	MaxParked int
 }
 
@@ -72,14 +74,15 @@ type Dispatcher struct {
 	opts  Options
 	grace time.Duration
 
-	streams  map[uint64]string
-	pools    map[string][]*pool
-	pending  map[string]*queue
-	claims   map[string]*claim
-	sidecars map[string]*sidecar
-	backlog  *gauge
-	inflight *gauge
-	rotate   int
+	namespace string
+	streams   map[uint64]string
+	pools     map[string][]*pool
+	pending   map[string]*queue
+	claims    map[string]*claim
+	sidecars  map[string]*sidecar
+	backlog   *gauge
+	inflight  *gauge
+	rotate    int
 }
 
 func New(opts Options) *Dispatcher {
@@ -91,8 +94,8 @@ func New(opts Options) *Dispatcher {
 		pending:  make(map[string]*queue),
 		claims:   make(map[string]*claim),
 		sidecars: make(map[string]*sidecar),
-		backlog:  newGauge(monitoring.RecordWorkflowActivityBacklog),
-		inflight: newGauge(monitoring.RecordWorkflowActivityInflight),
+		backlog:  newGauge(monitoring.RecordWorkflowActivityBacklog, monitoring.RecordWorkflowBacklog),
+		inflight: newGauge(monitoring.RecordWorkflowActivityInflight, monitoring.RecordWorkflowInflight),
 	}
 }
 

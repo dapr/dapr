@@ -15,6 +15,7 @@ package orchestrator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -120,6 +122,25 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	if startDone {
 		return startCompleted, startErr
 	}
+	run, term := ordering.Gate(reminder, state)
+	if term != nil {
+		if err = o.ordering.TerminateQueued(ctx, state, term); err != nil {
+			return todo.RunCompletedFalse, err
+		}
+		diag.DefaultWorkflowMonitoring.WorkflowExecutionEvent(ctx, esHistoryEvent.GetExecutionStarted().GetName(), executionStatusForRuntimeStatus(api.RUNTIME_STATUS_TERMINATED))
+		// Settled from what was just saved: the cache may be dropped by a
+		// failed read-back after the save.
+		if err = o.settleTerminal(ctx, state, runtimestate.NewWorkflowRuntimeState(o.actorID, state.CustomStatus, state.History), true); err != nil {
+			return todo.RunCompletedFalse, err
+		}
+		if o.fastPath || o.janitorAsserted.Load() {
+			o.deleteJanitor(ctx)
+		}
+		return todo.RunCompletedTrue, nil
+	}
+	if !run {
+		return todo.RunCompletedTrue, nil
+	}
 
 	// Take any held completions into this turn (WorkflowsFastPath):
 	// they ride the turn's single Multi into history and their senders are
@@ -170,6 +191,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	// will trigger this callback channel.
 	callback := make(chan bool, 1)
 	wi.Properties[todo.CallbackChannelProperty] = callback
+	// The backend answers the worker's completion call once this is settled:
+	// nil as soon as a save commits the turn, including a stall or a save
+	// followed by an error, and the turn's error on any other return.
+	durable := todo.NewDurable()
+	wi.Properties[todo.DurableProperty] = durable
+	defer func() { durable.Settle(cmp.Or(err, errTurnNotSaved)) }()
 	// A turn that returns before its save commits is retried, so it is recorded
 	// as recoverable. The terminal status is set only once the save commits.
 	diagnoseStatus := diag.StatusRecoverable
@@ -285,8 +312,10 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 				// scheduleWorkflowStart: a reminder created first can fire on
 				// another host before the save commits, ack SUCCESS off the
 				// old state and be deleted, stranding the pending start.
-				if err = o.signAndSaveState(ctx, state); err != nil {
-					// signAndSaveState already invalidated the cache.
+				// The newest generation the worker's results produced is
+				// saved by this, so the worker is told they were.
+				if err = o.signAndSaveTurn(ctx, state, durable); err != nil {
+					// signAndSaveTurn already invalidated the cache.
 					return todo.RunCompletedFalse, err
 				}
 				// The CAN save persisted the effect of every consumed event,
@@ -333,7 +362,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		}
 	}()
 
-	if err = o.handleStalled(ctx, state, rs); err != nil {
+	if err = o.handleStalled(ctx, state, rs, durable); err != nil {
 		return todo.RunCompletedFalse, err
 	}
 	compactPatches(rs)
@@ -378,7 +407,8 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 
-		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation); err != nil {
+		started := o.getExecutionStartedEvent(state)
+		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation, started.GetName(), started.GetPriority()); err != nil {
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 	}
@@ -388,6 +418,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	createWorkflows, oerr := o.classifyOutboundMessages(rs)
 	if oerr != nil {
 		return todo.RunCompletedTrue, oerr
+	}
+	for _, msg := range createWorkflows {
+		// A detached workflow has no parent and inherits nothing.
+		if es := msg.GetHistoryEvent().GetExecutionStarted(); es.GetParentInstance() != nil {
+			es.Priority = o.childStartPriority(rs.GetStartEvent())
+		}
 	}
 
 	if err = o.signOutgoingHistories(wi, createWorkflows); err != nil {
@@ -412,12 +448,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	dispatchErr := errors.Join(activityResult.Err, createResult.Err)
 	if dispatchErr != nil {
 		if errors.Is(dispatchErr, errPayloadSizeExceeded) {
-			return todo.RunCompletedFalse, o.stallWorkflow(ctx, state, rs,
+			return todo.RunCompletedFalse, o.stallWorkflow(ctx, state, rs, durable,
 				protos.StalledReason_PAYLOAD_SIZE_EXCEEDED, dispatchErr.Error())
 		}
 		if len(state.History) == 0 && (hasRemoteTasks(pendingTasks) || hasRemoteMessages(createWorkflows)) {
 			cacheSettled = true
-			return todo.RunCompletedFalse, o.savePartialDispatch(ctx, state, rs, activityResult, createResult, dispatchErr)
+			return todo.RunCompletedFalse, o.savePartialDispatch(ctx, state, rs, durable, activityResult, createResult, dispatchErr)
 		}
 
 		return todo.RunCompletedFalse, wferrors.NewRecoverable(dispatchErr)
@@ -440,7 +476,10 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		state.SetParentNotifyPending(true)
 	}
 
-	err = o.signAndSaveState(ctx, state)
+	if err = holdOrFailTurnSaveForTest(ctx); err != nil {
+		return todo.RunCompletedFalse, err
+	}
+	err = o.signAndSaveTurn(ctx, state, durable)
 	cacheSettled = true
 	if err != nil {
 		return todo.RunCompletedFalse, err
@@ -587,6 +626,14 @@ func (o *orchestrator) injectCascadeTerminateEvent(reminder *actorapi.Reminder, 
 	if cascadeEvent.GetExecutionTerminated() == nil {
 		return true, todo.RunCompletedTrue, fmt.Errorf("workflow actor '%s': cascade-terminate reminder contains non-ExecutionTerminated event type %T", o.actorID, cascadeEvent.GetEventType())
 	}
+	// Only a child workflow is terminated by its parent, and this reminder
+	// only comes from a parent on this app. An instance recorded as a child in
+	// another workflow's history without being one (a rerun copies child IDs
+	// its caller chose) is left alone.
+	if parent := o.getExecutionStartedEvent(state).GetParentInstance(); parent == nil || cmp.Or(parent.GetAppID(), o.appID) != o.appID {
+		log.Warnf("Workflow actor '%s': dropping cascade-terminate reminder: not a child workflow of this app", o.actorID)
+		return true, todo.RunCompletedTrue, nil
+	}
 	cascadeEvent.Timestamp = timestamppb.Now()
 	state.Inbox = append(state.Inbox, &cascadeEvent)
 	return false, todo.RunCompletedFalse, nil
@@ -651,7 +698,7 @@ func (o *orchestrator) handleEmptyInbox(ctx context.Context, reminder *actorapi.
 		rst := o.rstate
 		completed := runtimestate.IsCompleted(rst)
 		if completed {
-			owed := state.ParentNotifyPending
+			owed := state.ParentNotifyPending || state.OrderingDoneOwed()
 			// A failure nacks the driving reminder; any driver other than the
 			// dedicated retry reminder also arms it.
 			if serr := o.settleTerminal(ctx, state, rst, reminder.Name != reminderNameParentNotify); serr != nil {
@@ -726,8 +773,9 @@ func (o *orchestrator) classifyStartability(ctx context.Context, state *wfengine
 // savePartialDispatch commits a first turn whose remote dispatches partly
 // failed: dispatched events stay in history, failed ones are withheld, and
 // the inbox is kept so the existing reminder retries. The caller owns the
-// cache-settled and diagnostic bookkeeping its deferred closures read.
-func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState, activityResult, createResult messages.DispatchResult, dispatchErr error) error {
+// cache-settled and diagnostic bookkeeping its deferred closures read. The
+// turn is saved, so turn is settled as saved although an error is returned.
+func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState, turn *todo.Durable, activityResult, createResult messages.DispatchResult, dispatchErr error) error {
 	// Save state without the events that failed to dispatch so the
 	// workflow transitions to RUNNING. Successfully dispatched items
 	// keep their events in history so they are not re-dispatched on
@@ -755,7 +803,7 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	rs.NewEvents = filtered
 	state.ApplyRuntimeStateChanges(rs)
 	rs.NewEvents = origNewEvents
-	if saveErr := o.signAndSaveState(ctx, state); saveErr != nil {
+	if saveErr := o.signAndSaveTurn(ctx, state, turn); saveErr != nil {
 		return saveErr
 	}
 	o.reapEscalatedCompletions(state)
@@ -791,7 +839,7 @@ func (o *orchestrator) guardPayloadSize(ctx context.Context, state *wfenginestat
 		}
 		committed = true
 	}
-	return true, committed, o.stallWorkflow(ctx, state, rs, reason, description)
+	return true, committed, o.stallWorkflow(ctx, state, rs, nil, reason, description)
 }
 
 // executionStatusForRuntimeStatus maps a terminal workflow runtime status to
@@ -859,8 +907,9 @@ const retentionReminderName = "retention"
 // settleTerminal runs what a completed instance owes after its terminal
 // commit, idempotently, so every driver (the terminal turn, an empty-inbox
 // fire, the janitor) leaves the same state behind: the pending parent
-// notification, the retention reminder and the recursive terminate. rst is
-// read before the re-send, whose save may drop the cached runtime state.
+// notification, the ordering key's release, the retention reminder and the
+// recursive terminate. rst is read before the re-send, whose save may drop
+// the cached runtime state.
 func (o *orchestrator) settleTerminal(ctx context.Context, state *wfenginestate.State, rst *protos.WorkflowRuntimeState, arm bool) error {
 	status := runtimestate.RuntimeStatus(rst)
 	completedAt, err := runtimestate.CompletedTime(rst)
@@ -876,6 +925,10 @@ func (o *orchestrator) settleTerminal(ctx context.Context, state *wfenginestate.
 	}
 	if err = o.terminateChildren(ctx, state); err != nil {
 		return wferrors.NewRecoverable(fmt.Errorf("failed to (re)deliver the recursive terminate to children: %w", err))
+	}
+	// Before the parent: an unreachable parent must not hold the key.
+	if err = o.ordering.Deliver(ctx, state, arm); err != nil {
+		return err
 	}
 	if state.ParentNotifyPending {
 		return o.resendParentNotification(ctx, state, arm)

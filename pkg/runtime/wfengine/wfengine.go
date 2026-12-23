@@ -67,6 +67,9 @@ type Interface interface {
 	InProcessExecutor() *inprocess.Executor
 	ActivityActorType() string
 	WorkflowActorType() string
+	// ActivityFreeSlots returns how many more activities this sidecar can take
+	// before its activity cap, and a channel closed on the next change.
+	ActivityFreeSlots() (free uint32, changed <-chan struct{})
 }
 
 type Options struct {
@@ -177,12 +180,15 @@ func New(opts Options) (Interface, error) {
 	// Pull dispatch executes activities on whichever host the scheduler
 	// selects, so the fast path's local drives and janitor re-dispatches (which
 	// target the placement owner) would race the scheduler's delivery.
-	if fastPath && opts.Spec.HasPullActivityDispatch() {
-		log.Info("WorkflowsFastPath is enabled but pull activity dispatch is configured; disabling the fast path so activities are dispatched through the scheduler")
+	if fastPath && opts.Spec.HasPullDispatch() {
+		log.Info("WorkflowsFastPath is enabled but pull dispatch is configured; disabling the fast path so activities and workflows are dispatched through the scheduler")
 		fastPath = false
 	}
 	if v := opts.Spec.GetMaxConcurrentActivityInvocations(); v != nil && opts.Spec.HasPullActivityDispatch() {
 		log.Infof("Pull activity dispatch is configured with %d activity slots per sidecar", *v)
+	}
+	if v := opts.Spec.GetMaxConcurrentWorkflowInvocations(); v != nil && opts.Spec.HasPullWorkflowDispatch() {
+		log.Infof("Pull workflow dispatch is configured with %d workflow slots per sidecar", *v)
 	}
 
 	// If no backend was initialized by the manager, create a backend backed by actors
@@ -202,8 +208,12 @@ func New(opts Options) (Interface, error) {
 		WorkflowsRemoteActivityReminder: opts.WorkflowsRemoteActivityReminder,
 		WorkflowsFastPath:               fastPath,
 		WorkflowsStagedOperations:       opts.WorkflowsStagedOperations,
+		WorkflowDispatchPull:            opts.Spec.HasPullWorkflowDispatch(),
 		GracefulShutdownDuration:        opts.GracefulShutdownDuration,
 		ActivityDispatchPull:            opts.Spec.ActivityDispatchPull,
+		ActivityPriority:                opts.Spec.ActivityPriority,
+		WorkflowPriority:                opts.Spec.WorkflowPriority,
+		ActivityReceivedPriority:        opts.Spec.ActivityReceivedPriority,
 	}
 	if v := opts.Spec.GetMaxConcurrentActivityInvocations(); v != nil {
 		bopts.MaxConcurrentActivityInvocations = *v
@@ -607,6 +617,10 @@ func (wfe *engine) ActivityActorType() string {
 
 func (wfe *engine) WorkflowActorType() string {
 	return wfe.backend.WorkflowActorType()
+}
+
+func (wfe *engine) ActivityFreeSlots() (uint32, <-chan struct{}) {
+	return wfe.backend.ActivityFreeSlots()
 }
 
 func (wfe *engine) RuntimeMetadata() *runtimev1pb.MetadataWorkflows {

@@ -55,6 +55,7 @@ type Sentry struct {
 	ports *ports.Ports
 
 	bundle      *bundle.Bundle
+	credsDir    string
 	port        int
 	healthzPort int
 	metricsPort int
@@ -256,6 +257,7 @@ func New(t *testing.T, fopts ...Option) *Sentry {
 		exec:        exec.New(t, binary.EnvValue("sentry"), args, opts.execOpts...),
 		ports:       fp,
 		bundle:      opts.bundle,
+		credsDir:    tmpDir,
 		port:        opts.port,
 		metricsPort: opts.metricsPort,
 		healthzPort: opts.healthzPort,
@@ -297,6 +299,12 @@ func (s *Sentry) TrustAnchorsFile(t *testing.T) string {
 	taf := filepath.Join(t.TempDir(), "ca.pem")
 	require.NoError(t, os.WriteFile(taf, s.CABundle().X509.TrustAnchors, 0o600))
 	return taf
+}
+
+// CredentialsDir returns the issuer credentials directory. Sentry watches it
+// and reloads when a file in it changes.
+func (s *Sentry) CredentialsDir() string {
+	return s.credsDir
 }
 
 func (s *Sentry) CABundle() bundle.Bundle {

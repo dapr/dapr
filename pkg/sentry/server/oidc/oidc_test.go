@@ -21,7 +21,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -670,4 +672,55 @@ func jwksResponse(t *testing.T, jwksBytes []byte) (map[string]any, error) {
 		return nil, err
 	}
 	return response, nil
+}
+
+// TestServer_StartStalledRequest tests that a request which never completes
+// cannot make the server shutdown fail.
+func TestServer_StartStalledRequest(t *testing.T) {
+	jwks := []byte(`{"keys":[{"kty":"EC","use":"sig","kid":"test-key","crv":"P-256","x":"test-x","y":"test-y"}]}`)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	s := createTestServer(t, WithJWKS(jwks))
+	s.listenAddress = "127.0.0.1"
+	s.port = port
+	s.jwksURI = new("http://example.com/jwks.json")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Run(ctx)
+	}()
+
+	// A request that announces a body it never sends stays in flight for as
+	// long as the client likes, so a graceful shutdown cannot complete.
+	var conn net.Conn
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		var derr error
+		conn, derr = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		assert.NoError(c, derr)
+	}, 5*time.Second, 10*time.Millisecond)
+	t.Cleanup(func() { conn.Close() })
+	_, err = conn.Write([]byte("GET /jwks.json HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n"))
+	require.NoError(t, err)
+	// Connections are accepted in order, so once a later connection has been
+	// answered the stalled one is in flight and graceful shutdown must wait.
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/jwks.json", port))
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	cancel()
+
+	// Check that the server stopped without errors
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Server did not shut down in time")
+	}
 }

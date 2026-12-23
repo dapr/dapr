@@ -42,7 +42,8 @@ metadata:
 spec:
   workflow:
     maxConcurrentActivityInvocations: 2
-    activityDispatchMode: pull
+    maxConcurrentWorkflowInvocations: 10
+    dispatchMode: pull
     activityConcurrencyLimits:
       - name: hashedact
         maxConcurrent: 5

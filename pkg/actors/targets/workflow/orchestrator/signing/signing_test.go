@@ -49,7 +49,7 @@ func generateTestCert(t *testing.T) ([]byte, ed25519.PrivateKey) {
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "test"},
 		NotBefore:    time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
-		NotAfter:     time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2126, 1, 1, 0, 0, 0, 0, time.UTC),
 		URIs:         []*url.URL{{Scheme: "spiffe", Host: "example.org", Path: "/ns/default/app-a"}},
 	}
 
@@ -808,4 +808,174 @@ func TestVerifyInboxAttestation_StaleActivityTamperedSignatureStillTombstones(t 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrUnknownTaskScheduledID)
 	assert.Contains(t, err.Error(), "verification failed")
+}
+
+// The test cert carries spiffe://example.org/ns/default/app-a.
+func TestVerifyInboxAttestation_ActivitySignerBoundToDispatchTarget(t *testing.T) {
+	t.Parallel()
+
+	certDER, priv := generateTestCert(t)
+	sgn := testSignerWithTrust(t, certDER, priv, true)
+
+	const taskID int32 = 7
+
+	att, certChain, err := historysigning.BuildActivityAttestation(sgn, historysigning.ActivityAttestationInput{
+		ParentInstanceId:      "parent-instance",
+		ParentTaskScheduledId: taskID,
+		ActivityName:          "say",
+		Input:                 wrapperspb.String("hello"),
+		Output:                wrapperspb.String("world"),
+		TerminalStatus:        protos.ActivityTerminalStatus_ACTIVITY_TERMINAL_STATUS_COMPLETED,
+	})
+	require.NoError(t, err)
+
+	newEvent := func() *backend.HistoryEvent {
+		return &backend.HistoryEvent{
+			EventId:   100,
+			Timestamp: timestamppb.New(time.Now()),
+			EventType: &protos.HistoryEvent_TaskCompleted{
+				TaskCompleted: &protos.TaskCompletedEvent{
+					TaskScheduledId:   taskID,
+					Result:            wrapperspb.String("world"),
+					Attestation:       att,
+					SignerCertificate: certChain,
+				},
+			},
+		}
+	}
+
+	t.Run("own app dispatch, signed by own app", func(t *testing.T) {
+		st := testState(makeTaskScheduledEvent(taskID, "say", "hello"))
+		o := &Signing{Signer: sgn, AppID: "app-a", Namespace: "default", ActorID: "parent-instance"}
+		e := newEvent()
+		require.NoError(t, o.VerifyInboxAttestation(t.Context(), st, e))
+		assert.Nil(t, e.GetTaskCompleted().GetSignerCertificate())
+		assert.Len(t, st.ExternalSigningCertificates, 1)
+	})
+
+	t.Run("own app dispatch, signed by another app", func(t *testing.T) {
+		st := testState(makeTaskScheduledEvent(taskID, "say", "hello"))
+		o := &Signing{Signer: sgn, AppID: "app-b", Namespace: "default", ActorID: "parent-instance"}
+		err := o.VerifyInboxAttestation(t.Context(), st, newEvent())
+		require.ErrorIs(t, err, ErrUnknownTaskScheduledID,
+			"a genuinely attested completion from the wrong app must be dropped, not tombstone")
+		require.ErrorIs(t, err, ErrSignerNotDispatchTarget)
+		assert.Contains(t, err.Error(), "not the dispatch target app 'app-b'")
+		assert.Empty(t, st.ExternalSigningCertificates)
+	})
+
+	// Dispatch never leaves the workflow's namespace, so a namespace named
+	// on the router does not change who must sign.
+	t.Run("router names another namespace, signed by the target app in own namespace", func(t *testing.T) {
+		scheduled := makeTaskScheduledEvent(taskID, "say", "hello")
+		scheduled.Router = &protos.TaskRouter{SourceAppID: "app-a", TargetAppID: new("app-a"), TargetAppNamespace: new("other")}
+		st := testState(scheduled)
+		o := &Signing{Signer: sgn, AppID: "app-a", Namespace: "default", ActorID: "parent-instance"}
+		require.NoError(t, o.VerifyInboxAttestation(t.Context(), st, newEvent()))
+		assert.Len(t, st.ExternalSigningCertificates, 1)
+	})
+
+	t.Run("own app dispatch, signed by same app id in another namespace", func(t *testing.T) {
+		st := testState(makeTaskScheduledEvent(taskID, "say", "hello"))
+		o := &Signing{Signer: sgn, AppID: "app-a", Namespace: "other", ActorID: "parent-instance"}
+		err := o.VerifyInboxAttestation(t.Context(), st, newEvent())
+		require.ErrorIs(t, err, ErrUnknownTaskScheduledID)
+		assert.Empty(t, st.ExternalSigningCertificates)
+	})
+
+	t.Run("remote dispatch, signed by the target app", func(t *testing.T) {
+		scheduled := makeTaskScheduledEvent(taskID, "say", "hello")
+		scheduled.Router = &protos.TaskRouter{SourceAppID: "app-b", TargetAppID: new("app-a")}
+		st := testState(scheduled)
+		o := &Signing{Signer: sgn, AppID: "app-b", Namespace: "default", ActorID: "parent-instance"}
+		require.NoError(t, o.VerifyInboxAttestation(t.Context(), st, newEvent()))
+		assert.Len(t, st.ExternalSigningCertificates, 1)
+	})
+
+	t.Run("remote dispatch, signed by the workflow's own app", func(t *testing.T) {
+		scheduled := makeTaskScheduledEvent(taskID, "say", "hello")
+		scheduled.Router = &protos.TaskRouter{SourceAppID: "app-a", TargetAppID: new("app-c")}
+		st := testState(scheduled)
+		o := &Signing{Signer: sgn, AppID: "app-a", Namespace: "default", ActorID: "parent-instance"}
+		err := o.VerifyInboxAttestation(t.Context(), st, newEvent())
+		require.ErrorIs(t, err, ErrUnknownTaskScheduledID)
+		assert.Empty(t, st.ExternalSigningCertificates)
+	})
+}
+
+func TestVerifyInboxAttestation_ChildSignerBoundToDispatchTarget(t *testing.T) {
+	t.Parallel()
+
+	certDER, priv := generateTestCert(t)
+	sgn := testSignerWithTrust(t, certDER, priv, true)
+
+	const taskID int32 = 9
+
+	att, certChain, err := historysigning.BuildChildAttestation(sgn, historysigning.ChildAttestationInput{
+		ParentInstanceId:      "parent-instance",
+		ParentTaskScheduledId: taskID,
+		Input:                 wrapperspb.String("in"),
+		Output:                wrapperspb.String("out"),
+		TerminalStatus:        protos.TerminalStatus_TERMINAL_STATUS_COMPLETED,
+	})
+	require.NoError(t, err)
+
+	newEvent := func() *backend.HistoryEvent {
+		return &backend.HistoryEvent{
+			EventId:   200,
+			Timestamp: timestamppb.New(time.Now()),
+			EventType: &protos.HistoryEvent_ChildWorkflowInstanceCompleted{
+				ChildWorkflowInstanceCompleted: &protos.ChildWorkflowInstanceCompletedEvent{
+					TaskScheduledId:   taskID,
+					Result:            wrapperspb.String("out"),
+					Attestation:       att,
+					SignerCertificate: certChain,
+				},
+			},
+		}
+	}
+
+	t.Run("own app child, signed by own app", func(t *testing.T) {
+		st := testState(makeChildCreatedEvent(taskID, "child", "in"))
+		o := &Signing{Signer: sgn, AppID: "app-a", Namespace: "default", ActorID: "parent-instance"}
+		require.NoError(t, o.VerifyInboxAttestation(t.Context(), st, newEvent()))
+		assert.Len(t, st.ExternalSigningCertificates, 1)
+	})
+
+	t.Run("own app child, signed by another app", func(t *testing.T) {
+		st := testState(makeChildCreatedEvent(taskID, "child", "in"))
+		o := &Signing{Signer: sgn, AppID: "app-b", Namespace: "default", ActorID: "parent-instance"}
+		err := o.VerifyInboxAttestation(t.Context(), st, newEvent())
+		require.ErrorIs(t, err, ErrUnknownTaskScheduledID)
+		assert.Contains(t, err.Error(), "not the dispatch target app 'app-b'")
+		assert.Empty(t, st.ExternalSigningCertificates)
+	})
+
+	t.Run("router names another namespace, signed by the target app in own namespace", func(t *testing.T) {
+		created := makeChildCreatedEvent(taskID, "child", "in")
+		created.Router = &protos.TaskRouter{SourceAppID: "app-a", TargetAppID: new("app-a"), TargetAppNamespace: new("other")}
+		st := testState(created)
+		o := &Signing{Signer: sgn, AppID: "app-a", Namespace: "default", ActorID: "parent-instance"}
+		require.NoError(t, o.VerifyInboxAttestation(t.Context(), st, newEvent()))
+		assert.Len(t, st.ExternalSigningCertificates, 1)
+	})
+
+	t.Run("remote child, signed by the target app", func(t *testing.T) {
+		created := makeChildCreatedEvent(taskID, "child", "in")
+		created.Router = &protos.TaskRouter{SourceAppID: "app-b", TargetAppID: new("app-a")}
+		st := testState(created)
+		o := &Signing{Signer: sgn, AppID: "app-b", Namespace: "default", ActorID: "parent-instance"}
+		require.NoError(t, o.VerifyInboxAttestation(t.Context(), st, newEvent()))
+		assert.Len(t, st.ExternalSigningCertificates, 1)
+	})
+
+	t.Run("remote child, signed by the parent's own app", func(t *testing.T) {
+		created := makeChildCreatedEvent(taskID, "child", "in")
+		created.Router = &protos.TaskRouter{SourceAppID: "app-a", TargetAppID: new("app-c")}
+		st := testState(created)
+		o := &Signing{Signer: sgn, AppID: "app-a", Namespace: "default", ActorID: "parent-instance"}
+		err := o.VerifyInboxAttestation(t.Context(), st, newEvent())
+		require.ErrorIs(t, err, ErrUnknownTaskScheduledID)
+		assert.Empty(t, st.ExternalSigningCertificates)
+	})
 }
