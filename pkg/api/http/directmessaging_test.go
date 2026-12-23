@@ -15,6 +15,7 @@ limitations under the License.
 package http
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -1270,6 +1271,58 @@ func TestV1DirectMessagingFailsAfterStatusWritten(t *testing.T) {
 	// Neither a retry's events nor an error is added to the stream.
 	assert.Empty(t, string(resp.RawBody))
 	mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+}
+
+func TestV1DirectMessagingTimeoutAfterStatusWritten(t *testing.T) {
+	for name, appID := range map[string]string{
+		// failingApp has a retry policy and a 100ms timeout.
+		"with retries": "failingApp",
+		// timeoutApp has only the timeout.
+		"without retries": "timeoutApp",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mockDirectMessaging := new(daprt.MockDirectMessaging)
+			fakeServer := newFakeHTTPServer()
+			testAPI := &api{
+				directMessaging: mockDirectMessaging,
+				universal: universal.New(universal.Options{
+					CompStore:  compstore.New(),
+					Resiliency: resiliency.FromConfigurations(logger.NewLogger("messaging.test"), testResiliency),
+				}),
+			}
+			fakeServer.StartServer(testAPI.constructDirectMessagingEndpoints(), nil)
+			t.Cleanup(fakeServer.Shutdown)
+
+			// The app channel writes the status and headers of an event
+			// stream to the caller, and the attempt is still waiting for
+			// the first event when the timeout ends it.
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			mockDirectMessaging.
+				On(
+					"Invoke",
+					mock.MatchedBy(matchContextInterface),
+					mock.MatchedBy(func(b string) bool { return b == appID }),
+					mock.AnythingOfType("*v1.InvokeMethodRequest"),
+				).
+				Run(func(args mock.Arguments) {
+					w := args.Get(2).(*invokev1.InvokeMethodRequest).HTTPResponseWriter()
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+					<-release
+					w.Write([]byte("data: late\n\n"))
+				}).
+				Return(nil, context.DeadlineExceeded)
+
+			resp := fakeServer.DoRequest(http.MethodGet, "v1.0/invoke/"+appID+"/method/fakeMethod", nil, nil, "Accept", "text/event-stream")
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, "text/event-stream", resp.ContentType)
+			// Neither a retry's events nor an error is added to the stream.
+			assert.Empty(t, string(resp.RawBody))
+			mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+		})
+	}
 }
 
 func getFakeDirectMessageResponse() *invokev1.InvokeMethodResponse {

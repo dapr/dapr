@@ -136,6 +136,9 @@ var testResiliency = &v1alpha1.Resiliency{
 					Retry:          "tenRetries",
 					CircuitBreaker: "simpleCB",
 				},
+				"timeoutApp": {
+					Timeout: "fast",
+				},
 			},
 			Components: map[string]v1alpha1.ComponentPolicyNames{
 				"failSecret": {

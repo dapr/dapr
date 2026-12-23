@@ -944,6 +944,21 @@ func TestInvokeMethodSSEHeadersBeforeBody(t *testing.T) {
 		assert.Equal(t, "data: hello\n\n", rec.Body.String())
 	})
 
+	t.Run("without a Content-Type the status is not written before the first event", func(t *testing.T) {
+		c := newChannel(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			// The app fails before its first event.
+			panic(http.ErrAbortHandler)
+		})
+
+		rw := responsewriter.NewResponseWriter(newFlushRecorder())
+		_, err := c.InvokeMethod(ctx, newRequest(t, rw), "")
+		require.Error(t, err)
+		// The status is still free for a retry or an error response.
+		assert.False(t, rw.Written())
+	})
+
 	t.Run("without a Content-Type the headers wait for the first event", func(t *testing.T) {
 		c := newChannel(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)

@@ -503,15 +503,15 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 				if isSse && req.HTTPResponseWriter() != nil && statusOK {
 					callerResponseWriter := req.HTTPResponseWriter()
 					copyHeader(callerResponseWriter.Header(), clientResp.Header)
-					// WriteHeader runs the writer's hooks, such as the one
-					// that adds traceparent, before the flush commits the
-					// headers.
-					callerResponseWriter.WriteHeader(clientResp.StatusCode)
 					// Send the status and headers before the first event,
 					// which can be a long time coming. Without a
 					// Content-Type, net/http works one out from the first
 					// bytes of the body, so the headers wait for those.
 					if f, ok := callerResponseWriter.(http.Flusher); ok && callerResponseWriter.Header().Get("Content-Type") != "" {
+						// WriteHeader runs the writer's hooks, such as the
+						// one that adds traceparent, before the flush
+						// commits the headers.
+						callerResponseWriter.WriteHeader(clientResp.StatusCode)
 						f.Flush()
 					}
 					reader := bufio.NewReader(clientResp.Body)

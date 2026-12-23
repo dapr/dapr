@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/cenkalti/backoff/v4"
@@ -38,7 +39,6 @@ import (
 	"github.com/dapr/dapr/pkg/messages/errorcodes"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
-	"github.com/dapr/dapr/pkg/responsewriter"
 	"github.com/dapr/dapr/pkg/sse"
 )
 
@@ -125,8 +125,9 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 	// For an event stream, the app channel can write the response straight
 	// to w. Once it has written the status, the response is the caller's:
 	// it can be neither retried nor replaced with an error.
-	rw := responsewriter.EnsureResponseWriter(w)
-	w = rw
+	sw := &startedWriter{ResponseWriter: w}
+	defer sw.finish()
+	w = sw
 
 	var policyDef *resiliency.PolicyDefinition
 	switch {
@@ -170,9 +171,13 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 	success := atomic.Bool{}
 	// Since we don't want to return the actual error, we have to extract several things in order to construct our response.
 	resp, err := policyRunner(func(ctx context.Context) (*invokev1.InvokeMethodResponse, error) {
+		// An earlier attempt, which a timeout ended, may have started the
+		// response.
+		if sw.started() {
+			return nil, backoff.Permanent(errResponseStarted)
+		}
 		rResp, rErr := a.directMessaging.Invoke(ctx, targetID, req)
-		if rErr != nil && rw.Written() {
-			success.Store(true)
+		if rErr != nil && sw.started() {
 			return nil, backoff.Permanent(rErr)
 		}
 		if rErr != nil {
@@ -352,10 +357,15 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An attempt that a timeout ended may still be running: stop its writes,
+	// and see whether it had started the response.
+	started := sw.finish()
+	w = sw.ResponseWriter
+
 	// Handle errors; successful operations are already complete
 	// If success is true, it means that headers have already been sent, so we can't send the error to the user, because:
 	// headers cannot be re-sent, and adding to response body may cause corrupted data to be sent
-	if success.Load() {
+	if success.Load() || started {
 		// For streaming requests with non-2xx responses, a CodeError is
 		// returned solely for circuit breaker accounting after the
 		// response was already successfully forwarded. Use debug level
@@ -545,6 +555,86 @@ func (fw *flushWriter) Write(p []byte) (n int, err error) {
 		fw.f.Flush()
 	}
 	return
+}
+
+// errResponseStarted stops a retry of an invocation whose response an
+// earlier attempt has started.
+var errResponseStarted = errors.New("the response to the caller has already started")
+
+// startedWriter is the caller's response writer during an invocation. The
+// app channel writes an event stream to it straight from the attempt, which
+// a resiliency timeout can give up on while it still runs. So it records,
+// safely across goroutines, whether the response has started, and drops
+// the attempt's writes once the handler has finished with the response.
+type startedWriter struct {
+	http.ResponseWriter
+
+	lock     sync.Mutex
+	begun    bool
+	finished bool
+}
+
+func (s *startedWriter) Header() http.Header {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.finished {
+		return http.Header{}
+	}
+	return s.ResponseWriter.Header()
+}
+
+func (s *startedWriter) WriteHeader(code int) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.finished {
+		return
+	}
+	if code >= http.StatusOK || code == http.StatusSwitchingProtocols {
+		s.begun = true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *startedWriter) Write(b []byte) (int, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.finished {
+		return 0, errResponseStarted
+	}
+	s.begun = true
+	return s.ResponseWriter.Write(b)
+}
+
+func (s *startedWriter) Flush() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.finished {
+		return
+	}
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		s.begun = true
+		f.Flush()
+	}
+}
+
+func (s *startedWriter) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
+// started reports whether the status has been written.
+func (s *startedWriter) started() bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.begun
+}
+
+// finish drops all later writes, and reports whether the status had been
+// written.
+func (s *startedWriter) finish() bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.finished = true
+	return s.begun
 }
 
 type codeError struct {
