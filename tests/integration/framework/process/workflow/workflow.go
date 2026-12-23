@@ -425,6 +425,39 @@ func (w *Workflow) BackendClientN(t *testing.T, ctx context.Context, index int) 
 	return backendClient
 }
 
+// BackendClients starts a work item listener on every daprd, with the
+// registry of its index, one daprd at a time, and returns their clients by
+// daprd index once every daprd has applied the placement table that holds
+// them all. A daprd which applies a table cancels the workflow turns and
+// activities it still runs after it waited 2s for them, so a test whose turn
+// or activity blocks starts it only once this returns.
+func (w *Workflow) BackendClients(t *testing.T, ctx context.Context) []*client.TaskHubGrpcClient {
+	t.Helper()
+
+	clients := make([]*client.TaskHubGrpcClient, len(w.daprds))
+	rounds := make([]float64, len(w.daprds))
+	for i := range w.daprds {
+		for j := range w.daprds {
+			rounds[j] = w.placementRounds(t, ctx, j)
+		}
+		clients[i] = w.BackendClientN(t, ctx, i)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			for j := range w.daprds {
+				assert.Greater(c, w.placementRounds(c, ctx, j), rounds[j],
+					"daprd %d must apply the table with the actor types of daprd %d", j, i)
+			}
+		}, time.Second*20, time.Millisecond*10)
+	}
+	return clients
+}
+
+// placementRounds returns how many placement dissemination rounds the daprd
+// at index has seen through: it counts a round when it receives the unlock,
+// which placement sends once every daprd has applied the round's table.
+func (w *Workflow) placementRounds(t assert.TestingT, ctx context.Context, index int) float64 {
+	return w.DaprN(index).Metrics(t, ctx).SumWithLabels("dapr_runtime_actor_table_operation_recv_total", "operation:unlock")
+}
+
 func (w *Workflow) GRPCClient(t *testing.T, ctx context.Context) rtv1.DaprClient {
 	t.Helper()
 	return w.daprds[0].GRPCClient(t, ctx)
