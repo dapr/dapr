@@ -24,7 +24,8 @@ import (
 	"net/url"
 	"path"
 	"strings"
-	"sync/atomic"
+	"sync"
+	"time"
 
 	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/grpc/codes"
@@ -141,8 +142,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		WithRawData(r.Body).
 		WithContentType(r.Header.Get("content-type")).
 		// Save headers to internal metadata
-		WithHTTPHeaders(r.Header).
-		WithHTTPResponseWriter(w)
+		WithHTTPHeaders(r.Header)
 	// For streaming requests (chunked transfer / unknown content length),
 	// disable replay to prevent buffering the entire body in memory.
 	// ContentLength is -1 when Transfer-Encoding is chunked or Content-Length is absent.
@@ -160,9 +160,17 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			Disposer: resiliency.DisposerCloser[*invokev1.InvokeMethodResponse],
 		},
 	)
-	success := atomic.Bool{}
+	stream := &invocationResponseWriter{ResponseWriter: w}
+	// The HTTP channel can stream SSE directly to the caller.
+	if _, ok := w.(http.Flusher); ok {
+		req.WithHTTPResponseWriter(stream)
+	}
 	// Since we don't want to return the actual error, we have to extract several things in order to construct our response.
 	resp, err := policyRunner(func(ctx context.Context) (*invokev1.InvokeMethodResponse, error) {
+		// A policy timeout can trigger a retry while the first attempt is still streaming.
+		if !stream.pending() {
+			return nil, backoff.Permanent(errors.New("response already started"))
+		}
 		rResp, rErr := a.directMessaging.Invoke(ctx, targetID, req)
 		if rErr != nil {
 			// Allowlist policies that are applied on the callee side can return a Permission Denied error.
@@ -177,10 +185,9 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 				invokeErr.statusCode = invokev1.HTTPStatusFromCode(codes.PermissionDenied)
 			}
 
-			// If this is a streaming request, wrap transport errors as
-			// permanent to prevent the resiliency policy from retrying
-			// with a consumed (empty) request body.
-			if req.IsStreamingRequest() {
+			// A streamed request cannot be replayed, and a direct SSE response
+			// cannot be restarted once the channel has claimed the writer.
+			if req.IsStreamingRequest() || !stream.pending() {
 				return rResp, backoff.Permanent(invokeErr)
 			}
 
@@ -257,11 +264,20 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		// impossible so we fall through to stream the response directly
 		// to the caller.
 
-		// If we get to this point, we must consider the operation as successful, so we invoke this only once and we consider all errors returned by this to be permanent (so the policy function doesn't retry)
-		// We still need to be within the policy function because if we return, the context passed to `Invoke` is canceled, so the `Copy` operation below can fail with a ContextCanceled error
-		if !success.CompareAndSwap(false, true) {
-			// This error will never be returned to a client but it's here to prevent retries
+		// Keep the attempt context alive while copying the response.
+		if !stream.start(ctx) {
 			return rResp, backoff.Permanent(errors.New("already completed"))
+		}
+
+		statusCode := int(resStatus.GetCode())
+		failed := statusCode < 200 || statusCode > 399
+		_, canFlush := w.(http.Flusher)
+		// Without a flusher, forward upstream failures as ordinary HTTP responses
+		// so the caller and circuit breaker both see the original status.
+		isSSE := sse.IsSSEHttpRequest(r) && (canFlush || !failed)
+		if isSSE && !canFlush {
+			defer stream.endWrite()
+			return nil, sse.FlushSSEResponse(ctx, w, nil)
 		}
 
 		headers := rResp.Headers()
@@ -276,19 +292,20 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		if reader == nil {
 			reader = rResp.RawData()
 		}
-		isSSE := sse.IsSSEHttpRequest(r)
 
-		statusCode := int(rResp.Status().GetCode())
-
+		if isSSE {
+			sse.AddSSEHeaders(w)
+		}
+		w.WriteHeader(statusCode)
+		stream.endWrite()
 		if !isSSE {
-			w.WriteHeader(statusCode)
 			// Use a flushing writer to ensure each chunk is sent to the
 			// client immediately. Without this, Go's HTTP server buffers
 			// the response in a 4KB bufio.Writer, preventing true
 			// streaming for chunked responses.
-			dst := io.Writer(w)
-			if f, ok := w.(http.Flusher); ok {
-				dst = &flushWriter{w: w, f: f}
+			dst := io.Writer(stream)
+			if canFlush {
+				dst = &flushWriter{w: stream, f: stream}
 			}
 			_, rErr = io.Copy(dst, reader)
 			if rErr != nil {
@@ -296,10 +313,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 				return nil, backoff.Permanent(rErr)
 			}
 		} else {
-			sse.AddSSEHeaders(w)
-			w.WriteHeader(statusCode)
-			sseErr := sse.FlushSSEResponse(r.Context(), w, reader)
-			if sseErr != nil {
+			if sseErr := sse.FlushSSEResponse(r.Context(), stream, reader); sseErr != nil {
 				return nil, backoff.Permanent(sseErr)
 			}
 		}
@@ -310,8 +324,8 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		// The response has already been written to the caller above.
 		// "Permanent" prevents retries (which are impossible for
 		// streaming requests anyway), and the error handler sees
-		// success==true so it won't try to write the response again.
-		if (req.IsStreamingRequest() || errorBodyTooLarge) && (statusCode < 200 || statusCode > 399) {
+		// the response has started and will not write it again.
+		if (req.IsStreamingRequest() || errorBodyTooLarge) && failed {
 			if errorBodyTooLarge {
 				// As for a buffered error body.
 				diagnostics.RecordErrorCode(messages.ErrDirectInvoke)
@@ -326,15 +340,17 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		return nil, nil
 	})
 
+	started := stream.close()
+
 	// If there's no error, then everything is done already
 	if err == nil {
 		return
 	}
 
 	// Handle errors; successful operations are already complete
-	// If success is true, it means that headers have already been sent, so we can't send the error to the user, because:
+	// If the response started, headers have already been sent, so we can't send the error to the user, because:
 	// headers cannot be re-sent, and adding to response body may cause corrupted data to be sent
-	if success.Load() {
+	if started {
 		// For streaming requests with non-2xx responses, a CodeError is
 		// returned solely for circuit breaker accounting after the
 		// response was already successfully forwarded. Use debug level
@@ -508,6 +524,118 @@ type invokeError struct {
 
 func (ie invokeError) Error() string {
 	return fmt.Sprintf("invokeError (statusCode='%d') msg='%v'", ie.statusCode, string(ie.msg))
+}
+
+// Only the attempt that starts the response may write to it. The mutex
+// protects the lifecycle, never a network operation or a response body read.
+type invocationResponseWriter struct {
+	http.ResponseWriter
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	writing bool
+	done    chan struct{}
+}
+
+// Serialize retry admission with the previous attempt's cancellation check.
+func (w *invocationResponseWriter) pending() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.started && !w.closed
+}
+
+func (w *invocationResponseWriter) start(ctx context.Context) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() != nil || w.started || w.closed {
+		return false
+	}
+	w.started = true
+	w.writing = true
+	return true
+}
+
+// StartSSE commits the headers and the first available bytes together. A
+// timeout between them must not leave the caller with an empty 200 response.
+func (w *invocationResponseWriter) StartSSE(ctx context.Context, setHeaders func(http.Header), first []byte) error {
+	if !w.start(ctx) {
+		return context.Canceled
+	}
+	defer w.endWrite()
+	setHeaders(w.Header())
+	w.WriteHeader(http.StatusOK)
+	if len(first) == 0 {
+		return nil
+	}
+	if _, err := w.ResponseWriter.Write(first); err != nil {
+		return err
+	}
+	w.ResponseWriter.(http.Flusher).Flush()
+	return nil
+}
+
+func (w *invocationResponseWriter) beginWrite() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.started || w.closed || w.writing {
+		return false
+	}
+	w.writing = true
+	return true
+}
+
+func (w *invocationResponseWriter) endWrite() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writing = false
+	if w.done != nil {
+		close(w.done)
+	}
+}
+
+// close revokes access to the writer and reports whether headers were committed.
+func (w *invocationResponseWriter) close() bool {
+	w.mu.Lock()
+	w.closed = true
+	started := w.started
+	if !w.writing {
+		w.mu.Unlock()
+		return started
+	}
+	done := make(chan struct{})
+	w.done = done
+	w.mu.Unlock()
+
+	// A write in progress may be finishing normally. An immediate deadline can
+	// truncate its HTTP response. Only interrupt it if it is still blocked.
+	select {
+	case <-done:
+		return started
+	case <-time.After(10 * time.Millisecond):
+	}
+	controller := http.NewResponseController(w.ResponseWriter)
+	err := controller.SetWriteDeadline(time.Now())
+	<-done
+	if err == nil {
+		// net/http still needs to write the final chunk after the handler returns.
+		_ = controller.SetWriteDeadline(time.Time{})
+	}
+	return started
+}
+
+func (w *invocationResponseWriter) Write(p []byte) (int, error) {
+	if !w.beginWrite() {
+		return 0, context.Canceled
+	}
+	defer w.endWrite()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *invocationResponseWriter) Flush() {
+	if w.beginWrite() {
+		defer w.endWrite()
+		w.ResponseWriter.(http.Flusher).Flush()
+	}
 }
 
 // flushWriter wraps an http.ResponseWriter and flushes after every Write

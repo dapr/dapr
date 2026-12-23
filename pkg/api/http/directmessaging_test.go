@@ -15,10 +15,15 @@ limitations under the License.
 package http
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -31,6 +36,8 @@ import (
 
 	"github.com/dapr/dapr/pkg/api/http/consts"
 	"github.com/dapr/dapr/pkg/api/universal"
+	"github.com/dapr/dapr/pkg/channel"
+	httpchannel "github.com/dapr/dapr/pkg/channel/http"
 	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	commonv1 "github.com/dapr/dapr/pkg/proto/common/v1"
@@ -1069,6 +1076,432 @@ func TestV1DirectMessagingEndpointsWithResiliency(t *testing.T) {
 	})
 
 	fakeServer.Shutdown()
+}
+
+type sseTransport struct {
+	body  io.ReadCloser
+	calls atomic.Int32
+}
+
+func (s *sseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	body := s.body
+	if s.calls.Add(1) > 1 {
+		body = io.NopCloser(strings.NewReader("data: retry\n\n"))
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Stream": {"events"}},
+		Body:       body,
+	}, nil
+}
+
+type localSSEChannel struct {
+	channel.AppChannel
+}
+
+func (c localSSEChannel) Invoke(ctx context.Context, _ string, req *invokev1.InvokeMethodRequest) (*invokev1.InvokeMethodResponse, error) {
+	return c.InvokeMethod(ctx, req, "")
+}
+
+func TestDirectMessageHTTPChannelSSE(t *testing.T) {
+	for _, mode := range []string{
+		"complete", "empty", "cancel", "timeout", "timeout before first event",
+		"retry before first event", "unsupported streaming",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testResiliency.DeepCopy()
+				app := cfg.Spec.Targets.Apps["failingApp"]
+				if mode != "retry before first event" {
+					app.Retry = ""
+				}
+				cfg.Spec.Targets.Apps["failingApp"] = app
+				store := compstore.New()
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				transport := &sseTransport{body: reader}
+				ch, err := httpchannel.CreateHTTPChannel(httpchannel.ChannelConfiguration{
+					Client:     &http.Client{Transport: transport},
+					Endpoint:   "http://app",
+					CompStore:  store,
+					Middleware: func(next http.Handler) http.Handler { return next },
+				})
+				require.NoError(t, err)
+				a := &api{
+					directMessaging: localSSEChannel{ch},
+					universal: universal.New(universal.Options{
+						CompStore:  store,
+						Resiliency: resiliency.FromConfigurations(logger.NewLogger("test"), cfg),
+					}),
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1.0/invoke/failingApp/method/events", nil)
+				req.Header.Set("Accept", "text/event-stream")
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					var dst http.ResponseWriter = rec
+					if mode == "unsupported streaming" {
+						dst = struct{ http.ResponseWriter }{rec}
+					}
+					a.onDirectMessage(dst, req)
+				}()
+
+				if mode == "unsupported streaming" {
+					require.NoError(t, writer.Close())
+					<-done
+					assert.Equal(t, http.StatusInternalServerError, rec.Code)
+					assert.Contains(t, rec.Body.String(), "Streaming unsupported!")
+					return
+				}
+
+				if mode == "timeout before first event" || mode == "retry before first event" {
+					<-done
+					synctest.Wait()
+					if mode == "retry before first event" {
+						assert.Equal(t, int32(2), transport.calls.Load())
+						assert.Equal(t, http.StatusOK, rec.Code)
+						assert.Equal(t, "data: retry\n\n", rec.Body.String())
+						assert.True(t, rec.Flushed)
+					} else {
+						assert.Equal(t, int32(1), transport.calls.Load())
+						assert.Equal(t, http.StatusInternalServerError, rec.Code)
+						assert.Contains(t, rec.Body.String(), "ERR_DIRECT_INVOKE")
+						assert.Contains(t, rec.Body.String(), "context deadline exceeded")
+						assert.Empty(t, rec.Header().Get("X-Stream"))
+					}
+					rec.Flushed = false
+					before := rec.Body.String()
+					_, err = io.WriteString(writer, "data: late\n\n")
+					require.NoError(t, err)
+					synctest.Wait()
+					assert.Equal(t, before, rec.Body.String())
+					assert.False(t, rec.Flushed)
+					return
+				}
+
+				if mode == "empty" {
+					require.NoError(t, writer.Close())
+					<-done
+					assert.Equal(t, http.StatusOK, rec.Code)
+					assert.Equal(t, "events", rec.Header().Get("X-Stream"))
+					assert.Empty(t, rec.Body.String())
+					return
+				}
+
+				first := "data: first\n\n"
+				if mode == "complete" {
+					first = "data: " + strings.Repeat("x", 8192) + "\n\n"
+				}
+				_, err = io.WriteString(writer, first)
+				require.NoError(t, err)
+				synctest.Wait()
+				require.True(t, rec.Flushed)
+				require.Equal(t, first, rec.Body.String())
+				require.Equal(t, "events", rec.Header().Get("X-Stream"))
+				if mode == "complete" {
+					require.NoError(t, writer.Close())
+					<-done
+					assert.Equal(t, first, rec.Body.String())
+					return
+				}
+
+				// The channel is blocked reading the next event when the handler returns.
+				before := time.Now()
+				if mode == "cancel" {
+					cancel()
+				}
+				<-done
+				if mode == "cancel" {
+					assert.Equal(t, time.Duration(0), time.Since(before))
+				}
+				synctest.Wait()
+				rec.Flushed = false
+				_, err = io.WriteString(writer, "data: late\n\n")
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				synctest.Wait()
+				assert.Equal(t, first, rec.Body.String())
+				assert.False(t, rec.Flushed)
+			})
+		})
+	}
+}
+
+func TestDirectMessageSSEUpstreamFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		streamed bool
+	}{
+		{name: "streamed request", streamed: true},
+		{name: "oversized error response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testResiliency.DeepCopy()
+			app := cfg.Spec.Targets.Apps["circuitBreakerApp"]
+			app.Retry = ""
+			app.Timeout = ""
+			cfg.Spec.Targets.Apps["circuitBreakerApp"] = app
+			dm := new(daprt.MockDirectMessaging)
+			a := &api{
+				directMessaging:    dm,
+				maxRequestBodySize: 3,
+				universal: universal.New(universal.Options{
+					CompStore:  compstore.New(),
+					Resiliency: resiliency.FromConfigurations(logger.NewLogger("test"), cfg),
+				}),
+			}
+			const path = "/v1.0/invoke/circuitBreakerApp/method/events"
+			// Five consecutive failures trip simpleCB. The writer cannot flush SSE.
+			for range 5 {
+				dm.On("Invoke", mock.Anything, "circuitBreakerApp", mock.Anything).
+					Return(getFakeDirectMessageResponseWithStatusCode(http.StatusServiceUnavailable), nil).Once()
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Header.Set("Accept", "text/event-stream")
+				if tc.streamed {
+					req.ContentLength = -1
+				}
+				rec := httptest.NewRecorder()
+				a.onDirectMessage(struct{ http.ResponseWriter }{rec}, req)
+				assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+				assert.Equal(t, "fakeDirectMessageResponse", rec.Body.String())
+			}
+			dm.On("Invoke", mock.Anything, "circuitBreakerApp", mock.Anything).
+				Return(getFakeDirectMessageResponse(), nil).Maybe()
+			probe := httptest.NewRecorder()
+			a.onDirectMessage(probe, httptest.NewRequest(http.MethodGet, path, nil))
+			assert.Equal(t, http.StatusInternalServerError, probe.Code)
+			dm.AssertNumberOfCalls(t, "Invoke", 5)
+		})
+	}
+}
+
+func TestDirectMessageResponseLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+		retry   bool
+		sse     bool
+	}{
+		{name: "client cancellation"},
+		{name: "policy timeout", timeout: true},
+		{name: "timeout after first write with retry", timeout: true, retry: true},
+		{name: "server-sent events", sse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Use a real policy timeout while the response body is blocked.
+				cfg := testResiliency.DeepCopy()
+				app := cfg.Spec.Targets.Apps["failingApp"]
+				app.Retry = ""
+				if tc.retry {
+					app.Retry = "singleRetry"
+				}
+				cfg.Spec.Targets.Apps["failingApp"] = app
+				policy := resiliency.FromConfigurations(logger.NewLogger("test"), cfg)
+
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				dm := new(daprt.MockDirectMessaging)
+				dm.On("Invoke", mock.Anything, "failingApp", mock.Anything).
+					Return(getFakeDirectMessageResponse().WithRawData(reader), nil).Once()
+				dm.On("Invoke", mock.Anything, "failingApp", mock.Anything).
+					Return(getFakeDirectMessageResponse(), nil).Maybe()
+				a := &api{
+					directMessaging: dm,
+					universal: universal.New(universal.Options{
+						CompStore:  compstore.New(),
+						Resiliency: policy,
+					}),
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1.0/invoke/failingApp/method/test", nil)
+				if tc.sse {
+					req.Header.Set("Accept", "text/event-stream")
+				}
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					a.onDirectMessage(rec, req)
+				}()
+
+				_, err := writer.Write([]byte("first"))
+				require.NoError(t, err)
+				synctest.Wait()
+				require.True(t, rec.Flushed)
+				require.Equal(t, "first", rec.Body.String())
+
+				// The handler must return even while the next read is blocked.
+				if !tc.timeout {
+					cancel()
+				}
+				<-done
+				dm.AssertNumberOfCalls(t, "Invoke", 1)
+				rec.Flushed = false
+				_, err = writer.Write([]byte("late"))
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				synctest.Wait()
+				assert.Equal(t, "first", rec.Body.String())
+				assert.False(t, rec.Flushed)
+			})
+		})
+	}
+}
+
+// Pause between observing cancellation and claiming the response.
+type pausedAttempt struct {
+	context.Context
+	checked chan struct{}
+	resume  chan struct{}
+}
+
+func (c *pausedAttempt) Err() error {
+	err := c.Context.Err()
+	close(c.checked)
+	<-c.resume
+	return err
+}
+
+func TestInvocationResponseWriterRetryDuringStart(t *testing.T) {
+	rec := httptest.NewRecorder()
+	stream := &invocationResponseWriter{ResponseWriter: rec}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	attempt := &pausedAttempt{ctx, make(chan struct{}), make(chan struct{})}
+	started := make(chan error, 1)
+	go func() {
+		started <- stream.StartSSE(attempt, func(http.Header) {}, []byte("data: first\n\n"))
+	}()
+	<-attempt.checked
+	cancel()
+
+	// An immediate retry must wait for the previous attempt's decision.
+	go func() { close(attempt.resume) }()
+	assert.False(t, stream.pending())
+	require.NoError(t, <-started)
+	assert.Equal(t, "data: first\n\n", rec.Body.String())
+	assert.True(t, rec.Flushed)
+}
+
+func TestInvocationResponseWriterClose(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		name := "before start"
+		if started {
+			name = "after successful retry"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				stream := &invocationResponseWriter{ResponseWriter: w}
+				if started {
+					err := stream.StartSSE(r.Context(), func(h http.Header) { h.Set("Content-Type", "text/event-stream") }, []byte("data: retry\n\n"))
+					assert.NoError(t, err)
+				}
+
+				// The expired attempt reaches EOF while the handler is finishing.
+				ctx, cancel := context.WithCancel(r.Context())
+				cancel()
+				attempt := &pausedAttempt{ctx, make(chan struct{}), make(chan struct{})}
+				done := make(chan error, 1)
+				go func() {
+					done <- stream.StartSSE(attempt, func(http.Header) {}, nil)
+				}()
+				<-attempt.checked
+				go func() { close(attempt.resume) }()
+				if !stream.close() {
+					http.Error(w, "invocation timed out", http.StatusGatewayTimeout)
+				}
+				assert.ErrorIs(t, <-done, context.Canceled)
+			}))
+			defer server.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+			require.NoError(t, err)
+			resp, err := server.Client().Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			if started {
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				assert.Equal(t, "data: retry\n\n", string(body))
+			} else {
+				assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+				assert.Equal(t, "invocation timed out\n", string(body))
+			}
+		})
+	}
+}
+
+type blockingFlushWriter struct {
+	*httptest.ResponseRecorder
+	deadline chan struct{}
+	resume   chan struct{}
+	cleared  bool
+}
+
+func (w *blockingFlushWriter) SetWriteDeadline(deadline time.Time) error {
+	if deadline.IsZero() {
+		w.cleared = true
+	} else if !deadline.After(time.Now()) {
+		close(w.deadline)
+	}
+	return nil
+}
+
+func (w *blockingFlushWriter) Flush() {
+	select {
+	case <-w.resume:
+	case <-w.deadline:
+	}
+	w.ResponseRecorder.Flush()
+}
+
+func TestInvocationResponseWriterFinishingFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &blockingFlushWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			deadline:         make(chan struct{}),
+			resume:           make(chan struct{}),
+		}
+		stream := &invocationResponseWriter{ResponseWriter: rec}
+		require.NoError(t, stream.StartSSE(t.Context(), func(http.Header) {}, nil))
+		go stream.Flush()
+		synctest.Wait()
+		time.AfterFunc(time.Millisecond, func() { close(rec.resume) })
+		before := time.Now()
+		require.True(t, stream.close())
+		assert.Equal(t, time.Millisecond, time.Since(before))
+		assert.True(t, rec.Flushed)
+		assert.False(t, rec.cleared)
+	})
+}
+
+func TestInvocationResponseWriterCloseDuringFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &blockingFlushWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			deadline:         make(chan struct{}),
+		}
+		stream := &invocationResponseWriter{ResponseWriter: rec}
+		require.NoError(t, stream.StartSSE(t.Context(), func(http.Header) {}, nil))
+		go stream.Flush()
+		synctest.Wait()
+
+		// Closing the writer must unblock the in-flight flush and wait for it.
+		before := time.Now()
+		require.True(t, stream.close())
+		assert.Equal(t, 10*time.Millisecond, time.Since(before))
+		require.True(t, rec.cleared)
+		require.True(t, rec.Flushed)
+		rec.Flushed = false
+		stream.Flush()
+		assert.False(t, rec.Flushed)
+	})
 }
 
 func TestPathHasPrefix(t *testing.T) {
