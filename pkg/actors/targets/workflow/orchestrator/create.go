@@ -183,8 +183,7 @@ func (o *orchestrator) createIfCompleted(ctx context.Context, rs *backend.Workfl
 		if err := o.signAndSaveState(ctx, state); err != nil {
 			return err
 		}
-		started := o.getExecutionStartedEvent(state)
-		return o.assertParentNotifyReminder(started.GetName(), started.GetPriority())
+		return o.assertParentNotifyReminder(o.getExecutionStartedEvent(state).GetName())
 	}
 	// A later execution of the parent the completion is owed to (it continued
 	// as new) drops that completion as a straggler, so its create is the

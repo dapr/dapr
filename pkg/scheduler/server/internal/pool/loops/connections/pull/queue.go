@@ -131,13 +131,9 @@ func weightOf(req *loops.TriggerRequest) uint64 {
 	return uint64(w)
 }
 
-// instanceKey is the workflow instance a trigger belongs to. A workflow
-// actor ID is the instance ID. An activity actor ID is
+// instanceKey is the workflow instance ID in an activity actor ID
 // "<instanceID>::<taskID>::<generation>". Any other actor ID is its own key.
-func instanceKey(actorType, actorID string) string {
-	if isWorkflowType(actorType) {
-		return actorID
-	}
+func instanceKey(actorID string) string {
 	if i := strings.LastIndex(actorID, "::"); i >= 0 {
 		if j := strings.LastIndex(actorID[:i], "::"); j >= 0 {
 			return actorID[:j]
@@ -179,7 +175,7 @@ func (q *queue) enqueue(req *loops.TriggerRequest, admitted bool) (evicted *loop
 		lv.names[name] = f
 	}
 	f.weight = weightOf(req)
-	inst := instanceKey(meta.GetTarget().GetActor().GetType(), meta.GetTarget().GetActor().GetId())
+	inst := instanceKey(meta.GetTarget().GetActor().GetId())
 	if _, ok := f.groups[inst]; !ok {
 		f.ring = append(f.ring, inst)
 	}

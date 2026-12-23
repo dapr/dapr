@@ -52,8 +52,12 @@ var priorityLevels = map[string]schedulerv1pb.PriorityLevel{
 // priorityOf is this app's entry, else what the caller sent, else the default.
 func (f *factory) priorityOf(md map[string]*internalsv1pb.ListStringValue, activityName *string) priority {
 	level, weight := sentPriority(md)
-	if f.receivedPriority != nil && activityName != nil {
-		level, weight = f.receivedPriority(*activityName, level, weight)
+	if f.receivedPriority != nil {
+		var name string
+		if activityName != nil {
+			name = *activityName
+		}
+		level, weight = f.receivedPriority(name, level, weight)
 	}
 	return priority{level: priorityLevels[level], weight: weight}
 }
