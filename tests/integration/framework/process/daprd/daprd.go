@@ -379,6 +379,13 @@ func (d *Daprd) GRPCClient(t *testing.T, ctx context.Context) rtv1.DaprClient {
 // with a Sentry-issued identity for appID in namespace, otherwise plaintext.
 func (d *Daprd) InternalGRPCClient(t *testing.T, ctx context.Context, sen *sentry.Sentry, appID, namespace string) internalv1pb.ServiceInvocationClient {
 	t.Helper()
+	return internalv1pb.NewServiceInvocationClient(d.InternalGRPCConn(t, ctx, sen, appID, namespace))
+}
+
+// InternalGRPCConn returns a connection to the daprd internal gRPC server,
+// with the identity InternalGRPCClient describes.
+func (d *Daprd) InternalGRPCConn(t *testing.T, ctx context.Context, sen *sentry.Sentry, appID, namespace string) *grpc.ClientConn {
+	t.Helper()
 
 	dialOpt := grpc.WithTransportCredentials(insecure.NewCredentials())
 	if sen != nil {
@@ -412,7 +419,7 @@ func (d *Daprd) InternalGRPCClient(t *testing.T, ctx context.Context, sen *sentr
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 
-	return internalv1pb.NewServiceInvocationClient(conn)
+	return conn
 }
 
 func (d *Daprd) AppID() string {
@@ -626,6 +633,14 @@ type MetadataActorRuntime struct {
 	HostReady     bool                               `json:"hostReady"`
 	Placement     string                             `json:"placement"`
 	ActiveActors  []*MetadataActorRuntimeActiveActor `json:"activeActors"`
+	StateStores   []*MetadataActorRuntimeStateStore  `json:"stateStores"`
+}
+
+type MetadataActorRuntimeStateStore struct {
+	Name       string   `json:"name"`
+	ActorTypes []string `json:"actorTypes"`
+	Usable     bool     `json:"usable"`
+	Error      string   `json:"error,omitempty"`
 }
 
 type MetadataWorkflows struct {

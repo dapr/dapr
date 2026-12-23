@@ -46,13 +46,14 @@ type streamer struct {
 
 	// addr is the address of the scheduler this stream is connected to.
 	addr string
-	// pull is set when this sidecar pull-dispatches activities of
-	// pullActorType and every scheduler supports it. A pull-flagged job then
-	// executes here, and only then: the scheduler falls back to regular
-	// routing when no sidecar offers slots, and that delivery must forward to
-	// the placement owner like any other reminder.
+	// pull is nil unless every scheduler supports pull. A pull-flagged job
+	// can still arrive by regular routing and must go to the placement owner.
 	pull          *Pull
 	pullActorType string
+	// supportsPullSlots is true when every scheduler supports pull dispatch.
+	// Only such a scheduler knows the NO_CAPACITY result status: an older one
+	// closes the stream on it.
+	supportsPullSlots bool
 
 	// pullCh carries pull messages to outgoing, which reports whether Send
 	// succeeded. done is closed when outgoing stops sending.
@@ -102,19 +103,15 @@ func (s *streamer) isPull(job *schedulerv1pb.WatchJobsResponse) bool {
 		job.GetMetadata().GetTarget().GetActor().GetType() == s.pullActorType
 }
 
-// pullReportInterval is how often the reporting stream repeats the free slots
-// when nothing changed. The scheduler overwrites its count with a stream's
-// initial request and zeroes it on a refusal, and neither is ordered with the
-// reports of another stream, so a stale value can land last. The repeat
+// pullReportInterval is how often the reporting stream repeats the free
+// slots. A stale count from another stream can land last, and the repeat
 // bounds how long work then stays parked.
 const pullReportInterval = 5 * time.Second
 
 // reportPull sends the results of pull reminders that finished while no
-// stream to this scheduler was connected, then reports free slots on every
-// change, and every pullReportInterval, while this stream is the scheduler's
-// reporting stream. Every change is sent even when the count looks the same:
-// the scheduler takes a slot off its count for each delivery, and an activity
-// that starts and finishes between two reports must still give it back.
+// stream to this scheduler was connected, then reports free slots. Every change
+// is sent even when the count looks the same, so a delivery that starts and
+// finishes between two reports still gives its slot back.
 func (s *streamer) reportPull(ctx context.Context) error {
 	if !s.pull.flush(s) {
 		return nil
@@ -265,7 +262,7 @@ func (s *streamer) handleJob(ctx context.Context, job *schedulerv1pb.WatchJobsRe
 			return schedulerv1pb.WatchJobsRequestResultStatus_SUCCESS
 		}
 
-		if errors.Is(err, actorerrors.ErrNoCapacity) {
+		if s.supportsPullSlots && errors.Is(err, actorerrors.ErrNoCapacity) {
 			log.Debugf("Refused pull reminder %s for actor %s: %s", job.GetName(), t.Actor.GetId(), err)
 			return schedulerv1pb.WatchJobsRequestResultStatus_NO_CAPACITY
 		}

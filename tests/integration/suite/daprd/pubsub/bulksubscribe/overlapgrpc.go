@@ -43,19 +43,26 @@ type overlapGRPC struct {
 	broker *broker.Broker
 	sub    *subscriber.Subscriber
 	calls  atomic.Int32
+	// release lets go of the first attempt once the test is over.
+	release chan struct{}
 }
 
 func (o *overlapGRPC) Setup(t *testing.T) []framework.Option {
 	frameworkos.SkipWindows(t)
 
 	o.broker = broker.New(t)
+	o.release = make(chan struct{})
 	o.sub = subscriber.New(t,
-		subscriber.WithBulkStatusFn(func(ctx context.Context, ids []string) map[string]rtv1.TopicEventResponse_TopicEventResponseStatus {
+		subscriber.WithBulkStatusFn(func(_ context.Context, ids []string) map[string]rtv1.TopicEventResponse_TopicEventResponseStatus {
 			switch o.calls.Add(1) {
 			case 1:
-				// Hold the first attempt until daprd gives up on it.
+				// Hold the first attempt well past daprd giving up on it. Do not
+				// return when ctx is done: it carries daprd's deadline, and a
+				// success answered as it expires can reach daprd before its own
+				// timer fires, which is the delivery succeeding and not a
+				// timeout.
 				select {
-				case <-ctx.Done():
+				case <-o.release:
 				case <-time.After(10 * time.Second):
 				}
 			case 2:
@@ -112,6 +119,8 @@ spec:
 }
 
 func (o *overlapGRPC) Run(t *testing.T, ctx context.Context) {
+	defer close(o.release)
+
 	o.daprd.WaitUntilRunning(t, ctx)
 
 	ids := []string{"e0", "e1", "e2", "e3"}

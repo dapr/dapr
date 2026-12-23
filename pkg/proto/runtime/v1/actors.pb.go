@@ -1696,7 +1696,6 @@ type SubscribeActorEventsRequestAlpha1 struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to RequestType:
-	//
 	//	*SubscribeActorEventsRequestAlpha1_InitialRequest
 	//	*SubscribeActorEventsRequestAlpha1_InvokeResponse
 	//	*SubscribeActorEventsRequestAlpha1_ReminderResponse
@@ -2200,7 +2199,6 @@ type SubscribeActorEventsResponseAlpha1 struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to ResponseType:
-	//
 	//	*SubscribeActorEventsResponseAlpha1_InitialResponse
 	//	*SubscribeActorEventsResponseAlpha1_InvokeRequest
 	//	*SubscribeActorEventsResponseAlpha1_ReminderRequest

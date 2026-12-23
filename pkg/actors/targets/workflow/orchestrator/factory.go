@@ -32,6 +32,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
 	"github.com/dapr/dapr/pkg/resiliency"
@@ -92,8 +93,7 @@ type Options struct {
 	// bounded by ctx.
 	Detached *detached.Runner
 
-	// ActivityPriority returns an activity's level name and weight. Nil means none.
-	ActivityPriority func(workflowName, activityName string) (string, uint32)
+	Priority *config.WorkflowSpec
 }
 
 type factory struct {
@@ -117,7 +117,7 @@ type factory struct {
 
 	scheduler todo.WorkflowScheduler
 
-	deactivateCh  chan *orchestrator
+	deactivateCh  chan deactivateReq
 	deactivateCtx context.Context
 
 	// fastPath and the wake* fields drive the detached local wake goroutines
@@ -127,13 +127,13 @@ type factory struct {
 	// recreates the context for subsequent activations. wakeLock serializes
 	// spawns against that cancel/recreate cycle so the WaitGroup Add never races
 	// the Wait.
-	fastPath         bool
-	fallback         func() bool
-	activityPriority func(workflowName, activityName string) (string, uint32)
-	wakeLock         sync.Mutex
-	wakeCtx          context.Context
-	wakeCancel       context.CancelFunc
-	wakeWG           sync.WaitGroup
+	fastPath   bool
+	fallback   func() bool
+	priority   *config.WorkflowSpec
+	wakeLock   sync.Mutex
+	wakeCtx    context.Context
+	wakeCancel context.CancelFunc
+	wakeWG     sync.WaitGroup
 
 	// In-place drive retry schedule; nil selects the default jittered
 	// schedule. A field only so unit tests can compress it per factory.
@@ -183,7 +183,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		return nil, err
 	}
 
-	deactivateCh := make(chan *orchestrator, 1024)
+	deactivateCh := make(chan deactivateReq, 1024)
 
 	wakeCtx, wakeCancel := context.WithCancel(context.Background())
 
@@ -218,7 +218,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		deactivateCh:           deactivateCh,
 		fastPath:               opts.FastPath,
 		fallback:               opts.Fallback,
-		activityPriority:       opts.ActivityPriority,
+		priority:               opts.Priority,
 		reaperScanInterval:     reaperScanInterval,
 		reaperIdleTTL:          reaperIdleTTL,
 		deactivateCtx:          ctx,
@@ -238,8 +238,8 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 				select {
 				case <-ctx.Done():
 					return
-				case orchestrator := <-deactivateCh:
-					orchestrator.Deactivate(ctx)
+				case req := <-deactivateCh:
+					req.o.deactivateWithReason(ctx, req.reason)
 				}
 			}
 		})
@@ -288,6 +288,7 @@ func (f *factory) initOrchestrator(o any, actorID string) *orchestrator {
 	// missing-key tampering.
 	or.signing = &signing.Signing{
 		Signer:            f.signer,
+		AppID:             f.appID,
 		Namespace:         f.namespace,
 		ActorID:           actorID,
 		ActorType:         f.actorType,
@@ -303,6 +304,15 @@ func (f *factory) initOrchestrator(o any, actorID string) *orchestrator {
 		ActorTypeBuilder:      f.actorTypeBuilder,
 		Signer:                f.signer,
 		FailChildWorkflowTask: or.failChildWorkflowTask,
+	}
+
+	or.ordering = &ordering.Ordering{
+		ActorID:      actorID,
+		ActorType:    f.actorTypeBuilder.Ordering(f.appID),
+		Router:       f.router,
+		Detached:     f.detached,
+		Save:         or.signAndSaveState,
+		ArmDoneRetry: or.assertParentNotifyReminder,
 	}
 
 	// Reset the cache state to force a reload from the state store
@@ -347,6 +357,13 @@ func (f *factory) HaltAll(ctx context.Context) error {
 	}
 
 	return errors.Join(errs.Slice()...)
+}
+
+// DeactivateAll halts every actor as HaltAll does. HaltAll records no
+// rebalance and leaves the factory serving, so it is also how this factory
+// deactivates the actors of a type which stays hosted.
+func (f *factory) DeactivateAll(ctx context.Context) error {
+	return f.HaltAll(ctx)
 }
 
 // CancelWakes cancels the detached local wakes as HaltAll does, without
@@ -405,13 +422,18 @@ func (f *factory) Len() int {
 	return count
 }
 
-func (f *factory) deactivate(orchestrator *orchestrator) {
+type deactivateReq struct {
+	o      *orchestrator
+	reason deactivationReason
+}
+
+func (f *factory) deactivate(orchestrator *orchestrator, reason deactivationReason) {
 	if !orchestrator.closed.CompareAndSwap(false, true) {
 		return
 	}
 
 	select {
-	case f.deactivateCh <- orchestrator:
+	case f.deactivateCh <- deactivateReq{o: orchestrator, reason: reason}:
 	case <-f.deactivateCtx.Done():
 	}
 }
@@ -435,7 +457,7 @@ func (f *factory) reapIdle(ctx context.Context) {
 			// refreshed on the next lock acquisition.
 			if o.lastActive.Load() < cutoff && !o.driveRunning.Load() && o.inTurn.Load() == 0 {
 				log.Debugf("Workflow actor '%s': reaping idle actor", o.actorID)
-				f.deactivate(o)
+				f.deactivate(o, deactivationReasonActorLifecycle)
 			}
 			return true
 		})

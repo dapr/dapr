@@ -1,0 +1,170 @@
+diff --git a/tests/integration/framework/process/workflow/workflow.go b/tests/integration/framework/process/workflow/workflow.go
+index fe1214c..2b2c522 100644
+--- a/tests/integration/framework/process/workflow/workflow.go
++++ b/tests/integration/framework/process/workflow/workflow.go
+@@ -506,13 +506,13 @@ func (w *Workflow) Signing() bool {
+ }
+ 
+ // ActorTypesCount returns the number of actor types a daprd in this workflow
+-// registers when a worker is connected: workflow, activity and retentioner,
+-// plus the executor rendezvous type in clustered deployment mode.
++// registers when a worker is connected: workflow, activity, retentioner and
++// ordering, plus the executor rendezvous type in clustered deployment mode.
+ func (w *Workflow) ActorTypesCount() int {
+ 	if w.clustered {
+-		return 4
++		return 5
+ 	}
+-	return 3
++	return 4
+ }
+ 
+ func (w *Workflow) Dapr() *daprd.Daprd {
+diff --git a/tests/integration/suite/actors/metadata/workflows.go b/tests/integration/suite/actors/metadata/workflows.go
+index 87eb4b2..a97eafd 100644
+--- a/tests/integration/suite/actors/metadata/workflows.go
++++ b/tests/integration/suite/actors/metadata/workflows.go
+@@ -116,6 +116,10 @@ func (w *workflows) Run(t *testing.T, ctx context.Context) {
+ 			Type:  "dapr.internal.default." + w.workflow.Dapr().AppID() + ".retentioner",
+ 			Count: 0,
+ 		},
++		{
++			Type:  "dapr.internal.default." + w.workflow.Dapr().AppID() + ".ordering",
++			Count: 0,
++		},
+ 		{
+ 			Type:  "myactortype",
+ 			Count: 2,
+diff --git a/tests/integration/suite/daprd/placement/cluster/workflow.go b/tests/integration/suite/daprd/placement/cluster/workflow.go
+index b872397..99999dd 100644
+--- a/tests/integration/suite/daprd/placement/cluster/workflow.go
++++ b/tests/integration/suite/daprd/placement/cluster/workflow.go
+@@ -95,6 +95,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 			Namespace: "default",
+ 			Entities: []string{
+ 				"dapr.internal.default." + w.daprd1.AppID() + ".activity",
++				"dapr.internal.default." + w.daprd1.AppID() + ".ordering",
+ 				"dapr.internal.default." + w.daprd1.AppID() + ".retentioner",
+ 				"dapr.internal.default." + w.daprd1.AppID() + ".workflow",
+ 			},
+@@ -124,6 +125,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 			Namespace: "default",
+ 			Entities: []string{
+ 				"dapr.internal.default." + w.daprd2.AppID() + ".activity",
++				"dapr.internal.default." + w.daprd2.AppID() + ".ordering",
+ 				"dapr.internal.default." + w.daprd2.AppID() + ".retentioner",
+ 				"dapr.internal.default." + w.daprd2.AppID() + ".workflow",
+ 			},
+@@ -158,6 +160,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 				Namespace: "default",
+ 				Entities: []string{
+ 					"dapr.internal.default." + w.daprd2.AppID() + ".activity",
++					"dapr.internal.default." + w.daprd2.AppID() + ".ordering",
+ 					"dapr.internal.default." + w.daprd2.AppID() + ".retentioner",
+ 					"dapr.internal.default." + w.daprd2.AppID() + ".workflow",
+ 				},
+diff --git a/tests/integration/suite/daprd/placement/disstimeout/workflow.go b/tests/integration/suite/daprd/placement/disstimeout/workflow.go
+index 7f521e4..09410dd 100644
+--- a/tests/integration/suite/daprd/placement/disstimeout/workflow.go
++++ b/tests/integration/suite/daprd/placement/disstimeout/workflow.go
+@@ -89,6 +89,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 		}
+ 		assert.ElementsMatch(c, []string{
+ 			"dapr.internal.default." + appID + ".activity",
++			"dapr.internal.default." + appID + ".ordering",
+ 			"dapr.internal.default." + appID + ".retentioner",
+ 			"dapr.internal.default." + appID + ".workflow",
+ 			"myactor",
+diff --git a/tests/integration/suite/daprd/placement/multiple/actors.go b/tests/integration/suite/daprd/placement/multiple/actors.go
+index 166df05..13f1f0e 100644
+--- a/tests/integration/suite/daprd/placement/multiple/actors.go
++++ b/tests/integration/suite/daprd/placement/multiple/actors.go
+@@ -105,6 +105,7 @@ func (a *actors) Run(t *testing.T, ctx context.Context) {
+ 	expHosts[0].Entities = []string{
+ 		"abc",
+ 		"dapr.internal.default." + a.actors[0].Daprd().AppID() + ".activity",
++		"dapr.internal.default." + a.actors[0].Daprd().AppID() + ".ordering",
+ 		"dapr.internal.default." + a.actors[0].Daprd().AppID() + ".retentioner",
+ 		"dapr.internal.default." + a.actors[0].Daprd().AppID() + ".workflow",
+ 		"def",
+diff --git a/tests/integration/suite/daprd/placement/multiple/workflow.go b/tests/integration/suite/daprd/placement/multiple/workflow.go
+index 3c8ef05..7b1125d 100644
+--- a/tests/integration/suite/daprd/placement/multiple/workflow.go
++++ b/tests/integration/suite/daprd/placement/multiple/workflow.go
+@@ -97,6 +97,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 	require.NoError(t, client1.StartWorker(cctx1, dworkflow.NewRegistry()))
+ 	expHosts[0].Entities = []string{
+ 		"dapr.internal.default." + w.actors1.Daprd().AppID() + ".activity",
++		"dapr.internal.default." + w.actors1.Daprd().AppID() + ".ordering",
+ 		"dapr.internal.default." + w.actors1.Daprd().AppID() + ".retentioner",
+ 		"dapr.internal.default." + w.actors1.Daprd().AppID() + ".workflow",
+ 		"mytype",
+@@ -110,6 +111,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 	require.NoError(t, client2.StartWorker(cctx2, dworkflow.NewRegistry()))
+ 	expHosts[1].Entities = []string{
+ 		"dapr.internal.default." + w.actors2.Daprd().AppID() + ".activity",
++		"dapr.internal.default." + w.actors2.Daprd().AppID() + ".ordering",
+ 		"dapr.internal.default." + w.actors2.Daprd().AppID() + ".retentioner",
+ 		"dapr.internal.default." + w.actors2.Daprd().AppID() + ".workflow",
+ 		"mytype",
+diff --git a/tests/integration/suite/daprd/placement/notypes/workflow.go b/tests/integration/suite/daprd/placement/notypes/workflow.go
+index 95465a8..6123dcd 100644
+--- a/tests/integration/suite/daprd/placement/notypes/workflow.go
++++ b/tests/integration/suite/daprd/placement/notypes/workflow.go
+@@ -86,6 +86,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 				Namespace: "default",
+ 				Entities: []string{
+ 					"dapr.internal.default." + w.actors.Daprd().AppID() + ".activity",
++					"dapr.internal.default." + w.actors.Daprd().AppID() + ".ordering",
+ 					"dapr.internal.default." + w.actors.Daprd().AppID() + ".retentioner",
+ 					"dapr.internal.default." + w.actors.Daprd().AppID() + ".workflow",
+ 				},
+diff --git a/tests/integration/suite/daprd/placement/single/actors.go b/tests/integration/suite/daprd/placement/single/actors.go
+index 4cacd58..1981090 100644
+--- a/tests/integration/suite/daprd/placement/single/actors.go
++++ b/tests/integration/suite/daprd/placement/single/actors.go
+@@ -86,6 +86,7 @@ func (a *actors) Run(t *testing.T, ctx context.Context) {
+ 	expHosts[0].Entities = []string{
+ 		"abc",
+ 		"dapr.internal.default." + a.actors.Daprd().AppID() + ".activity",
++		"dapr.internal.default." + a.actors.Daprd().AppID() + ".ordering",
+ 		"dapr.internal.default." + a.actors.Daprd().AppID() + ".retentioner",
+ 		"dapr.internal.default." + a.actors.Daprd().AppID() + ".workflow",
+ 		"def",
+diff --git a/tests/integration/suite/daprd/placement/single/workflow.go b/tests/integration/suite/daprd/placement/single/workflow.go
+index bdada43..b0b3a71 100644
+--- a/tests/integration/suite/daprd/placement/single/workflow.go
++++ b/tests/integration/suite/daprd/placement/single/workflow.go
+@@ -78,6 +78,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
+ 
+ 	expTable.Tables["default"].Hosts[0].Entities = []string{
+ 		"dapr.internal.default." + w.actors.Daprd().AppID() + ".activity",
++		"dapr.internal.default." + w.actors.Daprd().AppID() + ".ordering",
+ 		"dapr.internal.default." + w.actors.Daprd().AppID() + ".retentioner",
+ 		"dapr.internal.default." + w.actors.Daprd().AppID() + ".workflow",
+ 		"mytype",
+diff --git a/tests/integration/suite/daprd/workflow/accesspolicy/reservedactortype.go b/tests/integration/suite/daprd/workflow/accesspolicy/reservedactortype.go
+index fbe0887..dff1b7a 100644
+--- a/tests/integration/suite/daprd/workflow/accesspolicy/reservedactortype.go
++++ b/tests/integration/suite/daprd/workflow/accesspolicy/reservedactortype.go
+@@ -97,6 +97,7 @@ func (r *reservedactortype) Run(t *testing.T, ctx context.Context) {
+ 		"dapr.internal.default.reserved-app.workflow",
+ 		"dapr.internal.default.reserved-app.activity",
+ 		"dapr.internal.default.reserved-app.executor",
++		"dapr.internal.default.reserved-app.ordering",
+ 	} {
+ 		t.Run(actorType, func(t *testing.T) {
+ 			t.Run("gRPC InvokeActor is denied", func(t *testing.T) {
+diff --git a/tests/integration/suite/daprd/workflow/delstate.go b/tests/integration/suite/daprd/workflow/delstate.go
+index 3ea6e9f..bafcf2b 100644
+--- a/tests/integration/suite/daprd/workflow/delstate.go
++++ b/tests/integration/suite/daprd/workflow/delstate.go
+@@ -100,7 +100,7 @@ func (d *delstate) Run(t *testing.T, ctx context.Context) {
+ 	require.NoError(t, cl.StartWorker(ctx, reg))
+ 
+ 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+-		assert.Len(c, d.daprd2.GetMetadata(t, ctx).ActorRuntime.ActiveActors, 3)
++		assert.Len(c, d.daprd2.GetMetadata(t, ctx).ActorRuntime.ActiveActors, 4)
+ 		assert.GreaterOrEqual(c, here.Load(), int64(2))
+ 	}, time.Second*10, time.Millisecond*10)
+ 

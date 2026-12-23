@@ -31,11 +31,22 @@ import (
 	"github.com/dapr/dapr/utils"
 )
 
+// maxRequestBodyBytes is the largest AdmissionReview the webhook buffers. The
+// API server rejects objects larger than 3 MiB, so a review fits comfortably;
+// this is the same limit controller-runtime applies to its admission webhooks.
+const maxRequestBodyBytes = 7 << 20
+
 func (i *injector) handleRequest(w http.ResponseWriter, r *http.Request) {
 	RecordSidecarInjectionRequestsCount()
 
-	body, err := readRequestBody(r)
+	body, err := readRequestBody(w, r)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			log.Errorf("Request body too large: %v", err)
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		log.Error("Empty body")
 		http.Error(w, "empty body", http.StatusBadRequest)
 		return
@@ -81,15 +92,19 @@ func (i *injector) handleRequest(w http.ResponseWriter, r *http.Request) {
 	i.writeAdmissionResponse(w, ar, gvk, patchOps, err)
 }
 
-// readRequestBody reads the full request body and returns it. Returns an error
-// if the body is nil, unreadable, or empty.
-func readRequestBody(r *http.Request) ([]byte, error) {
+// readRequestBody reads the full request body, up to maxRequestBodyBytes, and
+// returns it. Returns an error if the body is nil, unreadable, or empty, and an
+// *http.MaxBytesError if it is larger than maxRequestBodyBytes.
+func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if r.Body == nil {
 		return nil, errors.New("empty body")
 	}
 	defer r.Body.Close()
-	body, err := io.ReadAll(r.Body)
-	if err != nil || len(body) == 0 {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) == 0 {
 		return nil, errors.New("empty body")
 	}
 	return body, nil
