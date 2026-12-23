@@ -102,10 +102,13 @@ func (d *disseminator) completePendingHalts(ctx context.Context) {
 	}
 }
 
-// roundBlocks returns whether a dissemination round in progress blocks the
-// actor type.
+// roundBlocks returns whether a dissemination round in progress, or the round
+// a type of the first v2 report awaits, blocks the actor type.
 func (d *disseminator) roundBlocks(actorType string) bool {
 	if _, ok := d.roundChangedTypes[actorType]; ok {
+		return true
+	}
+	if _, ok := d.awaitingRound[actorType]; ok {
 		return true
 	}
 	for _, r := range d.v2Rounds {
@@ -161,11 +164,15 @@ func (d *disseminator) reloadReminderTypes() {
 }
 
 // pendingTypes returns the actor types whose tables a dissemination round
-// still in progress may change, or all if such a round is the startup
-// snapshot: a v2 round with an empty scope covers every type.
+// still in progress, or the round a type of the first v2 report awaits, may
+// change, or all if such a round is the startup snapshot: a v2 round with an
+// empty scope covers every type.
 func (d *disseminator) pendingTypes() (bool, map[string]struct{}) {
-	pending := make(map[string]struct{}, len(d.roundChangedTypes))
+	pending := make(map[string]struct{}, len(d.roundChangedTypes)+len(d.awaitingRound))
 	for actorType := range d.roundChangedTypes {
+		pending[actorType] = struct{}{}
+	}
+	for actorType := range d.awaitingRound {
 		pending[actorType] = struct{}{}
 	}
 	for _, r := range d.v2Rounds {
@@ -183,6 +190,20 @@ func (d *disseminator) pendingTypes() (bool, map[string]struct{}) {
 }
 
 func (d *disseminator) handleReportHost(report *loops.ReportHost) {
+	// The scheduler answers the first report of a stream with a snapshot of
+	// its tables which leaves out every actor type this report changes, and
+	// places those types in the round which follows. Until that round
+	// completes, they are pending as in a round: their lookups wait instead
+	// of finding no table, the sidecar is not ready, and their remote hosts
+	// are not settled.
+	if d.schedulerPlacement && !d.reported {
+		for _, actorType := range report.Report.ActorTypes {
+			d.awaitingRound[actorType] = struct{}{}
+		}
+		d.inflight.LockTypes(report.Report.ActorTypes)
+	}
+	d.reported = true
+
 	d.streamLoop.Enqueue(&loops.StreamSend{
 		Report: report.Report,
 	})

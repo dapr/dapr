@@ -25,6 +25,8 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
+	"github.com/dapr/dapr/tests/integration/framework/process/exec"
+	"github.com/dapr/dapr/tests/integration/framework/process/logline"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
@@ -39,11 +41,16 @@ func init() {
 // slot are shared between workflow names in proportion to fairness weight.
 type weight struct {
 	workflow *workflow.Workflow
+	logline  *logline.LogLine
 }
 
 func (w *weight) Setup(t *testing.T) []framework.Option {
+	w.logline = logline.New(t, logline.WithCaptureAll())
 	w.workflow = workflow.New(t,
-		workflow.WithDaprdOptions(0, daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
+		workflow.WithDaprdOptions(0, daprd.WithExecOptions(
+			exec.WithStdout(w.logline.Stdout()),
+			exec.WithStderr(w.logline.Stderr()),
+		), daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
 kind: Configuration
 metadata:
   name: turnorderweight
@@ -60,7 +67,7 @@ spec:
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(w.workflow),
+		framework.WithProcesses(w.logline, w.workflow),
 	}
 }
 
@@ -73,6 +80,9 @@ func (w *weight) Run(t *testing.T, ctx context.Context) {
 		holding = make(chan struct{})
 		release = make(chan struct{})
 	)
+	// A failed wait below must not leave hold blocked through teardown.
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
 	registry := w.workflow.Registry()
 	// hold takes the one workflow slot until released.
 	require.NoError(t, registry.AddWorkflowN("hold", func(ctx *task.WorkflowContext) (any, error) {
@@ -115,13 +125,12 @@ func (w *weight) Run(t *testing.T, ctx context.Context) {
 	for i := range 3 {
 		ids = append(ids, start("light", i), start("heavy", i))
 	}
-	// Nothing signals that every start is waiting for the slot, so give them the time.
-	time.Sleep(time.Second * 2)
+	waitQueued(t, w.logline, ids...)
 	lock.Lock()
 	assert.Empty(t, order, "nothing runs while hold has the slot")
 	lock.Unlock()
 
-	close(release)
+	releaseOnce()
 	for range 7 {
 		select {
 		case err := <-errCh:

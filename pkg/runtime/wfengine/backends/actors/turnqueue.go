@@ -87,6 +87,7 @@ func (q *turnQueue) wait(ctx context.Context, wi *backend.WorkflowWorkItem) erro
 	close(q.added)
 	q.added = make(chan struct{})
 	q.lock.Unlock()
+	log.Debugf("%s: turn queued for a workflow slot", wi.InstanceID)
 
 	select {
 	case <-t.taken:
