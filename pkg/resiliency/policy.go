@@ -255,7 +255,9 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 				callerDeadline, ok := callerCtx.Deadline()
 				callerFirst := ok && !deadline.Before(callerDeadline)
 				logTimeout := func() {
-					if callerFirst || callerCtx.Err() != nil {
+					// Once the policy timeout fired, a later cancel by the caller doesn't matter.
+					policyFired := errors.Is(ctx.Err(), context.DeadlineExceeded)
+					if callerFirst || (!policyFired && callerCtx.Err() != nil) {
 						return
 					}
 					def.logTimeout(ctx, timeoutLogged.CompareAndSwap(false, true))

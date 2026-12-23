@@ -361,11 +361,11 @@ func TestPolicyLogsTimeoutCallerGivesUpDuringDisposal(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	var disposed atomic.Bool
+	disposed := make(chan struct{})
 	policy := NewRunnerWithOptions(ctx, r.EndpointPolicy("slow-app", "slow-app:persons/1"), RunnerOpts[string]{
 		Disposer: func(string) {
-			disposed.Store(true)
 			cancel()
+			close(disposed)
 		},
 	})
 	_, err := policy(func(ctx context.Context) (string, error) {
@@ -376,7 +376,37 @@ func TestPolicyLogsTimeoutCallerGivesUpDuringDisposal(t *testing.T) {
 		return "result", NewCodeError(int32(codes.DeadlineExceeded), errors.New("deadline exceeded"))
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.True(t, disposed.Load())
+	// If the operation wakes up after the timeout, it disposes in the background.
+	select {
+	case <-disposed:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the result was not disposed")
+	}
+
+	assert.Equal(t, []logLine{
+		{Level: "warning", Msg: "Resiliency timeout (downstream): operation endpoint[slow-app, slow-app:persons/1] timed out after 50ms (attempt 1)"},
+	}, c.lines(t, true))
+}
+
+// cancelledLateContext reports that the caller cancelled, but never cancels the
+// contexts derived from it, so the policy timeout always fires first.
+type cancelledLateContext struct {
+	context.Context
+}
+
+func (cancelledLateContext) Done() <-chan struct{} { return nil }
+func (cancelledLateContext) Err() error            { return context.Canceled }
+
+func TestPolicyLogsTimeoutCallerCancelsAfterTimeout(t *testing.T) {
+	l, c := newCapturingLogger(t)
+	r := newLogTestResiliency(t, l)
+
+	policy := NewRunner[any](cancelledLateContext{t.Context()}, r.EndpointPolicy("slow-app", "slow-app:persons/1"))
+	_, err := policy(func(ctx context.Context) (any, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	assert.Equal(t, []logLine{
 		{Level: "warning", Msg: "Resiliency timeout (downstream): operation endpoint[slow-app, slow-app:persons/1] timed out after 50ms (attempt 1)"},
