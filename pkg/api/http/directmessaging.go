@@ -288,6 +288,7 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 			// streaming for chunked responses.
 			dst := io.Writer(w)
 			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
 				dst = &flushWriter{w: w, f: f}
 			}
 			_, rErr = io.Copy(dst, reader)

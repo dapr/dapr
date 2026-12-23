@@ -836,6 +836,52 @@ func TestInvokeMethodSSE(t *testing.T) {
 	})
 }
 
+func TestInvokeMethodSSEFlushesHeadersBeforeFirstEvent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	firstFlush := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Test-Header", "ready")
+		w.(http.Flusher).Flush()
+		select {
+		case <-firstFlush:
+			_, _ = io.WriteString(w, "data: hello\n\n")
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	c := Channel{
+		baseAddress: upstream.URL,
+		client:      upstream.Client(),
+		compStore:   compstore.New(),
+		middleware:  httpMiddleware.New().BuildPipelineFromSpec("test", nil),
+	}
+	rec := &flushSignalRecorder{ResponseRecorder: httptest.NewRecorder(), firstFlush: firstFlush}
+	req := invokev1.NewInvokeMethodRequest("method").
+		WithMetadata(map[string][]string{"Accept": {"text/event-stream"}}).
+		WithHTTPExtension(http.MethodGet, "").
+		WithHTTPResponseWriter(rec)
+	defer req.Close()
+
+	resp, err := c.InvokeMethod(ctx, req, "")
+	require.NoError(t, err)
+	require.Nil(t, resp)
+	assert.Equal(t, "ready", rec.Result().Header.Get("X-Test-Header"))
+	assert.Equal(t, "data: hello\n\n", rec.Body.String())
+}
+
+type flushSignalRecorder struct {
+	*httptest.ResponseRecorder
+	firstFlush chan struct{}
+	once       sync.Once
+}
+
+func (r *flushSignalRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	r.once.Do(func() { close(r.firstFlush) })
+}
+
 func TestAppToken(t *testing.T) {
 	t.Run("token present", func(t *testing.T) {
 		ctx := t.Context()
