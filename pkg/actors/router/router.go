@@ -540,7 +540,7 @@ func (r *router) callRemoteActorStream(ctx context.Context,
 	ctx = diag.SpanContextToGRPCMetadata(ctx, span.SpanContext())
 	client := internalv1pb.NewServiceInvocationClient(conn)
 
-	rstream, err := client.CallActorStream(ctx, req)
+	rstream, err := client.CallActorStream(ctx, req, r.callOptions...)
 	if err != nil {
 		return err
 	}

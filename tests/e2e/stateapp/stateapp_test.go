@@ -407,6 +407,8 @@ func TestMain(m *testing.M) {
 			Replicas:       1,
 			IngressEnabled: true,
 			MetricsEnabled: true,
+			// "Test data size edges" checks the edges of a 4 MB limit.
+			MaxRequestSizeMB: 4,
 		},
 	}
 
@@ -418,6 +420,8 @@ func TestMain(m *testing.M) {
 			Replicas:       1,
 			IngressEnabled: true,
 			MetricsEnabled: true,
+			// "Test data size edges" checks the edges of a 4 MB limit.
+			MaxRequestSizeMB: 4,
 			PluggableComponents: []apiv1.Container{
 				{
 					Name:  "redis-pluggable", // e2e-pluggable_redis
