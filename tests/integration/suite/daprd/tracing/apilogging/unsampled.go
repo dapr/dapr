@@ -16,8 +16,10 @@ package apilogging
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
@@ -66,5 +68,17 @@ func (u *unsampled) Run(t *testing.T, ctx context.Context) {
 	callAPIs(t, ctx, u.daprd, traceparent)
 
 	assertNoTraceFields(t, u.logline)
+
+	// Spans are exported in batches, so a span that was recorded does not reach
+	// the collector straight away and checking for its absence now would pass
+	// whether or not it was dropped. Send a sampled request and wait for its
+	// span to arrive first: the batch queue is first in, first out, so once
+	// that span has been exported an earlier one would have been too.
+	barrierID, barrierparent := tracing.Traceparent(t, true)
+	callAPIs(t, ctx, u.daprd, barrierparent)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NotEmpty(c, u.collector.TraceSpans(barrierID), "no exported spans for trace %s", barrierID)
+	}, time.Second*20, time.Millisecond*10)
+
 	assert.Empty(t, u.collector.TraceSpans(traceID), "the span should not have been exported")
 }
