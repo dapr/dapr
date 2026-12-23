@@ -16,10 +16,13 @@ package router_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -35,8 +38,10 @@ import (
 	"github.com/dapr/dapr/pkg/actors/table"
 	tablefake "github.com/dapr/dapr/pkg/actors/table/fake"
 	"github.com/dapr/dapr/pkg/actors/targets"
+	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
 	targetsfake "github.com/dapr/dapr/pkg/actors/targets/fake"
 	"github.com/dapr/dapr/pkg/api/grpc/manager"
+	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/modes"
 	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/resiliency"
@@ -244,6 +249,165 @@ func TestCallCancelledClaimDoesNotCreateActor(t *testing.T) {
 	}
 }
 
+// TestCallRouterShutdownReturnsUnavailable covers CallStream behavior around
+// actor runtime shutdown: in-flight and post-shutdown streams return
+// ErrActorRuntimeClosed (gRPC Unavailable), caller-side cancellations keep
+// context.Canceled, and non-cancellation errors are preserved.
+func TestCallRouterShutdownReturnsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	noopStream := func(*internalv1pb.InternalInvokeResponse) (bool, error) { return true, nil }
+
+	awaitErr := func(t *testing.T, ch <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for goroutine result")
+			return nil
+		}
+	}
+
+	t.Run("in-flight stream cut by shutdown returns Unavailable", func(t *testing.T) {
+		t.Parallel()
+
+		var once sync.Once
+		waiting := make(chan struct{})
+		r := newLocalTimerRouter(t, func(ctx context.Context, _ int) (context.Context, error) {
+			once.Do(func() { close(waiting) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, nil)
+
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.CallStream(t.Context(), internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		}()
+
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStream to enter lookup")
+		}
+		cancelRuntime()
+
+		err := awaitErr(t, errCh)
+		require.ErrorIs(t, err, messages.ErrActorRuntimeClosed)
+		assert.Equal(t, codes.Unavailable, status.Code(err), "got %v", err)
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+	})
+
+	t.Run("caller cancellation while router running keeps Canceled", func(t *testing.T) {
+		t.Parallel()
+
+		var once sync.Once
+		waiting := make(chan struct{})
+		r := newLocalTimerRouter(t, func(ctx context.Context, _ int) (context.Context, error) {
+			once.Do(func() { close(waiting) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, nil)
+
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		defer cancelRuntime()
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		callerCtx, cancelCaller := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.CallStream(callerCtx, internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		}()
+
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStream to enter lookup")
+		}
+		cancelCaller()
+
+		err := awaitErr(t, errCh)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
+
+		cancelRuntime()
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+	})
+
+	t.Run("stream called after Run returns gets Unavailable", func(t *testing.T) {
+		t.Parallel()
+
+		r := newLocalTimerRouter(t, nil, nil)
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		cancelRuntime()
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+
+		err := r.CallStream(t.Context(), internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		require.ErrorIs(t, err, messages.ErrActorRuntimeClosed)
+		assert.Equal(t, codes.Unavailable, status.Code(err), "got %v", err)
+	})
+
+	t.Run("non-cancellation error during shutdown is preserved", func(t *testing.T) {
+		t.Parallel()
+
+		boom := errors.New("boom")
+		var once sync.Once
+		waiting := make(chan struct{})
+		release := make(chan struct{})
+		r := newLocalTimerRouter(t, func(ctx context.Context, _ int) (context.Context, error) {
+			once.Do(func() { close(waiting) })
+			<-release
+			return nil, backoff.Permanent(boom)
+		}, nil)
+
+		runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- r.Run(runtimeCtx) }()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.CallStream(t.Context(), internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"), noopStream)
+		}()
+
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CallStream to enter lookup")
+		}
+		cancelRuntime()
+		require.ErrorIs(t, awaitErr(t, runDone), context.Canceled)
+		close(release)
+
+		err := awaitErr(t, errCh)
+		require.ErrorIs(t, err, boom)
+		require.NotErrorIs(t, err, messages.ErrActorRuntimeClosed)
+	})
+}
+
+// TestCallWithoutRetriesReturnsLookupError covers the handoff's use of the
+// router: with no address for the actor, the call makes one lookup and returns
+// its error, instead of retrying it as Call does.
+func TestCallWithoutRetriesReturnsLookupError(t *testing.T) {
+	t.Parallel()
+
+	r := newLocalTimerRouter(t, func(context.Context, int) (context.Context, error) {
+		return nil, messages.ErrActorNoAddress.WithFormat("abc||foo")
+	}, nil)
+	_, err := r.CallWithoutRetries(t.Context(), internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo"))
+	require.ErrorIs(t, err, messages.ErrActorNoAddress)
+	assert.Equal(t, 1, r.lookups, "the call retried its lookup")
+	assert.Equal(t, 0, r.creates)
+	assert.Equal(t, 0, r.invokes)
+}
+
 func TestCallReminderNonLocalTimerDropped(t *testing.T) {
 	var lookups int
 	plc := placementfake.New().WithLookupActor(func(ctx context.Context, req *api.LookupActorRequest) (*api.LookupActorResponse, context.Context, context.CancelCauseFunc, error) {
@@ -266,6 +430,62 @@ func TestCallReminderNonLocalTimerDropped(t *testing.T) {
 	})
 	require.ErrorIs(t, err, actorerrors.ErrTimerFireNotLocal)
 	assert.Equal(t, 1, lookups)
+}
+
+func TestCallReminderExecuteLocallySkipsPlacement(t *testing.T) {
+	plc := placementfake.New().WithLookupActor(func(context.Context, *api.LookupActorRequest) (*api.LookupActorResponse, context.Context, context.CancelCauseFunc, error) {
+		t.Fatal("a pull-dispatched reminder must not consult placement")
+		return nil, nil, nil, nil
+	})
+
+	var invoked *api.Reminder
+	target := targetsfake.New("dapr.internal.default.app.activity").(*targetsfake.Fake).WithInvokeReminder(func(_ context.Context, rem *api.Reminder) error {
+		invoked = rem
+		return nil
+	})
+	var created []string
+	tbl := tablefake.New().WithGetOrCreate(func(_ context.Context, actorType, actorID string) (targets.Interface, error) {
+		created = append(created, actorType+"/"+actorID)
+		return target, nil
+	})
+
+	r := router.New(router.Options{
+		Placement:  plc,
+		Table:      tbl,
+		Resiliency: resiliency.New(logger.NewLogger("test")),
+	})
+
+	rem := &api.Reminder{
+		ActorType:      "dapr.internal.default.app.activity",
+		ActorID:        "wf::1::0",
+		Name:           "run-activity",
+		SkipLock:       true,
+		ExecuteLocally: true,
+	}
+	require.NoError(t, r.CallReminder(t.Context(), rem))
+	assert.Equal(t, []string{"dapr.internal.default.app.activity/wf::1::0"}, created)
+	assert.Same(t, rem, invoked)
+}
+
+func TestCallReminderExecuteLocallyRefusesOnlyAnUnregisteredType(t *testing.T) {
+	call := func(cause error) error {
+		tbl := tablefake.New().WithGetOrCreate(func(context.Context, string, string) (targets.Interface, error) {
+			return nil, cause
+		})
+		r := router.New(router.Options{
+			Placement:  placementfake.New(),
+			Table:      tbl,
+			Resiliency: resiliency.New(logger.NewLogger("test")),
+		})
+		return r.CallReminder(t.Context(), &api.Reminder{ActorType: "a", ActorID: "1", Name: "n", ExecuteLocally: true})
+	}
+
+	err := call(fmt.Errorf("%w: actor type a %w", actorerrors.ErrCreatingActor, actorerrors.ErrNotRegistered))
+	require.ErrorIs(t, err, actorerrors.ErrNoCapacity)
+
+	err = call(fmt.Errorf("%w: actor hosting is suspended", actorerrors.ErrCreatingActor))
+	require.ErrorIs(t, err, actorerrors.ErrCreatingActor)
+	require.NotErrorIs(t, err, actorerrors.ErrNoCapacity)
 }
 
 func TestCallReminderNonLocalRemoteReminderErrors(t *testing.T) {
@@ -371,4 +591,60 @@ func TestIsRetryableRemoteError(t *testing.T) {
 			assert.Equal(t, tc.want, router.IsRetryableRemoteError(tc.err))
 		})
 	}
+}
+
+func TestCallStreamClosedUnavailable(t *testing.T) {
+	t.Parallel()
+
+	newStreamRouter := func(t *testing.T, fn func(call int) error) router.Interface {
+		t.Helper()
+		var calls int
+		plc := placementfake.New().WithLookupActor(func(ctx context.Context, _ *api.LookupActorRequest) (*api.LookupActorResponse, context.Context, context.CancelCauseFunc, error) {
+			return &api.LookupActorResponse{Local: true}, ctx, func(error) {}, nil
+		})
+		target := targetsfake.New("abc").(*targetsfake.Fake).WithInvokeStream(func(context.Context, *internalv1pb.InternalInvokeRequest, func(*internalv1pb.InternalInvokeResponse) (bool, error)) error {
+			calls++
+			return fn(calls)
+		})
+		tbl := table.New(table.Options{ReentrancyStore: reentrancystore.New()})
+		t.Cleanup(func() { require.NoError(t, tbl.Close()) })
+		tbl.RegisterActorTypes(table.RegisterActorTypeOptions{
+			Factories: []table.ActorTypeFactory{{
+				Type: "abc",
+				Factory: targetsfake.NewFactory().WithGetOrCreate(func(string) targets.Interface {
+					return target
+				}),
+			}},
+		})
+		return router.New(router.Options{
+			Placement:  plc,
+			Table:      tbl,
+			Resiliency: resiliency.FromConfigurations(logger.NewLogger("test")),
+		})
+	}
+
+	noopStream := func(*internalv1pb.InternalInvokeResponse) (bool, error) { return true, nil }
+
+	t.Run("retries lifecycle closed error once and succeeds", func(t *testing.T) {
+		t.Parallel()
+		req := internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo")
+		r := newStreamRouter(t, func(call int) error {
+			if call == 1 {
+				return targeterrors.NewClosedUnavailable("deactivated")
+			}
+			return nil
+		})
+		require.NoError(t, r.CallStream(t.Context(), req, noopStream))
+	})
+
+	t.Run("surfaces Unavailable when retries are exhausted", func(t *testing.T) {
+		t.Parallel()
+		req := internalv1pb.NewInternalInvokeRequest("method").WithActor("abc", "foo")
+		r := newStreamRouter(t, func(int) error {
+			return targeterrors.NewClosedUnavailable("deactivated")
+		})
+		err := r.CallStream(t.Context(), req, noopStream)
+		require.Error(t, err)
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	})
 }

@@ -434,8 +434,8 @@ test-integration-dots: test-integration-deps
 ################################################################################
 # Target: lint                                                                 #
 ################################################################################
-# Please use golangci-lint version v2.10.1 , otherwise you might encounter errors.
-# You can download version v2.10.1 at https://github.com/golangci/golangci-lint/releases/tag/v2.10.1
+# Please use golangci-lint version v2.14.0 , otherwise you might encounter errors.
+# You can download version v2.14.0 at https://github.com/golangci/golangci-lint/releases/tag/v2.14.0
 .PHONY: lint
 lint: check-linter
 	$(GOLANGCI_LINT) run --build-tags=$(GOLANGCI_LINT_TAGS) --timeout=20m --max-same-issues 0 --max-issues-per-linter 0
@@ -460,7 +460,7 @@ MODFILES := $(shell find . -name go.mod)
 define modtidy-target
 .PHONY: modtidy-$(1)
 modtidy-$(1):
-	cd $(shell dirname $(1)); CGO_ENABLED=$(CGO) go mod tidy -compat=1.26.9; cd -
+	cd $(shell dirname $(1)); CGO_ENABLED=$(CGO) go mod tidy -compat=1.27.5; cd -
 endef
 
 # Generate modtidy target action for each go.mod file
@@ -479,6 +479,33 @@ modtidy-all: $(TIDY_MODFILES)
 .PHONY: modtidy
 modtidy:
 	go mod tidy
+
+################################################################################
+# Target: go-mod-download-retry                                                #
+################################################################################
+# Download module dependencies, retrying only transient network errors, so
+# that builds that follow do not hit the network. Other errors fail at once.
+GO_MOD_DOWNLOAD_TRANSIENT := stream error|INTERNAL_ERROR|GOAWAY|connection reset|connection refused|connection timed out|broken pipe|i/o timeout|TLS handshake timeout|context deadline exceeded|Client.Timeout exceeded|unexpected EOF|: EOF|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|server misbehaving|no such host
+
+.PHONY: go-mod-download-retry
+go-mod-download-retry: SHELL := $(shell which bash)
+go-mod-download-retry:
+	@for attempt in 1 2 3 4 5; do \
+		if out=$$(go mod download 2>&1); then \
+			exit 0; \
+		fi; \
+		echo "$$out"; \
+		if ! grep -qE '$(GO_MOD_DOWNLOAD_TRANSIENT)' <<< "$$out"; then \
+			echo "go mod download failed with a non-transient error, not retrying"; \
+			exit 1; \
+		fi; \
+		if [ $$attempt -eq 5 ]; then \
+			echo "go mod download failed after 5 attempts"; \
+			exit 1; \
+		fi; \
+		echo "go mod download attempt $$attempt hit a transient error, retrying in $$((attempt * 15))s..."; \
+		sleep $$((attempt * 15)); \
+	done
 
 ################################################################################
 # Target: format                                                               #
@@ -509,12 +536,20 @@ init-proto:
 GRPC_PROTOS:=$(shell ls dapr/proto)
 PROTO_PREFIX:=github.com/dapr/dapr
 
+# Well-known googleapis protos (e.g. google/rpc/status.proto) are not bundled
+# with protoc; take them from a pinned grpc-gateway release, downloaded on
+# demand so that they do not depend on the module cache or the module graph.
+# The path is resolved once, and only by a target that generates protos.
+GOOGLEAPIS_MODULE ?= github.com/grpc-ecosystem/grpc-gateway@v1.16.0
+GOOGLEAPIS_PROTO_PATH ?= $(eval GOOGLEAPIS_PROTO_PATH := $$(shell go mod download $(GOOGLEAPIS_MODULE) && go list -m -f '{{.Dir}}' $(GOOGLEAPIS_MODULE))/third_party/googleapis)$(GOOGLEAPIS_PROTO_PATH)
+
 # Generate archive files for each binary
 # $(1): the binary name to be archived
 define genProtoc
 .PHONY: gen-proto-$(1)
 gen-proto-$(1):
-	$(PROTOC) --go_out=. --go_opt=module=$(PROTO_PREFIX) --go-grpc_out=. --go-grpc_opt=require_unimplemented_servers=false,module=$(PROTO_PREFIX) --connect-go_out=. --connect-go_opt=module=$(PROTO_PREFIX) ./dapr/proto/$(1)/v1/*.proto
+	@test -f "$$(GOOGLEAPIS_PROTO_PATH)/google/rpc/status.proto" || { echo "google/rpc/status.proto not found under $$(GOOGLEAPIS_PROTO_PATH)"; exit 1; }
+	$(PROTOC) -I. -I"$$(GOOGLEAPIS_PROTO_PATH)" --go_out=. --go_opt=module=$(PROTO_PREFIX) --go-grpc_out=. --go-grpc_opt=require_unimplemented_servers=false,module=$(PROTO_PREFIX) --connect-go_out=. --connect-go_opt=module=$(PROTO_PREFIX) ./dapr/proto/$(1)/v1/*.proto
 endef
 
 $(foreach ITEM,$(GRPC_PROTOS),$(eval $(call genProtoc,$(ITEM))))

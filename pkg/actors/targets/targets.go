@@ -36,6 +36,20 @@ type Factory interface {
 	GetOrCreate(string) Interface
 	Exists(string) bool
 	HaltAll(context.Context) error
+	// DeactivateAll halts every actor of a type which stays hosted on this
+	// daprd, so they reactivate on their next call. Unlike HaltAll, it does
+	// not record them as rebalanced.
+	DeactivateAll(context.Context) error
 	HaltNonHosted(context.Context, func(*api.LookupActorRequest) bool) error
 	Len() int
+}
+
+// Retirer is implemented by a Factory with background work of its own which
+// serves its actors. The actor table calls Retire once it has removed the
+// factory for good (unregistered, drained, or replaced by a registration)
+// and its halt has ended, so that work ends with the actors it served. It is
+// not called when the table halts the actors of a factory it keeps (HaltAll,
+// SuspendHosting).
+type Retirer interface {
+	Retire()
 }

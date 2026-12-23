@@ -21,21 +21,26 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwa"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/pkg/healthz"
 )
 
-const testHost = "example.com:8443"
+const (
+	testHost        = "example.com:8443"
+	testAllowedHost = "allowed.host"
+)
 
 // TestHandleJWKS tests the JWKS endpoint handler.
 func TestHandleJWKS(t *testing.T) {
@@ -111,7 +116,7 @@ func TestHandleDiscovery(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Equal(t, "application/json", rr.Header().Get("Content-Type"))
-		require.Equal(t, "public, max-age=3600", rr.Header().Get("Cache-Control"))
+		require.Equal(t, "no-store", rr.Header().Get("Cache-Control"))
 
 		// Parse the response to ensure it's valid discovery document
 		var discovery discoveryDocument
@@ -173,6 +178,55 @@ func TestHandleDiscovery(t *testing.T) {
 
 		// The custom URI should be used directly
 		require.Equal(t, customJWKSURI, discovery.JwksURI)
+	})
+
+	t.Run("with custom issuer and JWKS URI is publicly cacheable", func(t *testing.T) {
+		s := createTestServer(t, WithJWKS(jwks), WithIssuer("https://auth.example.org"), WithJWKSURI("https://keys.example.org/keys"))
+
+		req, err := http.NewRequest(http.MethodGet, OIDCDiscoveryEndpoint, nil)
+		require.NoError(t, err)
+		req.Host = testHost
+
+		rr := httptest.NewRecorder()
+		s.handleDiscovery(rr, req)
+
+		require.Equal(t, http.StatusOK, rr.Code)
+		require.Equal(t, "public, max-age=3600", rr.Header().Get("Cache-Control"))
+	})
+
+	t.Run("allowed X-Forwarded-Host builds issuer", func(t *testing.T) {
+		s := createTestServer(t, WithJWKS(jwks), WithAllowedHosts([]string{testAllowedHost}))
+
+		req, err := http.NewRequest(http.MethodGet, OIDCDiscoveryEndpoint, nil)
+		require.NoError(t, err)
+		req.Host = testHost
+		req.Header.Set("X-Forwarded-Host", "allowed.host:443")
+
+		rr := httptest.NewRecorder()
+		s.handleDiscovery(rr, req)
+
+		require.Equal(t, http.StatusOK, rr.Code)
+		require.Equal(t, "no-store", rr.Header().Get("Cache-Control"))
+
+		var discovery discoveryDocument
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &discovery))
+		require.Equal(t, "http://allowed.host:443", discovery.Issuer)
+		require.Equal(t, "http://allowed.host:443/jwks.json", discovery.JwksURI)
+	})
+
+	t.Run("X-Forwarded-Host with userinfo is rejected", func(t *testing.T) {
+		s := createTestServer(t, WithJWKS(jwks), WithAllowedHosts([]string{testAllowedHost}))
+
+		req, err := http.NewRequest(http.MethodGet, OIDCDiscoveryEndpoint, nil)
+		require.NoError(t, err)
+		req.Host = testHost
+		req.Header.Set("X-Forwarded-Host", "allowed.host:80@evil.com")
+
+		rr := httptest.NewRecorder()
+		s.handleDiscovery(rr, req)
+
+		require.Equal(t, http.StatusForbidden, rr.Code)
+		require.NotContains(t, rr.Body.String(), "evil.com")
 	})
 
 	t.Run("with path prefix", func(t *testing.T) {
@@ -346,6 +400,34 @@ func TestAllowedHostsValidationHandler(t *testing.T) {
 		require.Equal(t, "success", rr.Body.String())
 	})
 
+	t.Run("X-Forwarded-Host must be a bare allowed host with optional numeric port", func(t *testing.T) {
+		s := createTestServer(t, WithJWKS(jwks), WithAllowedHosts([]string{testAllowedHost}))
+
+		for host, want := range map[string]int{
+			testAllowedHost:            http.StatusOK,
+			"allowed.host:443":         http.StatusOK,
+			"allowed.host:80@evil.com": http.StatusForbidden,
+			"allowed.host@evil.com":    http.StatusForbidden,
+			"allowed.host/x":           http.StatusForbidden,
+			"allowed.host?x":           http.StatusForbidden,
+			"allowed.host#x":           http.StatusForbidden,
+			"allowed.host:abc":         http.StatusForbidden,
+			"evil.com":                 http.StatusForbidden,
+		} {
+			t.Run(host, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodGet, "/", nil)
+				require.NoError(t, err)
+				req.Host = testAllowedHost
+				req.Header.Set("X-Forwarded-Host", host)
+
+				rr := httptest.NewRecorder()
+				s.allowedHostsValidationHandler(handler)(rr, req)
+
+				require.Equal(t, want, rr.Code)
+			})
+		}
+	})
+
 	t.Run("wildcard hostname allows any hostname", func(t *testing.T) {
 		s := createTestServer(t, WithJWKS(jwks), WithAllowedHosts([]string{"*"}))
 
@@ -424,7 +506,7 @@ func TestNew(t *testing.T) {
 			JWKS:               jwks,
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -443,7 +525,7 @@ func TestNew(t *testing.T) {
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
 			PathPrefix:         new("/auth"),
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -459,7 +541,7 @@ func TestNew(t *testing.T) {
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
 			AllowedHosts:       allowedHosts,
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -474,7 +556,7 @@ func TestNew(t *testing.T) {
 			Healthz:            healthz.New(),
 			JWKSURI:            new("https://example.com/jwks.json"),
 			JWTIssuer:          new("https://auth.example.com"),
-			SignatureAlgorithm: jwa.ES256,
+			SignatureAlgorithm: jwa.ES256(),
 		})
 		require.NoError(t, err)
 
@@ -577,7 +659,7 @@ func NewOptions(t *testing.T) Options {
 		Port:               8443,
 		ListenAddress:      "0.0.0.0",
 		Healthz:            healthz.New(),
-		SignatureAlgorithm: jwa.ES256,
+		SignatureAlgorithm: jwa.ES256(),
 	}
 }
 
@@ -590,4 +672,55 @@ func jwksResponse(t *testing.T, jwksBytes []byte) (map[string]any, error) {
 		return nil, err
 	}
 	return response, nil
+}
+
+// TestServer_StartStalledRequest tests that a request which never completes
+// cannot make the server shutdown fail.
+func TestServer_StartStalledRequest(t *testing.T) {
+	jwks := []byte(`{"keys":[{"kty":"EC","use":"sig","kid":"test-key","crv":"P-256","x":"test-x","y":"test-y"}]}`)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	s := createTestServer(t, WithJWKS(jwks))
+	s.listenAddress = "127.0.0.1"
+	s.port = port
+	s.jwksURI = new("http://example.com/jwks.json")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Run(ctx)
+	}()
+
+	// A request that announces a body it never sends stays in flight for as
+	// long as the client likes, so a graceful shutdown cannot complete.
+	var conn net.Conn
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		var derr error
+		conn, derr = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		assert.NoError(c, derr)
+	}, 5*time.Second, 10*time.Millisecond)
+	t.Cleanup(func() { conn.Close() })
+	_, err = conn.Write([]byte("GET /jwks.json HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n"))
+	require.NoError(t, err)
+	// Connections are accepted in order, so once a later connection has been
+	// answered the stalled one is in flight and graceful shutdown must wait.
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/jwks.json", port))
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	cancel()
+
+	// Check that the server stopped without errors
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Server did not shut down in time")
+	}
 }

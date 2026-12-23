@@ -15,6 +15,7 @@ package once
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -41,6 +42,14 @@ func Wrap(proc process.Interface) process.Interface {
 			t.Fatal("process has already been cleaned up")
 		},
 	}
+}
+
+// Name returns the type of proc, looking through Wrap, to name it in logs.
+func Name(proc process.Interface) string {
+	if o, ok := proc.(*once); ok {
+		proc = o.Interface
+	}
+	return fmt.Sprintf("%T", proc)
 }
 
 func (o *once) Run(t *testing.T, ctx context.Context) {

@@ -78,7 +78,11 @@ type fakeConfigMapClient struct {
 }
 
 func (f *fakeConfigMapClient) Create(ctx context.Context, configMap *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
-	args := f.Called(ctx, configMap, opts)
+	// Record the name, not the object: testify formats every argument with %v,
+	// and fmt recovers a nil pointer fault on the object's nil DeletionTimestamp.
+	// A recovered fault crashes the Go runtime on Windows hosts with AMX
+	// (golang/go#81238).
+	args := f.Called(ctx, configMap.GetName(), opts)
 	return f.resp, args.Error(0)
 }
 
@@ -134,7 +138,8 @@ type fakeK6Client struct {
 }
 
 func (f *fakeK6Client) Create(ctx context.Context, k6 *v1.K6) (*v1.K6, error) {
-	args := f.Called(ctx, k6)
+	// Record the name, not the object: see fakeConfigMapClient.Create.
+	args := f.Called(ctx, k6.GetName())
 	return &v1.K6{}, args.Error(0)
 }
 
