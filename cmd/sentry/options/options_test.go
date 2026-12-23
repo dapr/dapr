@@ -58,3 +58,22 @@ func TestCAKeyAlgorithm(t *testing.T) {
 		})
 	}
 }
+
+func TestJWTTTL(t *testing.T) {
+	t.Run("non-positive ttl rejected when jwt enabled", func(t *testing.T) {
+		for _, ttl := range []string{"0s", "-1h"} {
+			opts := New([]string{"--jwt-enabled", "--jwt-ttl=" + ttl})
+			require.ErrorContains(t, opts.Validate(), "jwt-ttl", ttl)
+		}
+	})
+
+	t.Run("positive ttl accepted when jwt enabled", func(t *testing.T) {
+		opts := New([]string{"--jwt-enabled", "--jwt-ttl", "1h"})
+		require.NoError(t, opts.Validate())
+	})
+
+	t.Run("ttl ignored when jwt disabled", func(t *testing.T) {
+		opts := New([]string{"--jwt-ttl=-1h"})
+		require.NoError(t, opts.Validate())
+	})
+}
