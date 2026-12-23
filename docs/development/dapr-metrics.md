@@ -244,7 +244,7 @@ Dapr leverages opencensus ocgrpc plugin to generate gRPC server and client metri
 
 * dapr_component_pubsub_ingress_latencies: The consuming app event processing latency
 * dapr_component_pubsub_ingress_count: The number of incoming messages arriving from the pub/sub component
-* dapr_component_pubsub_ingress_in_flight: The number of messages a subscription currently has in flight, i.e. handed to the app and not yet resolved
+* dapr_component_pubsub_ingress_in_flight: The number of messages a subscription has taken in and not yet resolved
 * dapr_component_pubsub_egress_count: The number of outgoing messages published to the pub/sub component
 * dapr_component_pubsub_egress_latencies: The latency of the response from the pub/sub component
 * dapr_component_pubsub_ingress_bulk_count: The number of incoming bulk requests arriving from the pub/sub component
@@ -262,6 +262,12 @@ four common tags. `concurrency` is configured per component while the gauge is p
 shows how much of that budget each topic is actually taking, and it counts redelivered or reclaimed
 messages that never appear on the publish side. A topic sitting at the configured concurrency is
 saturated; the gauge does not show how much work is queued behind it.
+
+A message counts from the moment the subscription takes it in until it is resolved, which is the
+span over which it holds a slot in the component's concurrency budget. That is a little wider than
+the app call itself: a message dropped or dead-lettered before the app sees it is counted for as
+long as that takes. Subscriptions that share the four tags, such as two streaming connections on
+one topic, are summed into a single series.
 
 ### Bindings metrics
 

@@ -38,15 +38,23 @@ import (
 
 const inFlightMetric = "component/pubsub_ingress/in_flight"
 
-// readInFlight returns the last recorded value of the in-flight gauge, or -1
-// if nothing has been recorded yet. It is called from require.Eventually's
-// goroutine, so it reports failure by value rather than failing the test.
-func readInFlight(meter view.Meter) int64 {
+// readInFlight returns the last recorded value of the in-flight gauge for a
+// topic, or -1 if nothing has been recorded for it yet. It is called from
+// require.Eventually's goroutine, so it reports failure by value rather than
+// failing the test.
+func readInFlight(meter view.Meter, topic string) int64 {
 	rows, err := meter.RetrieveData(inFlightMetric)
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return -1
 	}
-	return int64(rows[0].Data.(*view.LastValueData).Value)
+	for _, row := range rows {
+		for _, tg := range row.Tags {
+			if tg.Key.Name() == "topic" && tg.Value == topic {
+				return int64(row.Data.(*view.LastValueData).Value)
+			}
+		}
+	}
+	return -1
 }
 
 // newGatedSubscription builds a subscription whose app channel blocks until
@@ -118,16 +126,44 @@ func TestInFlightGaugeTracksConcurrentDeliveries(t *testing.T) {
 	}
 
 	require.Eventually(t, func() bool {
-		return readInFlight(meter) == concurrent
+		return readInFlight(meter, "topic0") == concurrent
 	}, 5*time.Second, 10*time.Millisecond, "gauge should report every blocked handler")
 
 	close(gate)
 	wg.Wait()
 
 	require.Eventually(t, func() bool {
-		return readInFlight(meter) == 0
+		return readInFlight(meter, "topic0") == 0
 	}, 5*time.Second, 10*time.Millisecond, "gauge should return to zero once handlers resolve")
 
 	sub.Stop()
-	assert.Equal(t, int64(0), readInFlight(meter))
+	assert.Equal(t, int64(0), readInFlight(meter, "topic0"))
+}
+
+// TestInFlightGaugeSumsSubscriptionsSharingLabels covers the case the gauge
+// gets wrong if each subscription publishes its own total: two subscriptions
+// on one component and topic, as two streaming connections to the same topic
+// produce, share a single series.
+func TestInFlightGaugeSumsSubscriptionsSharingLabels(t *testing.T) {
+	meter := view.NewMeter()
+	meter.Start()
+	require.NoError(t, diag.DefaultComponentMonitoring.Init(
+		meter, TestRuntimeConfigID, "default",
+		config.LoadDefaultConfiguration().GetMetricsSpec().GetLatencyDistribution(log),
+	))
+
+	const topic = "sharedtopic"
+	first := &Subscription{pubsubName: "testpubsub", topic: topic}
+	second := &Subscription{pubsubName: "testpubsub", topic: topic}
+
+	first.addInFlight(t.Context(), 1)
+	second.addInFlight(t.Context(), 1)
+	assert.Equal(t, int64(2), readInFlight(meter, topic), "both deliveries should be counted")
+
+	// One subscription finishing must not zero the other's delivery.
+	first.addInFlight(t.Context(), -1)
+	assert.Equal(t, int64(1), readInFlight(meter, topic))
+
+	second.addInFlight(t.Context(), -1)
+	assert.Equal(t, int64(0), readInFlight(meter, topic))
 }

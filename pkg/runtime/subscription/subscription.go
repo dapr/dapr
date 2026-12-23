@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -76,11 +75,6 @@ type Subscription struct {
 	drainSealed atomic.Bool
 	closed      atomic.Bool
 	inflight    atomic.Int64
-
-	// inflightMetricLock serialises the gauge record with the counter update.
-	// Without it two handlers can compute their new totals concurrently and
-	// publish them out of order, leaving the gauge on a stale value.
-	inflightMetricLock sync.Mutex
 
 	postman postman.Interface
 }
@@ -495,15 +489,13 @@ func New(opts Options) (*Subscription, error) {
 	return s, nil
 }
 
-// addInFlight adjusts the in-flight counter and publishes the new value as a
-// gauge. The counter is the source of truth for drain; the metric is derived
-// from it so the two can never disagree.
+// addInFlight moves this subscription's drain counter and the shared gauge by
+// the same delta. The counter is local because the drain is this
+// subscription's alone; the gauge is shared, because other subscriptions can
+// be publishing under the same labels.
 func (s *Subscription) addInFlight(ctx context.Context, delta int64) {
-	s.inflightMetricLock.Lock()
-	defer s.inflightMetricLock.Unlock()
-
-	n := s.inflight.Add(delta)
-	diag.DefaultComponentMonitoring.PubsubIngressInFlight(ctx, s.pubsubName, s.topic, n)
+	s.inflight.Add(delta)
+	diag.DefaultComponentMonitoring.PubsubIngressInFlight(ctx, s.pubsubName, s.topic, delta)
 }
 
 func (s *Subscription) Stop(err ...error) {
@@ -602,10 +594,6 @@ func (s *Subscription) Stop(err ...error) {
 	if inflight && !hitCeiling {
 		time.Sleep(time.Millisecond * 400)
 	}
-
-	// The subscription is done; zero the gauge so a stale non-zero value does
-	// not outlive it on the scrape endpoint.
-	diag.DefaultComponentMonitoring.PubsubIngressInFlight(context.Background(), s.pubsubName, s.topic, 0)
 
 	if len(err) > 0 {
 		s.cancel(cause)

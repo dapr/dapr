@@ -3,6 +3,7 @@ package diagnostics
 import (
 	"context"
 	"strconv"
+	"sync"
 	"time"
 
 	"go.opencensus.io/stats"
@@ -76,6 +77,13 @@ type componentMetrics struct {
 	jobFailureCount *stats.Int64Measure
 	jobLatency      *stats.Float64Measure
 
+	// pubsubInFlight totals the in-flight count per component and topic.
+	// Several subscriptions can share one series — two streaming connections
+	// on the same topic, for instance — so each reports a delta and the sum is
+	// what gets published.
+	pubsubInFlight     map[string]int64
+	pubsubInFlightLock sync.Mutex
+
 	appID     string
 	enabled   bool
 	namespace string
@@ -107,7 +115,7 @@ func newComponentMetrics() *componentMetrics {
 			stats.UnitMilliseconds),
 		pubsubIngressInFlight: stats.Int64(
 			"component/pubsub_ingress/in_flight",
-			"The number of messages currently being processed by the app for a subscription.",
+			"The number of messages a subscription has taken in and not yet resolved.",
 			stats.UnitDimensionless),
 		pubsubEgressCount: stats.Int64(
 			"component/pubsub_egress/count",
@@ -216,6 +224,7 @@ func newComponentMetrics() *componentMetrics {
 			"The latency of the response from the app that processed the triggered job.",
 			stats.UnitMilliseconds,
 		),
+		pubsubInFlight: make(map[string]int64),
 	}
 }
 
@@ -283,17 +292,24 @@ func (c *componentMetrics) PubsubIngressEvent(ctx context.Context, component, pr
 	}
 }
 
-// PubsubIngressInFlight records the number of messages a subscription
-// currently has in flight, i.e. handed to the app and not yet resolved. The
-// caller owns the counter and passes its current value; this is a gauge, so
-// each record replaces the last.
-func (c *componentMetrics) PubsubIngressInFlight(ctx context.Context, component, topic string, count int64) {
+// PubsubIngressInFlight adjusts the number of messages a subscription has
+// taken in and not yet resolved, by delta, and publishes the new total for the
+// component and topic. Callers report deltas rather than their own totals
+// because more than one subscription can share a series; the lock keeps the
+// published value in step with the running total.
+func (c *componentMetrics) PubsubIngressInFlight(ctx context.Context, component, topic string, delta int64) {
 	if c.enabled {
+		c.pubsubInFlightLock.Lock()
+		defer c.pubsubInFlightLock.Unlock()
+
+		key := component + "||" + topic
+		c.pubsubInFlight[key] += delta
+
 		stats.RecordWithOptions(
 			ctx,
 			stats.WithRecorder(c.meter),
 			stats.WithTags(diagUtils.WithTags(c.pubsubIngressInFlight.Name(), appIDKey, c.appID, componentKey, component, namespaceKey, c.namespace, topicKey, topic)...),
-			stats.WithMeasurements(c.pubsubIngressInFlight.M(count)))
+			stats.WithMeasurements(c.pubsubIngressInFlight.M(c.pubsubInFlight[key])))
 	}
 }
 

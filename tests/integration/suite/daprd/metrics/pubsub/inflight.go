@@ -145,8 +145,14 @@ func (i *inflight) Run(t *testing.T, ctx context.Context) {
 
 	releaseOnce()
 
+	// A missing series also reads zero out of the map, so assert both are
+	// still exported before comparing: an emitted zero, not a vanished series.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		metrics := i.daprd.Metrics(c, ctx).All()
+		if !assert.Contains(c, metrics, metricFor("abc")) ||
+			!assert.Contains(c, metrics, metricFor("def")) {
+			return
+		}
 		assert.Equal(c, 0, int(metrics[metricFor("abc")]))
 		assert.Equal(c, 0, int(metrics[metricFor("def")]))
 	}, time.Second*10, time.Millisecond*10)
