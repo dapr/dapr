@@ -456,7 +456,7 @@ func Test_onCompletion(t *testing.T) {
 		t.Parallel()
 		be, _ := newClusterTasksTestBackendPlaced(t, false)
 		var reported []string
-		be.onNonLocal = func(key string) { reported = append(reported, key) }
+		be.onNonLocal = func(key string, _ any) { reported = append(reported, key) }
 
 		var resp *protos.ActivityResponse
 		dereg := be.OnActivityCompletion(&protos.ActivityRequest{

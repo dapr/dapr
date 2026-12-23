@@ -47,9 +47,10 @@ type ClusterTasksBackendOptions struct {
 	Durables *todo.Durables
 
 	// OnNonLocalActivity is called with the key of an activity waiter that
-	// registers while the key's executor actor is on another daprd: a
-	// completion forwarded to the key's owner cannot reach it.
-	OnNonLocalActivity func(key string)
+	// registers while the key's executor actor is on another daprd, and the
+	// dispatch it registered for (see DispatchOf): a completion forwarded to
+	// the key's owner cannot reach it.
+	OnNonLocalActivity func(key string, dispatch any)
 
 	// CheckDelivery runs deliver, which hands an activity result to the
 	// engine, and reports whether the engine took it. Nil takes every
@@ -83,7 +84,7 @@ type ClusterTasksBackend struct {
 	pending           *pending.Pending
 	durables          *todo.Durables
 
-	onNonLocal    func(key string)
+	onNonLocal    func(key string, dispatch any)
 	checkDelivery func(key string, deliver func()) bool
 	dispatchOf    func(key string) any
 
@@ -349,7 +350,7 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 	defer cancel()
 
 	if taskType == executor.TaskTypeActivity && !testLegacyActivityWaiters() {
-		return be.onActivityCompletion(ctx, key, newMsg, cb, deregister)
+		return be.onActivityCompletion(ctx, key, dispatch, deregister)
 	}
 
 	if be.forceWatchFallbackForTest() {
@@ -414,10 +415,10 @@ func (be *ClusterTasksBackend) onCompletion(taskType, key string, newMsg func() 
 // forwarded to it finds no waiter there, and is written as a report row,
 // which the waiter reads (orphans.go). There is no watch stream for the
 // result.
-func (be *ClusterTasksBackend) onActivityCompletion(ctx context.Context, key string, newMsg func() proto.Message, cb func(proto.Message, error), deregister func()) func() {
+func (be *ClusterTasksBackend) onActivityCompletion(ctx context.Context, key string, dispatch any, deregister func()) func() {
 	if !be.executorLocal(ctx, key) {
 		if be.onNonLocal != nil {
-			be.onNonLocal(key)
+			be.onNonLocal(key, dispatch)
 		}
 		return deregister
 	}

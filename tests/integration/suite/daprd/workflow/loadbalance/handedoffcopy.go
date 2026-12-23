@@ -37,22 +37,20 @@ func init() {
 	suite.Register(new(handedoffcopy))
 }
 
-// handedoffcopy has the copy an owner keeps of an earlier dispatch's result,
-// which carries no completion token, handed off with its retiring actor,
-// first to a daprd with no waiter for it and then to the daprd where a later
-// dispatch of its key waits, whose engine accepts a result with no token for
-// any dispatch. Each workflow's first generation runs its activity on daprd 0,
-// whose worker reports without tokens to daprd 1, where about half of the
-// keys moved: daprd 1 writes those results as rows, which daprd 0 takes, and
-// keeps their copies. Within the clock skew a dispatch allows, the workflows
-// continue as new and schedule the same task again, which runs on daprd 1 for
-// the keys there. A worker on daprd 2 moves some of those keys from daprd 1,
-// whose actors hand their copies to daprd 2; when it leaves, the keys move
-// back and the copies are handed to daprd 1. A copy of a result written as a
-// row is only for the waiters of older daprds, which read no rows: neither
-// daprd 2 nor daprd 1 writes it as a row again or gives it to its own waiter.
-// No workflow completes before its second activity returns, and every one
-// completes with its second result.
+// handedoffcopy moves the keys of an earlier dispatch's result, which
+// carries no completion token, to a daprd with no waiter for it and then
+// back to the daprd where a later dispatch of its key waits, whose engine
+// accepts a result with no token for any dispatch. Each workflow's first
+// generation runs its activity on daprd 0, whose worker reports without
+// tokens to daprd 1, where about half of the keys moved: daprd 1 writes those
+// results as rows, which daprd 0 takes. An owner keeps no copy of a result
+// with no token for which no waiter of an older daprd waits, so daprd 1 keeps
+// none, and there is none to hand off. Within the clock skew a dispatch
+// allows, the workflows continue as new and schedule the same task again,
+// which runs on daprd 1 for the keys there. A worker on daprd 2 moves some of
+// those keys from daprd 1, and back when it leaves. No workflow completes
+// before its second activity returns, and every one completes with its
+// second result, with no activity run again.
 type handedoffcopy struct {
 	workflow *workflow.Workflow
 }
@@ -133,8 +131,17 @@ func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 	}, 20*time.Second, 10*time.Millisecond)
 
 	// The moved keys' first results are written as rows on daprd 1, which
-	// daprd 0 takes, and daprd 1 keeps their copies.
+	// daprd 0 takes. They go out once every moved key's nudge stream is open:
+	// a result with no token is given only to a dispatch that waited for it
+	// as it came.
+	activities := h.workflow.ActivityActorType(0)
+	before, _ := h.workflow.DaprN(0).ActiveActorCount(t, ctx, activities)
 	h.workflow.MoveKeys(t, ctx, 1)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		left, _ := h.workflow.DaprN(0).ActiveActorCount(c, ctx, activities)
+		streams, _ := h.workflow.DaprN(1).ActiveActorCount(c, ctx, h.workflow.ExecutorActorType(1))
+		assert.Equal(c, before-left, streams, "every moved key's nudge stream is open")
+	}, 10*time.Second, 10*time.Millisecond)
 	releaseFirstOnce.Do(func() { close(releaseFirst) })
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int32(instances), route.Answered.Load())
@@ -155,38 +162,27 @@ func (h *handedoffcopy) Run(t *testing.T, ctx context.Context) {
 		assert.GreaterOrEqual(c, second.Load(), int32(instances))
 	}, 20*time.Second, 10*time.Millisecond)
 
-	// Each key on daprd 1 has its copy there, in its executor actor, which
-	// is all that activates one there: the later dispatches wait locally.
+	// No key on daprd 1 keeps a copy there: its executor actor, which only a
+	// copy would keep active, deactivates. The later dispatches wait locally.
 	activityType := h.workflow.ActivityActorType(1)
 	executorType := h.workflow.ExecutorActorType(1)
 	onDaprd1, _ := h.workflow.DaprN(1).ActiveActorCount(t, ctx, activityType)
 	require.Positive(t, onDaprd1, "no second generation runs on daprd 1")
-	copies, _ := h.workflow.DaprN(1).ActiveActorCount(t, ctx, executorType)
-	require.Equal(t, onDaprd1, copies, "a key on daprd 1 keeps no copy there")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		copies, _ := h.workflow.DaprN(1).ActiveActorCount(c, ctx, executorType)
+		assert.Zero(c, copies, "a key on daprd 1 keeps a copy there")
+	}, 10*time.Second, 50*time.Millisecond)
 
-	// A worker on daprd 2 moves some keys there from daprd 1. The executor
-	// actor of each such key retires on daprd 1, which hands its copy to
-	// daprd 2; daprd 2's own count cannot tell, as a key's nudge stream
-	// activates the same actor there.
+	// A worker on daprd 2 moves some keys there from daprd 1, and back when
+	// it leaves.
 	worker := h.workflow.ConnectWorkerN(t, ctx, 2, h.workflow.RegistryN(2))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		n, _ := h.workflow.DaprN(1).ActiveActorCount(c, ctx, activityType)
 		assert.Less(c, n, onDaprd1, "no key has moved from daprd 1 yet")
-		held, _ := h.workflow.DaprN(1).ActiveActorCount(c, ctx, executorType)
-		assert.Equal(c, n, held, "a key that left daprd 1 has not handed its copy off")
 	}, 20*time.Second, 50*time.Millisecond)
-
-	// When it leaves, daprd 2's actors hand the copies on to the owners the
-	// keys move back to.
 	worker.Disconnect(t)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		held, _ := h.workflow.DaprN(2).ActiveActorCount(c, ctx, h.workflow.ExecutorActorType(2))
-		assert.Zero(c, held)
-	}, 20*time.Second, 50*time.Millisecond)
 
-	// The copies reach daprd 1, where the later dispatches wait, once the
-	// keys resolve there, which takes moments: no workflow may complete
-	// before its second activity returns.
+	// No workflow may complete before its second activity returns.
 	require.Never(t, func() bool {
 		for _, id := range ids {
 			meta, err := cl.FetchWorkflowMetadata(ctx, id)

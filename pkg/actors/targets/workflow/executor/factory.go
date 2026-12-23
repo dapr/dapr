@@ -152,6 +152,8 @@ func (f *factory) initExecutor(a any, actorID string) *executor {
 	act.nudgeWatchers = 0
 	act.waiting = nil
 	act.taken = nil
+	act.streams = nil
+	act.legacyWatch = 0
 
 	return act
 }

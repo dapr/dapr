@@ -16,6 +16,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -38,17 +39,23 @@ import (
 // the result could wait for ever: nothing tells the dispatcher where it is. So
 // it is written as a report row, which the dispatcher reads from its own app's
 // state, and the answer says so. A nudge stream attached for the key is told at
-// once. A copy is also parked, as before, for the waiter of a daprd that
-// predates the report row, which takes it on a watch stream, or from the
+// once. The row records the dispatches whose nudge streams were attached as the
+// result came (see MetadataDispatch): a result with no completion token is
+// given only to one of them. A copy is also parked for the waiter of a daprd
+// that predates the report row, which takes it on a watch stream, or from the
 // handoff when the key moves back to it. The copy is marked rowed (see
-// MetadataRowed), so no waiter that reads rows is given it. Such a waiter can be the one this
-// result is for while a nudge stream of another dispatch of the key is
-// attached, so the copy is parked whatever streams are. When the slot holds an
-// earlier result, the copy waits for it to free. A copy is kept, as before,
-// until something takes it or a retirement hands it off, unless the key's
-// dispatcher took its result from the row (see dropTaken). There is no forward
-// to the sibling-format key: its "<instanceID>/<taskID>" form is older than
-// release 1.19, whose waiters register under the same key as this version's.
+// MetadataRowed), so no waiter that reads rows is given it. Such a waiter can
+// be the one this result is for while a nudge stream of another dispatch of
+// the key is attached, so a copy with a completion token is parked whatever
+// streams are, and the waiter's engine checks the token. A copy with no token
+// is kept only for a result watcher that waited as the result came (see
+// keepCopyLocked): any other waiter, as a later generation's, would take it
+// for its own. When the slot holds an earlier result, the copy waits for it
+// to free. A copy is kept until something takes it or a retirement hands it
+// off, unless the key's dispatcher took its result from the row (see
+// dropTaken). There is no forward to the sibling-format key: its
+// "<instanceID>/<taskID>" form is older than release 1.19, whose waiters
+// register under the same key as this version's.
 //
 // Must be called with mu held; it releases it.
 func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.InternalInvokeResponse, data []byte, received time.Time) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
@@ -59,6 +66,12 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 		e.mu.Unlock()
 		return nil, headerResponse(map[string]string{MetadataReportRow: headerTrue}), nil
 	}
+	// A handed-off result came long before, and waited for no one here.
+	var dispatches []string
+	var watch uint64
+	if _, handedOff := handoffsIn(d.GetHeaders()); !handedOff {
+		dispatches, watch = e.dispatchesLocked(), e.watchingLocked()
+	}
 	e.pendingWrites++
 	e.mu.Unlock()
 
@@ -68,7 +81,7 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 	// actor closes. The call then fails as closed, as any call to a closed
 	// actor does, so that the sender forwards the result to the key's new
 	// owner rather than give it up.
-	refused, err := e.writeRow(ctx, data, received, true)
+	refused, err := e.writeRow(ctx, data, received, dispatches, true)
 	e.mu.Lock()
 	if e.closedLocked() {
 		// A halt closed the actor while the row was written, and handed off
@@ -84,7 +97,7 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 			// all the same, as before report rows, for a waiter that takes
 			// parked results.
 			log.Warnf("Parking a handed-off result of activity '%s' that was not written to its report row", e.actorID)
-			return e.parkCopy(d)
+			return e.parkCopy(d, 0)
 		}
 		idle := e.idleLocked() && len(e.completeCh) == 0
 		e.mu.Unlock()
@@ -95,7 +108,7 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 	}
 
 	d.Headers[MetadataRowed] = &internalsv1pb.ListStringValue{Values: []string{headerTrue}}
-	_, res, err := e.parkCopy(d)
+	_, res, err := e.parkCopy(d, watch)
 	if refused {
 		res.Headers[MetadataRefused] = &internalsv1pb.ListStringValue{Values: []string{headerTrue}}
 	}
@@ -106,11 +119,14 @@ func (e *executor) completeUnwaited(ctx context.Context, d *internalsv1pb.Intern
 // for the waiter of a daprd that predates report rows, and answers as for a
 // report row written. When the slot holds an earlier result, the copy waits
 // for it to free; the answer does not. A copy whose result the key's
-// dispatcher took from the row is dropped. Must be called with mu held, on
-// an actor that has not closed; it releases mu.
-func (e *executor) parkCopy(d *internalsv1pb.InternalInvokeResponse) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
+// dispatcher took from the row is dropped, and so is a copy with no
+// completion token that no result watcher waited for as it came: watch is
+// the watcher that did, as watchingLocked said then. Must be called with mu
+// held, on an actor that has not closed; it releases mu.
+func (e *executor) parkCopy(d *internalsv1pb.InternalInvokeResponse, watch uint64) (func() bool, *internalsv1pb.InternalInvokeResponse, error) {
 	switch {
 	case e.takenLocked(d):
+	case !e.keepCopyLocked(d, watch):
 	case e.parkLocked(d):
 	default:
 		e.waiting = append(e.waiting, d)
@@ -235,6 +251,67 @@ func (e *executor) takenTokenLocked(data []byte) bool {
 	return token != "" && slices.Contains(e.taken, token)
 }
 
+// dispatchesLocked returns the dispatches whose nudge streams are attached.
+// Must be called with mu held.
+func (e *executor) dispatchesLocked() []string {
+	if len(e.streams) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(e.streams))
+}
+
+// watchingLocked returns the result watcher of a daprd that predates report
+// rows that holds watchLock (see legacyWatch), or 0 for none. Must be called
+// with mu held.
+func (e *executor) watchingLocked() uint64 {
+	if len(e.watchLock) == 0 {
+		return 0
+	}
+	return e.legacyWatch + 1
+}
+
+// tokenlessCopy reports whether d is the copy of an activity result written
+// to its report row (MetadataRowed) that carries no completion token.
+func tokenlessCopy(d *internalsv1pb.InternalInvokeResponse) bool {
+	return rowedIn(d.GetHeaders()) && parkedTaskType(d) == TaskTypeActivity &&
+		report.TokenOf(d.GetMessage().GetData().GetValue()) == ""
+}
+
+// keepCopyLocked reports whether d is parked. A copy with no completion token
+// is kept only while the result watcher that waited as its result came, watch,
+// still waits: the waiter of a daprd that predates report rows takes such a
+// result for whichever dispatch of the key it waits for, so a copy kept for
+// a later one could complete a later generation with an earlier one's result,
+// as when the key's dispatcher took it from the row. Must be called with mu
+// held.
+func (e *executor) keepCopyLocked(d *internalsv1pb.InternalInvokeResponse, watch uint64) bool {
+	if !tokenlessCopy(d) {
+		return true
+	}
+	return watch != 0 && e.watchingLocked() == watch
+}
+
+// dropTokenlessCopiesLocked drops the copies with no completion token, parked
+// or waiting for the slot, as the result watcher they were kept for ends (see
+// keepCopyLocked). Must be called with mu held.
+func (e *executor) dropTokenlessCopiesLocked() {
+	waiting := len(e.waiting)
+	e.waiting = slices.DeleteFunc(e.waiting, tokenlessCopy)
+	wake := len(e.waiting) < waiting
+	select {
+	case d := <-e.completeCh:
+		if tokenlessCopy(d) {
+			wake = true
+		} else {
+			e.parkLocked(d)
+		}
+	default:
+	}
+	if wake {
+		e.slotFreedLocked()
+	}
+}
+
 // idleLocked reports whether nothing keeps the actor alive: no completion
 // displaced for the colliding other task type, no nudge stream, no report
 // row write in flight, and no copy waiting for the slot. Must be called with
@@ -248,14 +325,33 @@ func (e *executor) idleLocked() bool {
 // carries the report written, or nothing when the row refused it. It takes
 // nothing parked, so it does not take watchLock, which a result watcher of
 // an older daprd needs.
-func (e *executor) watchNudge(ctx context.Context, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+func (e *executor) watchNudge(ctx context.Context, req *internalsv1pb.InternalInvokeRequest, stream func(*internalsv1pb.InternalInvokeResponse) (bool, error)) error {
+	var dispatch string
+	if v := req.GetMetadata()[MetadataDispatch].GetValues(); len(v) > 0 {
+		dispatch = v[0]
+	}
 	e.mu.Lock()
 	e.nudgeWatchers++
+	if dispatch != "" {
+		if e.streams == nil {
+			e.streams = make(map[string]int)
+		}
+		e.streams[dispatch]++
+	}
+	// Only the rows written from now on are pushed: one written before is not
+	// known to be this dispatch's, as a result its dispatch took already can
+	// be. The read the hello asks for finds it.
+	seen := e.nudgeGen
 	e.mu.Unlock()
 
 	defer func() {
 		e.mu.Lock()
 		e.nudgeWatchers--
+		if dispatch != "" {
+			if e.streams[dispatch]--; e.streams[dispatch] <= 0 {
+				delete(e.streams, dispatch)
+			}
+		}
 		idle := e.idleLocked() && len(e.completeCh) == 0 && len(e.watchLock) == 0
 		e.mu.Unlock()
 		if idle {
@@ -265,13 +361,11 @@ func (e *executor) watchNudge(ctx context.Context, stream func(*internalsv1pb.In
 
 	// Every attach says first that the stream is open, which tells the
 	// dispatcher, after a reconnect too, to read the row once: a push can be
-	// lost as an earlier activation closed. A row written in this activation
-	// before the stream attached is then sent at once: the report can reach
-	// the owner just before its dispatcher's stream does.
+	// lost as an earlier activation closed, and a report can reach the owner
+	// just before its dispatcher's stream does.
 	if done, err := stream(headerResponse(map[string]string{MetadataNudgeOpen: headerTrue})); err != nil || done {
 		return err
 	}
-	var seen uint64
 	for {
 		e.mu.Lock()
 		gen, last, nudged := e.nudgeGen, e.lastReport, e.nudged
@@ -304,14 +398,18 @@ func (e *executor) watchNudge(ctx context.Context, stream func(*internalsv1pb.In
 	}
 }
 
-// nudgeResponse is the nudge for a report row write of r: r itself, so that
-// the dispatcher has it without reading the row.
+// nudgeResponse is the nudge for a report row write of r: r itself, with
+// the dispatches it records, so that the dispatcher has it without reading
+// the row.
 func nudgeResponse(r report.Report) *internalsv1pb.InternalInvokeResponse {
 	res := headerResponse(map[string]string{
 		MetadataNudgeOpen: headerTrue,
 		MetadataReportRow: headerTrue,
 		MetadataSavedMs:   strconv.FormatInt(r.SavedMs, 10),
 	})
+	if len(r.Dispatches) > 0 {
+		res.Headers[MetadataDispatch] = &internalsv1pb.ListStringValue{Values: r.Dispatches}
+	}
 	res.Message = &commonv1pb.InvokeResponse{Data: &anypb.Any{Value: r.Response}}
 	return res
 }
@@ -358,10 +456,14 @@ func (e *executor) rejected(ctx context.Context, req *internalsv1pb.InternalInvo
 		e.mu.Unlock()
 		return headerResponse(map[string]string{MetadataReportRow: headerTrue}), nil
 	}
+	var dispatches []string
+	if _, handedOff := handoffsIn(req.GetMetadata()); !handedOff {
+		dispatches = e.dispatchesLocked()
+	}
 	e.pendingWrites++
 	e.mu.Unlock()
 	received, _ := receivedOf(req.GetMetadata())
-	refused, err := e.writeRow(ctx, data, received, false)
+	refused, err := e.writeRow(ctx, data, received, dispatches, false)
 	if err != nil {
 		return nil, err
 	}
@@ -381,9 +483,10 @@ func (e *executor) rejected(ctx context.Context, req *internalsv1pb.InternalInvo
 	return headerResponse(headers), nil
 }
 
-// writeRow writes data as a report row, received when received says, and
-// nudges the key's nudge streams. It reports whether the row refused data,
-// and recorded a refusal instead.
+// writeRow writes data as a report row, received when received says, for
+// the dispatches that waited for it (see report.Report), and nudges the key's
+// nudge streams. It reports whether the row refused data, and recorded a
+// refusal instead.
 // The caller counted it in pendingWrites, which writeRow releases: while it
 // runs, the actor neither asks to deactivate nor closes on such a request.
 // With endOnClose, the write ends when the actor closes all the same, as a
@@ -391,7 +494,7 @@ func (e *executor) rejected(ctx context.Context, req *internalsv1pb.InternalInvo
 // sender forwards the result to the key's new owner. A nudge is skipped once
 // the actor closed: its streams ended with it, and their dispatchers read
 // the row on their next check.
-func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time, endOnClose bool) (bool, error) {
+func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time, dispatches []string, endOnClose bool) (bool, error) {
 	defer func() {
 		e.mu.Lock()
 		e.pendingWrites--
@@ -407,7 +510,7 @@ func (e *executor) writeRow(ctx context.Context, data []byte, received time.Time
 		stop := e.onClose(cancel)
 		defer stop()
 	}
-	r, err := e.reports.SaveReport(sctx, e.actorID, data, received)
+	r, err := e.reports.SaveReport(sctx, e.actorID, data, received, dispatches)
 	refused := errors.Is(err, report.ErrRefused)
 	if refused {
 		// Saved as a refusal, which fails the wait of the key's dispatch so

@@ -227,7 +227,9 @@ func (e *executor) handOff(ctx context.Context, parked []*internalsv1pb.Internal
 	var calls []handoff
 	for _, d := range parked {
 		n, ok := nextHandoff(d.GetHeaders())
-		if !ok {
+		if !ok || tokenlessCopy(d) {
+			// A copy with no completion token was kept for a result watcher
+			// that ends with this actor (see keepCopyLocked).
 			continue
 		}
 		md := map[string][]string{

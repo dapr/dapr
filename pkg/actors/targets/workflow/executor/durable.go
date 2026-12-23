@@ -69,6 +69,14 @@ const (
 	// a nudge carries, which tells it apart in its row.
 	MetadataSavedMs = "savedms"
 
+	// MetadataDispatch names, on a nudge stream, the dispatch of the key
+	// that waits for its result, as the daprd that dispatched it calls it.
+	// A report row written while the stream is attached records it (see
+	// report.Report.Dispatches), and so does a nudge, which carries the
+	// dispatches its report records: a result with no completion token is
+	// given only to a dispatch that waited for it as it came.
+	MetadataDispatch = "dispatch"
+
 	// MetadataNudgeOpen marks every response on a nudge stream of an owner
 	// that writes report rows. Each attach of a stream first sends it alone,
 	// with no report, so the dispatcher knows its stream is open, after a

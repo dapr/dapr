@@ -52,11 +52,10 @@ func init() {
 // also keep a copy for the release's waiter, however long, and whatever
 // nudge streams are attached. When daprd 1's worker leaves, the keys move
 // back to daprd 0 with the copies, and every workflow completes with its
-// second result, without the activity running again. Every other workflow's
-// second result goes without its completion token, as the JS worker sends it.
-// daprd 2's first dispatch then takes it from the row, and the workflow drops
-// it as another execution's unless the release daprd hosts the workflow: its
-// copy must stay all the same.
+// second result, without the activity running again. The results carry their
+// completion tokens: an owner keeps no copy of a result without one for a
+// waiter of the release that did not wait for it on a watch stream as it
+// came (see tokenlesscopy).
 type mixedmoveback struct {
 	workflow *workflow.Workflow
 }
@@ -140,14 +139,9 @@ func (m *mixedmoveback) Run(t *testing.T, ctx context.Context) {
 	// the keys to daprd 0, where the second generations of those keys run.
 	activityType := m.workflow.ActivityActorType(2)
 	onDaprd2, _ := m.workflow.DaprN(2).ActiveActorCount(t, ctx, activityType)
-	tokenless := make(map[string]bool, instances)
-	for i, id := range ids {
-		tokenless[string(id)] = i%2 == 0
-	}
 	route := &workflow.RouteComplete{
 		ClientConnInterface: m.workflow.DaprN(0).GRPCConn(t, ctx),
 		Other:               m.workflow.DaprN(1).GRPCConn(t, ctx),
-		DropTokenIf:         func(r *protos.ActivityResponse) bool { return tokenless[r.GetInstanceId()] },
 	}
 	require.NoError(t, client.NewTaskHubGrpcClient(route, logger.New(t)).StartWorkItemListener(ctx, m.workflow.RegistryN(0)))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {

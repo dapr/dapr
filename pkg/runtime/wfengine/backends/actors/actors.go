@@ -286,7 +286,7 @@ func New(opts Options) (*Actors, error) {
 	if opts.EnableClusteredDeployment {
 		pendingCompletions = pending.New()
 		reports = report.New(opts.Actors, actorTypes.Activity)
-		var onNonLocal func(string)
+		var onNonLocal func(string, any)
 		var dispatchOf func(string) any
 		if !testLegacyActivityWaiters() {
 			orphanWaiters = newOrphans(opts.Actors, actorTypes.Executor, pendingCompletions, reports)
@@ -463,9 +463,6 @@ func (abe *Actors) factoryOptions() workflow.Options {
 				abe.releaseActivity()
 				return ctx.Err()
 			case abe.activityWorkItemChan <- wi: // blocks until the engine is ready to process the work item
-				if abe.orphans != nil {
-					abe.orphans.sent(wi)
-				}
 				return nil
 			}
 		},

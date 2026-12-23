@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
@@ -30,7 +31,10 @@ func init() {
 }
 
 // tokenlessmove is completionmove with a worker that sends its results without
-// their completion token, as the JS worker does.
+// their completion token, as the JS worker does. Such a result is given only
+// to a dispatch whose nudge stream was attached to the key's owner as it came
+// (see ownergone), so the results go out once every moved key's stream is
+// open.
 type tokenlessmove struct {
 	workflow *workflow.Workflow
 }
@@ -47,7 +51,14 @@ func (c *tokenlessmove) Run(t *testing.T, ctx context.Context) {
 	route := &workflow.RouteComplete{Other: c.workflow.DaprN(1).GRPCConn(t, ctx), DropToken: true}
 	m := c.workflow.StartMovedActivities(t, ctx, route, instances)
 
+	activities := c.workflow.ActivityActorType(0)
+	before, _ := c.workflow.DaprN(0).ActiveActorCount(t, ctx, activities)
 	c.workflow.MoveKeys(t, ctx, 1)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		left, _ := c.workflow.DaprN(0).ActiveActorCount(col, ctx, activities)
+		streams, _ := c.workflow.DaprN(1).ActiveActorCount(col, ctx, c.workflow.ExecutorActorType(1))
+		assert.Equal(col, before-left, streams, "every moved key's nudge stream is open")
+	}, 10*time.Second, 10*time.Millisecond)
 	m.Release()
 
 	m.WaitAllCompleted(t, ctx, 15*time.Second)

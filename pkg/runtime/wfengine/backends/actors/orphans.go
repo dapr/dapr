@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 
 	"github.com/dapr/dapr/pkg/actors"
@@ -98,8 +99,13 @@ const (
 //
 // The row's result is delivered into the waiter, where the engine checks its
 // completion token as for any delivery, and the activity actor publishes it
-// to the workflow as usual. A refusal of the dispatch's own report fails its
-// wait, so that the activity runs again (see failWait). A dispatch removes
+// to the workflow as usual. The engine takes a result with no token for
+// whichever dispatch of the key waits, so such a result is delivered only to
+// a dispatch that waited for it as it came, as the row records (see verdict);
+// one that the dispatch cannot tell is its own fails its wait instead, and
+// the activity runs again (see refuseUnproven). A refusal of the dispatch's
+// own report fails its wait, so that the activity runs again (see failWait).
+// A dispatch removes
 // from the row the report it took, the refusal it failed on, and what
 // predates it (see Prune); a report the engine discarded, or one saved since
 // the dispatch and not taken, stays for the dispatch it is for, until the
@@ -138,6 +144,10 @@ var orphanSkew = sync.OnceValue(func() time.Duration {
 type orphanItem struct {
 	wi  *backend.ActivityWorkItem
 	key string
+	// id names the dispatch on its nudge streams (executor.MetadataDispatch):
+	// a report row records the dispatches whose streams were attached as the
+	// report came.
+	id string
 	// dispatched is when the engine took the dispatch's work item (see
 	// started), in Unix nanoseconds; until then, when it was tracked.
 	// Atomic: predates reads it under the pending map's lock alone.
@@ -153,13 +163,17 @@ type orphanItem struct {
 	checking     bool
 	// recheck asks for a check as soon as the one running ends.
 	recheck bool
+	// started: the engine took the dispatch's work item (see started).
+	started bool
 	// streamOpen: the nudge stream is open to an owner that writes report
 	// rows, which has said so; see executor.MetadataNudgeOpen.
 	streamOpen bool
 	stopNudge  context.CancelFunc
-	// replaced is the dispatch of the key that this one replaced, until this
-	// one's work item goes to the engine (see sent): one that never does
-	// leaves the key to it again (see untrack).
+	// replaced is the dispatch of the key that this one replaced, whose
+	// waiter waits until the engine takes this one's work item and registers
+	// its waiter in its place (see started): one that never goes to the
+	// engine leaves the key to it again (see untrack). Until then it is still
+	// delivered to (see live).
 	replaced *orphanItem
 	// rejected holds the reports of the key's row that the engine discarded
 	// for this dispatch, which it is not given again.
@@ -195,7 +209,7 @@ func orphanKey(wi *backend.ActivityWorkItem) string {
 
 // track records a dispatch, before its waiter registers. A dispatch of the
 // same key replaces an older one, whose waiter its registration replaces,
-// once its work item goes to the engine (see sent).
+// once the engine takes its work item (see started).
 func (o *orphans) track(wi *backend.ActivityWorkItem) {
 	key := orphanKey(wi)
 	now := o.now()
@@ -204,28 +218,12 @@ func (o *orphans) track(wi *backend.ActivityWorkItem) {
 	item := &orphanItem{
 		wi:       wi,
 		key:      key,
+		id:       uuid.NewString(),
 		next:     now.Add(sweepAge),
 		replaced: o.items[key],
 	}
 	item.dispatched.Store(now.UnixNano())
 	o.items[key] = item
-}
-
-// sent records that wi's work item went to the engine: the dispatches of its
-// key that it replaced are done with, and their nudge streams end.
-func (o *orphans) sent(wi *backend.ActivityWorkItem) {
-	o.lock.Lock()
-	defer o.lock.Unlock()
-	item, _ := o.findLocked(orphanKey(wi), wi)
-	if item == nil {
-		return
-	}
-	for r := item.replaced; r != nil; r = r.replaced {
-		if r.stopNudge != nil {
-			r.stopNudge()
-		}
-	}
-	item.replaced = nil
 }
 
 // findLocked returns the item of wi among the dispatch of key and those it
@@ -241,25 +239,55 @@ func (o *orphans) findLocked(key string, wi *backend.ActivityWorkItem) (item, by
 
 // started stamps the dispatch of wi as the engine takes its work item, which
 // can be long after it was tracked: the work item waits for a free activity
-// slot. A report received while it waited is an earlier dispatch's.
+// slot. A report received while it waited is an earlier dispatch's. The
+// engine registers its waiter next, in place of the waiter of the dispatches
+// of its key that it replaced: those are done with, and their nudge streams
+// end. Until now they were still delivered to.
 func (o *orphans) started(wi *backend.ActivityWorkItem) {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	if item := o.items[orphanKey(wi)]; item != nil && item.wi == wi {
-		item.dispatched.Store(o.now().UnixNano())
+	item, _ := o.findLocked(orphanKey(wi), wi)
+	if item == nil {
+		return
+	}
+	item.dispatched.Store(o.now().UnixNano())
+	item.started = true
+	for r := item.replaced; r != nil; r = r.replaced {
+		if r.stopNudge != nil {
+			r.stopNudge()
+		}
+	}
+	item.replaced = nil
+	if item.orphaned {
+		o.startNudgeLocked(item, false)
 	}
 }
 
 // dispatchOf returns the dispatch of key that this daprd tracks, for the
 // waiter registering now: a dispatch is tracked before its work item goes to
-// the engine, which registers the waiter. nil when none is.
+// the engine, which takes it (see started) and then registers the waiter. A
+// later dispatch of the key can be tracked meanwhile, its work item not yet
+// taken: the waiter is the one taken's, of which a key has at most one, as
+// started ends the ones before. nil when none is tracked.
 func (o *orphans) dispatchOf(key string) any {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	if item := o.items[key]; item != nil {
+	if item := o.takenLocked(key); item != nil {
 		return item
 	}
 	return nil
+}
+
+// takenLocked returns the dispatch of key whose work item the engine took,
+// else the newest one tracked, or nil.
+func (o *orphans) takenLocked(key string) *orphanItem {
+	head := o.items[key]
+	for it := head; it != nil; it = it.replaced {
+		if it.started {
+			return it
+		}
+	}
+	return head
 }
 
 // predates reports whether an activity result received at received predates
@@ -287,18 +315,19 @@ func (o *orphans) waitsFor(item *orphanItem) func(any) bool {
 // untrack forgets a dispatch once its work item has completed or been
 // abandoned. One whose work item never went to the engine leaves its key to
 // the dispatch it replaced, whose waiter still waits: orphaned too if it
-// was.
+// was, and read at once, as it was not checked while it was replaced.
 func (o *orphans) untrack(wi *backend.ActivityWorkItem) {
 	key := orphanKey(wi)
 	o.lock.Lock()
-	defer o.lock.Unlock()
 	item, by := o.findLocked(key, wi)
 	if item == nil {
+		o.lock.Unlock()
 		return
 	}
 	if item.stopNudge != nil {
 		item.stopNudge()
 	}
+	var restored bool
 	switch {
 	case by != nil:
 		by.replaced = item.replaced
@@ -307,10 +336,16 @@ func (o *orphans) untrack(wi *backend.ActivityWorkItem) {
 		if item.orphaned {
 			o.markOrphanedLocked(item.replaced, false)
 		}
+		o.checkSoonLocked(item.replaced)
+		restored = true
 	default:
 		delete(o.items, key)
 	}
 	item.replaced = nil
+	o.lock.Unlock()
+	if restored {
+		o.wakeUp()
+	}
 }
 
 func (o *orphans) tracked(item *orphanItem) bool {
@@ -319,12 +354,30 @@ func (o *orphans) tracked(item *orphanItem) bool {
 	return o.items[item.key] == item
 }
 
-// markOrphaned marks the waiter of key orphaned as it registers, its key's
-// owner being another daprd, and opens its nudge stream at once; see orphans.
-func (o *orphans) markOrphaned(key string) {
+// live reports whether item is the dispatch of its key, or one that a later
+// dispatch replaced whose waiter still waits (see started).
+func (o *orphans) live(item *orphanItem) bool {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	if o.markOrphanedLocked(o.items[key], false) {
+	return o.liveLocked(item)
+}
+
+func (o *orphans) liveLocked(item *orphanItem) bool {
+	it, _ := o.findLocked(item.key, item.wi)
+	return it == item
+}
+
+// markOrphaned marks the waiter of key orphaned as it registers for
+// dispatch (see dispatchOf), its key's owner being another daprd, and opens
+// its nudge stream at once; see orphans.
+func (o *orphans) markOrphaned(key string, dispatch any) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	item, _ := dispatch.(*orphanItem)
+	if item == nil || !o.liveLocked(item) {
+		item = o.items[key]
+	}
+	if o.markOrphanedLocked(item, false) {
 		// Counted once, at registration, where a waiter whose key is here
 		// counts wait_local instead.
 		diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(context.Background(), executor.TaskTypeActivity, diag.CompletionRouteWaitOrphan)
@@ -336,8 +389,10 @@ func (o *orphans) markOrphaned(key string) {
 func (o *orphans) markAllOrphaned() {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	for _, item := range o.items {
-		o.markOrphanedLocked(item, true)
+	for _, head := range o.items {
+		for item := head; item != nil; item = item.replaced {
+			o.markOrphanedLocked(item, true)
+		}
 	}
 }
 
@@ -345,8 +400,11 @@ func (o *orphans) markAllOrphaned() {
 func (o *orphans) scan(hosted func(*actorsapi.LookupActorRequest) bool) {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	for key, item := range o.items {
-		if !item.orphaned && !hosted(&actorsapi.LookupActorRequest{ActorType: o.executorActorType, ActorID: key}) {
+	for key, head := range o.items {
+		if hosted(&actorsapi.LookupActorRequest{ActorType: o.executorActorType, ActorID: key}) {
+			continue
+		}
+		for item := head; item != nil; item = item.replaced {
 			o.markOrphanedLocked(item, true)
 		}
 	}
@@ -366,9 +424,14 @@ func (o *orphans) markOrphanedLocked(item *orphanItem, paced bool) bool {
 }
 
 // startNudgeLocked opens item's nudge stream, unless it has one or run has
-// not started; run's checks open it then.
+// not started; run's checks open it then. A dispatch whose work item the
+// engine has not taken opens none until it does (see started): it has no
+// waiter, and the key's owner names the dispatches whose streams are open
+// in each result with no completion token that it writes (see verdict), so
+// that a result that came while it had none, an earlier dispatch's, is not
+// given to it.
 func (o *orphans) startNudgeLocked(item *orphanItem, paced bool) {
-	if o.runCtx == nil || item.stopNudge != nil {
+	if o.runCtx == nil || item.stopNudge != nil || !item.started {
 		return
 	}
 	nctx, cancel := context.WithCancel(o.runCtx)
@@ -413,15 +476,19 @@ func (o *orphans) due() []*orphanItem {
 	o.lock.Lock()
 	defer o.lock.Unlock()
 	var due []*orphanItem
-	for _, item := range o.items {
-		if item.checking || now.Before(item.next) {
-			continue
+	for _, head := range o.items {
+		// A dispatch that a later one replaced is checked too while its
+		// waiter waits (see started).
+		for item := head; item != nil; item = item.replaced {
+			if item.checking || now.Before(item.next) {
+				continue
+			}
+			item.checking = true
+			if item.orphaned {
+				o.startNudgeLocked(item, true)
+			}
+			due = append(due, item)
 		}
-		item.checking = true
-		if item.orphaned {
-			o.startNudgeLocked(item, true)
-		}
-		due = append(due, item)
 	}
 	return due
 }
@@ -437,7 +504,7 @@ func (o *orphans) due() []*orphanItem {
 // been replaced changes nothing.
 func (o *orphans) check(ctx context.Context, item *orphanItem) {
 	defer o.reschedule(item)
-	if !o.tracked(item) {
+	if !o.live(item) {
 		return
 	}
 
@@ -465,9 +532,17 @@ func (o *orphans) check(ctx context.Context, item *orphanItem) {
 			}
 		}
 		// Newest first. A report saved before the dispatch is another
-		// dispatch's.
+		// dispatch's. One with no completion token that this dispatch did
+		// not wait for as it came is refused, unless another is taken.
+		var unproven *report.Report
 		for _, r := range slices.Backward(row.Reports) {
-			if o.skipReport(item, r) {
+			switch o.verdict(item, r) {
+			case reportSkip:
+				continue
+			case reportUnproven:
+				if unproven == nil {
+					unproven = &r
+				}
 				continue
 			}
 			rowOwner := o.ownerWritesRows(item)
@@ -484,6 +559,10 @@ func (o *orphans) check(ctx context.Context, item *orphanItem) {
 			if rejected {
 				o.rejectedReport(item, r)
 			}
+		}
+		if unproven != nil {
+			o.refuseUnproven(ctx, item, unproven)
+			return
 		}
 		if r, ok := o.ownRefusal(item, row.Refusals); ok {
 			o.failWait(ctx, item, r)
@@ -524,7 +603,7 @@ func (o *orphans) ownRefusal(item *orphanItem, refusals []report.Refusal) (repor
 // abandons the work item, and the activity runs again. The refusal goes, so
 // that the dispatch that runs it again does not fail on it too.
 func (o *orphans) failWait(ctx context.Context, item *orphanItem, refusal report.Refusal) {
-	if !o.tracked(item) {
+	if !o.live(item) {
 		return
 	}
 	// Before its waiter registers, the refusal stays for a later check.
@@ -537,12 +616,13 @@ func (o *orphans) failWait(ctx context.Context, item *orphanItem, refusal report
 	}
 }
 
-// dispatchedToken records the completion token of the dispatch of key, as its
-// work item goes to a worker of this daprd.
+// dispatchedToken records the completion token of the dispatch of key whose
+// work item the engine took (see takenLocked), as it goes to a worker of this
+// daprd.
 func (o *orphans) dispatchedToken(key, token string) {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-	item := o.items[key]
+	item := o.takenLocked(key)
 	switch {
 	case item == nil || item.tokenUnknown:
 	case item.token != "" && item.token != token:
@@ -607,14 +687,39 @@ func (o *orphans) streamClosed(item *orphanItem) bool {
 // a waiter of an older daprd, whose dispatch of the key is another: it is
 // given back to the owner, as is a parked cancellation it hands over.
 func (o *orphans) claimed(ctx context.Context, item *orphanItem) {
-	data, cancelled := o.claim(ctx, item.key)
+	data, headers, cancelled := o.claim(ctx, item.key)
 	switch {
 	case cancelled:
 		o.giveBack(ctx, item, nil)
 	case len(data) > 0:
-		if taken, _, _ := o.deliver(item, data); !taken {
-			o.giveBack(ctx, item, data)
-		}
+		o.fromLegacy(ctx, item, data, headers)
+	}
+}
+
+// fromLegacy delivers a result that an owner predating report rows handed
+// over, with its headers, and gives back one the waiter does not take. One
+// with no completion token that is a copy is refused (see refuseUnproven),
+// and not given back, as the engine would take it for this dispatch, as a
+// later generation's:
+//   - one handed off to that owner (executor.MetadataHandoffs) can be the
+//     copy of a result that a daprd of this version wrote to a row, which
+//     went to that owner as the daprd retired its actor, and which that
+//     owner keeps without its marks (executor.MetadataRowed,
+//     executor.MetadataReceivedMs). Its dispatch can have taken it from the
+//     row already.
+//   - one marked forwarded (executor.MetadataForwarded) with no handoffs is
+//     the copy that such an owner parks when it delivers a result to a
+//     waiter of its own, which took it. No such owner marks a result it
+//     received for a waiter elsewhere as forwarded.
+func (o *orphans) fromLegacy(ctx context.Context, item *orphanItem, data []byte, headers map[string]*internalsv1pb.ListStringValue) {
+	_, handedOff := headers[executor.MetadataHandoffs]
+	_, copied := headers[executor.MetadataForwarded]
+	if (handedOff || copied) && report.TokenOf(data) == "" {
+		o.refuseUnproven(ctx, item, nil)
+		return
+	}
+	if taken, _, _ := o.deliver(item, data); !taken {
+		o.giveBack(ctx, item, data)
 	}
 }
 
@@ -679,13 +784,13 @@ func (o *orphans) giveBack(ctx context.Context, item *orphanItem, data []byte) {
 // rejected reports whether item's waiter was there and the engine discarded
 // data, as another dispatch's: it never takes the same report.
 func (o *orphans) deliver(item *orphanItem, data []byte) (taken, settled, rejected bool) {
-	if !o.tracked(item) {
+	if !o.live(item) {
 		return false, true, false
 	}
 	// Only to item's own waiter: a later dispatch of the key is tracked
 	// before its waiter registers, while the earlier one's waits on.
 	found, taken := o.pending.DeliverCheckedIf(executor.PendingKey(executor.TaskTypeActivity, item.key), data, o.waitsFor(item))
-	settled = taken || !o.tracked(item)
+	settled = taken || !o.live(item)
 	return taken, settled, found && !settled
 }
 
@@ -721,7 +826,7 @@ func (o *orphans) checkSoon(item *orphanItem) {
 }
 
 func (o *orphans) checkSoonLocked(item *orphanItem) {
-	if o.items[item.key] == item {
+	if o.liveLocked(item) {
 		item.next = o.now()
 		item.interval = orphanFirstCheck
 		// A check running now may have read the row before the write
@@ -742,11 +847,11 @@ func (o *orphans) wakeUp() {
 // predates report rows, which cancels only its own dispatches, never this
 // one. An owner of such a daprd ignores the ask and can hand one over:
 // cancelled. Not found and any error return nothing: the next check tries
-// again.
-func (o *orphans) claim(ctx context.Context, key string) (data []byte, cancelled bool) {
+// again. A result comes with the headers it was parked with.
+func (o *orphans) claim(ctx context.Context, key string) (data []byte, headers map[string]*internalsv1pb.ListStringValue, cancelled bool) {
 	router, err := o.actors.Router(ctx)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	req := internalsv1pb.
 		NewInternalInvokeRequest(executor.MethodClaim).
@@ -759,13 +864,13 @@ func (o *orphans) claim(ctx context.Context, key string) (data []byte, cancelled
 	res, err := router.Call(ctx, req)
 	switch {
 	case err != nil:
-		return nil, false
+		return nil, nil, false
 	case res.GetStatus().GetCode() == int32(codes.Aborted):
-		return nil, true
+		return nil, nil, true
 	case res.GetStatus().GetCode() != int32(codes.OK):
-		return nil, false
+		return nil, nil, false
 	}
-	return res.GetMessage().GetData().GetValue(), false
+	return res.GetMessage().GetData().GetValue(), res.GetHeaders(), false
 }
 
 // nudgeRetry bounds the pause before a nudge stream is opened again;
@@ -825,6 +930,7 @@ func (o *orphans) watchNudge(ctx context.Context, item *orphanItem) error {
 		WithMetadata(map[string][]string{
 			executor.MetadataTaskType: {executor.TaskTypeActivity},
 			executor.MetadataNudge:    {metadataTrue},
+			executor.MetadataDispatch: {item.id},
 		})
 	return router.CallStream(ctx, req, func(res *internalsv1pb.InternalInvokeResponse) (bool, error) {
 		if res == nil {
@@ -847,9 +953,7 @@ func (o *orphans) watchNudge(ctx context.Context, item *orphanItem) error {
 			o.giveBack(ctx, item, nil)
 		case code == int32(codes.OK) && len(data) > 0:
 			if t, ok := res.GetHeaders()[executor.MetadataTaskType]; !ok || len(t.GetValues()) == 0 || t.GetValues()[0] == executor.TaskTypeActivity {
-				if taken, _, _ := o.deliver(item, data); !taken {
-					o.giveBack(ctx, item, data)
-				}
+				o.fromLegacy(ctx, item, data, res.GetHeaders())
 			}
 		}
 		return true, nil
@@ -858,7 +962,9 @@ func (o *orphans) watchNudge(ctx context.Context, item *orphanItem) error {
 
 // nudged delivers the report a nudge stream brought, and removes it from its
 // row once taken. One the waiter does not take, or a nudge without one, has
-// the row read at once: it can hold another report for this dispatch.
+// the row read at once: it can hold another report for this dispatch. So has
+// a report with no completion token that this dispatch did not wait for as
+// it came, which the read refuses (see verdict).
 func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResponse) {
 	data := res.GetMessage().GetData().GetValue()
 	savedMs, err := strconv.ParseInt(firstHeader(res, executor.MetadataSavedMs), 10, 64)
@@ -866,12 +972,12 @@ func (o *orphans) nudged(item *orphanItem, res *internalsv1pb.InternalInvokeResp
 		o.checkSoon(item)
 		return
 	}
-	// A stream that attaches gets the last report of the owner's activation,
-	// which can be an earlier dispatch's: it is not given to this one, and the
-	// read that the stream's hello asked for prunes it and finds any report
-	// for this one.
-	r := report.Report{Response: data, SavedMs: savedMs}
-	if o.skipReport(item, r) {
+	r := report.Report{Response: data, SavedMs: savedMs, Dispatches: res.GetHeaders()[executor.MetadataDispatch].GetValues()}
+	switch o.verdict(item, r) {
+	case reportSkip:
+		return
+	case reportUnproven:
+		o.checkSoon(item)
 		return
 	}
 	rowOwner := o.ownerWritesRows(item)
@@ -951,6 +1057,60 @@ func reportIDOf(r report.Report) reportID {
 	h := fnv.New64a()
 	h.Write(r.Response)
 	return reportID{savedMs: r.SavedMs, sum: h.Sum64()}
+}
+
+// reportVerdict is what a dispatch does with a report of its key's row.
+type reportVerdict int
+
+const (
+	// reportSkip: the report is not this dispatch's (see skipReport).
+	reportSkip reportVerdict = iota
+	// reportDeliver: the report goes to the dispatch's waiter, where the
+	// engine checks its completion token.
+	reportDeliver
+	// reportUnproven: the report has no completion token, and this dispatch
+	// did not wait for it as it came (see refuseUnproven).
+	reportUnproven
+)
+
+// verdict says what item does with r. The engine takes a report with no
+// completion token for whichever dispatch of the key waits: such a report is
+// given to item's waiter only if item waited for it as it came, its nudge
+// stream attached to the key's owner (report.Report.For). One that came
+// before cannot be told from an earlier dispatch's, as a result that a
+// dispatch of an earlier generation took from the row already, or that its
+// owner sent again to a stream that attached later.
+func (o *orphans) verdict(item *orphanItem, r report.Report) reportVerdict {
+	if o.skipReport(item, r) {
+		return reportSkip
+	}
+	if r.For(item.id) || report.TokenOf(r.Response) != "" {
+		return reportDeliver
+	}
+	return reportUnproven
+}
+
+// refuseUnproven fails the wait of item's dispatch on a result with no
+// completion token that it cannot tell is its own, r from its key's row or a
+// result an owner predating report rows handed over (r nil), so that the
+// activity runs again: a rerun, never an earlier generation's result. r goes
+// from the row, so that the dispatch that runs the activity again does not
+// refuse it too. Before its waiter registers, r stays for a later check.
+func (o *orphans) refuseUnproven(ctx context.Context, item *orphanItem, r *report.Report) {
+	if !o.live(item) {
+		return
+	}
+	if !o.pending.CancelIf(executor.PendingKey(executor.TaskTypeActivity, item.key), o.waitsFor(item)) {
+		return
+	}
+	log.Warnf("Activity '%s' was sent a result with no completion token that its dispatch cannot tell is its own: failed its wait so that it runs again", item.key)
+	diag.DefaultWorkflowMonitoring.WorkflowCompletionRoute(ctx, executor.TaskTypeActivity, diag.CompletionRouteOrphanUnproven)
+	if r == nil {
+		return
+	}
+	if err := o.reports.Remove(ctx, item.key, *r); err != nil {
+		log.Debugf("Failed to remove a refused report from the row of activity '%s': %v", item.key, err)
+	}
 }
 
 // skipReport reports whether r is not given to item's waiter: it was saved

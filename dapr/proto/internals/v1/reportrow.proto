@@ -45,6 +45,12 @@ message ActivityReport {
   // millisecond, or when it was saved if its sender sent no such time. A
   // re-save keeps the later of the two.
   google.protobuf.Timestamp saved = 2;
+
+  // dispatches are the dispatches of the key whose nudge streams were
+  // attached to the key's owner when the report reached it: the dispatches
+  // that waited for a result as it came. A report without a completion token
+  // is given only to one of them; see orphans.verdict.
+  repeated string dispatches = 3;
 }
 
 // ActivityReportRefusal is a report that was refused.
