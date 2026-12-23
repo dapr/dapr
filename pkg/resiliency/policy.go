@@ -245,8 +245,21 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 			// Handle timeout
 			operCopy := operation
 			operation = func(ctx context.Context) (T, error) {
+				callerCtx := ctx
 				ctx, cancel := context.WithTimeout(ctx, def.t)
 				defer cancel()
+
+				// The attempt also ends when the caller cancels or its own, earlier
+				// deadline passes. The policy did not fire then, so don't log it.
+				deadline, _ := ctx.Deadline()
+				callerDeadline, ok := callerCtx.Deadline()
+				callerFirst := ok && !deadline.Before(callerDeadline)
+				logTimeout := func() {
+					if callerFirst || callerCtx.Err() != nil {
+						return
+					}
+					def.logTimeout(ctx, timeoutLogged.CompareAndSwap(false, true))
+				}
 
 				done := make(chan doneCh[T], 1)
 				go func() {
@@ -272,7 +285,7 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 						if opts.Disposer != nil && !isZero(v.res) {
 							opts.Disposer(v.res)
 						}
-						def.logTimeout(ctx, timeoutLogged.CompareAndSwap(false, true))
+						logTimeout()
 						if def.addTimeoutActivatedMetric != nil && timeoutMetricsActivated.CompareAndSwap(false, true) {
 							def.addTimeoutActivatedMetric()
 						}
@@ -295,7 +308,7 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 							opts.Disposer(v.res)
 						}
 					}
-					def.logTimeout(ctx, timeoutLogged.CompareAndSwap(false, true))
+					logTimeout()
 					if def.addTimeoutActivatedMetric != nil && timeoutMetricsActivated.CompareAndSwap(false, true) {
 						def.addTimeoutActivatedMetric()
 					}

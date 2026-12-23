@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	resiliencyV1alpha "github.com/dapr/dapr/pkg/apis/resiliency/v1alpha1"
@@ -272,6 +273,68 @@ func TestPolicyLogsTimeout(t *testing.T) {
 		}
 		assert.Equal(t, []string{timedOut(2), timedOut(3), timedOut(4)}, debugTimeouts)
 	})
+}
+
+func TestPolicyLogsTimeoutCallerGaveUp(t *testing.T) {
+	waitForCancel := func(ctx context.Context) (any, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	tests := map[string]struct {
+		// callerDeadline is the caller's own deadline, or 0 to cancel instead.
+		callerDeadline time.Duration
+		oper           Operation[any]
+		expErr         error
+	}{
+		"caller cancels, operation returns": {
+			oper:   waitForCancel,
+			expErr: context.Canceled,
+		},
+		"caller cancels, operation keeps running": {
+			oper: func(context.Context) (any, error) {
+				time.Sleep(100 * time.Millisecond)
+				return nil, nil
+			},
+			expErr: context.Canceled,
+		},
+		"caller deadline is earlier than the policy timeout": {
+			callerDeadline: 20 * time.Millisecond,
+			oper:           waitForCancel,
+			expErr:         context.DeadlineExceeded,
+		},
+		// The attempt is reported as timed out while the caller's context is
+		// still alive.
+		"downstream answers just before the caller deadline": {
+			callerDeadline: 20 * time.Millisecond,
+			oper: func(ctx context.Context) (any, error) {
+				deadline, _ := ctx.Deadline()
+				time.Sleep(time.Until(deadline) - deadlineClockTolerance/2)
+				return nil, NewCodeError(int32(codes.DeadlineExceeded), errors.New("deadline exceeded"))
+			},
+			expErr: context.DeadlineExceeded,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			l, c := newCapturingLogger(t)
+			r := newLogTestResiliency(t, l)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			if test.callerDeadline > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), test.callerDeadline)
+			} else {
+				time.AfterFunc(5*time.Millisecond, cancel)
+			}
+			defer cancel()
+
+			policy := NewRunner[any](ctx, r.EndpointPolicy("slow-app", "slow-app:persons/1"))
+			_, err := policy(test.oper)
+			require.ErrorIs(t, err, test.expErr)
+			assert.Empty(t, c.lines(t, true))
+		})
+	}
 }
 
 func TestPolicyLogsCircuitBreaker(t *testing.T) {
