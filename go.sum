@@ -519,12 +519,12 @@ github.com/cyphar/filepath-securejoin v0.6.1 h1:5CeZ1jPXEiYt3+Z6zqprSAgSWiggmpVy
 github.com/cyphar/filepath-securejoin v0.6.1/go.mod h1:A8hd4EnAeyujCJRrICiOWqjS1AX0a9kM5XL+NwKoYSc=
 github.com/dancannon/gorethink v4.0.0+incompatible h1:KFV7Gha3AuqT+gr0B/eKvGhbjmUv0qGF43aKCIKVE9A=
 github.com/dancannon/gorethink v4.0.0+incompatible/go.mod h1:BLvkat9KmZc1efyYwhz3WnybhRZtgF1K929FD8z1avU=
-github.com/dapr/components-contrib v1.19.1-0.20261217003107-1b02e2b50515 h1:/uslGLjBjNZwMv6EbZTKQ2TcRwjL4wlf2R4VsWPzBgM=
-github.com/dapr/components-contrib v1.19.1-0.20261217003107-1b02e2b50515/go.mod h1:0JiRcgOlYyjS7AiE/1Ai1w511E0JUZgTeNr2BJv+40E=
+github.com/dapr/components-contrib v1.19.1-0.20261218183706-145a506ad8ce h1:rY75qXnHURr+GF5n2mgSfhY3hoSjaQqyW2CNdidLfhk=
+github.com/dapr/components-contrib v1.19.1-0.20261218183706-145a506ad8ce/go.mod h1:0JiRcgOlYyjS7AiE/1Ai1w511E0JUZgTeNr2BJv+40E=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf h1:vRT6BytcXSseSg+VZthVm93niltGVOFbhLeRXbwyWKI=
 github.com/dapr/components-contrib/tests/certification v0.0.0-20260219105038-d0cf89ba8acf/go.mod h1:NawmfMN065wKn8Jk39E1iwwgWe3kti/MfHBy1jQmSZs=
-github.com/dapr/durabletask-go v0.16.1-0.20261210230144-780848ffa3ac h1:SHEiTcISI2ByfrNn+AfTVQ8TRhRk+910bXgmtW7xdr8=
-github.com/dapr/durabletask-go v0.16.1-0.20261210230144-780848ffa3ac/go.mod h1:G87t9SXbSPKOr57jcGsmbMsdyGXxy7eSrvSEmhubUs4=
+github.com/dapr/durabletask-go v0.16.1-0.20261221161329-75836ead7947 h1:V/e+XpxrcpNzWvbYB4ajexAQRKpY4cQ0X+jxff8zw9c=
+github.com/dapr/durabletask-go v0.16.1-0.20261221161329-75836ead7947/go.mod h1:G87t9SXbSPKOr57jcGsmbMsdyGXxy7eSrvSEmhubUs4=
 github.com/dapr/kit v0.19.1-0.20261207165131-a714d77cedb7 h1:bII2WzYM012t1CL2FK9Ld7TMu8udbMnYVGhzpIdVWSU=
 github.com/dapr/kit v0.19.1-0.20261207165131-a714d77cedb7/go.mod h1:z9tyNHoQTOyzia74bB/gn4akqyUtmXOqazcpYD/7sbg=
 github.com/dave/jennifer v1.4.0/go.mod h1:fIb+770HOpJ2fmN9EPPKOqm1vMGhB+TwXKMZhrIygKg=

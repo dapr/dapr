@@ -116,6 +116,13 @@ type disseminator struct {
 	// stream. Until then, a change of the reminder types in place waits for
 	// that round, which sends them.
 	roundCompleted bool
+
+	// reported is set once the first report was sent on this stream.
+	reported bool
+
+	// awaitingRound are the actor types of the first report on a v2 stream
+	// which no round has completed for yet (see handleReportHost).
+	awaitingRound map[string]struct{}
 }
 
 func New(ctx context.Context, opts Options) loop.Interface[loops.EventDiss] {
@@ -134,6 +141,8 @@ func New(ctx context.Context, opts Options) loop.Interface[loops.EventDiss] {
 	diss.v2Rounds = make(map[uint64]*v2Round)
 	diss.v2Completed = make(map[uint64]struct{})
 	diss.roundCompleted = false
+	diss.reported = false
+	diss.awaitingRound = make(map[string]struct{})
 	diss.halting = make(map[string]int)
 	diss.pendingHalts = make(map[*loops.HaltActorTypes]struct{})
 	diss.closeCh = make(chan struct{})
