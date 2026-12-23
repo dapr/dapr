@@ -208,6 +208,7 @@ func newDaprRuntime(ctx context.Context,
 	}
 
 	appAPIToken := security.GetAppToken()
+	appAPITokenHeader := security.GetAppTokenHeader()
 	grpc := createGRPCManager(sec, runtimeConfig, globalConfig, appAPIToken)
 
 	authz := authorizer.New(authorizer.Options{
@@ -231,6 +232,7 @@ func newDaprRuntime(ctx context.Context,
 		GRPC:                grpc,
 		AppMiddleware:       httpMiddlewareApp,
 		AppAPIToken:         appAPIToken,
+		AppAPITokenHeader:   appAPITokenHeader,
 		ActorCallbackStream: actorCallbackStream,
 	})
 

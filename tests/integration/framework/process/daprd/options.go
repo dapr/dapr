@@ -408,6 +408,14 @@ func WithAppAPIToken(t *testing.T, token string) Option {
 	))
 }
 
+// WithAppAPITokenHeader configures the header used to send the app API token to
+// the application.
+func WithAppAPITokenHeader(t *testing.T, header string) Option {
+	return WithExecOptions(exec.WithEnvVars(t,
+		"APP_API_TOKEN_HEADER", header,
+	))
+}
+
 func WithDaprAPIToken(t *testing.T, token string) Option {
 	return WithExecOptions(exec.WithEnvVars(t,
 		"DAPR_API_TOKEN", token,
