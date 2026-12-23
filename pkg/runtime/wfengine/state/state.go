@@ -133,6 +133,11 @@ type State struct {
 	// row, so every save writes it.
 	Ordering *protos.BackendWorkflowOrderingMetadata
 
+	// retention is the retention decision recorded by the save that
+	// committed the run's completion (see SetRetention), nil when none was
+	// recorded or the row was unreadable.
+	retention *retentionRow
+
 	// externalCertDigestIndex maps SHA-256 cert digests (raw 32-byte digest
 	// converted to a string for use as a map key, not hex-encoded) to their
 	// index in ExternalSigningCertificates. Built on load and maintained
@@ -169,6 +174,8 @@ type State struct {
 	parentNotifyChanged        bool
 	creationInputPersisted     bool
 	creationInputChanged       bool
+	retentionPersisted         bool
+	retentionChanged           bool
 
 	// change tracking
 	inboxAddedCount                         int
@@ -252,6 +259,7 @@ func (s *State) Reset() {
 		s.CreationInput = nil
 		s.creationInputChanged = true
 	}
+	s.clearRetention()
 	s.Ordering = nil
 	s.Generation++
 }
@@ -276,6 +284,10 @@ func (s *State) ResetChangeTracking() {
 	if s.creationInputChanged {
 		s.creationInputPersisted = s.CreationInput != nil
 		s.creationInputChanged = false
+	}
+	if s.retentionChanged {
+		s.retentionPersisted = s.retention != nil
+		s.retentionChanged = false
 	}
 
 	s.inboxAddedCount = 0
@@ -607,7 +619,7 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 		s.signingCertificatesAddedCount + s.signingCertificatesRemovedCount +
 		s.externalSigningCertificatesAddedCount + s.externalSigningCertificatesRemovedCount +
 		s.signaturesAddedCount + s.signaturesRemovedCount +
-		4 // customStatus + metadata + parent-notify + creation-input
+		5 // customStatus + metadata + parent-notify + creation-input + retention
 	req := &api.TransactionalRequest{
 		ActorType:  s.workflowActorType,
 		ActorID:    actorID,
@@ -703,6 +715,24 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 			req.Operations = append(req.Operations, api.TransactionalOperation{
 				Operation: api.Delete,
 				Request:   api.TransactionalDelete{Key: creationInputKey},
+			})
+		}
+	}
+
+	if s.retentionChanged {
+		if s.retention != nil {
+			data, err := json.Marshal(s.retention)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal retention decision: %w", err)
+			}
+			req.Operations = append(req.Operations, api.TransactionalOperation{
+				Operation: api.Upsert,
+				Request:   api.TransactionalUpsert{Key: retentionKey, Value: data},
+			})
+		} else if s.retentionPersisted {
+			req.Operations = append(req.Operations, api.TransactionalOperation{
+				Operation: api.Delete,
+				Request:   api.TransactionalDelete{Key: retentionKey},
 			})
 		}
 	}
@@ -1011,7 +1041,7 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	wState.ExternalSigningCertificates = make([]*backend.ExternalSigningCertificate, 0, extSigningCertLen)
 	wState.Signatures = make([]*backend.HistorySignature, 0, signatureLen)
 
-	totalKeys := inboxLen + historyLen + signingCertLen + extSigningCertLen + signatureLen + 4
+	totalKeys := inboxLen + historyLen + signingCertLen + extSigningCertLen + signatureLen + 5
 	bulkReq := &api.GetBulkStateRequest{
 		ActorType: opts.WorkflowActorType,
 		ActorID:   actorID,
@@ -1027,6 +1057,8 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	bulkReq.Keys[n] = ParentNotifyKey
 	n++
 	bulkReq.Keys[n] = creationInputKey
+	n++
+	bulkReq.Keys[n] = retentionKey
 	n++
 
 	for i := range metadata.GetInboxLength() {
@@ -1058,6 +1090,12 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	bulkRes, err := state.GetBulk(ctx, bulkReq, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load workflow state: %w", err)
+	}
+
+	// Read before any return below: a force purge of a partly loaded state
+	// must still delete the row.
+	if rr := bulkRes[retentionKey]; rr.ETag != nil || len(rr.Data) > 0 {
+		wState.loadRetention(actorID, rr.Data)
 	}
 
 	defer func() {
@@ -1244,7 +1282,6 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 			}
 		}
 	}
-
 	wfLogger.Debugf("%s: loaded %d state records in %v", actorID, 1+len(bulkRes), time.Since(loadStartTime))
 
 	// A workflow that was previously detected as tampered carries an unsigned
@@ -1350,7 +1387,11 @@ func (s *State) HasTamperMarker() bool {
 //
 // MarkAsTamperFailed is idempotent: if prior already ends in a tamper marker the
 // state is returned unchanged with no store write.
-func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID string, opts Options, prior *State, cause error) (*State, error) {
+//
+// decide, when not nil, runs on the state after the marker is appended and
+// before it is saved, so the save that commits the completion carries what
+// the caller records with it (the retention decision).
+func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID string, opts Options, prior *State, cause error, decide func(*State)) (*State, error) {
 	s := prior
 	if s == nil {
 		s = NewState(opts)
@@ -1373,6 +1414,10 @@ func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID str
 			},
 		},
 	})
+
+	if decide != nil {
+		decide(s)
+	}
 
 	req, err := s.GetSaveRequest(actorID)
 	if err != nil {
@@ -1518,7 +1563,7 @@ func (s *State) GetPurgeRequest(actorID string) (*api.TransactionalRequest, erro
 		ActorType: s.workflowActorType,
 		ActorID:   actorID,
 		// Initial capacity should be enough to contain the entire inbox, history, signing data, and custom status + metadata
-		Operations: make([]api.TransactionalOperation, 0, inboxLen+historyLen+signingCertLen+extSigningCertLen+signatureLen+5),
+		Operations: make([]api.TransactionalOperation, 0, inboxLen+historyLen+signingCertLen+extSigningCertLen+signatureLen+6),
 	}
 
 	addPurgeStateOperations(req, inboxKeyPrefix, inboxLen)
@@ -1550,6 +1595,12 @@ func (s *State) GetPurgeRequest(actorID string) (*api.TransactionalRequest, erro
 		req.Operations = append(req.Operations, api.TransactionalOperation{
 			Operation: api.Delete,
 			Request:   api.TransactionalDelete{Key: creationInputKey},
+		})
+	}
+	if s.retentionPersisted {
+		req.Operations = append(req.Operations, api.TransactionalOperation{
+			Operation: api.Delete,
+			Request:   api.TransactionalDelete{Key: retentionKey},
 		})
 	}
 
