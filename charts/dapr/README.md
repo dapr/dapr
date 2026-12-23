@@ -352,21 +352,35 @@ helm install dapr dapr/dapr --namespace dapr-system --create-namespace --set glo
 
 ## Log destinations
 
-Control-plane components accept optional `logFile` and `logOutputs` values. Empty values preserve the logger defaults. For example:
+Control-plane components accept optional `logFile` and `logOutputs` values. Empty values preserve the logger defaults. Their root filesystems are read-only, so mount a writable log volume with `global.extraVolumes.<component>` and `global.extraVolumeMounts.<component>` (`operator`, `placement`, `scheduler`, `sentry`, or `injector`). For example:
 
 ```yaml
+global:
+  extraVolumes:
+    operator:
+      - name: dapr-logs
+        emptyDir: {}
+  extraVolumeMounts:
+    operator:
+      - name: dapr-logs
+        mountPath: /var/log/dapr
 dapr_operator:
   logFile: /var/log/dapr/operator.log
   logOutputs: stdout
 ```
 
-For application sidecars, set the equivalent pod annotations:
+For application sidecars, set the equivalent pod annotations and mount a pod volume in daprd with `dapr.io/volume-mounts-rw` (`<volume name>:<mount path>`):
 
 ```yaml
 metadata:
   annotations:
     dapr.io/log-file: "/var/log/dapr/app.log"
     dapr.io/log-outputs: "stdout"
+    dapr.io/volume-mounts-rw: "dapr-logs:/var/log/dapr"
+spec:
+  volumes:
+    - name: dapr-logs
+      emptyDir: {}
 ```
 
 The injector passes these values as `--log-file` and `--log-outputs`. When both are set, the logger merges their destinations. `logOutputs` can also contain multiple comma-separated destinations, such as `stdout,/var/log/dapr/app.log`.

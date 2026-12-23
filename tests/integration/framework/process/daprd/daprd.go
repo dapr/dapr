@@ -144,6 +144,12 @@ spec:
 		"--enable-api-logging=true",
 		"--enable-profiling",
 	}
+	if opts.logFile != "" {
+		args = append(args, "--log-file="+opts.logFile)
+	}
+	if opts.logOutputs != "" {
+		args = append(args, "--log-outputs="+opts.logOutputs)
+	}
 
 	if opts.appPort != nil {
 		args = append(args, "--app-port="+strconv.Itoa(*opts.appPort))
