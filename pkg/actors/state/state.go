@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/internal/key"
 	"github.com/dapr/dapr/pkg/actors/internal/placement"
 	"github.com/dapr/dapr/pkg/actors/table"
+	"github.com/dapr/dapr/pkg/actors/targets"
 	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/resiliency"
 )
@@ -128,8 +129,10 @@ func (s *state) Get(ctx context.Context, req *api.GetStateRequest, lock bool) (*
 	}
 
 	if resp == nil {
+		s.stateETags(req.ActorType, req.ActorID).Set(key, nil)
 		return &api.StateResponse{}, nil
 	}
+	s.stateETags(req.ActorType, req.ActorID).Set(key, resp.ETag)
 
 	return &api.StateResponse{
 		Data:     resp.Data,
@@ -179,11 +182,13 @@ func (s *state) GetBulk(ctx context.Context, req *api.GetBulkStateRequest, lock 
 	// Add the dapr separator to baseKey
 	baseKey += api.DaprSeparator
 
+	etags := s.stateETags(req.ActorType, req.ActorID)
 	bulkRes := make(api.BulkStateResponse, len(res))
 	for _, r := range res {
 		if r.Error != "" {
 			return nil, fmt.Errorf("failed to retrieve key '%s': %s", r.Key, r.Error)
 		}
+		etags.Set(r.Key, r.ETag)
 
 		// Trim the prefix from the key
 		bulkRes[strings.TrimPrefix(r.Key, baseKey)] = api.BulkStateEntry{
@@ -226,7 +231,88 @@ func (s *state) TransactionalStateOperation(ctx context.Context, ignoreHosted bo
 		}
 	}
 
-	return s.executeStateStoreTransaction(ctx, req.ActorType, operations, metadata)
+	etags := s.stateETags(req.ActorType, req.ActorID)
+	conditionOnSeenETags(etags, operations)
+
+	if err := s.executeStateStoreTransaction(ctx, req.ActorType, operations, metadata); err != nil {
+		// On failure (including an ETag mismatch) keep the recorded ETags: the
+		// activation must read the state again before it can write it.
+		return err
+	}
+
+	s.refreshETags(ctx, req.ActorType, etags, operations, metadata)
+	return nil
+}
+
+// conditionOnSeenETags sets, on every operation that carries no ETag of its
+// own, the ETag this activation last saw for its key, so the write fails if
+// the key changed since (see targets.StateETags). Keys the activation has not
+// seen are written unconditionally.
+func conditionOnSeenETags(etags *targets.StateETags, operations []contribstate.TransactionalStateOperation) {
+	if etags == nil {
+		return
+	}
+	for i, op := range operations {
+		switch o := op.(type) {
+		case contribstate.SetRequest:
+			if o.ETag == nil {
+				if etag, ok := etags.Get(o.Key); ok {
+					o.ETag = &etag
+					operations[i] = o
+				}
+			}
+		case contribstate.DeleteRequest:
+			if o.ETag == nil {
+				if etag, ok := etags.Get(o.Key); ok {
+					o.ETag = &etag
+					operations[i] = o
+				}
+			}
+		}
+	}
+}
+
+// refreshETags records the ETags of the keys a committed transaction wrote.
+// Stores do not return the new ETag of a write, so the written keys are read
+// back; if that fails the keys are forgotten, and their next write is
+// unconditional.
+func (s *state) refreshETags(ctx context.Context, actorType string, etags *targets.StateETags, operations []contribstate.TransactionalStateOperation, metadata map[string]string) {
+	if etags == nil {
+		return
+	}
+	reqs := make([]contribstate.GetRequest, 0, len(operations))
+	for _, op := range operations {
+		switch o := op.(type) {
+		case contribstate.SetRequest:
+			reqs = append(reqs, contribstate.GetRequest{Key: o.Key, Metadata: metadata})
+		case contribstate.DeleteRequest:
+			etags.Set(o.Key, nil)
+		}
+	}
+	if len(reqs) == 0 {
+		return
+	}
+	forget := func() {
+		for _, r := range reqs {
+			etags.Set(r.Key, nil)
+		}
+	}
+	_, store, err := s.resolver.Resolve(actorType)
+	if err != nil {
+		forget()
+		return
+	}
+	res, err := store.BulkGet(ctx, reqs, contribstate.BulkGetOpts{})
+	if err != nil {
+		forget()
+		return
+	}
+	forget()
+	for _, r := range res {
+		if r.Error == "" {
+			etags.Set(r.Key, r.ETag)
+		}
+	}
 }
 
 func (s *state) executeStateStoreTransaction(ctx context.Context, actorType string, operations []contribstate.TransactionalStateOperation, metadata map[string]string) error {
@@ -252,6 +338,14 @@ func (s *state) executeStateStoreTransaction(ctx context.Context, actorType stri
 		return struct{}{}, store.Multi(ctx, stateReq)
 	})
 	return err
+}
+
+// stateETags returns the ETags tracked by the actor's current activation, if any.
+func (s *state) stateETags(actorType, actorID string) *targets.StateETags {
+	if s.table == nil {
+		return nil
+	}
+	return s.table.StateETags(actorType, actorID)
 }
 
 func (s *state) constructActorStateKey(actorKey, actorID string) string {

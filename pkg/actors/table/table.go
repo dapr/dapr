@@ -47,6 +47,9 @@ type Interface interface {
 	IsActorTypeHosted(actorType string) bool
 	GetOrCreate(ctx context.Context, actorType, actorID string) (targets.Interface, error)
 	ActorExists(actorType, actorKey string) bool
+	// StateETags returns the state ETags tracked by the current activation of
+	// an actor, or nil if it is not active here or its type does not track them.
+	StateETags(actorType, actorID string) *targets.StateETags
 	RegisterActorTypes(opts RegisterActorTypeOptions)
 	UnRegisterActorTypes(actorTypes ...string) error
 	SubscribeToTypeUpdates(ctx context.Context) (<-chan []string, []string)
@@ -346,6 +349,18 @@ func (t *table) ActorExists(actorType, actorID string) bool {
 		return l.(*typeLocks).retiringFactory(actorID) != nil
 	}
 	return false
+}
+
+func (t *table) StateETags(actorType, actorID string) *targets.StateETags {
+	v, ok := t.factories.Load(actorType)
+	if !ok {
+		return nil
+	}
+	l, ok := v.(targets.ETagLookup)
+	if !ok {
+		return nil
+	}
+	return l.StateETags(actorID)
 }
 
 // GetOrCreate checks ctx under the type's create lock, which halts wait on.
