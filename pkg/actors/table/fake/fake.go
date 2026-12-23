@@ -34,7 +34,9 @@ type Fake struct {
 	getOrCreateFn            func(context.Context, string, string) (targets.Interface, error)
 	actorExistsFn            func(string, string) bool
 	registerActorTypesFn     func(table.RegisterActorTypeOptions)
+	attachActorTypesFn       func(table.RegisterActorTypeOptions) func()
 	unRegisterActorTypesFn   func(...string) error
+	detachActorTypesFn       func(...string) func() error
 	subscribeToTypeUpdatesFn func(context.Context) (<-chan []string, []string)
 	haltAllFn                func(context.Context) error
 	haltNonHostedFn          func(context.Context, func(*api.LookupActorRequest) bool) error
@@ -159,8 +161,23 @@ func (f *Fake) ActorExists(actorType, actorKey string) bool {
 
 func (f *Fake) RegisterActorTypes(opts table.RegisterActorTypeOptions) { f.registerActorTypesFn(opts) }
 
+func (f *Fake) AttachActorTypes(opts table.RegisterActorTypeOptions) func() {
+	if f.attachActorTypesFn != nil {
+		return f.attachActorTypesFn(opts)
+	}
+	f.registerActorTypesFn(opts)
+	return func() {}
+}
+
 func (f *Fake) UnRegisterActorTypes(actorTypes ...string) error {
 	return f.unRegisterActorTypesFn(actorTypes...)
+}
+
+func (f *Fake) DetachActorTypes(actorTypes ...string) func() error {
+	if f.detachActorTypesFn != nil {
+		return f.detachActorTypesFn(actorTypes...)
+	}
+	return func() error { return f.unRegisterActorTypesFn(actorTypes...) }
 }
 
 func (f *Fake) SubscribeToTypeUpdates(ctx context.Context) (<-chan []string, []string) {

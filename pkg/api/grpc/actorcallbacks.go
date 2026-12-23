@@ -22,8 +22,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/actors/callbackstream"
 	"github.com/dapr/dapr/pkg/actors/hostconfig"
+	"github.com/dapr/dapr/pkg/actors/reserved"
 	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
 	"github.com/dapr/dapr/pkg/config"
 	runtimev1pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
@@ -52,6 +54,9 @@ func (a *api) SubscribeActorEventsAlpha1(stream runtimev1pb.Dapr_SubscribeActorE
 		return status.Error(codes.InvalidArgument, "first message must be SubscribeActorEventsRequestInitialAlpha1")
 	}
 	cfg := initialToAppConfig(initial)
+	if err := validateCallbackStreamConfig(cfg); err != nil {
+		return err
+	}
 
 	// Drive the lifecycle imperatively from the API handler, the same shape
 	// as the subscriptions flow in pkg/api/grpc/subscribe.go. Register the
@@ -69,6 +74,9 @@ func (a *api) SubscribeActorEventsAlpha1(stream runtimev1pb.Dapr_SubscribeActorE
 		AppChannel:              a.channels.AppChannel(),
 		CallbackStream:          mgr,
 	}); err != nil {
+		if errors.Is(err, actors.ErrCallbackStreamWithHTTPActors) {
+			return status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return status.Errorf(codes.Internal, "failed to register hosted actors: %v", err)
 	}
 	conn := mgr.Register(stream.Context(), cfg)
@@ -184,24 +192,38 @@ func sendLoop(
 	}
 }
 
-// actorCallbackStream returns the stream manager serving the actor
-// callback stream, or nil if the app channel is HTTP-backed. When no app
-// channel exists at all (daprd was started without an app-port) the
-// runtime-owned manager is used directly: the callback stream is the
-// app's only connection to daprd and no app port is required.
+// actorCallbackStream returns the stream manager serving the actor callback
+// stream. For a gRPC app channel it returns the channel's manager; otherwise
+// (no app channel, or an HTTP app channel) it returns the runtime-owned
+// manager. For HTTP app channels, RegisterHosted enforces that callback
+// streaming is rejected when HTTP actors are already hosted.
 func (a *api) actorCallbackStream() *callbackstream.Manager {
 	if a.channels == nil {
 		return nil
 	}
 	ch := a.channels.AppChannel()
-	if ch == nil {
-		return a.channels.ActorCallbackStream()
+	if gc, ok := ch.(*grpcchannel.Channel); ok {
+		return gc.ActorCallbackStream()
 	}
-	gc, ok := ch.(*grpcchannel.Channel)
-	if !ok {
-		return nil
+	return a.channels.ActorCallbackStream()
+}
+
+// validateCallbackStreamConfig rejects reserved internal actor types (such as
+// workflow actors) so a callback stream cannot hijack runtime-owned factories.
+func validateCallbackStreamConfig(cfg *config.ApplicationConfig) error {
+	for _, actorType := range cfg.Entities {
+		if reserved.IsInternalActorType(actorType) {
+			return status.Errorf(codes.PermissionDenied, "actor type %q is reserved for internal Dapr use", actorType)
+		}
 	}
-	return gc.ActorCallbackStream()
+	for _, ec := range cfg.EntityConfigs {
+		for _, actorType := range ec.Entities {
+			if reserved.IsInternalActorType(actorType) {
+				return status.Errorf(codes.PermissionDenied, "actor type %q is reserved for internal Dapr use", actorType)
+			}
+		}
+	}
+	return nil
 }
 
 // initialToAppConfig translates the wire-level registration message into

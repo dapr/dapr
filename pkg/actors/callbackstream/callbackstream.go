@@ -94,6 +94,7 @@ type Manager struct {
 type snapshot struct {
 	latestConn *Connection
 	cfg        *config.ApplicationConfig
+	byType     map[string]*Connection
 }
 
 // NewManager returns a new Manager with no active connections. The
@@ -268,6 +269,21 @@ func (m *Manager) HasConnection() bool {
 // connection closes. The caller supplies a builder that stamps the
 // request id onto the concrete oneof payload — this keeps id generation
 // under the Connection's control while leaving payload shape to callers.
+// SendForType issues a callback request over the most recently registered live
+// connection that advertised actorType, preserving rolling-restart handoff
+// without routing callbacks to a stream that does not host actorType.
+func (m *Manager) SendForType(
+	ctx context.Context,
+	actorType string,
+	build func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1,
+) (*runtimev1pb.SubscribeActorEventsRequestAlpha1, error) {
+	conn := m.latest.Load().byType[actorType]
+	if conn == nil {
+		return nil, ErrNoConnection
+	}
+	return conn.send(ctx, build)
+}
+
 func (m *Manager) Send(
 	ctx context.Context,
 	build func(id string) *runtimev1pb.SubscribeActorEventsResponseAlpha1,
@@ -357,8 +373,17 @@ func (m *Manager) publishSnapshot() {
 		m.latest.Store(&snapshot{})
 		return
 	}
+	byType := make(map[string]*Connection)
+	for _, c := range m.conns {
+		if c.Config == nil {
+			continue
+		}
+		for _, actorType := range c.Config.Entities {
+			byType[actorType] = c
+		}
+	}
 	last := m.conns[len(m.conns)-1]
-	m.latest.Store(&snapshot{latestConn: last, cfg: last.Config})
+	m.latest.Store(&snapshot{latestConn: last, cfg: last.Config, byType: byType})
 }
 
 // requestID extracts the correlation id from any app → daprd oneof variant

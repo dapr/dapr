@@ -184,6 +184,55 @@ func TestClose_NonLatestDoesNotPerturb(t *testing.T) {
 	require.NotNil(t, resp.GetInvokeResponse())
 }
 
+// TestSendForType_RoutesOnlyToHostingStream verifies that callbacks for a type
+// go to the most recently registered live connection advertising that type, and
+// return ErrNoConnection when no live connection advertises it.
+func TestSendForType_RoutesOnlyToHostingStream(t *testing.T) {
+	mgr := runManager(t)
+	taggedReply := func(tag string) func(id string) *runtimev1pb.SubscribeActorEventsRequestAlpha1 {
+		return func(id string) *runtimev1pb.SubscribeActorEventsRequestAlpha1 {
+			return &runtimev1pb.SubscribeActorEventsRequestAlpha1{
+				RequestType: &runtimev1pb.SubscribeActorEventsRequestAlpha1_InvokeResponse{
+					InvokeResponse: &runtimev1pb.SubscribeActorEventsRequestInvokeResponseAlpha1{
+						Id:   id,
+						Data: []byte(tag),
+					},
+				},
+			}
+		}
+	}
+
+	cA := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeA"}})
+	cB := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeB"}})
+
+	echoConn(t, cA, taggedReply("cA"))
+	echoConn(t, cB, taggedReply("cB"))
+
+	// Disjoint types must route to their owning stream even though cB is newer.
+	resp, err := mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
+	require.NoError(t, err)
+	assert.Equal(t, "cA", string(resp.GetInvokeResponse().GetData()))
+
+	// Unknown type must not be sent to cB.
+	_, err = mgr.SendForType(t.Context(), "typeC", invokeBuild("typeC"))
+	require.ErrorIs(t, err, ErrNoConnection)
+
+	// A newer stream hosting typeA takes over routing for typeA.
+	cA2 := mgr.Register(t.Context(), &config.ApplicationConfig{Entities: []string{"typeA"}})
+	echoConn(t, cA2, taggedReply("cA2"))
+	resp, err = mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
+	require.NoError(t, err)
+	assert.Equal(t, "cA2", string(resp.GetInvokeResponse().GetData()))
+
+	// Closing cA2 falls back to cA (not cB), which still hosts typeA.
+	mgr.Close(cA2, nil)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		resp, err := mgr.SendForType(t.Context(), "typeA", invokeBuild("typeA"))
+		assert.NoError(c, err)
+		assert.Equal(c, "cA", string(resp.GetInvokeResponse().GetData()))
+	}, time.Second, 10*time.Millisecond)
+}
+
 // TestClose_AllDisconnectsResetsState verifies that once every connection
 // is gone, the manager looks brand-new: HasConnection is false,
 // CurrentConfig is nil, and Send fails with ErrNoConnection.

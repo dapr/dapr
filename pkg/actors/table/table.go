@@ -48,7 +48,9 @@ type Interface interface {
 	GetOrCreate(ctx context.Context, actorType, actorID string) (targets.Interface, error)
 	ActorExists(actorType, actorKey string) bool
 	RegisterActorTypes(opts RegisterActorTypeOptions)
+	AttachActorTypes(opts RegisterActorTypeOptions) func()
 	UnRegisterActorTypes(actorTypes ...string) error
+	DetachActorTypes(actorTypes ...string) func() error
 	SubscribeToTypeUpdates(ctx context.Context) (<-chan []string, []string)
 	SetReminderDelivery(enabled bool, actorTypes ...string)
 	SubscribeToReminderTypeUpdates(ctx context.Context) <-chan struct{}
@@ -431,8 +433,17 @@ func (tl *typeLocks) halting() []<-chan struct{} {
 // already in progress (CompleteDrains, UnRegisterActorTypes) is waited for
 // too.
 func (t *table) RegisterActorTypes(opts RegisterActorTypeOptions) {
+	t.AttachActorTypes(opts)()
+}
+
+// AttachActorTypes installs the given factories immediately under flagsLock
+// (without waiting for application deactivation callbacks) and returns a wait
+// function that halts any replaced factories and waits for in-progress halts.
+// Callers holding an outer ownership lock can release it before calling the
+// returned function.
+func (t *table) AttachActorTypes(opts RegisterActorTypeOptions) func() {
 	if len(opts.Factories) == 0 {
-		return
+		return func() {}
 	}
 
 	if opts := opts.HostOptions; opts != nil {
@@ -486,11 +497,13 @@ func (t *table) RegisterActorTypes(opts RegisterActorTypeOptions) {
 	t.typeUpdates.Broadcast(t.typesLocked())
 	t.flagsLock.Unlock()
 
-	if err := t.halt(context.Background(), replaced); err != nil {
-		log.Warnf("Failed to halt the actors of replaced actor types: %s", err)
-	}
-	for _, done := range halting {
-		<-done
+	return func() {
+		if err := t.halt(context.Background(), replaced); err != nil {
+			log.Warnf("Failed to halt the actors of replaced actor types: %s", err)
+		}
+		for _, done := range halting {
+			<-done
+		}
 	}
 }
 
@@ -694,8 +707,17 @@ func (t *table) SubscribeToReminderTypeUpdates(ctx context.Context) <-chan struc
 }
 
 func (t *table) UnRegisterActorTypes(actorTypes ...string) error {
+	return t.DetachActorTypes(actorTypes...)()
+}
+
+// DetachActorTypes removes actorTypes from the table immediately under
+// flagsLock (without waiting for application deactivation callbacks) and
+// returns a function that halts the detached factories and broadcasts the
+// updated type list. Callers holding an outer ownership lock can release it
+// before invoking the returned function.
+func (t *table) DetachActorTypes(actorTypes ...string) func() error {
 	if len(actorTypes) == 0 {
-		return nil
+		return func() error { return nil }
 	}
 
 	// Under flagsLock, so a concurrent SetReminderDelivery or
@@ -704,13 +726,15 @@ func (t *table) UnRegisterActorTypes(actorTypes ...string) error {
 	old := t.detachLocked(actorTypes)
 	t.flagsLock.Unlock()
 
-	err := t.halt(context.Background(), old)
+	return func() error {
+		err := t.halt(context.Background(), old)
 
-	t.flagsLock.Lock()
-	t.typeUpdates.Broadcast(t.typesLocked())
-	t.flagsLock.Unlock()
+		t.flagsLock.Lock()
+		t.typeUpdates.Broadcast(t.typesLocked())
+		t.flagsLock.Unlock()
 
-	return err
+		return err
+	}
 }
 
 func (t *table) SubscribeToTypeUpdates(ctx context.Context) (<-chan []string, []string) {

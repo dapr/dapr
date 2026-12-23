@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/app"
 	"github.com/dapr/dapr/pkg/actors/timers"
 	"github.com/dapr/dapr/pkg/api/grpc/manager"
+	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
 	"github.com/dapr/dapr/pkg/healthz"
 	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/modes"
@@ -58,6 +59,11 @@ import (
 )
 
 var log = logger.NewLogger("dapr.runtime.actor")
+
+// ErrCallbackStreamWithHTTPActors is returned when an app attempts to register
+// actors over the callback stream while actor types are already hosted over a
+// non-gRPC (HTTP) app channel.
+var ErrCallbackStreamWithHTTPActors = errors.New("actor callback streaming cannot be used when actors are hosted over an HTTP app channel")
 
 type Options struct {
 	AppID              string
@@ -183,6 +189,19 @@ type actors struct {
 	// unhostedLogged holds the bound actor types already logged as not
 	// hosted by this app, so each is logged once per process.
 	unhostedLogged sync.Map
+
+	// hostedLock serializes non-gRPC (HTTP) vs callback-stream ownership checks,
+	// ownership-map updates, in-memory table attach/detach, and readiness-channel
+	// transitions. Synchronous factory draining (deactivation callbacks) always
+	// runs outside hostedLock via the closures returned by AttachActorTypes and
+	// DetachActorTypes.
+	// channelHostedTypes tracks actor types registered over an HTTP app channel.
+	// streamHostedRefs ref-counts actor types registered over callback streams
+	// on an HTTP app channel so closing an older stream preserves a newer
+	// stream's registration.
+	hostedLock         sync.Mutex
+	channelHostedTypes map[string]struct{}
+	streamHostedRefs   map[string]int
 
 	clock clock.Clock
 	mode  modes.DaprMode
@@ -552,6 +571,21 @@ func (a *actors) RegisterHosted(ctx context.Context, cfg hostconfig.Config) erro
 		return nil
 	}
 
+	isNonGRPC := false
+	if cfg.AppChannel != nil {
+		_, isGRPC := cfg.AppChannel.(*grpcchannel.Channel)
+		isNonGRPC = !isGRPC
+	}
+	if isNonGRPC {
+		a.hostedLock.Lock()
+		conflict := (cfg.CallbackStream != nil && len(a.channelHostedTypes) > 0) ||
+			(cfg.CallbackStream == nil && len(cfg.HostedActorTypes) > 0 && len(a.streamHostedRefs) > 0)
+		a.hostedLock.Unlock()
+		if conflict {
+			return ErrCallbackStreamWithHTTPActors
+		}
+	}
+
 	if len(cfg.HostedActorTypes) == 0 {
 		return nil
 	}
@@ -621,12 +655,51 @@ func (a *actors) RegisterHosted(ctx context.Context, cfg hostconfig.Config) erro
 	}
 
 	log.Infof("Registering hosted actors: %v", cfg.HostedActorTypes)
-	a.table.RegisterActorTypes(table.RegisterActorTypeOptions{
+	tableOpts := table.RegisterActorTypeOptions{
 		Factories: factories,
 		HostOptions: &table.ActorHostOptions{
 			EntityConfigs: entityConfigs,
 		},
-	})
+	}
+	var waitHalt func()
+	if isNonGRPC {
+		// Check ownership, install factories in memory, record ownership, and
+		// mark registration ready atomically under hostedLock. Deactivation
+		// callbacks for replaced factories run in waitHalt after unlocking.
+		a.hostedLock.Lock()
+		if (cfg.CallbackStream != nil && len(a.channelHostedTypes) > 0) ||
+			(cfg.CallbackStream == nil && len(a.streamHostedRefs) > 0) {
+			a.hostedLock.Unlock()
+			return ErrCallbackStreamWithHTTPActors
+		}
+		waitHalt = a.table.AttachActorTypes(tableOpts)
+		if cfg.CallbackStream == nil {
+			if a.channelHostedTypes == nil {
+				a.channelHostedTypes = make(map[string]struct{}, len(cfg.HostedActorTypes))
+			}
+			for _, actorType := range cfg.HostedActorTypes {
+				a.channelHostedTypes[actorType] = struct{}{}
+			}
+		} else {
+			if a.streamHostedRefs == nil {
+				a.streamHostedRefs = make(map[string]int, len(cfg.HostedActorTypes))
+			}
+			for _, actorType := range cfg.HostedActorTypes {
+				a.streamHostedRefs[actorType]++
+			}
+		}
+		a.registerDoneLock.Lock()
+		select {
+		case <-a.registerDoneCh:
+		default:
+			close(a.registerDoneCh)
+		}
+		a.registerDoneLock.Unlock()
+		a.hostedLock.Unlock()
+		waitHalt()
+	} else {
+		a.table.RegisterActorTypes(tableOpts)
+	}
 	// Registered, not Types: Types is empty while hosting is suspended, for
 	// example until a default actor state store is loaded.
 	logUnhostedBindings(log, &a.unhostedLogged, a.stateResolver.Bindings(), a.table.Registered())
@@ -668,11 +741,44 @@ func (a *actors) UnRegisterHosted(ctx context.Context, actorTypes ...string) err
 		return nil
 	}
 
-	a.table.UnRegisterActorTypes(actorTypes...)
+	a.hostedLock.Lock()
+	toUnregister := make([]string, 0, len(actorTypes))
+	for _, actorType := range actorTypes {
+		if _, ok := a.channelHostedTypes[actorType]; ok {
+			delete(a.channelHostedTypes, actorType)
+			toUnregister = append(toUnregister, actorType)
+			continue
+		}
+		if count, ok := a.streamHostedRefs[actorType]; ok {
+			if count > 1 {
+				a.streamHostedRefs[actorType] = count - 1
+				continue
+			}
+			delete(a.streamHostedRefs, actorType)
+			toUnregister = append(toUnregister, actorType)
+			continue
+		}
+		toUnregister = append(toUnregister, actorType)
+	}
+	var haltDetached func() error
+	if len(toUnregister) > 0 {
+		// Detach from the table atomically with ownership release so a newer
+		// stream registering the same type after unlocking cannot have its
+		// replacement factory removed by this cleanup. Callback draining runs
+		// outside hostedLock.
+		haltDetached = a.table.DetachActorTypes(toUnregister...)
+		stillHosted := len(a.channelHostedTypes) > 0 || len(a.streamHostedRefs) > 0
+		if !stillHosted {
+			a.registerDoneLock.Lock()
+			a.registerDoneCh = make(chan struct{})
+			a.registerDoneLock.Unlock()
+		}
+	}
+	a.hostedLock.Unlock()
 
-	a.registerDoneLock.Lock()
-	a.registerDoneCh = make(chan struct{})
-	a.registerDoneLock.Unlock()
+	if haltDetached != nil {
+		_ = haltDetached()
+	}
 
 	return nil
 }
