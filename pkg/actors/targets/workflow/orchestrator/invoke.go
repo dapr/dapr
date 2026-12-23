@@ -225,9 +225,13 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 		sender := completionSender{
 			parentExecutionID: common.ActivityResultParentExecutionID(reminder.Name),
 			appID:             reminder.SourceAppID,
+			acceptsRefusal:    true,
 		}
 		err := o.addWorkflowEvent(ctx, &ev, sender)
-		if common.IsSchedulingNotDurable(err) {
+		// A result of an execution whose save failed is refused like one
+		// whose scheduling is still committing: the turn that runs again
+		// saves that execution, and a later fire is admitted.
+		if common.IsSchedulingNotDurable(err) || common.IsResultForOtherExecution(err) {
 			// This reminder IS the retry chain for the refusal, and it
 			// retries forever, so each fire drops the cache and reads again
 			// across the store's lag. Bounded, though: a completion whose
@@ -247,6 +251,13 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 			// than the window behind it.
 			o.invalidateCachedState()
 			window := common.SchedulingDurableWindow()
+			if common.IsResultForOtherExecution(err) {
+				// The activity actor kept its success, so a turn that runs
+				// again within InflightCacheTTL follows the cached call and
+				// leaves this reminder as the result's only copy: refuse it
+				// until that turn's save is past its own bound too.
+				window += common.InflightCacheTTL()
+			}
 			if age := time.Since(ev.GetTimestamp().AsTime()); -window < age && age < window {
 				return err
 			}
@@ -254,7 +265,7 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 			// judged on whatever history the actor held: judge once more on
 			// the reload the invalidate above forces before giving up.
 			err = o.addWorkflowEvent(ctx, &ev, sender)
-			if common.IsSchedulingNotDurable(err) {
+			if common.IsSchedulingNotDurable(err) || common.IsResultForOtherExecution(err) {
 				log.Warnf("Workflow actor '%s': dropping activity-result reminder '%s', its scheduling did not become durable: %v", o.actorID, reminder.Name, err)
 				return nil
 			}
