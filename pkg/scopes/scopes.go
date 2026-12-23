@@ -32,12 +32,12 @@ func findParamInMetadata(param string, metadata map[string]string) (string, bool
 // Component properties.
 func GetScopedTopics(scope, appID string, metadata map[string]string) []string {
 	var (
-		existM = map[string]struct{}{}
-		topics = []string{}
+		existM  = map[string]struct{}{}
+		topics  = []string{}
+		matched bool
 	)
 
 	if val, ok := findParamInMetadata(scope, metadata); ok && val != "" {
-		val = strings.ReplaceAll(val, " ", "")
 		apps := strings.SplitSeq(val, appsSeparator)
 		for a := range apps {
 			appTopics := strings.Split(a, appSeparator)
@@ -45,13 +45,19 @@ func GetScopedTopics(scope, appID string, metadata map[string]string) []string {
 				continue
 			}
 
-			app := appTopics[0]
+			app := strings.TrimSpace(appTopics[0])
 			if app != appID {
 				continue
 			}
+			matched = true
 
 			tempTopics := strings.SplitSeq(appTopics[1], topicSeparator)
 			for tempTopic := range tempTopics {
+				tempTopic = strings.TrimSpace(tempTopic)
+				if tempTopic == "" {
+					continue
+				}
+
 				if _, ok = existM[tempTopic]; !ok {
 					existM[tempTopic] = struct{}{}
 					topics = append(topics, tempTopic)
@@ -59,6 +65,14 @@ func GetScopedTopics(scope, appID string, metadata map[string]string) []string {
 			}
 		}
 	}
+
+	// "app1=" lists the app with no topics, which denies it every topic.
+	// IsOperationAllowed treats an empty list as "no scope", so keep one
+	// empty entry that no real topic name can match.
+	if matched && len(topics) == 0 {
+		return []string{""}
+	}
+
 	return topics
 }
 
@@ -69,9 +83,13 @@ func getParamTopics(param string, metadata map[string]string) []string {
 	)
 
 	if val, ok := findParamInMetadata(param, metadata); ok && val != "" {
-		val = strings.ReplaceAll(val, " ", "")
 		tempTopics := strings.SplitSeq(val, topicSeparator)
 		for tempTopic := range tempTopics {
+			tempTopic = strings.TrimSpace(tempTopic)
+			if tempTopic == "" {
+				continue
+			}
+
 			if _, ok = existM[tempTopic]; !ok {
 				existM[tempTopic] = struct{}{}
 				topics = append(topics, tempTopic)
