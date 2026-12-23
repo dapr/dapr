@@ -53,8 +53,36 @@ func IsSSEGrpcRequest(r *internalv1pb.InternalInvokeRequest) bool {
 }
 
 func isSSE(header *http.Header) bool {
-	accept := header.Get("Accept")
-	return strings.EqualFold(strings.TrimSpace(accept), "text/event-stream")
+	// Accept is a comma-separated list of media ranges with optional
+	// parameters (e.g. "text/event-stream, */*" or
+	// "text/event-stream;q=0.9"), so compare each range on its own
+	// instead of matching the whole header value.
+	for _, accept := range header.Values("Accept") {
+		for _, mediaRange := range strings.Split(accept, ",") {
+			mediaType, params, _ := strings.Cut(mediaRange, ";")
+			if !strings.EqualFold(strings.TrimSpace(mediaType), mimeEventStream) {
+				continue
+			}
+			if refused(params) {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// refused reports whether the media range parameters carry q=0, meaning
+// the client explicitly does not accept this media type.
+func refused(params string) bool {
+	for _, param := range strings.Split(params, ";") {
+		key, value, ok := strings.Cut(param, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "q") {
+			value = strings.TrimSpace(value)
+			return value == "0" || value == "0.0" || value == "0.00" || value == "0.000"
+		}
+	}
+	return false
 }
 
 func HandleSSEGrpcResponse(res *invokev1.InvokeMethodResponse) error {
