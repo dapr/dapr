@@ -218,5 +218,9 @@ func (o *Options) Validate() error {
 		return errors.New("jwt-issuer cannot be set when jwt-enabled is false")
 	}
 
+	if o.JWT.Enabled && o.JWT.TTL <= 0 {
+		return fmt.Errorf("jwt-ttl must be positive when jwt-enabled is true, got %s", o.JWT.TTL)
+	}
+
 	return nil
 }
