@@ -124,7 +124,7 @@ const (
 	// without the outer quotes, so decode with
 	// strconv.Unquote("\"" + v + "\"")). Subscription max length is capped
 	// at 64 KiB (default 1024); metadata/header paths are further capped
-	// at 8 KiB. Preview feature; disabled by default.
+	// at 4 KiB. Preview feature; disabled by default.
 	PubsubDeadLetterErrorDetails Feature = "PubsubDeadLetterErrorDetails"
 )
 

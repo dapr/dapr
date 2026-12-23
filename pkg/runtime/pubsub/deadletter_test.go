@@ -99,11 +99,9 @@ func TestTruncateErrorDetails(t *testing.T) {
 
 	t.Run("cuts at rune boundary with marker", func(t *testing.T) {
 		in := strings.Repeat("a", 10) + "é" + strings.Repeat("x", 20)
-		// maxLen 30 leaves room for the marker; cut must not split é.
-		got := TruncateErrorDetails(in, 30)
-		assert.True(t, utf8.ValidString(got))
-		assert.True(t, strings.HasSuffix(got, truncatedSuffix))
-		assert.False(t, strings.ContainsRune(got, '\ufffd'))
+		// maxLen 25 leaves room for the marker and puts the cut inside é.
+		got := TruncateErrorDetails(in, 25)
+		assert.Equal(t, strings.Repeat("a", 10)+truncatedSuffix, got)
 	})
 
 	t.Run("maxLen at or below marker length", func(t *testing.T) {
@@ -134,7 +132,7 @@ func TestEscapeAndTruncateDetails(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("metadata path enforces 8 KiB cap", func(t *testing.T) {
+	t.Run("metadata path enforces 4 KiB cap", func(t *testing.T) {
 		req := &contribpubsub.PublishRequest{Data: []byte("raw")}
 		big := strings.Repeat("a", MaxDeadLetterErrorDetailsMetadataMaxLen+500)
 		applied := EnrichDeadLetterRequest(req, big, DeadLetterErrorDetailsConfig{
@@ -144,7 +142,7 @@ func TestEscapeAndTruncateDetails(t *testing.T) {
 		}, false)
 		require.True(t, applied)
 		got := req.Metadata[RawErrorMetadataKey]
-		assert.Equal(t, MaxDeadLetterErrorDetailsMetadataMaxLen, len(got))
+		assert.Len(t, got, MaxDeadLetterErrorDetailsMetadataMaxLen)
 		assert.True(t, strings.HasSuffix(got, truncatedSuffix))
 	})
 

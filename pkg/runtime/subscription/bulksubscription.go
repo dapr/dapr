@@ -452,10 +452,19 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 
 	// The enriched publish gets half of the publish deadline so that the retry
 	// without details keeps the other half. See rtpubsub.ShouldRetryWithoutDetails.
-	enrichedCtx, cancelEnriched := rtpubsub.EnrichedPublishContext(pubCtx)
-	resp, err := s.adapter.BulkPublish(enrichedCtx, req, rtpubsub.TransportModeGRPC)
-	retry := enriched && err != nil && rtpubsub.ShouldRetryWithoutDetails(pubCtx, enrichedCtx, err)
-	cancelEnriched()
+	// When nothing was enriched, keep the full deadline so bulk dead-letter
+	// publishes with the feature off still have 30 s.
+	publishCtx, cancelPublish := pubCtx, context.CancelFunc(func() {})
+	if enriched {
+		publishCtx, cancelPublish = rtpubsub.EnrichedPublishContext(pubCtx)
+	}
+	resp, err := s.adapter.BulkPublish(publishCtx, req, rtpubsub.TransportModeGRPC)
+	if err == nil && len(resp.FailedEntries) > 0 {
+		// Pluggable components report rejected entries with a nil error.
+		err = fmt.Errorf("%d bulk dead-letter entries failed", len(resp.FailedEntries))
+	}
+	retry := enriched && err != nil && rtpubsub.ShouldRetryWithoutDetails(pubCtx, publishCtx, err)
+	cancelPublish()
 	if retry {
 		log.Warnf("failed to publish bulk dead-letter entries with error details, retrying the failed entries without details: %v", err)
 		err = s.retryBulkDeadLetterWithoutDetails(pubCtx, origReq, origEntries, resp.FailedEntries)

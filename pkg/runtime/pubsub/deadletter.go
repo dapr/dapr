@@ -43,9 +43,10 @@ const (
 	// MaxDeadLetterErrorDetailsMaxLen caps subscription-configured max lengths.
 	MaxDeadLetterErrorDetailsMaxLen = 64 * 1024
 	// MaxDeadLetterErrorDetailsMetadataMaxLen caps details written as publish
-	// metadata / broker / HTTP headers. Many proxies default to an 8 KiB
-	// single-header limit.
-	MaxDeadLetterErrorDetailsMetadataMaxLen = 8 * 1024
+	// metadata / broker / HTTP headers. Proxies such as nginx limit a whole
+	// header line, name included, to 8 KiB, and grpc-java limits all incoming
+	// metadata together to 8 KiB.
+	MaxDeadLetterErrorDetailsMetadataMaxLen = 4 * 1024
 
 	// CloudEventErrorDetailsField is the CloudEvent extension attribute used
 	// when republishing a dead-letter message that is a structured CloudEvent.

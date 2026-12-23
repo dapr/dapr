@@ -120,12 +120,7 @@ func (g *grpc) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 			return nil
 		}
 
-		details := ""
-		if hasErrStatus && isAppReturnedGRPCStatus(errStatus.Code()) {
-			details = errStatus.Message()
-		}
-		err = fmt.Errorf("error returned from app while processing pub/sub event %v: %w", cloudEvent[contribpubsub.IDField],
-			pubsub.NewMessageError(rterrors.NewRetriable(err), details))
+		err = fmt.Errorf("error returned from app while processing pub/sub event %v: %w", cloudEvent[contribpubsub.IDField], rterrors.NewRetriable(err))
 		log.Debug(err)
 		diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, msg.PubSub, strings.ToLower(string(contribpubsub.Retry)), "", msg.Topic, elapsed)
 
@@ -162,17 +157,6 @@ func (g *grpc) Deliver(ctx context.Context, msg *pubsub.SubscribedMessage) error
 
 	return fmt.Errorf("unknown status returned from app while processing pub/sub event %v, status: %v, err: %w", cloudEvent[contribpubsub.IDField], res.GetStatus(),
 		pubsub.NewMessageError(rterrors.NewRetriable(nil), res.GetMessage()))
-}
-
-// isAppReturnedGRPCStatus reports whether the code is likely from the app
-// rather than a local transport/deadline failure produced by grpc-go or daprd.
-func isAppReturnedGRPCStatus(code codes.Code) bool {
-	switch code {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
-		return false
-	default:
-		return true
-	}
 }
 
 // DeliverBulk publishes bulk message to a subscriber using gRPC and takes care
@@ -295,14 +279,7 @@ func (g *grpc) DeliverBulk(ctx context.Context, req *postman.DeliverBulkRequest)
 			return nil
 		}
 
-		details := ""
-		if hasErrStatus && isAppReturnedGRPCStatus(errStatus.Code()) {
-			details = errStatus.Message()
-		}
-		entryErr := pubsub.NewMessageError(err, details)
-		// Keep the master prefix on every entry so components and logs still
-		// see "error returned from app..." when details are empty (feature off).
-		err = fmt.Errorf("error returned from app while processing bulk pub/sub event: %w", entryErr)
+		err = fmt.Errorf("error returned from app while processing bulk pub/sub event: %w", err)
 		log.Debug(err)
 
 		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, int64(len(psm.PubSubMessages)))
