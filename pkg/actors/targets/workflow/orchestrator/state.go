@@ -140,7 +140,9 @@ func (o *orchestrator) loadInternalState(ctx context.Context) (*wfenginestate.St
 // tamper marker + delete reminders) and refreshes the orchestrator's
 // cached state/runtime/metadata views with the new failed state.
 func (o *orchestrator) tombstoneTamperedState(ctx context.Context, opts wfenginestate.Options, prior *wfenginestate.State, cause error) (*wfenginestate.State, *backend.WorkflowMetadata, error) {
-	failed, err := o.signing.Tombstone(ctx, o.actorState, opts, prior, cause)
+	// The marker commits the run's completion, so it carries the retention
+	// decision like every other terminal save.
+	failed, err := o.signing.Tombstone(ctx, o.actorState, opts, prior, cause, o.decideRetention)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -369,6 +371,8 @@ func (o *orchestrator) resetForPurgedInstance() {
 }
 
 func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginestate.State, turn *todo.Durable) error {
+	o.decideRetention(state)
+
 	// generate and run a state store operation that saves all changes
 	req, err := state.GetSaveRequest(o.actorID)
 	if err != nil {

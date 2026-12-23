@@ -940,22 +940,27 @@ func (o *orchestrator) settleTerminal(ctx context.Context, state *wfenginestate.
 	return nil
 }
 
+// handleRetention (re)creates the retention reminder at the deadline recorded
+// when the run completed (decideRetention), so a policy reloaded since does
+// not move it, nor drop it when the policy was removed. A run with no
+// recorded decision (completed by an older binary, or while no policy was
+// loaded) resolves the policy loaded now.
 func (o *orchestrator) handleRetention(ctx context.Context, state *wfenginestate.State, status protos.OrchestrationStatus, completedAt time.Time) error {
-	if o.retentionPolicy == nil {
-		return nil
-	}
-
 	started := o.getExecutionStartedEvent(state)
 	name := started.GetName()
-	entry := o.retentionPolicy.Workflow(name)
-	var dueTime *time.Duration
-	if entry == nil || !entry.RetainForever {
-		dueTime = retentionTTL(entry.Policy(), status)
-		if dueTime == nil {
-			dueTime = retentionTTL(o.retentionPolicy, status)
+	deadline, decided := state.RetentionDeadline()
+	if !decided {
+		if o.retentionPolicy == nil {
+			return nil
+		}
+		if dueTime := o.retentionDueTime(name, status); dueTime != nil {
+			deadline = new(completedAt.Add(*dueTime))
 		}
 	}
-	if dueTime == nil {
+	if deadline == nil {
+		if o.retentionPolicy == nil {
+			return nil
+		}
 		// Only a reused ID (Reset bumps the generation) can hold a previous
 		// run's reminder, which would purge this run at that run's deadline.
 		// A failed delete is returned so the settle is retried: the reminder
@@ -973,9 +978,40 @@ func (o *orchestrator) handleRetention(ctx context.Context, state *wfenginestate
 		return nil
 	}
 
-	log.Debugf("Workflow actor '%s': setting retention reminder for workflow '%s' with status '%s' and due time '%v'", o.actorID, name, status.String(), *dueTime)
-	_, err := o.createRetentionReminder(ctx, retentionReminderName, started.GetWorkflowInstance().GetExecutionId().GetValue(), completedAt.Add(*dueTime))
+	log.Debugf("Workflow actor '%s': setting retention reminder for workflow '%s' with status '%s' due at '%v'", o.actorID, name, status.String(), *deadline)
+	_, err := o.createRetentionReminder(ctx, retentionReminderName, started.GetWorkflowInstance().GetExecutionId().GetValue(), *deadline)
 	return err
+}
+
+// decideRetention records, in the save that commits a run's completion, when
+// that run's state is purged, from the policy loaded now. Every later settle
+// re-creates the retention reminder from this decision. Nothing is recorded
+// while no policy is loaded.
+func (o *orchestrator) decideRetention(state *wfenginestate.State) {
+	if o.retentionPolicy == nil || !state.CommitsCompletion() {
+		return
+	}
+	completed := state.History[len(state.History)-1]
+	dueTime := o.retentionDueTime(o.getExecutionStartedEvent(state).GetName(), completed.GetExecutionCompleted().GetWorkflowStatus())
+	if dueTime == nil {
+		state.SetRetention(nil)
+		return
+	}
+	state.SetRetention(new(completed.GetTimestamp().AsTime().Add(*dueTime)))
+}
+
+// retentionDueTime resolves the loaded policy's TTL for a run of the named
+// workflow that ended with status, most specific first. Nil when the run is
+// kept.
+func (o *orchestrator) retentionDueTime(name string, status protos.OrchestrationStatus) *time.Duration {
+	entry := o.retentionPolicy.Workflow(name)
+	if entry != nil && entry.RetainForever {
+		return nil
+	}
+	if dueTime := retentionTTL(entry.Policy(), status); dueTime != nil {
+		return dueTime
+	}
+	return retentionTTL(o.retentionPolicy, status)
 }
 
 // retentionTTL returns the policy's TTL for a terminal status: the
