@@ -6,7 +6,7 @@ Integration tests are run against a live running daprd binary locally. Each test
 scenario is run against a new instance of daprd, where each scenario modifies
 the daprd configuration to suit the test. Tests are expected to complete within
 seconds, ideally less than 5, and should not take longer than 30. Binaries are
-always built from source within the test.
+built from source within the test by default.
 
 You can find out more about the background and design decisions of the integration tests through a talk by joshvanl [here](https://www.youtube.com/watch?v=CcaV5_rQBzY).
 
@@ -55,6 +55,11 @@ go test -race -tags integration ./tests/integration -focus sentry
 go test -race -tags integration ./tests/integration -test.skip Test_Integration/sentry/validator/jwks -focus sentry
 ```
 
+The expression is case-sensitive and is matched against the test's directory
+under `tests/integration/suite` plus its struct name, for example `ports/daprd`.
+A focus which matches nothing still passes, so add `-v` to a narrow focus to
+check that your test ran.
+
 To run integration tests several times for debugging purposes use this configuration and change the focus and count as needed:
 ```bash
 go test -race -tags integration ./tests/integration -focus scheduler/authz --count=100 -failfast
@@ -93,7 +98,9 @@ is listed again with its log file:
 Read all of them with: less /tmp/dapr_integration_logs/*.log
 ```
 
-The directory is emptied at the start of each run. Set
+The directory is `dapr_integration_logs` under the OS temporary directory, which
+is `$TMPDIR` rather than `/tmp` on macOS. Its `.log` files are removed at the
+start of each run. Set
 `DAPR_INTEGRATION_LOGS_DIR` to change it, which is also how to run two suites at
 once without them overwriting each other.
 
@@ -144,8 +151,9 @@ The report is controlled by these environment variables:
   test's output into a log group, so a CI failure can be read without
   downloading anything. Locally it is only sensible for a small focus.
 - `DAPR_INTEGRATION_LOGS=stream` writes lines to stderr as they arrive instead of
-  at the end. Useful when focused on a single test, since the output of tests
-  running in parallel interleaves.
+  at the end. Needs `-v`, without which `go test` holds the output back. Useful
+  when focused on a single test, since the output of tests running in parallel
+  interleaves.
 - `DAPR_INTEGRATION_LOGS_DIR` sets the directory log files are written to.
 - `DAPR_INTEGRATION_LOGS_RAW=true` disables log line parsing, so each line is
   shown exactly as the process wrote it.
@@ -204,8 +212,8 @@ the test name.
 
 ```go
 type Case interface {
-	Setup(*testing.T) []framework.RunDaprdOption
-	Run(*testing.T, *framework.Command)
+	Setup(*testing.T) []framework.Option
+	Run(*testing.T, context.Context)
 }
 ```
 
@@ -217,8 +225,11 @@ func init() {
 }
 ```
 
-Finally, include your integration test directory with a blank identifier to
-`tests/integration/integration.go` so that the init function is invoked.
+Finally, if you created a new directory, import it with a blank identifier so
+that the init function is invoked. Directories directly under
+`tests/integration/suite` are imported in `tests/integration/import.go`. Nested
+directories are imported by their parent package, for example
+`tests/integration/suite/daprd/daprd.go`.
 
 ```go
 	_ "github.com/dapr/dapr/tests/integration/suite/my-new-test-scenario"
@@ -240,5 +251,5 @@ dworkflow.NewClientWithLogger(daprd.GRPCConn(t, ctx), logger.New(t))
 `backend.DefaultLogger()` writes straight to stderr and cannot be redirected
 afterwards, so a lint rule rejects it.
 
-Take a look at `tests/integration/suite/ports/ports.go` as a "hello world"
+Take a look at `tests/integration/suite/ports/daprd.go` as a "hello world"
 example to base your test on.
