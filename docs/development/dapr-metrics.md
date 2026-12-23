@@ -263,11 +263,13 @@ shows how much of that budget each topic is actually taking, and it counts redel
 messages that never appear on the publish side. A topic sitting at the configured concurrency is
 saturated; the gauge does not show how much work is queued behind it.
 
-A message counts from the moment the subscription takes it in until it is resolved, which is the
-span over which it holds a slot in the component's concurrency budget. That is a little wider than
-the app call itself: a message dropped or dead-lettered before the app sees it is counted for as
-long as that takes. Subscriptions that share the four tags, such as two streaming connections on
-one topic, are summed into a single series.
+A message counts from the moment the subscription takes it in until it is resolved. That is a
+little wider than the app call itself: a message dropped or dead-lettered before the app sees it is
+counted for as long as that takes. It is narrower in one case — a bulk subscription served by the
+runtime's own batching counts a message only once its batch reaches the handler, so the wait for
+the batch to fill is not included even though the component is blocked for it. Subscriptions that
+share the four tags, such as two streaming connections on one topic, are summed into a single
+series.
 
 ### Bindings metrics
 

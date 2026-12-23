@@ -9,6 +9,7 @@ import (
 	"go.opencensus.io/stats/view"
 
 	"github.com/dapr/dapr/pkg/config"
+	diagUtils "github.com/dapr/dapr/pkg/diagnostics/utils"
 )
 
 const (
@@ -106,6 +107,40 @@ func TestPubSub(t *testing.T) {
 		// One of the two finishing leaves the other's delivery counted.
 		c.PubsubIngressInFlight(t.Context(), componentName, "A", -1)
 		assert.InDelta(t, float64(1), valueFor(t, "A"), 0)
+	})
+
+	t.Run("in-flight sums topics that rules rewrite onto one label", func(t *testing.T) {
+		// Two topics collapsed onto one exported label must sum into the one
+		// series they land in, not keep separate totals under their raw names.
+		require.NoError(t, diagUtils.CreateRulesMap([]config.MetricsRule{{
+			Name: "component/pubsub_ingress/in_flight",
+			Labels: []config.MetricLabel{{
+				Name:  topicKey.Name(),
+				Regex: map[string]string{"orders": "orders-.+"},
+			}},
+		}}))
+		t.Cleanup(func() {
+			require.NoError(t, diagUtils.CreateRulesMap(nil))
+		})
+
+		c, meter := componentsMetrics()
+		t.Cleanup(func() {
+			meter.Stop()
+		})
+
+		c.PubsubIngressInFlight(t.Context(), componentName, "orders-eu", 1)
+		c.PubsubIngressInFlight(t.Context(), componentName, "orders-us", 1)
+
+		viewData, err := meter.RetrieveData("component/pubsub_ingress/in_flight")
+		require.NoError(t, err)
+		require.Len(t, viewData, 1, "both topics should export as one series")
+		assert.InDelta(t, float64(2), viewData[0].Data.(*view.LastValueData).Value, 0)
+
+		// One of them finishing must not clear the other.
+		c.PubsubIngressInFlight(t.Context(), componentName, "orders-eu", -1)
+		viewData, err = meter.RetrieveData("component/pubsub_ingress/in_flight")
+		require.NoError(t, err)
+		assert.InDelta(t, float64(1), viewData[0].Data.(*view.LastValueData).Value, 0)
 	})
 
 	t.Run("record ingress count", func(t *testing.T) {

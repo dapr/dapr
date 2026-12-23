@@ -33,6 +33,14 @@ const (
 	JobTriggerOp             = "job_trigger_op"
 )
 
+// inFlightKey identifies one in-flight series. A struct rather than a joined
+// string: component names and topics can both contain any separator we might
+// pick, so joining them lets distinct pairs collide on one key.
+type inFlightKey struct {
+	component string
+	topic     string
+}
+
 // componentMetrics holds dapr runtime metrics for components.
 type componentMetrics struct {
 	pubsubIngressCount          *stats.Int64Measure
@@ -81,7 +89,7 @@ type componentMetrics struct {
 	// Several subscriptions can share one series — two streaming connections
 	// on the same topic, for instance — so each reports a delta and the sum is
 	// what gets published.
-	pubsubInFlight     map[string]int64
+	pubsubInFlight     map[inFlightKey]int64
 	pubsubInFlightLock sync.Mutex
 
 	appID     string
@@ -224,7 +232,7 @@ func newComponentMetrics() *componentMetrics {
 			"The latency of the response from the app that processed the triggered job.",
 			stats.UnitMilliseconds,
 		),
-		pubsubInFlight: make(map[string]int64),
+		pubsubInFlight: make(map[inFlightKey]int64),
 	}
 }
 
@@ -302,13 +310,22 @@ func (c *componentMetrics) PubsubIngressInFlight(ctx context.Context, component,
 		c.pubsubInFlightLock.Lock()
 		defer c.pubsubInFlightLock.Unlock()
 
-		key := component + "||" + topic
+		// Key on the labels as they will be exported: configured metric
+		// rules can rewrite two topics onto one label, and those deltas
+		// belong to the one series they end up in. WithTags normalises the
+		// raw values again below, so each label is rewritten exactly once
+		// either way.
+		name := c.pubsubIngressInFlight.Name()
+		key := inFlightKey{
+			component: diagUtils.NormalizeTagValue(name, componentKey, component),
+			topic:     diagUtils.NormalizeTagValue(name, topicKey, topic),
+		}
 		c.pubsubInFlight[key] += delta
 
 		stats.RecordWithOptions(
 			ctx,
 			stats.WithRecorder(c.meter),
-			stats.WithTags(diagUtils.WithTags(c.pubsubIngressInFlight.Name(), appIDKey, c.appID, componentKey, component, namespaceKey, c.namespace, topicKey, topic)...),
+			stats.WithTags(diagUtils.WithTags(name, appIDKey, c.appID, componentKey, component, namespaceKey, c.namespace, topicKey, topic)...),
 			stats.WithMeasurements(c.pubsubIngressInFlight.M(c.pubsubInFlight[key])))
 	}
 }
