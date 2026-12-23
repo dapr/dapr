@@ -21,11 +21,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
+	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/state/errors"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -208,6 +210,75 @@ func TestRetention(t *testing.T) {
 		loaded.Reset()
 		_, deletes := ops(t, loaded)
 		assert.True(t, deletes[retentionKey])
+	})
+
+	t.Run("a partly loaded state still purges the row", func(t *testing.T) {
+		t.Parallel()
+		s := run("e1", completedAt)
+		s.SetRetention(&deadline)
+		rows, _ := ops(t, s)
+		// The metadata declares a signature row the store does not hold: the
+		// load stops early with a verification error, as for tampered state,
+		// and force purge goes on with what it loaded.
+		var meta backend.BackendWorkflowStateMetadata
+		require.NoError(t, proto.Unmarshal(rows[MetadataKey], &meta))
+		meta.SignatureLength = 1
+		metaRow, err := proto.Marshal(&meta)
+		require.NoError(t, err)
+		rows[MetadataKey] = metaRow
+		etag := "e"
+		st := statefake.New().
+			WithGetFn(func(_ context.Context, req *api.GetStateRequest, _ bool) (*api.StateResponse, error) {
+				return &api.StateResponse{Data: rows[req.Key], ETag: &etag}, nil
+			}).
+			WithGetBulkFn(func(_ context.Context, req *api.GetBulkStateRequest, _ bool) (api.BulkStateResponse, error) {
+				res := make(api.BulkStateResponse, len(req.Keys))
+				for _, k := range req.Keys {
+					if data, ok := rows[k]; ok {
+						res[k] = api.BulkStateEntry{Data: data, ETag: &etag}
+					} else {
+						res[k] = api.BulkStateEntry{}
+					}
+				}
+				return res, nil
+			})
+		opts := testOpts()
+		opts.AllowMissingEntries = true
+		loaded, err := loadWorkflowStateOnce(t.Context(), st, "actor1", opts)
+		var verr *wferrors.VerificationError
+		require.ErrorAs(t, err, &verr)
+		require.NotNil(t, loaded)
+		assert.True(t, purgesRow(t, loaded))
+	})
+
+	t.Run("the tamper marker's save carries the decision", func(t *testing.T) {
+		t.Parallel()
+		prior := NewState(testOpts())
+		prior.AddToHistory(started("e1"))
+		prior.ResetChangeTracking()
+		var saved *api.TransactionalRequest
+		st := statefake.New().WithTransactionalStateOperationFn(func(_ context.Context, _ bool, req *api.TransactionalRequest, _ bool) error {
+			saved = req
+			return nil
+		})
+		failed, err := MarkAsTamperFailed(t.Context(), st, "actor1", testOpts(), prior, assert.AnError, func(s *State) {
+			assert.True(t, s.CommitsCompletion())
+			s.SetRetention(&deadline)
+		})
+		require.NoError(t, err)
+		require.NotNil(t, saved)
+		var row retentionRow
+		for _, op := range saved.Operations {
+			if u, ok := op.Request.(api.TransactionalUpsert); ok && u.Key == retentionKey {
+				b, _ := u.Value.([]byte)
+				require.NoError(t, json.Unmarshal(b, &row))
+			}
+		}
+		assert.Equal(t, "e1", row.ExecutionID)
+		assert.True(t, failed.History[len(failed.History)-1].GetTimestamp().AsTime().Equal(row.CompletedAt), "stamped with the marker")
+		got, ok := failed.RetentionDeadline()
+		require.True(t, ok)
+		assert.True(t, deadline.Equal(*got))
 	})
 
 	t.Run("only the save that writes the completion commits it", func(t *testing.T) {

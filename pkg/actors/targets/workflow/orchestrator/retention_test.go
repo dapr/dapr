@@ -16,6 +16,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	remindersfake "github.com/dapr/dapr/pkg/actors/reminders/fake"
 	statefake "github.com/dapr/dapr/pkg/actors/state/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -388,4 +390,63 @@ func Test_retention_reusedIDOverwrites(t *testing.T) {
 	require.NoError(t, creates[0].Data.UnmarshalTo(&executionID))
 	assert.Equal(t, "e2", executionID.GetValue())
 	assert.Empty(t, deletes)
+}
+
+// Test_retention_tombstone: the tamper marker commits the run's completion,
+// so it records the retention decision too, and a settle after a reload
+// keeps that deadline.
+func Test_retention_tombstone(t *testing.T) {
+	t.Parallel()
+
+	const actorID = "wf-tombstoned"
+	hour, second := time.Hour, time.Second
+
+	store := new(retentionStore)
+	actorState := store.fake()
+	var creates []*actorapi.CreateReminderRequest
+	reminders := remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+		creates = append(creates, req)
+		return nil
+	})
+	o := &orchestrator{
+		factory: &factory{
+			appID:              retentionTestAppID,
+			actorType:          retentionTestWorkflowType,
+			activityActorType:  retentionTestActivityType,
+			retentionActorType: retentionTestRetentionerType,
+			reminders:          reminders,
+			actorState:         actorState,
+			actorTypeBuilder:   common.NewActorTypeBuilder("default"),
+			retentionPolicy:    &config.WorkflowStateRetentionPolicy{AnyTerminal: &hour},
+		},
+		actorID: actorID,
+		signing: &signing.Signing{
+			ActorID:           actorID,
+			ActorType:         retentionTestWorkflowType,
+			ActivityActorType: retentionTestActivityType,
+			Reminders:         reminders,
+		},
+	}
+
+	running := wfenginestate.NewState(o.stateOptions())
+	running.AddToHistory(&backend.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{
+		ExecutionStarted: &protos.ExecutionStartedEvent{Name: "wf", WorkflowInstance: &protos.WorkflowInstance{InstanceId: actorID, ExecutionId: wrapperspb.String("e1")}},
+	}})
+	require.NoError(t, o.saveInternalState(t.Context(), running, nil))
+	require.False(t, store.has("retention"))
+
+	failed, _, err := o.tombstoneTamperedState(t.Context(), o.stateOptions(), running, errors.New("tampered"))
+	require.NoError(t, err)
+	require.True(t, failed.HasTamperMarker())
+	require.True(t, store.has("retention"), "the tamper marker's save records the decision")
+	markedAt := failed.History[len(failed.History)-1].GetTimestamp().AsTime()
+
+	o.retentionPolicy = &config.WorkflowStateRetentionPolicy{AnyTerminal: &second}
+	o.invalidateCachedState()
+	loaded, _, err := o.loadInternalState(t.Context())
+	require.NoError(t, err)
+	require.True(t, loaded.HasTamperMarker())
+	require.NoError(t, o.handleRetention(t.Context(), loaded, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, markedAt))
+	require.Len(t, creates, 1)
+	assert.Equal(t, markedAt.Add(time.Hour).Format(time.RFC3339Nano), creates[0].DueTime)
 }

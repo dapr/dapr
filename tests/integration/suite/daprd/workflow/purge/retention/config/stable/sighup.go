@@ -23,7 +23,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/log"
 	"github.com/dapr/dapr/tests/integration/framework/os"
@@ -98,40 +97,9 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 	cl := s.workflow.BackendClient(t, ctx)
 	rows := fworkflow.InstanceRowCounter(t, ctx, s.workflow)
 
-	appID := s.workflow.Dapr().AppID()
-	workflowType := "dapr.internal.default." + appID + ".workflow"
-	retentionerType := "dapr.internal.default." + appID + ".retentioner"
-	sched := s.workflow.Scheduler()
-	// Signing turns mTLS on, and the scheduler then serves mTLS clients only.
-	var schedClient schedulerv1pb.SchedulerClient
-	if s.workflow.Signing() {
-		schedClient = sched.ClientMTLS(t, ctx, appID)
-	} else {
-		schedClient = sched.Client(t, ctx)
-	}
-	actorJobs := func(c require.TestingT, actorType string, id api.InstanceID) []*schedulerv1pb.NamedJob {
-		resp, err := schedClient.ListJobs(ctx, &schedulerv1pb.ListJobsRequest{
-			Metadata: &schedulerv1pb.JobMetadata{
-				Namespace: "default", AppId: appID,
-				Target: &schedulerv1pb.JobTargetMetadata{
-					Type: &schedulerv1pb.JobTargetMetadata_Actor{
-						Actor: &schedulerv1pb.TargetActorReminder{Type: actorType, Id: string(id)},
-					},
-				},
-			},
-		})
-		require.NoError(c, err)
-		return resp.GetJobs()
-	}
-	// retentionDueTime is the due time of an instance's retention reminder,
-	// empty when it has none.
+	sched := fworkflow.SchedulerClient(t, ctx, s.workflow)
 	retentionDueTime := func(c require.TestingT, id api.InstanceID) string {
-		jobs := actorJobs(c, retentionerType, id)
-		assert.LessOrEqual(c, len(jobs), 1)
-		if len(jobs) == 0 {
-			return ""
-		}
-		return jobs[0].GetJob().GetDueTime()
+		return fworkflow.RetentionDueTime(c, ctx, s.workflow, sched, string(id))
 	}
 
 	short, err := cl.ScheduleNewWorkflow(ctx, "short", api.WithInstanceID("stable-short"))
@@ -159,18 +127,8 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 	s.workflow.WaitUntilRunning(t, ctx)
 	cl = s.workflow.BackendClient(t, ctx)
 
-	// A stray new-event reminder on a terminal instance settles it again:
-	// its inbox is empty, so the actor re-creates the retention reminder.
 	for _, id := range []api.InstanceID{short, keep} {
-		_, err = schedClient.ScheduleJob(ctx, sched.JobNowActor("new-event-resettle", "default", appID, workflowType, string(id)))
-		require.NoError(t, err)
-	}
-	for _, id := range []api.InstanceID{short, keep} {
-		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			for _, job := range actorJobs(c, workflowType, id) {
-				assert.NotEqual(c, "new-event-resettle", job.GetName())
-			}
-		}, time.Second*20, time.Millisecond*10, "the re-settle reminder was not consumed")
+		fworkflow.Resettle(t, ctx, s.workflow, sched, string(id))
 	}
 
 	// An instance completing after the reload gets the 1s TTL: once it is

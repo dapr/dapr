@@ -1092,6 +1092,12 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 		return nil, fmt.Errorf("failed to load workflow state: %w", err)
 	}
 
+	// Read before any return below: a force purge of a partly loaded state
+	// must still delete the row.
+	if rr := bulkRes[retentionKey]; rr.ETag != nil || len(rr.Data) > 0 {
+		wState.loadRetention(actorID, rr.Data)
+	}
+
 	defer func() {
 		// TODO: @joshvanl: remove in v1.16 where we will no longer have legacy
 		// state parsing issues.
@@ -1276,10 +1282,6 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 			}
 		}
 	}
-	if rr := bulkRes[retentionKey]; rr.ETag != nil || len(rr.Data) > 0 {
-		wState.loadRetention(actorID, rr.Data)
-	}
-
 	wfLogger.Debugf("%s: loaded %d state records in %v", actorID, 1+len(bulkRes), time.Since(loadStartTime))
 
 	// A workflow that was previously detected as tampered carries an unsigned
@@ -1385,7 +1387,11 @@ func (s *State) HasTamperMarker() bool {
 //
 // MarkAsTamperFailed is idempotent: if prior already ends in a tamper marker the
 // state is returned unchanged with no store write.
-func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID string, opts Options, prior *State, cause error) (*State, error) {
+//
+// decide, when not nil, runs on the state after the marker is appended and
+// before it is saved, so the save that commits the completion carries what
+// the caller records with it (the retention decision).
+func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID string, opts Options, prior *State, cause error, decide func(*State)) (*State, error) {
 	s := prior
 	if s == nil {
 		s = NewState(opts)
@@ -1408,6 +1414,10 @@ func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID str
 			},
 		},
 	})
+
+	if decide != nil {
+		decide(s)
+	}
 
 	req, err := s.GetSaveRequest(actorID)
 	if err != nil {
