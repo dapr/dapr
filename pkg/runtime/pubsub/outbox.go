@@ -168,20 +168,19 @@ func (o *outboxImpl) PublishInternal(ctx context.Context, stateStore string, ope
 	}
 
 	projections := map[string]state.SetRequest{}
+	filtered := make([]state.TransactionalStateOperation, 0, len(operations))
 
-	for i, op := range operations {
+	for _, op := range operations {
 		sr, ok := op.(state.SetRequest)
-
-		if ok {
-			for k, v := range sr.Metadata {
-				if k == "outbox.projection" && kitstrings.IsTruthy(v) {
-					projections[sr.Key] = sr
-
-					operations = append(operations[:i], operations[i+1:]...)
-				}
-			}
+		if ok && kitstrings.IsTruthy(sr.Metadata["outbox.projection"]) {
+			projections[sr.Key] = sr
+			continue
 		}
+
+		filtered = append(filtered, op)
 	}
+
+	operations = filtered
 
 	for _, op := range operations {
 		sr, ok := op.(state.SetRequest)
