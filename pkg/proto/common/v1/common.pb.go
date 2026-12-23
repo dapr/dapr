@@ -746,7 +746,6 @@ type JobFailurePolicy struct {
 	// policy is the policy to apply when a job fails to trigger.
 	//
 	// Types that are assignable to Policy:
-	//
 	//	*JobFailurePolicy_Drop
 	//	*JobFailurePolicy_Constant
 	Policy isJobFailurePolicy_Policy `protobuf_oneof:"policy"`

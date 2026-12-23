@@ -104,7 +104,7 @@ func (a *Universal) GetWorkflow(ctx context.Context, in *runtimev1pb.GetWorkflow
 		res.Properties["dapr.workflow.custom_status"] = metadata.GetCustomStatus().GetValue()
 	}
 
-	if metadata.Input != nil {
+	if metadata.GetInput() != nil {
 		res.Properties["dapr.workflow.input"] = metadata.GetInput().GetValue()
 	}
 
@@ -112,12 +112,12 @@ func (a *Universal) GetWorkflow(ctx context.Context, in *runtimev1pb.GetWorkflow
 	// failure message in the completed-event result (surfaced here as Output),
 	// but the failure is already reported via dapr.workflow.failure.* below, so
 	// it must not also be exposed as dapr.workflow.output.
-	if metadata.Output != nil && metadata.FailureDetails == nil {
+	if metadata.GetOutput() != nil && metadata.GetFailureDetails() == nil {
 		res.Properties["dapr.workflow.output"] = metadata.GetOutput().GetValue()
 	}
 
 	// Status-specific fields
-	if metadata.FailureDetails != nil {
+	if metadata.GetFailureDetails() != nil {
 		res.Properties["dapr.workflow.failure.error_type"] = metadata.GetFailureDetails().GetErrorType()
 		res.Properties["dapr.workflow.failure.error_message"] = metadata.GetFailureDetails().GetErrorMessage()
 		if trace := metadata.GetFailureDetails().GetStackTrace(); trace != nil {
@@ -181,6 +181,15 @@ func (a *Universal) StartWorkflow(ctx context.Context, in *runtimev1pb.StartWork
 			return &runtimev1pb.StartWorkflowResponse{}, err
 		}
 		opts = append(opts, api.WithStartTime(startTime))
+	}
+	ordering, err := workflowOrdering(in.GetOptions())
+	if err != nil {
+		err = messages.ErrStartWorkflow.WithFormat(in.GetWorkflowName(), err)
+		a.logger.Debug(err)
+		return &runtimev1pb.StartWorkflowResponse{}, err
+	}
+	if ordering != nil {
+		opts = append(opts, api.WithOrdering(*ordering))
 	}
 
 	// The marker records whether a fallback host served the start, which the

@@ -23,8 +23,10 @@ import (
 
 	actorapi "github.com/dapr/dapr/pkg/actors/api"
 	targeterrors "github.com/dapr/dapr/pkg/actors/targets/errors"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
@@ -36,7 +38,11 @@ import (
 
 var log = logger.NewLogger("dapr.runtime.actors.targets.orchestrator")
 
-type EventSink func(*backend.WorkflowMetadata)
+// EventSink is handed a workflow's metadata after every save of its state,
+// the one that creates it included, with the tags of its ExecutionStarted
+// event, which the metadata does not carry. tags is the event's own map and
+// must not be modified.
+type EventSink func(ometa *backend.WorkflowMetadata, tags map[string]string)
 
 type orchestrator struct {
 	*factory
@@ -129,6 +135,7 @@ type orchestrator struct {
 
 	signing  *signing.Signing
 	messages *messages.Messages
+	ordering *ordering.Ordering
 }
 
 type streamFn struct {
@@ -233,9 +240,11 @@ func (o *orchestrator) InvokeStream(ctx context.Context, req *internalsv1pb.Inte
 	}
 	defer o.wg.Done()
 
+	o.holdStreamUntilRetiredForTest(ctx)
+
 	unlock, err := o.contextLockMeasured(ctx, "stream")
 	if err != nil {
-		return fmt.Errorf("failed to invoke reminder for workflow '%s': %w", o.actorID, err)
+		return fmt.Errorf("failed to invoke stream for workflow '%s': %w", o.actorID, err)
 	}
 
 	o.dropFallbackCache(ctx)
@@ -267,8 +276,49 @@ func (o *orchestrator) isRetired() bool {
 	return o.retired
 }
 
+// holdStreamsForTest is a test-only fault injection: the first
+// DAPR_WORKFLOW_TEST_HOLD_STREAMS_UNTIL_RETIRED streams wait until Deactivate
+// retires the actor, and only then take its lock, so the lock refuses them as
+// closed. This makes a stream always lose the race with the deactivation
+// that follows a completed workflow. Not a supported production knob.
+var holdStreamsForTest = common.TestBudget("DAPR_WORKFLOW_TEST_HOLD_STREAMS_UNTIL_RETIRED")
+
+func (o *orchestrator) holdStreamUntilRetiredForTest(ctx context.Context) {
+	if !holdStreamsForTest() {
+		return
+	}
+	log.Warnf("TEST INJECTION: holding the stream of workflow '%s' until the actor is retired", o.actorID)
+	t := time.NewTicker(time.Millisecond)
+	defer t.Stop()
+	for !o.isRetired() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+type deactivationReason int
+
+const (
+	deactivationReasonActorLifecycle deactivationReason = iota
+	deactivationReasonWorkflowDriven
+)
+
 // DeactivateActor implements actors.InternalActor
 func (o *orchestrator) Deactivate(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonActorLifecycle)
+}
+
+// DeactivateWorkflowDriven deactivates the actor for a workflow-driven reason
+// (such as force purge), closing active streams without marking them as
+// transient actor-lifecycle interruptions.
+func (o *orchestrator) DeactivateWorkflowDriven(ctx context.Context) error {
+	return o.deactivateWithReason(ctx, deactivationReasonWorkflowDriven)
+}
+
+func (o *orchestrator) deactivateWithReason(ctx context.Context, reason deactivationReason) error {
 	unlock, err := o.lock.ContextLock(ctx)
 	if targeterrors.IsStalled(err) {
 		// The actor is parked in the stall hold; wake it so its invocation
@@ -301,8 +351,12 @@ func (o *orchestrator) Deactivate(ctx context.Context) error {
 	o.retireLock.Unlock()
 	o.lock.Close()
 	o.foldFlush()
+	closeErr := targeterrors.NewClosed("deactivated")
+	if reason == deactivationReasonActorLifecycle {
+		closeErr = targeterrors.NewClosedUnavailable("deactivated")
+	}
 	for _, stream := range o.streamFns {
-		stream.errCh <- targeterrors.NewClosed("deactivated")
+		stream.errCh <- closeErr
 	}
 	clear(o.streamFns)
 	o.signing.Reset()

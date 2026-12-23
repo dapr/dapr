@@ -274,6 +274,86 @@ func TestIntercept(t *testing.T) {
 		assert.Equal(t, []string{"b"}, md.Get(invokev1.CalleeIDHeader))
 	})
 
+	t.Run("refuses to relay the internal API to a remote app", func(t *testing.T) {
+		newProxy := func() *proxy {
+			p := NewProxy(ProxyOpts{
+				ConnectionFactory: connectionFn,
+				AppClientFn:       appClientFn,
+				AppID:             "a",
+				Resiliency:        resiliency.New(nil),
+			})
+			p.SetTelemetryFn(func(ctx context.Context) context.Context {
+				return ctx
+			})
+			p.SetRemoteAppFn(func(_ context.Context, s string) (remoteApp, error) {
+				return remoteApp{id: s, address: s + ":123"}, nil
+			})
+			return p.(*proxy)
+		}
+
+		for _, name := range []string{
+			"/dapr.proto.internals.v1.ServiceInvocation/CallLocal",
+			"/dapr.proto.internals.v1.ServiceInvocation/CallLocalStream",
+			"/dapr.proto.internals.v1.ServiceInvocation/CallActor",
+			"/dapr.proto.internals.v1.ServiceInvocation/CallActorReminder",
+			"/dapr.proto.internals.v1.ServiceInvocation/CallActorStream",
+			"/dapr.proto.internals.v2.Anything/Method",
+		} {
+			ctx := metadata.NewIncomingContext(t.Context(), metadata.MD{diagConsts.GRPCProxyAppIDKey: []string{"b"}})
+			_, conn, pt, teardown, err := newProxy().intercept(ctx, name, true)
+			teardown(true)
+			require.Equal(t, codes.PermissionDenied, status.Code(err), "method %s", name)
+			assert.Nil(t, conn, "method %s", name)
+			assert.Nil(t, pt, "method %s", name)
+		}
+
+		// Services of the app itself are still relayed, whatever their name.
+		for _, name := range []string{
+			"/dapr.proto.internalsx.v1.ServiceInvocation/CallActor",
+			"/myapp.dapr.proto.internals.v1.ServiceInvocation/CallActor",
+			"/dapr.proto.runtime.v1.Dapr/InvokeService",
+		} {
+			ctx := metadata.NewIncomingContext(t.Context(), metadata.MD{diagConsts.GRPCProxyAppIDKey: []string{"b"}})
+			_, conn, _, teardown, err := newProxy().intercept(ctx, name, true)
+			teardown(true)
+			require.NoError(t, err, "method %s", name)
+			assert.NotNil(t, conn, "method %s", name)
+		}
+	})
+
+	t.Run("app callback services are not proxied", func(t *testing.T) {
+		p := NewProxy(ProxyOpts{
+			ConnectionFactory: connectionFn,
+			AppClientFn:       appClientFn,
+			AppID:             "a",
+			Resiliency:        resiliency.New(nil),
+		})
+		p.SetRemoteAppFn(func(_ context.Context, s string) (remoteApp, error) {
+			return remoteApp{id: s, address: s + ":123"}, nil
+		})
+
+		for _, name := range []string{
+			"/dapr.proto.runtime.v1.AppCallback/OnInvoke",
+			"/dapr.proto.runtime.v1.AppCallback/OnTopicEvent",
+			"/dapr.proto.runtime.v1.AppCallback/OnBindingEvent",
+			"/dapr.proto.runtime.v1.AppCallbackAlpha/OnBulkTopicEventAlpha1",
+			"/dapr.proto.runtime.v1.AppCallbackAlpha/OnJobEventAlpha1",
+			"/dapr.proto.runtime.v1.AppCallbackHealthCheck/HealthCheck",
+		} {
+			// "a" is the local app, "b" a remote one.
+			for _, appID := range []string{"a", "b"} {
+				for _, fromApp := range []bool{true, false} {
+					ctx := metadata.NewIncomingContext(t.Context(), metadata.MD{diagConsts.GRPCProxyAppIDKey: []string{appID}})
+					_, conn, pt, teardown, err := p.(*proxy).intercept(ctx, name, fromApp)
+					teardown(true)
+					require.Equal(t, codes.PermissionDenied, status.Code(err), "method %s app %s fromApp %t", name, appID, fromApp)
+					assert.Nil(t, conn)
+					assert.Nil(t, pt)
+				}
+			}
+		}
+	})
+
 	t.Run("internal server refuses to relay to a remote app", func(t *testing.T) {
 		p := NewProxy(ProxyOpts{
 			ConnectionFactory: connectionFn,
@@ -425,6 +505,46 @@ func TestIntercept(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Nil(t, conn)
+	})
+
+	t.Run("method to the app not in normalized form is rejected", func(t *testing.T) {
+		p := NewProxy(ProxyOpts{
+			ConnectionFactory: connectionFn,
+			AppClientFn:       appClientFn,
+			AppID:             "a",
+			Resiliency:        resiliency.New(nil),
+		})
+		p.SetTelemetryFn(func(ctx context.Context) context.Context {
+			return ctx
+		})
+		p.SetRemoteAppFn(func(_ context.Context, s string) (remoteApp, error) {
+			return remoteApp{id: "a"}, nil
+		})
+
+		ctx := metadata.NewIncomingContext(t.Context(), metadata.MD{diagConsts.GRPCProxyAppIDKey: []string{"a"}})
+		for _, name := range []string{
+			"/pkg.Service//../Ping",
+			"/pkg.Service/../Ping",
+			"/pkg.Service/./Ping",
+			"/pkg.Service//Ping",
+			"/pkg.Service/Ping/",
+			"/pkg.Service/%50ing",
+			"/pkg.Service%2FPing",
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, conn, _, teardown, err := p.(*proxy).intercept(ctx, name, true)
+				defer teardown(true)
+
+				require.Error(t, err)
+				assert.Equal(t, codes.InvalidArgument, status.Code(err))
+				assert.Nil(t, conn)
+			})
+		}
+
+		_, conn, _, teardown, err := p.(*proxy).intercept(ctx, "/pkg.Service/Ping", true)
+		defer teardown(true)
+		require.NoError(t, err)
+		assert.NotNil(t, conn)
 	})
 
 	t.Run("SetRemoteAppFn never called", func(t *testing.T) {

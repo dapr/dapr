@@ -14,12 +14,20 @@ limitations under the License.
 package spiffe
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
 )
 
 func TestFromStrings(t *testing.T) {
@@ -93,4 +101,63 @@ func TestFromID(t *testing.T) {
 			assert.Equal(t, "example.org", parsed.TrustDomain().String())
 		})
 	}
+}
+
+func TestFromGRPCContext(t *testing.T) {
+	withAuth := func(auth credentials.AuthInfo) context.Context {
+		return peer.NewContext(t.Context(), &peer.Peer{AuthInfo: auth})
+	}
+	// grpc leaves TLSInfo.SPIFFEID nil for IDs it considers invalid, such as a
+	// trust domain longer than 255 bytes, which go-spiffe still verifies.
+	withCert := func(uris ...string) context.Context {
+		cert := new(x509.Certificate)
+		for _, u := range uris {
+			parsed, err := url.Parse(u)
+			require.NoError(t, err)
+			cert.URIs = append(cert.URIs, parsed)
+		}
+		return withAuth(credentials.TLSInfo{State: tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}})
+	}
+	longTD := strings.Repeat("a", 300) + ".com"
+	_, insecureInfo, err := insecure.NewCredentials().ServerHandshake(nil)
+	require.NoError(t, err)
+
+	t.Run("no TLS peer is not an identity", func(t *testing.T) {
+		for name, ctx := range map[string]context.Context{
+			"no peer":      t.Context(),
+			"no auth info": withAuth(nil),
+			"no peer cert": withAuth(credentials.TLSInfo{}),
+			"insecure":     withAuth(insecureInfo),
+		} {
+			id, ok, err := FromGRPCContext(ctx)
+			require.NoError(t, err, name)
+			assert.False(t, ok, name)
+			assert.Nil(t, id, name)
+		}
+	})
+
+	t.Run("identity is read from the peer certificate", func(t *testing.T) {
+		for _, td := range []string{"example.org", longTD} {
+			parsed, ok, err := FromGRPCContext(withCert("spiffe://" + td + "/ns/my-ns/my-app"))
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, td, parsed.TrustDomain().Name())
+			assert.Equal(t, "my-ns", parsed.Namespace())
+			assert.Equal(t, "my-app", parsed.AppID())
+		}
+	})
+
+	t.Run("a peer certificate without a usable identity is an error", func(t *testing.T) {
+		for name, ctx := range map[string]context.Context{
+			"no URI SAN":    withCert(),
+			"two URI SANs":  withCert("spiffe://example.org/ns/a/b", "spiffe://example.org/ns/c/d"),
+			"not SPIFFE":    withCert("https://example.org/ns/my-ns/my-app"),
+			"not a Dapr ID": withCert("spiffe://example.org/foo"),
+		} {
+			id, ok, err := FromGRPCContext(ctx)
+			require.Error(t, err, name)
+			assert.False(t, ok, name)
+			assert.Nil(t, id, name)
+		}
+	})
 }

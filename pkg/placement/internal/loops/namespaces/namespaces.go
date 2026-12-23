@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dapr/dapr/pkg/placement/internal/authorizer"
@@ -40,6 +41,10 @@ type Options struct {
 type disseminatorLoop struct {
 	connections uint64
 	loop        loop.Interface[loops.EventDisseminator]
+
+	// closing tells the disseminator to drop what is queued ahead of the
+	// Shutdown its loop is closed with.
+	closing *atomic.Bool
 }
 
 // namespaces is the main control loop for managing stream
@@ -54,6 +59,12 @@ type namespaces struct {
 	disseminators map[string]*disseminatorLoop
 	loop          loop.Interface[loops.EventNamespace]
 	authorizer    *authorizer.Authorizer
+
+	// closing holds, per namespace (string to chan struct{}), a channel which is closed once the
+	// disseminator previously serving that namespace has finished shutting
+	// down. A new disseminator for the same namespace does not start before
+	// the previous one has gone.
+	closing sync.Map
 
 	wg sync.WaitGroup
 }
@@ -96,7 +107,9 @@ func (n *namespaces) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 
 	dissLoop, ok := n.disseminators[ns]
 	if !ok {
+		dissClosing := new(atomic.Bool)
 		loop := disseminator.New(disseminator.Options{
+			Closing:                     dissClosing,
 			ReplicationFactor:           n.replicationFactor,
 			NamespaceLoop:               n.loop,
 			Authorizer:                  n.authorizer,
@@ -105,7 +118,19 @@ func (n *namespaces) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 			Namespace:                   ns,
 		})
 
+		// The previous disseminator of this namespace may still be shutting
+		// down in the background. Do not run alongside it, so that its
+		// teardown (metrics reset, stream closes) cannot interleave with ours.
+		var closing chan struct{}
+		if v, loaded := n.closing.LoadAndDelete(ns); loaded {
+			closing, _ = v.(chan struct{})
+		}
+
 		n.wg.Go(func() {
+			if closing != nil {
+				<-closing
+			}
+
 			err := loop.Run(ctx)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				log.Errorf("Error running namespaces loop: %v", err)
@@ -116,6 +141,7 @@ func (n *namespaces) handleAdd(ctx context.Context, add *loops.ConnAdd) error {
 		dissLoop = &disseminatorLoop{
 			loop:        loop,
 			connections: 0,
+			closing:     dissClosing,
 		}
 
 		n.disseminators[add.InitialHost.GetNamespace()] = dissLoop
@@ -139,10 +165,26 @@ func (n *namespaces) handleCloseStream(closeStream *loops.ConnCloseStream) error
 
 	if dissLoop.connections == 0 {
 		delete(n.disseminators, closeStream.Namespace)
-		dissLoop.loop.Close(&loops.Shutdown{
-			Error: closeStream.Error,
+
+		// Close only returns once the disseminator has been through every
+		// event still in its queue, whose length is up to the clients of that
+		// namespace. Tear it down in the background rather than blocking this
+		// loop, which serves every namespace.
+		dissLoop.closing.Store(true)
+		closing := make(chan struct{})
+		n.closing.Store(closeStream.Namespace, closing)
+		n.wg.Go(func() {
+			// Remove the entry once done, so that a namespace which never
+			// comes back does not leave one behind.
+			defer func() {
+				close(closing)
+				n.closing.CompareAndDelete(closeStream.Namespace, closing)
+			}()
+			dissLoop.loop.Close(&loops.Shutdown{
+				Error: closeStream.Error,
+			})
+			disseminator.LoopFactory.CacheLoop(dissLoop.loop)
 		})
-		disseminator.LoopFactory.CacheLoop(dissLoop.loop)
 	}
 
 	return nil
@@ -165,6 +207,7 @@ func (n *namespaces) handleShutdown(shutdown *loops.Shutdown) error {
 	defer n.wg.Wait()
 
 	for _, conn := range n.disseminators {
+		conn.closing.Store(true)
 		conn.loop.Close(shutdown)
 	}
 

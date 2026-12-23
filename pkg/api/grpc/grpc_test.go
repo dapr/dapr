@@ -471,11 +471,12 @@ func TestAPIToken(t *testing.T) {
 			// We use a low-level gRPC method to invoke a method as a stream (even unary methods are streams, internally)
 			stream, err := clientConn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/"+runtimev1pb.Dapr_ServiceDesc.ServiceName+"/InvokeActor")
 			require.NoError(t, err)
-			defer stream.CloseSend()
 
 			// Send a message in the stream since it will be waiting for our input
 			err = stream.SendMsg(&emptypb.Empty{})
 			require.NoError(t, err)
+			// A unary handler only runs once the client has half-closed the stream
+			require.NoError(t, stream.CloseSend())
 
 			// The request was invalid so we should get an error about the actor runtime (which means we passed the auth middleware and are hitting the API as expected)
 			var m any
@@ -532,11 +533,11 @@ func TestAPIToken(t *testing.T) {
 			// We use a low-level gRPC method to invoke a method as a stream (even unary methods are streams, internally)
 			stream, err := clientConn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/"+runtimev1pb.Dapr_ServiceDesc.ServiceName+"/InvokeActor")
 			require.NoError(t, err)
-			defer stream.CloseSend()
 
 			// Send a message in the stream since it will be waiting for our input
 			err = stream.SendMsg(&emptypb.Empty{})
 			require.NoError(t, err)
+			require.NoError(t, stream.CloseSend())
 
 			// We should get an Unauthenticated error
 			var m any
@@ -595,11 +596,11 @@ func TestAPIToken(t *testing.T) {
 			// We use a low-level gRPC method to invoke a method as a stream (even unary methods are streams, internally)
 			stream, err := clientConn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/"+runtimev1pb.Dapr_ServiceDesc.ServiceName+"/InvokeActor")
 			require.NoError(t, err)
-			defer stream.CloseSend()
 
 			// Send a message in the stream since it will be waiting for our input
 			err = stream.SendMsg(&emptypb.Empty{})
 			require.NoError(t, err)
+			require.NoError(t, stream.CloseSend())
 
 			// We should get an Unauthenticated error
 			var m any
@@ -3114,7 +3115,7 @@ func TestQueryState(t *testing.T) {
 		&state.QueryResponse{
 			Results: []state.QueryItem{
 				{
-					Key:  "1",
+					Key:  "fakeAPI||1",
 					Data: []byte(`{"a":"b"}`),
 				},
 			},

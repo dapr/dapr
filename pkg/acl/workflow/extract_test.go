@@ -128,9 +128,9 @@ func TestWorkflowOperationFromMethod(t *testing.T) {
 			wantOp: wfaclapi.WorkflowOperationRerun,
 		},
 		{
-			name:   "RerunWorkflowInstance is rerun",
+			name:   "RerunWorkflowInstance is not subject",
 			method: "RerunWorkflowInstance",
-			wantOp: wfaclapi.WorkflowOperationRerun,
+			wantOp: "",
 		},
 		{
 			name:   "unknown method is not subject",

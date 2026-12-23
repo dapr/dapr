@@ -84,6 +84,40 @@ spec:
                   trustDomain:
                     type: string
                 type: object
+              actors:
+                description: ActorsSpec defines the configuration for Dapr actors.
+                properties:
+                  stateStores:
+                    description: |-
+                      stateStores binds actor types to state stores other than the default
+                      actor state store. A bound actor type uses only its bound store and
+                      never falls back to the default one.
+                    items:
+                      description: ActorStateStoreBinding binds a set of actor types
+                        to one state store.
+                      properties:
+                        actorTypes:
+                          description: actorTypes are the actor types whose state
+                            is kept in this store.
+                          items:
+                            minLength: 1
+                            type: string
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        name:
+                          description: name is the name of the state store component.
+                          minLength: 1
+                          type: string
+                      required:
+                      - actorTypes
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
               api:
                 description: APISpec describes the configuration for Dapr APIs.
                 properties:
@@ -663,8 +697,11 @@ spec:
                     type: integer
                   priority:
                     description: |-
-                      Priority orders this application's activities while they wait for a free
-                      sidecar slot under pull dispatch.
+                      Priority orders waiting activities under pull dispatch, and waiting
+                      workflow turns on the owning sidecar in any dispatch mode when
+                      maxConcurrentWorkflowInvocations is set. Turns held by
+                      globalMaxConcurrentWorkflowInvocations or workflowConcurrencyLimits run in
+                      arrival order.
                     properties:
                       activities:
                         description: Activities lists per-activity-name values.
@@ -674,8 +711,8 @@ spec:
                           properties:
                             fairnessWeight:
                               description: |-
-                                FairnessWeight shares slots between activity names at the same level in
-                                proportion to their weights, 1 to 1000.
+                                FairnessWeight shares slots between workflow or activity names at the
+                                same level in proportion to their weights, 1 to 1000.
                               format: int32
                               maximum: 1000
                               minimum: 1
@@ -686,8 +723,8 @@ spec:
                               type: string
                             priorityLevel:
                               description: |-
-                                PriorityLevel is the strict order between waiting activities: critical,
-                                high, normal, low or background.
+                                PriorityLevel is the strict order between waiting activities or workflow
+                                turns: critical, high, normal, low or background.
                               enum:
                               - critical
                               - high
@@ -706,16 +743,16 @@ spec:
                         properties:
                           fairnessWeight:
                             description: |-
-                              FairnessWeight shares slots between activity names at the same level in
-                              proportion to their weights, 1 to 1000. Unset means 1.
+                              FairnessWeight shares slots between workflow or activity names at the
+                              same level in proportion to their weights, 1 to 1000. Unset means 1.
                             format: int32
                             maximum: 1000
                             minimum: 1
                             type: integer
                           priorityLevel:
                             description: |-
-                              PriorityLevel is the strict order between waiting activities: critical,
-                              high, normal, low or background. Unset means normal.
+                              PriorityLevel is the strict order between waiting activities or workflow
+                              turns: critical, high, normal, low or background. Unset means normal.
                             enum:
                             - critical
                             - high
@@ -734,8 +771,8 @@ spec:
                           properties:
                             fairnessWeight:
                               description: |-
-                                FairnessWeight shares slots between activity names at the same level in
-                                proportion to their weights, 1 to 1000.
+                                FairnessWeight shares slots between workflow or activity names at the
+                                same level in proportion to their weights, 1 to 1000.
                               format: int32
                               maximum: 1000
                               minimum: 1
@@ -746,8 +783,8 @@ spec:
                               type: string
                             priorityLevel:
                               description: |-
-                                PriorityLevel is the strict order between waiting activities: critical,
-                                high, normal, low or background.
+                                PriorityLevel is the strict order between waiting activities or workflow
+                                turns: critical, high, normal, low or background.
                               enum:
                               - critical
                               - high
@@ -786,7 +823,69 @@ spec:
                           Terminated is the TTL for purging workflow instances that reach the
                           Terminated terminal state.
                         type: string
+                      workflows:
+                        description: |-
+                          Workflows overrides the TTLs for specific workflow names. A matching
+                          entry is consulted first (its specific terminal state, then its
+                          anyTerminal); any TTL it leaves unset falls back to the app-wide values
+                          above.
+                        items:
+                          description: |-
+                            NamedWorkflowStateRetentionPolicy defines the retention policy of workflow
+                            state for instances of a single workflow name.
+                          properties:
+                            anyTerminal:
+                              description: |-
+                                AnyTerminal is the TTL for purging instances that reach any terminal
+                                state.
+                              type: string
+                            completed:
+                              description: |-
+                                Completed is the TTL for purging instances that reach the Completed
+                                terminal state.
+                              type: string
+                            failed:
+                              description: |-
+                                Failed is the TTL for purging instances that reach the Failed terminal
+                                state.
+                              type: string
+                            name:
+                              description: Name is the workflow name the entry applies
+                                to.
+                              minLength: 1
+                              type: string
+                            retainForever:
+                              description: |-
+                                RetainForever exempts the workflow from every retention duration, so its
+                                instances are never purged automatically. It cannot be combined with a
+                                duration.
+                              type: boolean
+                            terminated:
+                              description: |-
+                                Terminated is the TTL for purging instances that reach the Terminated
+                                terminal state.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                     type: object
+                  stateStore:
+                    description: |-
+                      stateStore is the name of the state store which holds the state of the
+                      app's workflow actor types: the workflow, activity, executor and
+                      retentioner actors. They are bound to it together, as an actor type is
+                      bound by spec.actors.stateStores, and never fall back to the default
+                      actor state store. If omitted, they use the default actor state store.
+                      Setting or changing it does not migrate state. The state of the workflows
+                      started with another store stays in that store, where daprd no longer
+                      reads, lists, purges or cleans it up, so those workflows are not found
+                      and do not continue. Set or change it only when the app has no workflows
+                      in progress, and to the same value on every replica of the app.
+                    type: string
                   workflowConcurrencyLimits:
                     description: |-
                       workflowConcurrencyLimits defines per-workflow-name concurrency limits
