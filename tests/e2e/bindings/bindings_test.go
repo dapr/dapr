@@ -234,10 +234,9 @@ func testBindingsForApp(app struct {
 
 		// Poll until all the messages have reached the corresponding input
 		// bindings; the sets converge to the asserted state
-		var decodedResponse receivedTopicsResponse
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			resp := httpPostWithAssert(t, fmt.Sprintf("%s/tests/get_received_topics", inputExternalURL), nil, http.StatusOK)
-			if !assert.NoError(c, json.Unmarshal(resp, &decodedResponse)) {
+			decodedResponse, ok := pollReceivedTopics(c, fmt.Sprintf("%s/tests/get_received_topics", inputExternalURL))
+			if !ok {
 				return
 			}
 			// Only the first message fails, all other messages are successfully consumed.
@@ -255,8 +254,8 @@ func testBindingsForApp(app struct {
 		// Poll until all the messages have reached the corresponding input
 		// bindings; the sets converge to the asserted state
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			resp := httpPostWithAssert(t, fmt.Sprintf("%s/tests/get_received_topics_grpc", outputExternalURL), nil, http.StatusOK)
-			if !assert.NoError(c, json.Unmarshal(resp, &decodedResponse)) {
+			decodedResponse, ok := pollReceivedTopics(c, fmt.Sprintf("%s/tests/get_received_topics_grpc", outputExternalURL))
+			if !ok {
 				return
 			}
 			// Only the first message fails, all other messages are successfully consumed.
@@ -273,6 +272,18 @@ func TestBindings(t *testing.T) {
 		app := bindingsApps[idx]
 		t.Run(app.suite, testBindingsForApp(app))
 	}
+}
+
+// pollReceivedTopics reads the received topics for one poll attempt. Failures
+// are reported on c, so the poll retries, and each attempt decodes into a fresh
+// value, so fields an app omits are never carried over from an earlier read.
+func pollReceivedTopics(c *assert.CollectT, url string) (receivedTopicsResponse, bool) {
+	var decoded receivedTopicsResponse
+	resp, code, err := utils.HTTPPostWithStatus(url, nil)
+	if !assert.NoError(c, err) || !assert.Equal(c, http.StatusOK, code) {
+		return decoded, false
+	}
+	return decoded, assert.NoError(c, json.Unmarshal(resp, &decoded))
 }
 
 func httpPostWithAssert(t *testing.T, url string, data []byte, status int) []byte {
