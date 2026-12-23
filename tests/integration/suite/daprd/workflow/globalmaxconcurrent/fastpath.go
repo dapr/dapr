@@ -15,7 +15,6 @@ package globalmaxconcurrent
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,38 +70,32 @@ spec:
 func (f *fastpath) Run(t *testing.T, ctx context.Context) {
 	f.workflow.WaitUntilRunning(t, ctx)
 
-	var inside atomic.Int64
-	doneCh := make(chan struct{})
-	defer close(doneCh)
+	in := newInside()
+	defer in.releaseAll()
 
 	for idx := range 3 {
 		f.workflow.RegistryN(idx).AddWorkflowN("globalmax", func(ctx *task.WorkflowContext) (any, error) {
-			inside.Add(1)
-			<-doneCh
+			in.enter(string(ctx.ID))
 			return nil, nil
 		})
 	}
 
-	client0 := f.workflow.BackendClientN(t, ctx, 0)
-	client1 := f.workflow.BackendClientN(t, ctx, 1)
-	client2 := f.workflow.BackendClientN(t, ctx, 2)
+	clients := f.workflow.BackendClients(t, ctx)
 
-	_, err := client0.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client2.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
+	for _, cl := range clients {
+		_, err := cl.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
+		require.NoError(t, err)
+	}
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(2), inside.Load())
+		assert.Equal(c, 2, in.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(2), inside.Load(), "the concurrency cap must hold with WorkflowsFastPath enabled")
+	assert.Equal(t, 2, in.count(), "the concurrency cap must hold with WorkflowsFastPath enabled")
 
-	doneCh <- struct{}{}
+	in.releaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(3), inside.Load())
+		assert.Equal(c, 3, in.count())
 	}, time.Second*10, time.Millisecond*10)
 }

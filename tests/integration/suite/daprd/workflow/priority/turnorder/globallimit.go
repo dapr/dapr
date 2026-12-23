@@ -74,6 +74,9 @@ func (l *globallimit) Run(t *testing.T, ctx context.Context) {
 		holding = make(chan struct{})
 		release = make(chan struct{})
 	)
+	// A failed wait below must not leave hold blocked through teardown.
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
 	registry := l.workflow.Registry()
 	// hold takes the one global workflow slot until released.
 	require.NoError(t, registry.AddWorkflowN("hold", func(ctx *task.WorkflowContext) (any, error) {
@@ -112,19 +115,30 @@ func (l *globallimit) Run(t *testing.T, ctx context.Context) {
 		require.Fail(t, "hold did not start")
 	}
 
-	// Started apart so the scheduler sees them in this order.
+	// Arrival order is the order the triggers join the scheduler's queue for
+	// the slot, so each start waits there before the next is made. A pause
+	// between starts is not enough: a slow state store save can hold one
+	// start back until the next catches up.
+	waitPending := func(n int) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			ms := l.workflow.Scheduler().Metrics(c, ctx).MatchMetric(
+				"dapr_scheduler_concurrency_pending", "concurrency_key:"+l.workflow.WorkflowActorType(0))
+			if assert.Len(c, ms, 1) {
+				assert.Equal(c, n, int(ms[0].Value))
+			}
+		}, time.Second*10, time.Millisecond*10)
+	}
 	ids := make([]api.InstanceID, 0, 6)
 	for _, name := range []string{"low", "low", "normal", "normal", "critical", "critical"} {
 		ids = append(ids, start(name, len(ids)))
-		time.Sleep(time.Millisecond * 300)
+		waitPending(len(ids))
 	}
-	// Nothing signals that every start is waiting for the slot, so give them the time.
-	time.Sleep(time.Second * 2)
 	lock.Lock()
 	assert.Empty(t, order, "nothing runs while hold has the slot")
 	lock.Unlock()
 
-	close(release)
+	releaseOnce()
 	for range 7 {
 		select {
 		case err := <-errCh:
