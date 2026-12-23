@@ -64,8 +64,9 @@ func (m *missingRunning) Run(t *testing.T, ctx context.Context) {
 	_, err = client.WaitForWorkflowStart(ctx, id)
 	require.NoError(t, err)
 
+	jobKeys := m.workflow.Scheduler().JobKeysLookup(t, ctx)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.NotEmpty(c, m.workflow.Scheduler().ListAllKeys(t, ctx, "dapr/jobs"))
+		assert.NotEmpty(c, jobKeys(c, ""))
 	}, time.Second*10, time.Millisecond*10)
 
 	db := m.workflow.DB()
@@ -87,6 +88,6 @@ func (m *missingRunning) Run(t *testing.T, ctx context.Context) {
 	assert.Equal(t, 0, count)
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Empty(c, m.workflow.Scheduler().ListAllKeys(t, ctx, "dapr/jobs"))
+		assert.Empty(c, jobKeys(c, ""))
 	}, time.Second*10, time.Millisecond*10)
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/framework/workflow/inside"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -70,12 +71,12 @@ spec:
 func (f *fastpath) Run(t *testing.T, ctx context.Context) {
 	f.workflow.WaitUntilRunning(t, ctx)
 
-	in := newInside()
-	defer in.releaseAll()
+	in := inside.New()
+	defer in.ReleaseAll()
 
 	for idx := range 3 {
 		f.workflow.RegistryN(idx).AddWorkflowN("globalmax", func(ctx *task.WorkflowContext) (any, error) {
-			in.enter(string(ctx.ID))
+			in.Enter(string(ctx.ID))
 			return nil, nil
 		})
 	}
@@ -88,14 +89,14 @@ func (f *fastpath) Run(t *testing.T, ctx context.Context) {
 	}
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 2, in.count())
+		assert.Equal(c, 2, in.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 2, in.count(), "the concurrency cap must hold with WorkflowsFastPath enabled")
+	assert.Equal(t, 2, in.Count(), "the concurrency cap must hold with WorkflowsFastPath enabled")
 
-	in.releaseOne(t)
+	in.ReleaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 3, in.count())
+		assert.Equal(c, 3, in.Count())
 	}, time.Second*10, time.Millisecond*10)
 }

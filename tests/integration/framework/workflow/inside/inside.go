@@ -11,7 +11,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package globalmaxconcurrent
+// Package inside counts and holds the workflow instances, or activity tasks,
+// whose function has been called, for tests of concurrency limits.
+package inside
 
 import (
 	"strconv"
@@ -23,16 +25,16 @@ import (
 	"github.com/dapr/durabletask-go/task"
 )
 
-// inside counts the workflow instances, or activity tasks, whose function has
+// Calls counts the workflow instances, or activity tasks, whose function has
 // been called, by a key of each, and holds each call until its key is
 // released.
 //
 // daprd may call a workflow or activity function again for the same instance
 // or task, as when it cancels the call to apply a new placement table, while
 // the first call still blocks in this worker. The concurrency limits count
-// the instance or task once, and so does inside; releasing its key ends both
+// the instance or task once, and so does Calls; releasing its key ends both
 // calls.
-type inside struct {
+type Calls struct {
 	lock     sync.Mutex
 	held     map[string]chan struct{}
 	released map[string]struct{}
@@ -40,47 +42,47 @@ type inside struct {
 	allOnce  sync.Once
 }
 
-func newInside() *inside {
-	return &inside{
+func New() *Calls {
+	return &Calls{
 		held:     make(map[string]chan struct{}),
 		released: make(map[string]struct{}),
 		all:      make(chan struct{}),
 	}
 }
 
-// enter records key as inside and blocks until key, or all keys, are
+// Enter records key as inside and blocks until key, or all keys, are
 // released.
-func (i *inside) enter(key string) {
-	i.lock.Lock()
-	ch, ok := i.held[key]
+func (c *Calls) Enter(key string) {
+	c.lock.Lock()
+	ch, ok := c.held[key]
 	if !ok {
 		ch = make(chan struct{})
-		i.held[key] = ch
+		c.held[key] = ch
 	}
-	i.lock.Unlock()
+	c.lock.Unlock()
 
 	select {
 	case <-ch:
-	case <-i.all:
+	case <-c.all:
 	}
 }
 
-// count returns how many keys have entered.
-func (i *inside) count() int {
-	i.lock.Lock()
-	defer i.lock.Unlock()
-	return len(i.held)
+// Count returns how many keys have entered.
+func (c *Calls) Count() int {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return len(c.held)
 }
 
-// releaseOne releases one key which has entered and is not released yet.
-func (i *inside) releaseOne(t *testing.T) {
+// ReleaseOne releases one key which has entered and is not released yet.
+func (c *Calls) ReleaseOne(t *testing.T) {
 	t.Helper()
 
-	i.lock.Lock()
-	defer i.lock.Unlock()
-	for key, ch := range i.held {
-		if _, ok := i.released[key]; !ok {
-			i.released[key] = struct{}{}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	for key, ch := range c.held {
+		if _, ok := c.released[key]; !ok {
+			c.released[key] = struct{}{}
 			close(ch)
 			return
 		}
@@ -88,26 +90,26 @@ func (i *inside) releaseOne(t *testing.T) {
 	require.Fail(t, "no key left to release")
 }
 
-// releaseAll releases every key, including those yet to enter.
-func (i *inside) releaseAll() {
-	i.allOnce.Do(func() { close(i.all) })
+// ReleaseAll releases every key, including those yet to enter.
+func (c *Calls) ReleaseAll() {
+	c.allOnce.Do(func() { close(c.all) })
 }
 
-// activityKey returns the key of the activity the workflow calls as its call
-// of the given index: the same in every turn of the workflow.
-func activityKey(ctx *task.WorkflowContext, call int) string {
-	return string(ctx.ID) + "/" + strconv.Itoa(call)
-}
-
-// enterActivity returns an activity which enters in with the key it gets as
-// its input.
-func enterActivity(in *inside) task.Activity {
+// Activity returns an activity which enters c with the key it gets as its
+// input.
+func (c *Calls) Activity() task.Activity {
 	return func(ctx task.ActivityContext) (any, error) {
 		var key string
 		if err := ctx.GetInput(&key); err != nil {
 			return nil, err
 		}
-		in.enter(key)
+		c.Enter(key)
 		return nil, nil
 	}
+}
+
+// ActivityKey returns the key of the activity the workflow calls as its call
+// of the given index: the same in every turn of the workflow.
+func ActivityKey(ctx *task.WorkflowContext, call int) string {
+	return string(ctx.ID) + "/" + strconv.Itoa(call)
 }

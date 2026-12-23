@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/framework/workflow/inside"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -66,18 +67,18 @@ spec:
 func (n *namedworkflow) Run(t *testing.T, ctx context.Context) {
 	n.workflow.WaitUntilRunning(t, ctx)
 
-	slow := newInside()
-	fast := newInside()
-	defer slow.releaseAll()
-	defer fast.releaseAll()
+	slow := inside.New()
+	fast := inside.New()
+	defer slow.ReleaseAll()
+	defer fast.ReleaseAll()
 
 	for i := range 2 {
 		n.workflow.RegistryN(i).AddWorkflowN("slow", func(ctx *task.WorkflowContext) (any, error) {
-			slow.enter(string(ctx.ID))
+			slow.Enter(string(ctx.ID))
 			return nil, nil
 		})
 		n.workflow.RegistryN(i).AddWorkflowN("fast", func(ctx *task.WorkflowContext) (any, error) {
-			fast.enter(string(ctx.ID))
+			fast.Enter(string(ctx.ID))
 			return nil, nil
 		})
 	}
@@ -94,20 +95,20 @@ func (n *namedworkflow) Run(t *testing.T, ctx context.Context) {
 
 	// Both fast workflows should start (no per-name limit).
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 2, fast.count())
+		assert.Equal(c, 2, fast.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	// Only 1 slow workflow should be running.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 1, slow.count())
+		assert.Equal(c, 1, slow.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 1, slow.count())
+	assert.Equal(t, 1, slow.Count())
 
 	// Release the one slow workflow, verify the next starts.
-	slow.releaseOne(t)
+	slow.ReleaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 2, slow.count())
+		assert.Equal(c, 2, slow.Count())
 	}, time.Second*10, time.Millisecond*10)
 }

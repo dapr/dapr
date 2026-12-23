@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/framework/workflow/inside"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -67,25 +68,25 @@ spec:
 func (c *combined) Run(t *testing.T, ctx context.Context) {
 	c.workflow.WaitUntilRunning(t, ctx)
 
-	limited := newInside()
-	unlimited := newInside()
-	defer limited.releaseAll()
-	defer unlimited.releaseAll()
+	limited := inside.New()
+	unlimited := inside.New()
+	defer limited.ReleaseAll()
+	defer unlimited.ReleaseAll()
 
 	for i := range 2 {
 		c.workflow.RegistryN(i).AddWorkflowN("combined", func(ctx *task.WorkflowContext) (any, error) {
-			l1 := ctx.CallActivity("limited", task.WithActivityInput(activityKey(ctx, 1)))
-			l2 := ctx.CallActivity("limited", task.WithActivityInput(activityKey(ctx, 2)))
-			u1 := ctx.CallActivity("unlimited", task.WithActivityInput(activityKey(ctx, 3)))
-			u2 := ctx.CallActivity("unlimited", task.WithActivityInput(activityKey(ctx, 4)))
+			l1 := ctx.CallActivity("limited", task.WithActivityInput(inside.ActivityKey(ctx, 1)))
+			l2 := ctx.CallActivity("limited", task.WithActivityInput(inside.ActivityKey(ctx, 2)))
+			u1 := ctx.CallActivity("unlimited", task.WithActivityInput(inside.ActivityKey(ctx, 3)))
+			u2 := ctx.CallActivity("unlimited", task.WithActivityInput(inside.ActivityKey(ctx, 4)))
 			require.NoError(t, l1.Await(nil))
 			require.NoError(t, l2.Await(nil))
 			require.NoError(t, u1.Await(nil))
 			require.NoError(t, u2.Await(nil))
 			return nil, nil
 		})
-		c.workflow.RegistryN(i).AddActivityN("limited", enterActivity(limited))
-		c.workflow.RegistryN(i).AddActivityN("unlimited", enterActivity(unlimited))
+		c.workflow.RegistryN(i).AddActivityN("limited", limited.Activity())
+		c.workflow.RegistryN(i).AddActivityN("unlimited", unlimited.Activity())
 	}
 
 	clients := c.workflow.BackendClients(t, ctx)
@@ -100,11 +101,11 @@ func (c *combined) Run(t *testing.T, ctx context.Context) {
 	// - Up to 2 "unlimited" activities fill the remaining global slots
 	// - Total concurrent = 3 (global gate)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 3, limited.count()+unlimited.count())
-		assert.LessOrEqual(c, limited.count(), 1)
+		assert.Equal(c, 3, limited.Count()+unlimited.Count())
+		assert.LessOrEqual(c, limited.Count(), 1)
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 3, limited.count()+unlimited.count())
-	assert.LessOrEqual(t, limited.count(), 1)
+	assert.Equal(t, 3, limited.Count()+unlimited.Count())
+	assert.LessOrEqual(t, limited.Count(), 1)
 }

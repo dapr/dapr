@@ -561,6 +561,12 @@ func (s *Scheduler) WatchJobs(t *testing.T, ctx context.Context, initial *schedu
 			if cerr := status.Code(err); cerr == codes.Canceled || cerr == codes.DeadlineExceeded {
 				return
 			}
+			// Recv returns the server's close of the stream instead of Canceled
+			// when that close lands before the cancel is seen, as when the
+			// scheduler is stopped right after the watch is cancelled.
+			if err != nil && ctx.Err() != nil {
+				return
+			}
 			if !assert.NoError(t, err) {
 				return
 			}

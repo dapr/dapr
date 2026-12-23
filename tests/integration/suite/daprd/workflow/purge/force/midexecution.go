@@ -99,6 +99,16 @@ func (m *midexecution) Run(t *testing.T, ctx context.Context) {
 		return n
 	}
 	assert.Zero(t, wfRows())
-	assert.Never(t, func() bool { return wfRows() != 0 }, time.Second*2, time.Millisecond*50,
-		"the released activity must not resurrect the purged workflow's rows")
+
+	// Check from this goroutine, not with assert.Never: Never returns at its
+	// deadline without waiting for a check it has started, and that query's
+	// require then fails the test after it has ended, which panics the test
+	// binary.
+	deadline := time.Now().Add(time.Second * 2)
+	for time.Now().Before(deadline) {
+		if !assert.Zero(t, wfRows(), "the released activity must not resurrect the purged workflow's rows") {
+			return
+		}
+		time.Sleep(time.Millisecond * 50)
+	}
 }

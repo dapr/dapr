@@ -93,9 +93,9 @@ func (r *remote) Run(t *testing.T, ctx context.Context) {
 	cancel()
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Empty(c, r.workflow.DaprN(0).GetMetaActorRuntime(t, ctx).ActiveActors)
-		assert.Empty(c, r.workflow.DaprN(1).GetMetaActorRuntime(t, ctx).ActiveActors)
-		assert.Empty(c, r.workflow.DaprN(2).GetMetaActorRuntime(t, ctx).ActiveActors)
+		assert.Empty(c, r.workflow.DaprN(0).GetMetaActorRuntime(c, ctx).ActiveActors)
+		assert.Empty(c, r.workflow.DaprN(1).GetMetaActorRuntime(c, ctx).ActiveActors)
+		assert.Empty(c, r.workflow.DaprN(2).GetMetaActorRuntime(c, ctx).ActiveActors)
 	}, time.Second*10, time.Millisecond*10)
 
 	for _, id := range ids {

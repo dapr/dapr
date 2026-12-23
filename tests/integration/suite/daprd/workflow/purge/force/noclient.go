@@ -72,7 +72,7 @@ func (n *noclient) Run(t *testing.T, ctx context.Context) {
 	cancel()
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Empty(c, n.workflow.Dapr().GetMetaActorRuntime(t, ctx).ActiveActors)
+		assert.Empty(c, n.workflow.Dapr().GetMetaActorRuntime(c, ctx).ActiveActors)
 	}, time.Second*10, time.Millisecond*10)
 
 	require.Error(t, client.PurgeWorkflowState(ctx, id, dworkflow.WithForcePurge(false)))

@@ -35,9 +35,10 @@ func init() {
 	suite.Register(new(overlappingactivity))
 }
 
-// overlappingactivity reuses an instance ID while the previous run's activity
-// is still executing, so both runs have the same activity task pending on one
-// daprd. Both executions must settle and release their activity slots.
+// overlappingactivity purges an instance and reuses its ID while the previous
+// run's activity is still executing, so both runs have the same activity task
+// pending on one daprd. Both executions must settle and release their
+// activity slots.
 type overlappingactivity struct {
 	workflow *workflow.Workflow
 }
@@ -102,6 +103,12 @@ func (o *overlappingactivity) Run(t *testing.T, ctx context.Context) {
 	client := o.workflow.BackendClient(t, ctx)
 
 	for run := int64(1); run <= 2; run++ {
+		if run == 2 {
+			// Run 1's activity result is still owed, so daprd refuses to
+			// recreate the completed instance under it. Nothing is owed to a
+			// purged instance.
+			require.NoError(t, client.PurgeWorkflowState(ctx, id))
+		}
 		_, err := client.ScheduleNewWorkflow(ctx, "overlap", api.WithInstanceID(id))
 		require.NoError(t, err)
 		meta, err := client.WaitForWorkflowCompletion(ctx, id)
