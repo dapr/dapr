@@ -238,8 +238,8 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 
 	var zero T
 	timeoutMetricsActivated := atomic.Bool{}
-	timeoutLogged := atomic.Bool{}
 	return func(oper Operation[T]) (T, error) {
+		timeoutLogged := atomic.Bool{}
 		operation := oper
 		if def.t > 0 {
 			// Handle timeout
@@ -282,10 +282,10 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 				select {
 				case v := <-done:
 					if terr := timeoutError(ctx, v.err); terr != nil {
+						logTimeout()
 						if opts.Disposer != nil && !isZero(v.res) {
 							opts.Disposer(v.res)
 						}
-						logTimeout()
 						if def.addTimeoutActivatedMetric != nil && timeoutMetricsActivated.CompareAndSwap(false, true) {
 							def.addTimeoutActivatedMetric()
 						}
@@ -293,6 +293,7 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 					}
 					return v.res, v.err
 				case <-ctx.Done():
+					logTimeout()
 					// Because done has a capacity of 1, adding a message on the channel signals that there was a timeout
 					// However, the response may have arrived in the meanwhile, so we need to also check if something was added
 					select {
@@ -308,7 +309,6 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 							opts.Disposer(v.res)
 						}
 					}
-					logTimeout()
 					if def.addTimeoutActivatedMetric != nil && timeoutMetricsActivated.CompareAndSwap(false, true) {
 						def.addTimeoutActivatedMetric()
 					}

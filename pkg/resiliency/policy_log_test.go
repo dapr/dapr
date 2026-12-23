@@ -337,6 +337,52 @@ func TestPolicyLogsTimeoutCallerGaveUp(t *testing.T) {
 	}
 }
 
+func TestPolicyLogsTimeoutRunnerReused(t *testing.T) {
+	l, c := newCapturingLogger(t)
+	r := newLogTestResiliency(t, l)
+
+	policy := NewRunner[any](t.Context(), r.EndpointPolicy("slow-app", "slow-app:persons/1"))
+	for range 2 {
+		_, err := policy(func(ctx context.Context) (any, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+
+	timedOut := logLine{Level: "warning", Msg: "Resiliency timeout (downstream): operation endpoint[slow-app, slow-app:persons/1] timed out after 50ms (attempt 1)"}
+	assert.Equal(t, []logLine{timedOut, timedOut}, c.lines(t, true))
+}
+
+func TestPolicyLogsTimeoutCallerGivesUpDuringDisposal(t *testing.T) {
+	l, c := newCapturingLogger(t)
+	r := newLogTestResiliency(t, l)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var disposed atomic.Bool
+	policy := NewRunnerWithOptions(ctx, r.EndpointPolicy("slow-app", "slow-app:persons/1"), RunnerOpts[string]{
+		Disposer: func(string) {
+			disposed.Store(true)
+			cancel()
+		},
+	})
+	_, err := policy(func(ctx context.Context) (string, error) {
+		// Answer just before the policy timeout, so that the runner disposes of
+		// the result itself.
+		deadline, _ := ctx.Deadline()
+		time.Sleep(time.Until(deadline) - deadlineClockTolerance/2)
+		return "result", NewCodeError(int32(codes.DeadlineExceeded), errors.New("deadline exceeded"))
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, disposed.Load())
+
+	assert.Equal(t, []logLine{
+		{Level: "warning", Msg: "Resiliency timeout (downstream): operation endpoint[slow-app, slow-app:persons/1] timed out after 50ms (attempt 1)"},
+	}, c.lines(t, true))
+}
+
 func TestPolicyLogsCircuitBreaker(t *testing.T) {
 	l, c := newCapturingLogger(t)
 	r := newLogTestResiliency(t, l)
