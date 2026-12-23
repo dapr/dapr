@@ -507,6 +507,10 @@ func (a *api) onOutputBindingMessage(w nethttp.ResponseWriter, r *nethttp.Reques
 	}
 }
 
+// errBulkGetInvalidJSON is the error of a key in a bulk get response whose
+// value cannot be put in the JSON response.
+const errBulkGetInvalidJSON = "value is not valid JSON, get the key on its own to read it"
+
 func (a *api) onBulkGetState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	store, storeName, err := a.getStateStoreWithRequestValidation(w, r)
 	if err != nil {
@@ -612,8 +616,17 @@ func (a *api) onBulkGetState(w nethttp.ResponseWriter, r *nethttp.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(bulkResp)
+	// Data is written to the response as it is, so one value that is not JSON
+	// would fail the encoding of the whole response.
+	for i := range bulkResp {
+		if len(bulkResp[i].Data) > 0 && !json.Valid(bulkResp[i].Data) {
+			log.Debugf("Bulk get error: value of key %s is not valid JSON", bulkResp[i].Key)
+			bulkResp[i].Data = nil
+			bulkResp[i].Error = errBulkGetInvalidJSON
+		}
+	}
+
+	respondWithJSON(w, nethttp.StatusOK, bulkResp)
 }
 
 func (a *api) getStateStoreWithRequestValidation(w nethttp.ResponseWriter, r *nethttp.Request) (state.Store, string, error) {

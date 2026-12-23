@@ -3907,6 +3907,40 @@ func TestV1StateEndpoints(t *testing.T) {
 		assert.Equal(t, expectedResponses, responses, "Responses do not match")
 	})
 
+	t.Run("Bulk state get - one value is not JSON", func(t *testing.T) {
+		apiPath := fmt.Sprintf("v1.0/state/%s/bulk", storeName)
+		request := BulkGetRequest{
+			Keys: []string{"good-key", "not-json-key", "foo"},
+		}
+		body, _ := json.Marshal(request)
+		// act
+		resp := fakeServer(t).DoRequest("POST", apiPath, body, nil)
+		// assert
+		assert.Equal(t, 200, resp.StatusCode, "Bulk API should succeed even if a value is not JSON")
+
+		var responses []BulkGetResponse
+
+		require.NoError(t, json.Unmarshal(resp.RawBody, &responses), "Response should be valid JSON")
+
+		expectedResponses := []BulkGetResponse{
+			{
+				Key:  "good-key",
+				Data: json.RawMessage("\"bGlmZSBpcyBnb29k\""),
+				ETag: new("`~!@#$%^&*()_+-={}[]|\\:\";'<>?,./'"),
+			},
+			{
+				Key:   "not-json-key",
+				ETag:  new("1"),
+				Error: errBulkGetInvalidJSON,
+			},
+			{
+				Key: "foo",
+			},
+		}
+
+		assert.Equal(t, expectedResponses, responses, "Responses do not match")
+	})
+
 	t.Run("Query state request", func(t *testing.T) {
 		apiPath := fmt.Sprintf("v1.0-alpha1/state/%s/query", storeName)
 		// act
@@ -4259,6 +4293,12 @@ func (c fakeStateStore) Get(ctx context.Context, req *state.GetRequest) (*state.
 	}
 	if req.Key == "error-key" {
 		return nil, errors.New("UPSTREAM STATE ERROR")
+	}
+	if req.Key == "not-json-key" {
+		return &state.GetResponse{
+			Data: []byte("map[name:dapr]"),
+			ETag: new("1"),
+		}, nil
 	}
 	return nil, nil
 }
