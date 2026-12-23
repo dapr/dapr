@@ -55,8 +55,9 @@ go test -race -tags integration ./tests/integration -focus sentry
 go test -race -tags integration ./tests/integration -test.skip Test_Integration/sentry/validator/jwks -focus sentry
 ```
 
-The expression is case-sensitive and is matched against the test's directory
-under `tests/integration/suite` plus its struct name, for example `ports/daprd`.
+The expression is case-sensitive by default and is matched against the test's
+directory under `tests/integration/suite` plus its struct name, for example
+`ports/daprd`.
 A focus which matches nothing still passes, so add `-v` to a narrow focus to
 check that your test ran.
 
@@ -100,9 +101,11 @@ Read all of them with: less /tmp/dapr_integration_logs/*.log
 
 The directory is `dapr_integration_logs` under the OS temporary directory, which
 is `$TMPDIR` rather than `/tmp` on macOS. Its `.log` files are removed at the
-start of each run. Set
-`DAPR_INTEGRATION_LOGS_DIR` to change it, which is also how to run two suites at
-once without them overwriting each other.
+start of each run. Set `DAPR_INTEGRATION_LOGS_DIR` to change it.
+
+Run one suite at a time on a machine, including across git worktrees. Suites
+build to the same temporary directory, so they overwrite each other's binaries
+and CRDs.
 
 Inside a log file is what the harness did, followed by one block per process,
 each line prefixed with how long after the test started it was written:
