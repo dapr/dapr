@@ -62,11 +62,17 @@ type flight struct {
 	orphaned  bool
 	confirmed bool
 	timer     *time.Timer
+
+	// oldEngine: the cron engine that fired it has restarted since, and the
+	// new engine fires it again.
+	oldEngine bool
 }
 
 // repark queues a trigger the sidecar refused for lack of a slot again,
 // without resolving it to the cron. The sidecar was full, so its credit is
-// zero until it reports otherwise.
+// zero until it reports otherwise. A trigger fired by the engine before a
+// restart is resolved UNDELIVERABLE instead: the new engine's trigger for the
+// same job is the only one delivered.
 func (d *Dispatcher) repark(f *flight, cronFn func(api.TriggerResponseResult), gateKeys []string) {
 	d.endFlight(f)
 	if p := d.poolOf(f.actorType, f.sidecar); p != nil {
@@ -75,6 +81,10 @@ func (d *Dispatcher) repark(f *flight, cronFn func(api.TriggerResponseResult), g
 	d.opts.ReleaseGates(gateKeys)
 	meta := f.req.Job.GetMetadata()
 	monitoring.RecordWorkflowActivityRefused(meta.GetNamespace(), meta.GetAppId(), meta.GetConcurrencyKey())
+	if f.oldEngine {
+		cronFn(api.TriggerResponseResult_UNDELIVERABLE)
+		return
+	}
 	// A fresh request: a closed stream may still hold the refused one, whose
 	// hooks are now no-ops.
 	req := &loops.TriggerRequest{Job: f.req.Job, ResultFn: cronFn}

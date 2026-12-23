@@ -21,7 +21,37 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/dapr/dapr/pkg/scheduler/server/internal/pool/loops"
+	loopfake "github.com/dapr/kit/events/loop/fake"
 )
+
+// TestCronRestarted covers the hand-off of a cron engine restart to the
+// namespaces loop.
+func TestCronRestarted(t *testing.T) {
+	t.Parallel()
+
+	t.Run("before the pool runs there is nothing to hand back", func(t *testing.T) {
+		t.Parallel()
+
+		p := New(Options{})
+		assert.NotPanics(t, p.CronRestarted, "the namespaces loop does not exist yet")
+	})
+
+	t.Run("once the pool runs the namespaces loop is told", func(t *testing.T) {
+		t.Parallel()
+
+		var events []loops.EventNS
+		p := New(Options{})
+		p.nsLoop = loopfake.New[loops.EventNS]().WithEnqueue(func(e loops.EventNS) {
+			events = append(events, e)
+		})
+		close(p.readyCh)
+
+		p.CronRestarted()
+		assert.Equal(t, []loops.EventNS{new(loops.CronRestart)}, events)
+	})
+}
 
 // TestTrackIncapable covers the capability gate's accounting: the count of
 // connected sidecars unable to take scheduler placement, with

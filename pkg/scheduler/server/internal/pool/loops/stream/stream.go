@@ -71,11 +71,22 @@ type stream struct {
 
 	inflight sync.Map // map[uint64]*loops.TriggerRequest
 
+	// A restarted cron engine gets the stream's prefixes registered again,
+	// off the loop and under regCtx. deregs releases every registration
+	// made; regLock guards it and closed.
+	cron      api.Interface
+	prefixes  []string
+	regCtx    context.Context
+	regCancel context.CancelFunc
+	regLock   sync.Mutex
+	deregs    []context.CancelCauseFunc
+	closed    bool
+
 	wg sync.WaitGroup
 }
 
 func New(ctx context.Context, opts Options) (loop.Interface[loops.EventStream], error) {
-	cancel, err := handleAdd(ctx, opts.Cron, opts.Add.Request)
+	prefixes, dereg, err := handleAdd(ctx, opts.Cron, opts.Add.Request)
 	if err != nil {
 		return nil, err
 	}
@@ -88,16 +99,21 @@ func New(ctx context.Context, opts Options) (loop.Interface[loops.EventStream], 
 	stream.appID = opts.Add.Request.GetAppId()
 	stream.address = opts.Add.Request.GetActorAddress()
 	stream.triggerIDx = 0
-	// The cron prefix deregistration returned by handleAdd is not idempotent:
-	// a second invocation releases a reference which may belong to a
-	// reconnected stream's fresh registration, marking a live app's prefixes
-	// undeliverable. Guard the combined cancel so every path through cancel
-	// and closeStream deregisters exactly once.
+	stream.cron = opts.Cron
+	stream.prefixes = prefixes
+	stream.regCtx, stream.regCancel = context.WithCancel(ctx)
+	stream.deregs = []context.CancelCauseFunc{dereg}
+	stream.closed = false
+	// A cron prefix deregistration is not idempotent: a second invocation
+	// releases a reference which may belong to a reconnected stream's fresh
+	// registration, marking a live app's prefixes undeliverable. Guard the
+	// combined cancel so every path through cancel and closeStream
+	// deregisters exactly once.
 	var cancelOnce sync.Once
 	stream.cancel = func(err error) {
 		cancelOnce.Do(func() {
 			opts.Add.Cancel(err)
-			cancel(err)
+			stream.deregister(err)
 		})
 	}
 	var closeOnce sync.Once
@@ -129,6 +145,8 @@ func (s *stream) Handle(ctx context.Context, event loops.EventStream) error {
 	switch e := event.(type) {
 	case *loops.TriggerRequest:
 		s.handleTriggerRequest(e)
+	case *loops.CronRestart:
+		s.handleCronRestart()
 	case *loops.StreamShutdown:
 		s.handleShutdown()
 	default:
@@ -136,6 +154,45 @@ func (s *stream) Handle(ctx context.Context, event loops.EventStream) error {
 	}
 
 	return nil
+}
+
+// handleCronRestart registers the stream's prefixes with the restarted cron
+// engine, which starts with none. Without them the engine stages every job
+// handed back UNDELIVERABLE until the sidecar opens a new stream. The
+// registration also releases the jobs already staged under these prefixes.
+// It waits for the new engine to be ready, so it runs off the loop.
+func (s *stream) handleCronRestart() {
+	s.wg.Go(func() {
+		dereg, err := s.cron.DeliverablePrefixes(s.regCtx, s.prefixes...)
+		if err != nil {
+			if s.regCtx.Err() == nil {
+				log.Errorf("Failed to register the prefixes of stream %s/%s with the restarted cron engine: %s", s.ns, s.appID, err)
+			}
+			return
+		}
+
+		s.regLock.Lock()
+		defer s.regLock.Unlock()
+		if s.closed {
+			dereg(errStreamShutdown)
+			return
+		}
+		s.deregs = append(s.deregs, dereg)
+	})
+}
+
+// deregister releases every prefix registration of the stream, with whichever
+// cron engine it was made. A registration still in flight is released when it
+// completes.
+func (s *stream) deregister(err error) {
+	s.regCancel()
+	s.regLock.Lock()
+	defer s.regLock.Unlock()
+	s.closed = true
+	for _, dereg := range s.deregs {
+		dereg(err)
+	}
+	s.deregs = nil
 }
 
 // handleTriggerRequest handles a trigger request from the scheduler. It sends
