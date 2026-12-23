@@ -96,7 +96,11 @@ func (a *midretry) Run(t *testing.T, ctx context.Context) {
 		assert.Len(c, a.workflow.Dapr().GetMetadata(t, ctx).ActorRuntime.ActiveActors, a.workflow.ActorTypesCount())
 	}, time.Second*10, time.Millisecond*10)
 
-	id, err := client.ScheduleNewWorkflow(ctx, "foo")
+	// The workflow parks a turn on the test's ack below. A plain schedule
+	// waits for the start through the workflow actor, which queues behind
+	// that parked turn when a1 finishes first: a deadlock. A start time
+	// makes the schedule return without that wait.
+	id, err := client.ScheduleNewWorkflow(ctx, "foo", api.WithStartTime(time.Now()))
 	require.NoError(t, err)
 
 	<-a.middleExecutionReached

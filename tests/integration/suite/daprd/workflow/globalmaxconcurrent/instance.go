@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/framework/workflow/inside"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -65,12 +66,12 @@ spec:
 func (i *instance) Run(t *testing.T, ctx context.Context) {
 	i.workflow.WaitUntilRunning(t, ctx)
 
-	in := newInside()
-	defer in.releaseAll()
+	in := inside.New()
+	defer in.ReleaseAll()
 
 	for idx := range 3 {
 		i.workflow.RegistryN(idx).AddWorkflowN("globalmax", func(ctx *task.WorkflowContext) (any, error) {
-			in.enter(string(ctx.ID))
+			in.Enter(string(ctx.ID))
 			return nil, nil
 		})
 	}
@@ -84,16 +85,16 @@ func (i *instance) Run(t *testing.T, ctx context.Context) {
 	}
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 2, in.count())
+		assert.Equal(c, 2, in.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	// 3rd should be held back.
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 2, in.count())
+	assert.Equal(t, 2, in.Count())
 
 	// Release one, verify 3rd starts.
-	in.releaseOne(t)
+	in.ReleaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 3, in.count())
+		assert.Equal(c, 3, in.Count())
 	}, time.Second*10, time.Millisecond*10)
 }

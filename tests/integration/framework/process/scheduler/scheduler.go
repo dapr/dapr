@@ -242,6 +242,19 @@ func (s *Scheduler) Cleanup(t *testing.T) {
 	s.exec.Cleanup(t)
 }
 
+// WaitUntilExit waits for the scheduler to exit on its own, as it does on a
+// fatal startup error, and asserts its exit code. Unlike Cleanup it sends no
+// signal: an interrupt that arrives before the scheduler has installed its
+// signal handler kills it, and the exit code under test is lost. A scheduler
+// that does not exit is killed when the context it was run with is done.
+func (s *Scheduler) WaitUntilExit(t *testing.T) {
+	t.Helper()
+	if s.httpClient != nil {
+		s.httpClient.CloseIdleConnections()
+	}
+	s.exec.AwaitExit(t)
+}
+
 func (s *Scheduler) Kill(t *testing.T) {
 	if s.httpClient != nil {
 		s.httpClient.CloseIdleConnections()
@@ -559,6 +572,12 @@ func (s *Scheduler) WatchJobs(t *testing.T, ctx context.Context, initial *schedu
 		for {
 			resp, err := watch.Recv()
 			if cerr := status.Code(err); cerr == codes.Canceled || cerr == codes.DeadlineExceeded {
+				return
+			}
+			// Recv returns the server's close of the stream instead of Canceled
+			// when that close lands before the cancel is seen, as when the
+			// scheduler is stopped right after the watch is cancelled.
+			if err != nil && ctx.Err() != nil {
 				return
 			}
 			if !assert.NoError(t, err) {

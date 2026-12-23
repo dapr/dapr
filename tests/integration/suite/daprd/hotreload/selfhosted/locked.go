@@ -92,9 +92,18 @@ spec:
 	t.Run("a loaded component whose file is held is not unloaded", func(t *testing.T) {
 		release := fos.WriteFileHeld(t, filepath.Join(l.resDir, "1.yaml"), component("brief"))
 		require.NoError(t, os.WriteFile(filepath.Join(l.resDir, "3.yaml"), component("other"), 0o600))
-		assert.Never(t, func() bool {
-			return len(l.daprd.GetMetaRegisteredComponents(t, ctx)) < 2
-		}, time.Second, time.Millisecond*10, "a scan that cannot read a held file must not reconcile without it")
+		// Check from this goroutine, not with assert.Never: Never returns at
+		// its deadline without waiting for a check it has started, and that
+		// check can then fail the test after it has ended, which panics the
+		// test binary.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if !assert.GreaterOrEqual(t, len(l.daprd.GetMetaRegisteredComponents(t, ctx)), 2,
+				"a scan that cannot read a held file must not reconcile without it") {
+				break
+			}
+			time.Sleep(time.Millisecond * 10)
+		}
 		release()
 		require.EventuallyWithT(t, func(c *assert.CollectT) { registered(c, 3) }, time.Second*15, time.Millisecond*10)
 	})

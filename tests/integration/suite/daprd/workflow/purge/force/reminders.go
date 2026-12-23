@@ -65,14 +65,15 @@ func (r *reminders) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tableName).Scan(&count))
 	assert.GreaterOrEqual(t, count, 5)
 
+	jobKeys := r.workflow.Scheduler().JobKeysLookup(t, ctx)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Len(c, r.workflow.Scheduler().ListAllKeys(t, ctx, "dapr/jobs"), 1)
+		assert.Len(c, jobKeys(c, ""), 1)
 	}, time.Second*10, time.Millisecond*10)
 
 	require.NoError(t, client.PurgeWorkflowState(ctx, id, dworkflow.WithForcePurge(true)))
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tableName).Scan(&count))
+		require.NoError(c, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tableName).Scan(&count))
 		assert.Equal(c, 0, count)
 	}, time.Second*20, time.Millisecond*10)
 

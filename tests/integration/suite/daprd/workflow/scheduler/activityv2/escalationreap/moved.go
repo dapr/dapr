@@ -15,12 +15,15 @@ package escalationreap
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	rtv1 "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
@@ -75,6 +78,8 @@ func (m *moved) Run(t *testing.T, ctx context.Context) {
 
 	const batch = 16
 	var executions atomic.Int64
+	var runsLock sync.Mutex
+	runs := make(map[string]int, batch)
 	release := make(chan struct{})
 	t.Cleanup(func() {
 		select {
@@ -84,9 +89,16 @@ func (m *moved) Run(t *testing.T, ctx context.Context) {
 		}
 	})
 	wfFn := func(c *task.WorkflowContext) (any, error) {
-		return nil, c.CallActivity("Slow").Await(nil)
+		return nil, c.CallActivity("Slow", task.WithActivityInput(string(c.ID))).Await(nil)
 	}
 	actFn := func(c task.ActivityContext) (any, error) {
+		var id string
+		if err := c.GetInput(&id); err != nil {
+			return nil, err
+		}
+		runsLock.Lock()
+		runs[id]++
+		runsLock.Unlock()
 		executions.Add(1)
 		select {
 		case <-release:
@@ -132,12 +144,32 @@ func (m *moved) Run(t *testing.T, ctx context.Context) {
 		assert.Len(c, m.joiner.GetMetadata(t, ctx).ActorRuntime.ActiveActors, m.workflow.ActorTypesCount())
 	}, time.Second*10, time.Millisecond*10)
 
+	// A body may run twice before its workflow completes. Activities run at
+	// least once: the joiner re-runs a body when it sees the claim's
+	// heartbeat unchanged for two janitor periods (400ms here), and a
+	// heartbeat write can wait longer than that for the SQLite file both
+	// daprds share. A leaked reminder instead runs a body after its workflow
+	// completed. So each instance's runs are counted when its completion is
+	// seen, with the waits run together so that no completion is seen late.
 	close(release)
+	atCompletion := make(map[string]int, batch)
+	var g errgroup.Group
 	for _, id := range ids {
-		metadata, err := client1.WaitForWorkflowCompletion(ctx, api.InstanceID(id))
-		require.NoError(t, err)
-		assert.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.GetRuntimeStatus())
+		g.Go(func() error {
+			metadata, err := client1.WaitForWorkflowCompletion(ctx, api.InstanceID(id))
+			if err != nil {
+				return err
+			}
+			runsLock.Lock()
+			atCompletion[id] = runs[id]
+			runsLock.Unlock()
+			if status := metadata.GetRuntimeStatus(); status != api.RUNTIME_STATUS_COMPLETED {
+				return fmt.Errorf("workflow '%s' ended %s, not completed", id, status)
+			}
+			return nil
+		})
 	}
+	require.NoError(t, g.Wait())
 
 	// Whichever host committed each completion, its reminders must be gone
 	// and nothing may run a body after its workflow completed.
@@ -145,6 +177,15 @@ func (m *moved) Run(t *testing.T, ctx context.Context) {
 		assert.Zero(c, m.workflow.Scheduler().JobKeyCount(t, ctx, "run-activity"),
 			"no run-activity reminder may outlive its workflow")
 	}, time.Second*10, time.Millisecond*10)
-	assert.Never(t, func() bool { return executions.Load() > batch }, time.Second*5, time.Millisecond*10,
+	assert.Never(t, func() bool {
+		runsLock.Lock()
+		defer runsLock.Unlock()
+		for id, n := range atCompletion {
+			if runs[id] > n {
+				return true
+			}
+		}
+		return false
+	}, time.Second*5, time.Millisecond*10,
 		"a body ran after its workflow completed: a leaked escalated reminder fired")
 }

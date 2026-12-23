@@ -572,19 +572,22 @@ func (d *Daprd) GetMetaScheduler(t assert.TestingT, ctx context.Context) *rtv1.M
 	return d.meta(t, ctx).Scheduler
 }
 
+// GetMetaActorRuntime returns the actor runtime the daprd reports, which it
+// always includes. A failed read fails t and returns an empty one, not nil: a
+// nil dereference in a poll's check goroutine crashes the test binary.
 func (d *Daprd) GetMetaActorRuntime(t assert.TestingT, ctx context.Context) *MetadataActorRuntime {
-	return d.meta(t, ctx).ActorRuntime
+	rt := d.meta(t, ctx).ActorRuntime
+	if !assert.NotNil(t, rt, "daprd reported no actor runtime") {
+		return new(MetadataActorRuntime)
+	}
+	return rt
 }
 
 // PlacementStatus returns the placement connection status the daprd reports,
 // such as "placement: connected". A failed metadata read fails t and returns
 // "".
 func (d *Daprd) PlacementStatus(t assert.TestingT, ctx context.Context) string {
-	rt := d.GetMetaActorRuntime(t, ctx)
-	if rt == nil {
-		return ""
-	}
-	return rt.Placement
+	return d.GetMetaActorRuntime(t, ctx).Placement
 }
 
 func (d *Daprd) GetMetaResiliencies(t assert.TestingT, ctx context.Context) []*rtv1.MetadataResiliency {
@@ -657,7 +660,7 @@ func (d *Daprd) meta(t assert.TestingT, ctx context.Context) *Metadata {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	//nolint:testifylint
 	if !assert.NoError(t, err) {
-		return nil
+		return new(Metadata)
 	}
 
 	var meta Metadata
@@ -759,11 +762,7 @@ func (d *Daprd) SignalHUP(t *testing.T) {
 // the actor runtime, and whether the type is hosted at all. A failed metadata
 // read fails t and reports the type as not hosted.
 func (d *Daprd) ActiveActorCount(t assert.TestingT, ctx context.Context, actorType string) (int, bool) {
-	rt := d.GetMetaActorRuntime(t, ctx)
-	if rt == nil {
-		return 0, false
-	}
-	for _, a := range rt.ActiveActors {
+	for _, a := range d.GetMetaActorRuntime(t, ctx).ActiveActors {
 		if a.Type == actorType {
 			return a.Count, true
 		}

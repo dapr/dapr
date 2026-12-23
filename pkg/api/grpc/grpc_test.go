@@ -21,6 +21,8 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1553,6 +1555,17 @@ func TestSubscribeConfiguration(t *testing.T) {
 	fakeConfigurationStore := &daprt.MockConfigurationStore{}
 	var tempReq *configuration.SubscribeRequest
 
+	// Every subscription needs its own ID, as real stores return a UUID. The
+	// API registers each subscription's stop channel by this ID, and the
+	// previous subtest's stream is torn down asynchronously: with a shared ID
+	// its unsubscribe closes the stop channel of the next subtest's stream.
+	var subscribeCount atomic.Int64
+	newSubscribeID := func(prefix string) func(context.Context, *configuration.SubscribeRequest, configuration.UpdateHandler) string {
+		return func(context.Context, *configuration.SubscribeRequest, configuration.UpdateHandler) string {
+			return prefix + "-" + strconv.FormatInt(subscribeCount.Add(1), 10)
+		}
+	}
+
 	fakeConfigurationStore.On("Subscribe",
 		mock.MatchedBy(matchContextInterface),
 		mock.MatchedBy(func(req *configuration.SubscribeRequest) bool {
@@ -1571,11 +1584,11 @@ func TestSubscribeConfiguration(t *testing.T) {
 			}
 			return true
 		}),
-	).Return("id1", nil)
+	).Return(newSubscribeID("id1"), nil)
 	fakeConfigurationStore.On("Unsubscribe",
 		mock.MatchedBy(matchContextInterface),
 		mock.MatchedBy(func(req *configuration.UnsubscribeRequest) bool {
-			return req.ID == "id1"
+			return strings.HasPrefix(req.ID, "id1-")
 		}),
 	).Return(nil)
 
@@ -1600,11 +1613,11 @@ func TestSubscribeConfiguration(t *testing.T) {
 			}
 			return true
 		}),
-	).Return("id2", nil)
+	).Return(newSubscribeID("id2"), nil)
 	fakeConfigurationStore.On("Unsubscribe",
 		mock.MatchedBy(matchContextInterface),
 		mock.MatchedBy(func(req *configuration.UnsubscribeRequest) bool {
-			return req.ID == "id2"
+			return strings.HasPrefix(req.ID, "id2-")
 		}),
 	).Return(nil)
 

@@ -45,7 +45,6 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/binary"
 	"github.com/dapr/dapr/tests/integration/framework/client"
 	"github.com/dapr/dapr/tests/integration/framework/iowriter"
-	"github.com/dapr/dapr/tests/integration/framework/process"
 	"github.com/dapr/dapr/tests/integration/framework/process/exec"
 	"github.com/dapr/dapr/tests/integration/framework/process/ports"
 	cryptopem "github.com/dapr/kit/crypto/pem"
@@ -53,7 +52,7 @@ import (
 )
 
 type Sentry struct {
-	exec  process.Interface
+	exec  *exec.Exec
 	ports *ports.Ports
 
 	bundle      *bundle.Bundle
@@ -295,6 +294,18 @@ func (s *Sentry) Run(t *testing.T, ctx context.Context) {
 func (s *Sentry) Cleanup(t *testing.T) {
 	s.cleanupOnce.Do(func() {
 		s.exec.Cleanup(t)
+	})
+}
+
+// WaitUntilExit waits for Sentry to exit on its own, as it does on a fatal
+// startup error, and asserts its exit code. Unlike Cleanup it sends no
+// signal: an interrupt that arrives before Sentry has installed its signal
+// handler kills it, and the exit code under test is lost. A Sentry that does
+// not exit is killed when the context it was run with is done.
+func (s *Sentry) WaitUntilExit(t *testing.T) {
+	t.Helper()
+	s.cleanupOnce.Do(func() {
+		s.exec.AwaitExit(t)
 	})
 }
 

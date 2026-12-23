@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/framework/workflow/inside"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -55,21 +56,21 @@ func (n *nolimit) Setup(t *testing.T) []framework.Option {
 func (n *nolimit) Run(t *testing.T, ctx context.Context) {
 	n.workflow.WaitUntilRunning(t, ctx)
 
-	in := newInside()
-	defer in.releaseAll()
+	in := inside.New()
+	defer in.ReleaseAll()
 
 	for i := range 2 {
 		n.workflow.RegistryN(i).AddWorkflowN("nolimit", func(ctx *task.WorkflowContext) (any, error) {
 			ids := make([]task.Task, 5)
 			for j := range ids {
-				ids[j] = ctx.CallActivity("work", task.WithActivityInput(activityKey(ctx, j)))
+				ids[j] = ctx.CallActivity("work", task.WithActivityInput(inside.ActivityKey(ctx, j)))
 			}
 			for _, id := range ids {
 				require.NoError(t, id.Await(nil))
 			}
 			return nil, nil
 		})
-		n.workflow.RegistryN(i).AddActivityN("work", enterActivity(in))
+		n.workflow.RegistryN(i).AddActivityN("work", in.Activity())
 	}
 
 	clients := n.workflow.BackendClients(t, ctx)
@@ -82,6 +83,6 @@ func (n *nolimit) Run(t *testing.T, ctx context.Context) {
 
 	// All 10 activities should start without any throttling.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 10, in.count())
+		assert.Equal(c, 10, in.Count())
 	}, time.Second*20, time.Millisecond*10)
 }

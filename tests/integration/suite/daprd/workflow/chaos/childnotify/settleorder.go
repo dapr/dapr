@@ -116,7 +116,10 @@ func (s *settleorder) Run(t *testing.T, ctx context.Context) {
 	meta, err := client.FetchWorkflowMetadata(ctx, parentID)
 	require.NoError(t, err)
 	assert.Equal(t, api.RUNTIME_STATUS_RUNNING, meta.GetRuntimeStatus(), "the parent is still owed the notification")
-	assert.Positive(t, s.workflow.Scheduler().JobKeyCount(t, ctx, "parent-notify"), "the retry reminder drives the notification")
+	// The cascade goes out before the notification, whose retry reminder is
+	// armed only once the first send has failed: the grandchild can be
+	// terminated before that reminder exists.
+	s.workflow.Scheduler().WaitJobKeyCount(t, ctx, "parent-notify", func(n int) bool { return n > 0 })
 
 	// Once reachable again the parent learns of the terminated child.
 	s.store.ArmFailures(parentID+"||inbox-", 0, nil)

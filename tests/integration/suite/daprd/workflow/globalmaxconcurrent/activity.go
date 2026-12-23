@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/framework/workflow/inside"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -63,18 +64,18 @@ spec:
 func (a *activity) Run(t *testing.T, ctx context.Context) {
 	a.workflow.WaitUntilRunning(t, ctx)
 
-	in := newInside()
-	defer in.releaseAll()
+	in := inside.New()
+	defer in.ReleaseAll()
 
 	for i := range 2 {
 		a.workflow.RegistryN(i).AddWorkflowN("globalmax", func(ctx *task.WorkflowContext) (any, error) {
-			id1 := ctx.CallActivity("bar", task.WithActivityInput(activityKey(ctx, 1)))
-			id2 := ctx.CallActivity("bar", task.WithActivityInput(activityKey(ctx, 2)))
+			id1 := ctx.CallActivity("bar", task.WithActivityInput(inside.ActivityKey(ctx, 1)))
+			id2 := ctx.CallActivity("bar", task.WithActivityInput(inside.ActivityKey(ctx, 2)))
 			require.NoError(t, id1.Await(nil))
 			require.NoError(t, id2.Await(nil))
 			return nil, nil
 		})
-		a.workflow.RegistryN(i).AddActivityN("bar", enterActivity(in))
+		a.workflow.RegistryN(i).AddActivityN("bar", in.Activity())
 	}
 
 	clients := a.workflow.BackendClients(t, ctx)
@@ -87,24 +88,24 @@ func (a *activity) Run(t *testing.T, ctx context.Context) {
 
 	// Global limit is 2, so only 2 activities should run across both instances.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 2, in.count())
+		assert.Equal(c, 2, in.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 2, in.count())
+	assert.Equal(t, 2, in.Count())
 
 	// Release one slot, verify next activity starts.
-	in.releaseOne(t)
+	in.ReleaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 3, in.count())
+		assert.Equal(c, 3, in.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 3, in.count())
+	assert.Equal(t, 3, in.Count())
 
 	// Release another, verify last activity starts.
-	in.releaseOne(t)
+	in.ReleaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 4, in.count())
+		assert.Equal(c, 4, in.Count())
 	}, time.Second*10, time.Millisecond*10)
 }

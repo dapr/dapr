@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
+	"github.com/dapr/dapr/tests/integration/framework/workflow/inside"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/task"
@@ -66,25 +67,25 @@ spec:
 func (n *namedactivity) Run(t *testing.T, ctx context.Context) {
 	n.workflow.WaitUntilRunning(t, ctx)
 
-	slow := newInside()
-	fast := newInside()
-	defer slow.releaseAll()
-	defer fast.releaseAll()
+	slow := inside.New()
+	fast := inside.New()
+	defer slow.ReleaseAll()
+	defer fast.ReleaseAll()
 
 	for i := range 2 {
 		n.workflow.RegistryN(i).AddWorkflowN("named", func(ctx *task.WorkflowContext) (any, error) {
-			s1 := ctx.CallActivity("slow", task.WithActivityInput(activityKey(ctx, 1)))
-			s2 := ctx.CallActivity("slow", task.WithActivityInput(activityKey(ctx, 2)))
-			f1 := ctx.CallActivity("fast", task.WithActivityInput(activityKey(ctx, 3)))
-			f2 := ctx.CallActivity("fast", task.WithActivityInput(activityKey(ctx, 4)))
+			s1 := ctx.CallActivity("slow", task.WithActivityInput(inside.ActivityKey(ctx, 1)))
+			s2 := ctx.CallActivity("slow", task.WithActivityInput(inside.ActivityKey(ctx, 2)))
+			f1 := ctx.CallActivity("fast", task.WithActivityInput(inside.ActivityKey(ctx, 3)))
+			f2 := ctx.CallActivity("fast", task.WithActivityInput(inside.ActivityKey(ctx, 4)))
 			require.NoError(t, s1.Await(nil))
 			require.NoError(t, s2.Await(nil))
 			require.NoError(t, f1.Await(nil))
 			require.NoError(t, f2.Await(nil))
 			return nil, nil
 		})
-		n.workflow.RegistryN(i).AddActivityN("slow", enterActivity(slow))
-		n.workflow.RegistryN(i).AddActivityN("fast", enterActivity(fast))
+		n.workflow.RegistryN(i).AddActivityN("slow", slow.Activity())
+		n.workflow.RegistryN(i).AddActivityN("fast", fast.Activity())
 	}
 
 	clients := n.workflow.BackendClients(t, ctx)
@@ -98,19 +99,19 @@ func (n *namedactivity) Run(t *testing.T, ctx context.Context) {
 	// "fast" has no per-name limit so all 4 should start.
 	// "slow" is limited to 1 concurrent so only 1 should be running.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 4, fast.count())
-		assert.Equal(c, 1, slow.count())
+		assert.Equal(c, 4, fast.Count())
+		assert.Equal(c, 1, slow.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 1, slow.count())
+	assert.Equal(t, 1, slow.Count())
 
 	// Release the one slow activity, verify the next starts.
-	slow.releaseOne(t)
+	slow.ReleaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 2, slow.count())
+		assert.Equal(c, 2, slow.Count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, 2, slow.count())
+	assert.Equal(t, 2, slow.Count())
 }
