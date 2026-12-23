@@ -119,8 +119,7 @@ type Options struct {
 	// pull-dispatched (Configuration spec.workflow activityDispatchMode and
 	// per-name overrides). Nil means never.
 	ActivityDispatchPull func(activityName string) bool
-	// ActivityPriority returns an activity's level name and weight. Nil means none.
-	ActivityPriority func(workflowName, activityName string) (string, uint32)
+	Priority             *config.WorkflowSpec
 
 	// MaxConcurrentActivityInvocations is the per-sidecar activity cap, the
 	// same value the engine's activity worker is limited to. 0 means no cap.
@@ -165,7 +164,7 @@ type Actors struct {
 	fallbackHosts                   bool
 	gracefulShutdownDuration        time.Duration
 	activityDispatchPull            func(activityName string) bool
-	activityPriority                func(workflowName, activityName string) (string, uint32)
+	priority                        *config.WorkflowSpec
 	pendingCompletions              *pending.Pending
 
 	// durables hands a completion call the Durable of the work item its
@@ -178,8 +177,8 @@ type Actors struct {
 	activityCommitted atomic.Int64
 	activityFree      notifier
 
-	orchestrationWorkItemChan chan *backend.WorkflowWorkItem
-	activityWorkItemChan      chan *backend.ActivityWorkItem
+	turns                *turnQueue
+	activityWorkItemChan chan *backend.ActivityWorkItem
 
 	// lastEventNano is the highest external-event ingestion timestamp (unix
 	// nanoseconds) this backend has issued. It is used to hand out strictly
@@ -297,26 +296,26 @@ func New(opts Options) (*Actors, error) {
 	}
 
 	return &Actors{
-		appID:                     opts.AppID,
-		namespace:                 opts.Namespace,
-		workflowActorType:         actorTypes.Workflow,
-		activityActorType:         actorTypes.Activity,
-		executorActorType:         actorTypes.Executor,
-		retentionerActorType:      actorTypes.Retentioner,
-		orderingActorType:         actorTypes.Ordering,
-		actors:                    opts.Actors,
-		resiliency:                opts.Resiliency,
-		pendingTasksBackend:       trackedPendingTasksBackend,
-		activityExecs:             newActivityExecutions(),
-		durables:                  durables,
-		compStore:                 opts.ComponentStore,
-		orchestrationWorkItemChan: make(chan *backend.WorkflowWorkItem, 1),
-		activityWorkItemChan:      make(chan *backend.ActivityWorkItem, 1),
-		eventSink:                 opts.EventSink,
-		retentionPolicy:           opts.RetentionPolicy,
-		signer:                    opts.Signer,
-		maxRequestBodySize:        opts.MaxRequestBodySize,
-		workflowAccessPolicies:    opts.WorkflowAccessPolicies,
+		appID:                  opts.AppID,
+		namespace:              opts.Namespace,
+		workflowActorType:      actorTypes.Workflow,
+		activityActorType:      actorTypes.Activity,
+		executorActorType:      actorTypes.Executor,
+		retentionerActorType:   actorTypes.Retentioner,
+		orderingActorType:      actorTypes.Ordering,
+		actors:                 opts.Actors,
+		resiliency:             opts.Resiliency,
+		pendingTasksBackend:    trackedPendingTasksBackend,
+		activityExecs:          newActivityExecutions(),
+		durables:               durables,
+		compStore:              opts.ComponentStore,
+		turns:                  newTurnQueue(),
+		activityWorkItemChan:   make(chan *backend.ActivityWorkItem, 1),
+		eventSink:              opts.EventSink,
+		retentionPolicy:        opts.RetentionPolicy,
+		signer:                 opts.Signer,
+		maxRequestBodySize:     opts.MaxRequestBodySize,
+		workflowAccessPolicies: opts.WorkflowAccessPolicies,
 
 		enableClusteredDeployment:       opts.EnableClusteredDeployment,
 		workflowsRemoteActivityReminder: opts.WorkflowsRemoteActivityReminder,
@@ -324,7 +323,7 @@ func New(opts Options) (*Actors, error) {
 		fallbackHosts:                   opts.WorkflowsStagedOperations,
 		gracefulShutdownDuration:        opts.GracefulShutdownDuration,
 		activityDispatchPull:            opts.ActivityDispatchPull,
-		activityPriority:                opts.ActivityPriority,
+		priority:                        opts.Priority,
 		pendingCompletions:              pendingCompletions,
 		activityCap:                     int64(opts.MaxConcurrentActivityInvocations),
 	}, nil
@@ -384,7 +383,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		FastPath:               abe.workflowsFastPath,
 		Fallback:               abe.fallbackFunc(),
 		Detached:               abe.detachedRunner(),
-		ActivityPriority:       abe.activityPriority,
+		Priority:               abe.priority,
 		Scheduler: func(ctx context.Context, wi *backend.WorkflowWorkItem) error {
 			log.Debugf("%s: scheduling workflow execution with durabletask engine", wi.InstanceID)
 
@@ -392,12 +391,8 @@ func (abe *Actors) factoryOptions() workflow.Options {
 				return err
 			}
 
-			select {
-			case <-ctx.Done(): // <-- engine is shutting down or a caller timeout expired
-				return ctx.Err()
-			case abe.orchestrationWorkItemChan <- wi: // blocks until the engine is ready to process the work item
-				return nil
-			}
+			// Waits, in priority order, until the engine has a workflow slot.
+			return abe.turns.wait(ctx, wi)
 		},
 		EventSink:        abe.eventSink,
 		ActorTypeBuilder: actorTypeBuilder,
@@ -446,6 +441,7 @@ func (abe *Actors) factoryOptions() workflow.Options {
 		Fallback:                        abe.fallbackFunc(),
 		GracefulShutdownDuration:        abe.gracefulShutdownDuration,
 		DispatchPull:                    abe.activityDispatchPull,
+		ReceivedPriority:                abe.priority.ActivityReceivedPriority,
 		ExecutionHeld:                   abe.ActivityExecutionHeld,
 		RegisterResolver:                abe.RegisterActivityResolver,
 	}
@@ -683,6 +679,12 @@ func (abe *Actors) CreateWorkflowInstance(ctx context.Context, req *backend.Crea
 		workflowInstanceID = oi.GetInstanceId()
 		if err := schedule.CheckCreate(ctx, es.GetName(), workflowInstanceID); err != nil {
 			return err
+		}
+		// An explicit unspecified level is the same as no level.
+		if p := es.GetPriority(); p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+			if _, ok := config.PriorityLevelOf(p.GetPriorityLevel()); !ok {
+				return status.Errorf(codes.InvalidArgument, "unknown priority level %d: must be one of %s", p.GetPriorityLevel(), strings.Join(config.PriorityLevels, ", "))
+			}
 		}
 		if o := es.GetOrdering(); o != nil {
 			if err := ordering.ValidateKey(o.GetKey()); err != nil {
@@ -1281,13 +1283,12 @@ func (abe *Actors) loadInternalState(ctx context.Context, id api.InstanceID) (*s
 // NextWorkflowWorkItem implements backend.Backend
 func (abe *Actors) NextWorkflowWorkItem(ctx context.Context) (*backend.WorkflowWorkItem, error) {
 	// Wait for the workflow actor to signal us with some work to do
-	select {
-	case wi := <-abe.orchestrationWorkItemChan:
-		log.Debugf("Actor backend received a workflow task for workflow '%s'.", wi.InstanceID)
-		return wi, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	wi, err := abe.turns.next(ctx)
+	if err != nil {
+		return nil, err
 	}
+	log.Debugf("Actor backend received a workflow task for workflow '%s'.", wi.InstanceID)
+	return wi, nil
 }
 
 // NextActivityWorkItem implements backend.Backend
@@ -1738,7 +1739,12 @@ func (abe *Actors) haltLocalActor(ctx context.Context, id api.InstanceID) {
 	}
 	hctx, cancel := context.WithTimeout(ctx, forcePurgeHaltTimeout)
 	defer cancel()
-	if err := target.Deactivate(hctx); err != nil {
+	if wd, ok := target.(interface{ DeactivateWorkflowDriven(context.Context) error }); ok {
+		err = wd.DeactivateWorkflowDriven(hctx)
+	} else {
+		err = target.Deactivate(hctx)
+	}
+	if err != nil {
 		log.Warnf("Force purge of '%s': failed to halt the resident actor, stale in-memory state remains until the next write or idle reap: %v", id, err)
 	}
 }

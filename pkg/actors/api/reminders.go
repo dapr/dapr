@@ -33,8 +33,6 @@ type GetReminderRequest struct {
 }
 
 // CreateReminderRequest is the request object to create a new reminder.
-//
-//nolint:recvcheck
 type CreateReminderRequest struct {
 	Name      string
 	ActorType string
@@ -102,7 +100,7 @@ func (req *CreateReminderRequest) UnmarshalJSON(data []byte) error {
 		createReminderAlias: (*createReminderAlias)(req),
 	}
 
-	err := json.Unmarshal(data, &m)
+	err := json.Unmarshal(data, m)
 	if err != nil {
 		return err
 	}
@@ -120,8 +118,6 @@ func (req *CreateReminderRequest) UnmarshalJSON(data []byte) error {
 }
 
 // CreateTimerRequest is the request object to create a new timer.
-//
-//nolint:recvcheck
 type CreateTimerRequest struct {
 	Name      string
 	ActorType string
@@ -173,7 +169,7 @@ func (req *CreateTimerRequest) UnmarshalJSON(data []byte) error {
 		createTimerAlias: (*createTimerAlias)(req),
 	}
 
-	err := json.Unmarshal(data, &m)
+	err := json.Unmarshal(data, m)
 	if err != nil {
 		return err
 	}

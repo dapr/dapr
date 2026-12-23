@@ -203,7 +203,7 @@ type (
 )
 
 // Ensure `*Resiliency` satisfies the `Provider` interface.
-var _ = (Provider)((*Resiliency)(nil))
+var _ = Provider((*Resiliency)(nil))
 
 // LoadLocalResiliency loads resiliency configurations from local folders.
 func LoadLocalResiliency(log logger.Logger, runtimeID string, paths ...string) []*resiliencyV1alpha.Resiliency {
@@ -639,7 +639,10 @@ func (r *Resiliency) EndpointPolicy(app string, endpoint string) *PolicyDefiniti
 		if policyNames.CircuitBreaker != "" {
 			template, ok := r.circuitBreakers[policyNames.CircuitBreaker]
 			if ok {
+				// getServiceCBCache adds to this map while requests are served
+				r.serviceCBsMu.RLock()
 				cache, ok := r.serviceCBs[app]
+				r.serviceCBsMu.RUnlock()
 				if ok {
 					policyDef.cb, ok = cache.Get(endpoint)
 					if !ok || policyDef.cb == nil {
@@ -777,7 +780,10 @@ func (r *Resiliency) ActorPreLockPolicy(actorType string, id string) *PolicyDefi
 		if policyNames.CircuitBreaker != "" {
 			template, ok := r.circuitBreakers[policyNames.CircuitBreaker]
 			if ok {
+				// getActorCBCache adds to this map while requests are served
+				r.actorCBsCachesMu.RLock()
 				cache, ok := r.actorCBCaches[actorType]
+				r.actorCBsCachesMu.RUnlock()
 				if ok {
 					var key string
 					if policyNames.CircuitBreakerScope == ActorCircuitBreakerScopeType {

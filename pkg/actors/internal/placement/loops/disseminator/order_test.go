@@ -71,6 +71,7 @@ func newTestDisseminator(t *testing.T) (*disseminator, *healthzfake.Fake, *sched
 		halting:           make(map[string]int),
 		pendingHalts:      make(map[*loops.HaltActorTypes]struct{}),
 		closeCh:           make(chan struct{}),
+		awaitingRound:     make(map[string]struct{}),
 	}
 
 	diss.loop = dissLoop

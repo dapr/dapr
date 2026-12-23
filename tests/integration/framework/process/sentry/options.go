@@ -24,17 +24,18 @@ import (
 type options struct {
 	execOpts []exec.Option
 
-	bundle        *bundle.Bundle
-	writeBundle   bool
-	port          int
-	healthzPort   int
-	metricsPort   int
-	configuration string
-	writeConfig   bool
-	kubeconfig    *string
-	trustDomain   *string
-	namespace     *string
-	mode          *string
+	bundle         *bundle.Bundle
+	writeBundle    bool
+	port           int
+	healthzPort    int
+	metricsPort    int
+	configuration  string
+	writeConfig    bool
+	kubeconfig     *string
+	trustDomain    *string
+	namespace      *string
+	mode           *string
+	caKeyAlgorithm *string
 
 	jwt  jwtOptions
 	oidc oidcOptions
@@ -46,6 +47,7 @@ type jwtOptions struct {
 	ttl               *time.Duration
 	jwtIssuerFromOIDC bool
 	keyID             *string // optional explicit kid
+	signingAlgorithm  *string
 }
 
 type oidcOptions struct {
@@ -112,6 +114,15 @@ func WithKubeconfig(kubeconfig string) Option {
 func WithTrustDomain(trustDomain string) Option {
 	return func(o *options) {
 		o.trustDomain = &trustDomain
+	}
+}
+
+// WithCAKeyAlgorithm sets the algorithm of the CA keys: those Sentry
+// generates with WithWriteTrustBundle(false), otherwise those of the CA
+// bundle the framework generates and writes for Sentry.
+func WithCAKeyAlgorithm(alg string) Option {
+	return func(o *options) {
+		o.caKeyAlgorithm = &alg
 	}
 }
 
@@ -214,5 +225,12 @@ func WithOIDCTLSKeyFile(keyFile string) Option {
 func WithJWTKeyID(kid string) Option {
 	return func(o *options) {
 		o.jwt.keyID = &kid
+	}
+}
+
+// WithJWTSigningAlgorithm sets the --jwt-signing-algorithm flag.
+func WithJWTSigningAlgorithm(alg string) Option {
+	return func(o *options) {
+		o.jwt.signingAlgorithm = &alg
 	}
 }

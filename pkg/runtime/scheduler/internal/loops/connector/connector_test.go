@@ -138,9 +138,10 @@ func TestConnector(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 
-		// conn1 should be closed before conn2, since the second Connect
-		// event closes conn1 first (via handleDisconnect), then stores
-		// conn2. The final Close event then closes conn2.
+		// conn1 should be closed before conn2: the connections carry no
+		// address, so the second Connect event cannot keep conn1 as a host
+		// that stays. It closes conn1 first, then stores conn2. The final
+		// Close event then closes conn2.
 		require.Equal(t, []string{"conn1", "conn2"}, closeOrder)
 	})
 
@@ -193,8 +194,8 @@ func TestConnector(t *testing.T) {
 		// Wait for all events to be processed by closing the loop.
 		l.Close(new(loops.Close))
 
-		// conn was closed by the second Connect (which calls
-		// handleDisconnect), not by the Reconnect.
+		// conn was closed by the second Connect (it carries no address, so
+		// it is replaced), not by the Reconnect.
 		assert.True(t, closed.Load())
 		assert.True(t, barrier.Load())
 	})

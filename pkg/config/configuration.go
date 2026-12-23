@@ -40,6 +40,7 @@ import (
 	env "github.com/dapr/dapr/pkg/config/env"
 	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
 	"github.com/dapr/dapr/utils"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/kit/logger"
 )
 
@@ -313,7 +314,11 @@ type WorkflowSpec struct {
 	// plus optional per-name dispatch mode overrides.
 	ActivityConcurrencyLimits []ActivityConcurrencyLimit `json:"activityConcurrencyLimits,omitempty" yaml:"activityConcurrencyLimits,omitempty"`
 
-	// Priority orders this application's activities while they wait for a free sidecar slot under pull dispatch.
+	// Priority orders waiting activities under pull dispatch, and waiting
+	// workflow turns on the owning sidecar in any dispatch mode when
+	// maxConcurrentWorkflowInvocations is set. Turns held by
+	// globalMaxConcurrentWorkflowInvocations or workflowConcurrencyLimits run in
+	// arrival order.
 	Priority *WorkflowPriority `json:"priority,omitempty" yaml:"priority,omitempty"`
 
 	// StateRetentionPolicy defines the retention configuration for workflow
@@ -415,6 +420,49 @@ type WorkflowStateRetentionPolicy struct {
 	// Terminated is the TTL for purging workflow instances that reach the
 	// Terminated terminal state.
 	Terminated *time.Duration `json:"terminated,omitempty" yaml:"terminated,omitempty"`
+
+	// Workflows overrides the TTLs for specific workflow names. A matching
+	// entry is consulted first (its specific terminal state, then its
+	// anyTerminal); any TTL it leaves unset falls back to the app-wide values.
+	Workflows []NamedWorkflowStateRetentionPolicy `json:"workflows,omitempty" yaml:"workflows,omitempty"`
+}
+
+// NamedWorkflowStateRetentionPolicy defines the retention TTLs for instances
+// of a single workflow name.
+type NamedWorkflowStateRetentionPolicy struct {
+	Name string `json:"name" yaml:"name"`
+	// RetainForever exempts the workflow from every retention duration.
+	RetainForever bool           `json:"retainForever,omitempty" yaml:"retainForever,omitempty"`
+	AnyTerminal   *time.Duration `json:"anyTerminal,omitempty"   yaml:"anyTerminal,omitempty"`
+	Completed     *time.Duration `json:"completed,omitempty"     yaml:"completed,omitempty"`
+	Failed        *time.Duration `json:"failed,omitempty"        yaml:"failed,omitempty"`
+	Terminated    *time.Duration `json:"terminated,omitempty"    yaml:"terminated,omitempty"`
+}
+
+// Workflow returns the entry for a workflow name, or nil when it has none.
+func (p *WorkflowStateRetentionPolicy) Workflow(name string) *NamedWorkflowStateRetentionPolicy {
+	if p == nil {
+		return nil
+	}
+	for i := range p.Workflows {
+		if p.Workflows[i].Name == name {
+			return &p.Workflows[i]
+		}
+	}
+	return nil
+}
+
+// Policy returns the entry's TTLs as a policy, or nil for a nil entry.
+func (w *NamedWorkflowStateRetentionPolicy) Policy() *WorkflowStateRetentionPolicy {
+	if w == nil {
+		return nil
+	}
+	return &WorkflowStateRetentionPolicy{
+		AnyTerminal: w.AnyTerminal,
+		Completed:   w.Completed,
+		Failed:      w.Failed,
+		Terminated:  w.Terminated,
+	}
 }
 
 // UnmarshalJSON handles the Kubernetes CRD JSON format sent by the operator,
@@ -427,21 +475,20 @@ func (p *WorkflowStateRetentionPolicy) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if crd.AnyTerminal != nil {
-		d := crd.AnyTerminal.Duration
-		p.AnyTerminal = &d
-	}
-	if crd.Completed != nil {
-		d := crd.Completed.Duration
-		p.Completed = &d
-	}
-	if crd.Failed != nil {
-		d := crd.Failed.Duration
-		p.Failed = &d
-	}
-	if crd.Terminated != nil {
-		d := crd.Terminated.Duration
-		p.Terminated = &d
+	p.AnyTerminal = durationPtr(crd.AnyTerminal)
+	p.Completed = durationPtr(crd.Completed)
+	p.Failed = durationPtr(crd.Failed)
+	p.Terminated = durationPtr(crd.Terminated)
+	p.Workflows = nil
+	for _, w := range crd.Workflows {
+		p.Workflows = append(p.Workflows, NamedWorkflowStateRetentionPolicy{
+			Name:          w.Name,
+			RetainForever: w.RetainForever,
+			AnyTerminal:   durationPtr(w.AnyTerminal),
+			Completed:     durationPtr(w.Completed),
+			Failed:        durationPtr(w.Failed),
+			Terminated:    durationPtr(w.Terminated),
+		})
 	}
 
 	return nil
@@ -454,6 +501,13 @@ func (w *WorkflowSpec) GetStateStore() string {
 		return ""
 	}
 	return w.StateStore
+}
+
+func durationPtr(d *metav1.Duration) *time.Duration {
+	if d == nil {
+		return nil
+	}
+	return &d.Duration
 }
 
 func (w *WorkflowSpec) GetMaxConcurrentWorkflowInvocations() *int32 {
@@ -586,6 +640,26 @@ func (c *Configuration) validateWorkflowSpec() error {
 		return errors.New("workflow activity dispatchMode pull requires maxConcurrentActivityInvocations to be set to a positive value: it is the number of activity slots each sidecar offers to the scheduler")
 	}
 
+	if w.StateRetentionPolicy != nil {
+		names := make(map[string]bool, len(w.StateRetentionPolicy.Workflows))
+		for _, r := range w.StateRetentionPolicy.Workflows {
+			if r.Name == "" {
+				return errors.New("workflow stateRetentionPolicy.workflows entries require a name")
+			}
+			if names[r.Name] {
+				return fmt.Errorf("duplicate workflow name %q in workflow stateRetentionPolicy.workflows", r.Name)
+			}
+			hasTTL := r.AnyTerminal != nil || r.Completed != nil || r.Failed != nil || r.Terminated != nil
+			if r.RetainForever && hasTTL {
+				return fmt.Errorf("workflow name %q in workflow stateRetentionPolicy.workflows sets both retainForever and a retention duration", r.Name)
+			}
+			if !r.RetainForever && !hasTTL {
+				return fmt.Errorf("workflow name %q in workflow stateRetentionPolicy.workflows sets neither retainForever nor a retention duration", r.Name)
+			}
+			names[r.Name] = true
+		}
+	}
+
 	return w.Priority.validate()
 }
 
@@ -616,9 +690,43 @@ func (p *WorkflowPriority) validate() error {
 	return nil
 }
 
+// IsPriorityLevel reports whether level is exactly one of PriorityLevels. The
+// match is case sensitive, as the CRD enum is.
+func IsPriorityLevel(level string) bool {
+	return slices.Contains(PriorityLevels, level)
+}
+
+// priorityLevelEnums pairs each level name with its durabletask value.
+var priorityLevelEnums = map[string]protos.PriorityLevel{
+	PriorityLevelCritical:   protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL,
+	PriorityLevelHigh:       protos.PriorityLevel_PRIORITY_LEVEL_HIGH,
+	PriorityLevelNormal:     protos.PriorityLevel_PRIORITY_LEVEL_NORMAL,
+	PriorityLevelLow:        protos.PriorityLevel_PRIORITY_LEVEL_LOW,
+	PriorityLevelBackground: protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND,
+}
+
+// PriorityLevelOf returns the name of a durabletask level, and false when it
+// is unspecified or not one the runtime knows.
+func PriorityLevelOf(level protos.PriorityLevel) (string, bool) {
+	for name, l := range priorityLevelEnums {
+		if l == level {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// PriorityLevelEnum returns the durabletask level for a name, unspecified
+// when the name is not one of PriorityLevels.
+func PriorityLevelEnum(name string) protos.PriorityLevel {
+	return priorityLevelEnums[name]
+}
+
 func validatePriorityValues(where string, level *string, weight *uint32) error {
-	if level != nil && !slices.Contains(PriorityLevels, *level) {
-		return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+	if level != nil {
+		if !IsPriorityLevel(*level) {
+			return fmt.Errorf("invalid priorityLevel %q in %s: must be one of %s", *level, where, strings.Join(PriorityLevels, ", "))
+		}
 	}
 	if weight != nil && (*weight < MinFairnessWeight || *weight > MaxFairnessWeight) {
 		return fmt.Errorf("invalid fairnessWeight %d in %s: must be between %d and %d", *weight, where, MinFairnessWeight, MaxFairnessWeight)
@@ -626,13 +734,30 @@ func validatePriorityValues(where string, level *string, weight *uint32) error {
 	return nil
 }
 
-// ActivityPriority resolves an activity's level and weight: its own entry, else
-// the calling workflow's, else the default. Empty and zero mean unset.
-func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (level string, weight uint32) {
-	if w == nil || w.Priority == nil {
-		return "", 0
-	}
-	p := w.Priority
+// ActivitySentPriority is the activity's entry, else its workflow's entry,
+// else the workflow's start value. The receiving app applies its own default.
+func (w *WorkflowSpec) ActivitySentPriority(workflowName, activityName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, workflowName, startLevel, startWeight, false)
+}
+
+// WorkflowPriority is the workflow's entry, else its start value, else the default.
+func (w *WorkflowSpec) WorkflowPriority(workflowName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority("", workflowName, startLevel, startWeight, true)
+}
+
+// WorkflowSentPriority is the workflow's entry, else its start value, without
+// the default.
+func (w *WorkflowSpec) WorkflowSentPriority(workflowName, startLevel string, startWeight uint32) (string, uint32) {
+	return w.resolvePriority("", workflowName, startLevel, startWeight, false)
+}
+
+// ActivityReceivedPriority is the activity's entry, else what the caller sent,
+// else the default.
+func (w *WorkflowSpec) ActivityReceivedPriority(activityName, sentLevel string, sentWeight uint32) (string, uint32) {
+	return w.resolvePriority(activityName, "", sentLevel, sentWeight, true)
+}
+
+func (w *WorkflowSpec) resolvePriority(activityName, workflowName, startLevel string, startWeight uint32, withDefault bool) (level string, weight uint32) {
 	take := func(l *string, wt *uint32) {
 		if level == "" && l != nil {
 			level = *l
@@ -641,13 +766,28 @@ func (w *WorkflowSpec) ActivityPriority(workflowName, activityName string) (leve
 			weight = *wt
 		}
 	}
-	if e := findPriority(p.Activities, activityName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	var p *WorkflowPriority
+	if w != nil {
+		p = w.Priority
 	}
-	if e := findPriority(p.Workflows, workflowName); e != nil {
-		take(e.PriorityLevel, e.FairnessWeight)
+	if p != nil && activityName != "" {
+		if e := findPriority(p.Activities, activityName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
 	}
-	if p.Default != nil {
+	if p != nil && workflowName != "" {
+		if e := findPriority(p.Workflows, workflowName); e != nil {
+			take(e.PriorityLevel, e.FairnessWeight)
+		}
+	}
+	if !IsPriorityLevel(startLevel) {
+		startLevel = ""
+	}
+	if startWeight > MaxFairnessWeight {
+		startWeight = 0
+	}
+	take(&startLevel, &startWeight)
+	if withDefault && p != nil && p.Default != nil {
 		take(p.Default.PriorityLevel, p.Default.FairnessWeight)
 	}
 	return level, weight

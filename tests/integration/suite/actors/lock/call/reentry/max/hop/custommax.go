@@ -106,7 +106,7 @@ func (c *custommax) Run(t *testing.T, ctx context.Context) {
 	}, time.Second*10, time.Millisecond*10)
 
 	require.NotNil(t, c.rid.Load())
-	id := *(c.rid.Load())
+	id := *c.rid.Load()
 
 	for i := range 22 {
 		go func() {

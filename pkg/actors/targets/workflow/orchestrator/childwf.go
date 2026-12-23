@@ -26,6 +26,7 @@ import (
 
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/config"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -33,7 +34,33 @@ import (
 	"github.com/dapr/durabletask-go/backend"
 )
 
-func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory) error {
+// childStartPriority is the parent's entry, else its start level. The child's
+// app applies its own default.
+func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *protos.Priority {
+	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
+	level, _ := o.priority.WorkflowSentPriority(es.GetName(), startLevel, 0)
+	return priorityOf(level)
+}
+
+// turnPriority is the workflow's resolved priority, which orders its turns
+// waiting for a workflow slot.
+func (o *orchestrator) turnPriority(es *protos.ExecutionStartedEvent) todo.TurnPriority {
+	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
+	tp := todo.TurnPriority{Name: es.GetName()}
+	tp.Level, tp.Weight = o.priority.WorkflowPriority(tp.Name, startLevel, 0)
+	return tp
+}
+
+// priorityOf is the durabletask form of a resolved level name, nil when unset.
+// The weight is not sent: each app takes it from its own Configuration.
+func priorityOf(level string) *protos.Priority {
+	if level == "" {
+		return nil
+	}
+	return &protos.Priority{PriorityLevel: config.PriorityLevelEnum(level).Enum()}
+}
+
+func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, priority *protos.Priority, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {
 	log.Debugf("Workflow actor '%s': calling %d child workflows", o.actorID, len(es))
 
 	var errs []error
@@ -60,12 +87,18 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 						ExecutionId: wrapperspb.String(uuid.New().String()),
 					},
 					ParentTraceContext: createSO.ParentTraceContext,
+					Priority:           priority,
+					Tags:               createSO.Tags,
 				},
 			},
 		}
 
+		// A rerun names its children's instance IDs, or derives them from
+		// the new instance ID its caller chose. They are new instances: one
+		// must never replace a completed workflow already under that ID.
 		createReq := &backend.CreateWorkflowInstanceRequest{
-			StartEvent: startEvent,
+			StartEvent:              startEvent,
+			EnforceUniqueInstanceId: enforceUnique,
 		}
 		if ph := outgoingHistory[e.GetEventId()]; ph != nil {
 			o.warnUnsignedPropagation(fmt.Sprintf("child workflow '%s'", createSO.GetInstanceId()))

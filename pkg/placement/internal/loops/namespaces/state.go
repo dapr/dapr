@@ -40,7 +40,10 @@ func (n *namespaces) handleStatePlacement(request *loops.StateTableRequest) {
 		})
 	}
 
-	wg.Wait()
-
-	request.State(resp)
+	// Every disseminator answers from its own queue, which may be long. Wait
+	// for them off this loop so that one namespace cannot hold up the others.
+	n.wg.Go(func() {
+		wg.Wait()
+		request.State(resp)
+	})
 }
