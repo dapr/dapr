@@ -39,8 +39,8 @@ func TestChildStartPriority(t *testing.T) {
 	o := &orchestrator{factory: &factory{}}
 	got := o.childStartPriority(started)
 	assert.Equal(t, levelLow, got.GetPriorityLevel(), "no spec: the parent's start level")
-	assert.NotSame(t, started.GetPriority(), got, "a copy, not the parent's")
-	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "no spec and no start value")
+	assert.NotSame(t, started.GetPriority(), got, "a new message, not the parent's")
+	assert.Nil(t, o.childStartPriority(&protos.ExecutionStartedEvent{Name: "other"}), "no spec and no start level")
 
 	spec := &config.WorkflowSpec{Priority: &config.WorkflowPriority{
 		Default:   &config.PriorityValues{PriorityLevel: new(config.PriorityLevelHigh), FairnessWeight: new(uint32(2))},

@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api/protos"
@@ -68,4 +69,65 @@ func TestCallChildWorkflowsTags(t *testing.T) {
 	assert.Equal(t, "parent", started.GetParentInstance().GetName().GetValue())
 	assert.Equal(t, "exec-1", started.GetParentInstance().GetWorkflowInstance().GetExecutionId().GetValue())
 	assert.True(t, created[0].GetEnforceUniqueInstanceId())
+}
+
+// TestCallChildWorkflowsRouteAndPriority checks that a rerun sends a cross-app
+// child to its target app, and starts a child at the call's level over its
+// parent's.
+func TestCallChildWorkflowsRouteAndPriority(t *testing.T) {
+	t.Parallel()
+
+	actorTypes := make(map[string]string)
+	levels := make(map[string]protos.PriorityLevel)
+	router := routerfake.New().WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+		var create backend.CreateWorkflowInstanceRequest
+		if err := proto.Unmarshal(req.GetMessage().GetData().GetValue(), &create); err != nil {
+			return nil, err
+		}
+		id := req.GetActor().GetActorId()
+		actorTypes[id] = req.GetActor().GetActorType()
+		levels[id] = create.GetStartEvent().GetExecutionStarted().GetPriority().GetPriorityLevel()
+		return &internalsv1pb.InternalInvokeResponse{Status: &internalsv1pb.Status{Code: http.StatusOK}}, nil
+	})
+	atb := common.NewActorTypeBuilder("default")
+	o := &orchestrator{
+		factory: &factory{
+			appID:            "testapp",
+			actorType:        atb.Workflow("testapp"),
+			actorTypeBuilder: atb,
+			router:           router,
+		},
+		actorID: "rerun",
+	}
+
+	childCreated := func(id int32, instanceID string, priority *protos.Priority, targetAppID *string) *protos.HistoryEvent {
+		e := &protos.HistoryEvent{
+			EventId:   id,
+			Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_ChildWorkflowInstanceCreated{ChildWorkflowInstanceCreated: &protos.ChildWorkflowInstanceCreatedEvent{
+				Name:       "child",
+				InstanceId: instanceID,
+				Priority:   priority,
+			}},
+		}
+		if targetAppID != nil {
+			e.Router = &protos.TaskRouter{SourceAppID: "testapp", TargetAppID: targetAppID}
+		}
+		return e
+	}
+	parent := &protos.Priority{PriorityLevel: protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL.Enum()}
+	low := &protos.Priority{PriorityLevel: protos.PriorityLevel_PRIORITY_LEVEL_LOW.Enum()}
+	require.NoError(t, o.callChildWorkflows(t.Context(), "parent", "exec-1", parent, []*protos.HistoryEvent{
+		childCreated(0, "rerun:0000", low, nil),
+		childCreated(1, "rerun:0001", nil, new("other")),
+	}, nil, true))
+
+	assert.Equal(t, map[string]string{
+		"rerun:0000": atb.Workflow("testapp"),
+		"rerun:0001": atb.Workflow("other"),
+	}, actorTypes)
+	assert.Equal(t, map[string]protos.PriorityLevel{
+		"rerun:0000": protos.PriorityLevel_PRIORITY_LEVEL_LOW,
+		"rerun:0001": protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL,
+	}, levels)
 }

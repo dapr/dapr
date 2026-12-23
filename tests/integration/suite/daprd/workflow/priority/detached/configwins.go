@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package startvalue
+package detached
 
 import (
 	"context"
@@ -32,17 +32,17 @@ import (
 )
 
 func init() {
-	suite.Register(new(configentrywins))
+	suite.Register(new(configwins))
 }
 
-// configentrywins checks a workflow's config entry level beats the start value's
-// level, and the default's weight fills in the weight the entry leaves out.
-type configentrywins struct {
+// configwins checks a config entry for the detached workflow's name beats the
+// level it was scheduled with.
+type configwins struct {
 	workflow *workflow.Workflow
 }
 
-func (s *configentrywins) Setup(t *testing.T) []framework.Option {
-	s.workflow = workflow.New(t,
+func (c *configwins) Setup(t *testing.T) []framework.Option {
+	c.workflow = workflow.New(t,
 		workflow.WithFastPath(false),
 		workflow.WithDaprdOptions(0, daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
 kind: Configuration
@@ -58,21 +58,21 @@ spec:
         priorityLevel: high
         fairnessWeight: 2
       workflows:
-        - name: wf
-          priorityLevel: low
+        - name: detached
+          priorityLevel: critical
 `)),
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(s.workflow),
+		framework.WithProcesses(c.workflow),
 	}
 }
 
-func (s *configentrywins) Run(t *testing.T, ctx context.Context) {
-	s.workflow.WaitUntilRunning(t, ctx)
+func (c *configwins) Run(t *testing.T, ctx context.Context) {
+	c.workflow.WaitUntilRunning(t, ctx)
 
 	release := make(chan struct{})
-	registry := s.workflow.Registry()
+	registry := c.workflow.Registry()
 	require.NoError(t, registry.AddActivityN("act", func(ctx task.ActivityContext) (any, error) {
 		select {
 		case <-release:
@@ -80,29 +80,35 @@ func (s *configentrywins) Run(t *testing.T, ctx context.Context) {
 		}
 		return nil, nil
 	}))
-	require.NoError(t, registry.AddWorkflowN("wf", func(ctx *task.WorkflowContext) (any, error) {
+	require.NoError(t, registry.AddWorkflowN("detached", func(ctx *task.WorkflowContext) (any, error) {
 		return nil, ctx.CallActivity("act").Await(nil)
 	}))
+	require.NoError(t, registry.AddWorkflowN("parent", func(ctx *task.WorkflowContext) (any, error) {
+		_, err := ctx.ScheduleNewDetachedWorkflow("detached",
+			task.WithDetachedWorkflowInstanceID("detached"),
+			task.WithDetachedWorkflowPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW))
+		return nil, err
+	}))
 
-	client := s.workflow.BackendClient(t, ctx)
-
-	id, err := client.ScheduleNewWorkflow(ctx, "wf",
-		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_NORMAL))
+	client := c.workflow.BackendClient(t, ctx)
+	id, err := client.ScheduleNewWorkflow(ctx, "parent")
 	require.NoError(t, err)
 
-	sched := s.workflow.SchedulerClientN(t, ctx, 0)
+	sched := c.workflow.SchedulerClientN(t, ctx, 0)
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
-		jobs, listErr := s.workflow.ListActivityReminders(ctx, sched, 0)
+		jobs, listErr := c.workflow.ListActivityReminders(ctx, sched, 0)
 		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// wf's config entry low overrides the start value normal, and the default's weight 2 fills in.
-			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_LOW, meta.GetPriority().GetLevel())
+			// detached's config entry critical beats the call's low, with the default's weight 2.
+			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_CRITICAL, meta.GetPriority().GetLevel())
 			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 
 	close(release)
-	meta, err := client.WaitForWorkflowCompletion(ctx, id)
-	require.NoError(t, err)
-	assert.True(t, api.WorkflowMetadataIsComplete(meta))
+	for _, iid := range []api.InstanceID{id, "detached"} {
+		meta, waitErr := client.WaitForWorkflowCompletion(ctx, iid)
+		require.NoError(t, waitErr)
+		assert.True(t, api.WorkflowMetadataIsComplete(meta), string(iid))
+	}
 }

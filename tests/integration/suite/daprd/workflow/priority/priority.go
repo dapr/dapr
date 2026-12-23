@@ -14,6 +14,8 @@ limitations under the License.
 package priority
 
 import (
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/callvalue"
+	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/detached"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/inherit"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/multiapp"
 	_ "github.com/dapr/dapr/tests/integration/suite/daprd/workflow/priority/startvalue"

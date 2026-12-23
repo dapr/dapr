@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package inherit
+package startvalue
 
 import (
 	"context"
@@ -27,21 +27,21 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/task"
 )
 
 func init() {
-	suite.Register(new(detached))
+	suite.Register(new(configwins))
 }
 
-// detached checks a detached workflow inherits nothing from the workflow that
-// started it, so the default applies.
-type detached struct {
+// configwins checks a workflow's config entry level beats its start level.
+type configwins struct {
 	workflow *workflow.Workflow
 }
 
-func (d *detached) Setup(t *testing.T) []framework.Option {
-	d.workflow = workflow.New(t,
+func (s *configwins) Setup(t *testing.T) []framework.Option {
+	s.workflow = workflow.New(t,
 		workflow.WithFastPath(false),
 		workflow.WithDaprdOptions(0, daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
 kind: Configuration
@@ -57,22 +57,21 @@ spec:
         priorityLevel: high
         fairnessWeight: 2
       workflows:
-        - name: parent
-          priorityLevel: critical
-          fairnessWeight: 6
+        - name: wf
+          priorityLevel: low
 `)),
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(d.workflow),
+		framework.WithProcesses(s.workflow),
 	}
 }
 
-func (d *detached) Run(t *testing.T, ctx context.Context) {
-	d.workflow.WaitUntilRunning(t, ctx)
+func (s *configwins) Run(t *testing.T, ctx context.Context) {
+	s.workflow.WaitUntilRunning(t, ctx)
 
 	release := make(chan struct{})
-	registry := d.workflow.Registry()
+	registry := s.workflow.Registry()
 	require.NoError(t, registry.AddActivityN("act", func(ctx task.ActivityContext) (any, error) {
 		select {
 		case <-release:
@@ -80,33 +79,29 @@ func (d *detached) Run(t *testing.T, ctx context.Context) {
 		}
 		return nil, nil
 	}))
-	require.NoError(t, registry.AddWorkflowN("parent", func(ctx *task.WorkflowContext) (any, error) {
-		_, err := ctx.ScheduleNewDetachedWorkflow("detached", task.WithDetachedWorkflowInstanceID("detached"))
-		return nil, err
-	}))
-	require.NoError(t, registry.AddWorkflowN("detached", func(ctx *task.WorkflowContext) (any, error) {
+	require.NoError(t, registry.AddWorkflowN("wf", func(ctx *task.WorkflowContext) (any, error) {
 		return nil, ctx.CallActivity("act").Await(nil)
 	}))
 
-	client := d.workflow.BackendClient(t, ctx)
-	id, err := client.ScheduleNewWorkflow(ctx, "parent")
+	client := s.workflow.BackendClient(t, ctx)
+
+	id, err := client.ScheduleNewWorkflow(ctx, "wf",
+		api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_NORMAL))
 	require.NoError(t, err)
 
-	sched := d.workflow.SchedulerClientN(t, ctx, 0)
+	sched := s.workflow.SchedulerClientN(t, ctx, 0)
 	assert.EventuallyWithT(t, func(col *assert.CollectT) {
-		jobs, err := d.workflow.ListActivityReminders(ctx, sched, 0)
-		if assert.NoError(col, err) && assert.Len(col, jobs, 1) {
+		jobs, listErr := s.workflow.ListActivityReminders(ctx, sched, 0)
+		if assert.NoError(col, listErr) && assert.Len(col, jobs, 1) {
 			meta := jobs[0].GetMetadata()
-			// A detached workflow has no parent, so the default high 2 applies.
-			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_HIGH, meta.GetPriority().GetLevel())
+			// wf's config entry low overrides the start level normal, and the default's weight 2 fills in.
+			assert.Equal(col, schedulerv1.PriorityLevel_PRIORITY_LEVEL_LOW, meta.GetPriority().GetLevel())
 			assert.Equal(col, uint32(2), meta.GetPriority().GetFairnessWeight())
 		}
 	}, time.Second*10, time.Millisecond*10)
 
 	close(release)
-	for _, id := range []api.InstanceID{id, "detached"} {
-		meta, err := client.WaitForWorkflowCompletion(ctx, id)
-		require.NoError(t, err)
-		assert.True(t, api.WorkflowMetadataIsComplete(meta), string(id))
-	}
+	meta, err := client.WaitForWorkflowCompletion(ctx, id)
+	require.NoError(t, err)
+	assert.True(t, api.WorkflowMetadataIsComplete(meta))
 }

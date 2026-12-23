@@ -30,6 +30,7 @@ import (
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -38,8 +39,7 @@ import (
 // app applies its own default.
 func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *protos.Priority {
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
-	level, _ := o.priority.WorkflowSentPriority(es.GetName(), startLevel, 0)
-	return priorityOf(level)
+	return priorityOf(o.priority.WorkflowSentPriority(es.GetName(), startLevel))
 }
 
 // turnPriority is the workflow's resolved priority, which orders its turns
@@ -47,7 +47,7 @@ func (o *orchestrator) childStartPriority(es *protos.ExecutionStartedEvent) *pro
 func (o *orchestrator) turnPriority(es *protos.ExecutionStartedEvent) todo.TurnPriority {
 	startLevel, _ := config.PriorityLevelOf(es.GetPriority().GetPriorityLevel())
 	tp := todo.TurnPriority{Name: es.GetName()}
-	tp.Level, tp.Weight = o.priority.WorkflowPriority(tp.Name, startLevel, 0)
+	tp.Level, tp.Weight = o.priority.WorkflowPriority(tp.Name, startLevel)
 	return tp
 }
 
@@ -58,6 +58,19 @@ func priorityOf(level string) *protos.Priority {
 		return nil
 	}
 	return &protos.Priority{PriorityLevel: config.PriorityLevelEnum(level).Enum()}
+}
+
+// createdPriorities maps the created event id of each child started this
+// turn to the call's priority, nil when the call set none. The applier adds
+// that event to this turn's new events.
+func createdPriorities(rs *backend.WorkflowRuntimeState) map[int32]*protos.Priority {
+	created := make(map[int32]*protos.Priority)
+	for _, e := range rs.GetNewEvents() {
+		if c := e.GetChildWorkflowInstanceCreated(); c != nil {
+			created[e.GetEventId()] = c.GetPriority()
+		}
+	}
+	return created
 }
 
 func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, parentExecutionID string, priority *protos.Priority, es []*protos.HistoryEvent, outgoingHistory map[int32]*protos.PropagatedHistory, enforceUnique bool) error {
@@ -87,7 +100,7 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 						ExecutionId: wrapperspb.String(uuid.New().String()),
 					},
 					ParentTraceContext: createSO.ParentTraceContext,
-					Priority:           priority,
+					Priority:           api.ResolvePriority(createSO.GetPriority(), priority),
 					Tags:               createSO.Tags,
 				},
 			},
@@ -111,9 +124,13 @@ func (o *orchestrator) callChildWorkflows(ctx context.Context, startEventName, p
 			continue
 		}
 
+		actorType := o.actorType
+		if router := e.GetRouter(); router != nil && router.TargetAppID != nil {
+			actorType = o.actorTypeBuilder.Workflow(router.GetTargetAppID())
+		}
 		id := e.GetChildWorkflowInstanceCreated().GetInstanceId()
 		req := internalsv1pb.NewInternalInvokeRequest(todo.CreateWorkflowInstanceMethod).
-			WithActor(o.actorType, id).
+			WithActor(actorType, id).
 			WithData(reqP).
 			WithContentType(invokev1.ProtobufContentType)
 
