@@ -349,9 +349,14 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 	} else {
 		n := 0
 
-		for _, message := range msg.Entries {
-			entryId := (*bscData.EntryIdIndexMap)[message.EntryId] //nolint:stylecheck
-			if (*bscData.BulkResponses)[entryId].Error != nil {
+		for i, message := range msg.Entries {
+			// Entries with a blank entryId are not in the index map, so look
+			// up their response by position rather than at index 0.
+			index, ok := (*bscData.EntryIdIndexMap)[message.EntryId]
+			if !ok {
+				index = i
+			}
+			if (*bscData.BulkResponses)[index].Error != nil {
 				data[n] = message
 				n++
 			}

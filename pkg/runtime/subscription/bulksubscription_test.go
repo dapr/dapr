@@ -1779,6 +1779,79 @@ func TestPubSubDeadLetter(t *testing.T) {
 		mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 2*comp.pubCount["topic0"])
 		assert.Equal(t, "topic1", publishedCalled)
 	})
+
+	t.Run("send entries with a blank entryId to dead letter in bulk", func(t *testing.T) {
+		comp := &mockSubscribePubSub{
+			features: []contribpubsub.Feature{contribpubsub.FeatureBulkPublish},
+		}
+		require.NoError(t, comp.Init(t.Context(), contribpubsub.Metadata{}))
+
+		respB, err := json.Marshal(contribpubsub.AppBulkResponse{
+			AppResponses: []contribpubsub.AppBulkResponseEntry{
+				{EntryId: "1111111a", Status: contribpubsub.Success},
+			},
+		})
+		require.NoError(t, err)
+
+		fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+			WithRawDataBytes(respB).
+			WithContentType("application/json")
+		defer fakeResp.Close()
+
+		mockAppChannel := new(channelt.MockAppChannel)
+		mockAppChannel.Init()
+		mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), matchDaprRequestMethod("orders")).Return(fakeResp, nil)
+
+		var deadLetterEntries []contribpubsub.BulkMessageEntry
+
+		adapter := publisherfake.New().WithBulkPublishFn(func(_ context.Context, req *contribpubsub.BulkPublishRequest) (contribpubsub.BulkPublishResponse, error) {
+			assert.Equal(t, "topic1", req.Topic)
+			deadLetterEntries = append(deadLetterEntries, req.Entries...)
+			return contribpubsub.BulkPublishResponse{}, nil
+		})
+
+		ps, err := New(Options{
+			Resiliency: resiliency.New(log),
+			Postman: http.New(http.Options{
+				Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+			}),
+			PubSub:     &pubsub.PubsubItem{Component: comp},
+			AppID:      TestRuntimeConfigID,
+			PubSubName: testBulkSubscribePubsub,
+			Topic:      "topic0",
+			Adapter:    adapter,
+			Route: pubsub.Subscription{
+				Rules:           []*pubsub.Rule{{Path: "orders"}},
+				DeadLetterTopic: "topic1",
+				BulkSubscribe: &pubsub.BulkSubscribe{
+					Enabled: true,
+				},
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			ps.Stop()
+		})
+
+		// The first entry is delivered and succeeds. The second one has a blank
+		// entryId and fails before delivery, so it alone must be sent to the
+		// dead letter topic.
+		msgArr := getBulkMessageEntries(2)
+		msgArr[1].EntryId = ""
+
+		_, err = comp.BulkPublish(t.Context(), &contribpubsub.BulkPublishRequest{
+			PubsubName: testBulkSubscribePubsub,
+			Topic:      "topic0",
+			Entries:    msgArr,
+		})
+		require.NoError(t, err)
+		require.NoError(t, comp.bulkReponse.Error)
+
+		mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
+		require.Len(t, deadLetterEntries, 1)
+		assert.Empty(t, deadLetterEntries[0].EntryId)
+		assert.Equal(t, []byte(order2), deadLetterEntries[0].Event)
+	})
 }
 
 func matchContextInterface(v any) bool {
