@@ -81,16 +81,21 @@ func (l *logdestinations) Run(t *testing.T, ctx context.Context) {
 
 func assertFlagValue(t *testing.T, args []string, flag, want string) {
 	t.Helper()
+	count := 0
 	for i, arg := range args {
 		if arg != flag {
 			continue
 		}
+		count++
 		require.NotEmpty(t, want, "unexpected flag %s", flag)
 		require.Less(t, i+1, len(args), "missing value for %s", flag)
 		require.Equal(t, want, args[i+1])
-		return
 	}
-	require.Empty(t, want, "missing flag %s", flag)
+	if want == "" {
+		require.Zero(t, count, "unexpected flag %s", flag)
+	} else {
+		require.Equal(t, 1, count, "expected exactly one %s flag", flag)
+	}
 }
 
 // daprdArgs applies the running injector's admission patch to a pod.

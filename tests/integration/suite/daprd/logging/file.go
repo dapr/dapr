@@ -35,9 +35,9 @@ func init() {
 }
 
 type file struct {
-	daprd      *daprd.Daprd
-	stdout     *logline.LogLine
-	path       string
+	daprd  *daprd.Daprd
+	stdout *logline.LogLine
+	path   string
 }
 
 func (f *file) Setup(t *testing.T) []framework.Option {
@@ -85,4 +85,5 @@ func (f *invalidFile) Run(t *testing.T, ctx context.Context) {
 	f.stdout.EventuallyFoundAll(t)
 	// The startup error must be reported rather than silently falling back to stdout.
 	assert.True(t, strings.Contains(string(f.stdout.StdoutBuffer()), "failed to open log file"))
+	f.daprd.WaitUntilExit(t, 15*time.Second)
 }
