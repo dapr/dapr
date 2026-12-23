@@ -1084,8 +1084,8 @@ func (a *api) onPostState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	respondWithEmpty(w)
 }
 
-// encryptStateValue encrypts the same bytes that the state store would persist
-// for value if the store was not encrypted.
+// encryptStateValue encrypts value. A []byte value is encrypted as it is.
+// Any other value is encrypted as its JSON encoding.
 func encryptStateValue(storeName string, value any) ([]byte, error) {
 	data, err := stateUtils.Marshal(value, json.Marshal)
 	if err != nil {
