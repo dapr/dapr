@@ -169,13 +169,19 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		},
 	)
 	success := atomic.Bool{}
+	// The context of the latest attempt, for the error that ended it.
+	var lastAttempt atomic.Pointer[context.Context]
 	// Since we don't want to return the actual error, we have to extract several things in order to construct our response.
 	resp, err := policyRunner(func(ctx context.Context) (*invokev1.InvokeMethodResponse, error) {
 		// An earlier attempt, which a timeout ended, may have started the
-		// response.
+		// response. Return what ended it, not that the response started.
 		if sw.started() {
+			if last := lastAttempt.Load(); last != nil && (*last).Err() != nil {
+				return nil, backoff.Permanent((*last).Err())
+			}
 			return nil, backoff.Permanent(errResponseStarted)
 		}
+		lastAttempt.Store(&ctx)
 		rResp, rErr := a.directMessaging.Invoke(ctx, targetID, req)
 		if rErr != nil && sw.started() {
 			return nil, backoff.Permanent(rErr)
@@ -374,6 +380,12 @@ func (a *api) onDirectMessage(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &resCodeErr) {
 			log.Debugf("HTTP service invocation completed with non-success status: %v", err)
 		} else {
+			// An attempt that started the response itself, an event stream
+			// through the app's own sidecar, failed before it finished.
+			// Count it as the error it would have written.
+			if !success.Load() {
+				diagnostics.RecordErrorCode(messages.ErrDirectInvoke)
+			}
 			// Use Warn log here because it's the only way users are notified of the error
 			log.Warnf("HTTP service invocation failed to complete with error: %v", err)
 		}

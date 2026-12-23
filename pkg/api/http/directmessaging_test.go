@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1297,7 +1298,10 @@ func TestV1DirectMessagingTimeoutAfterStatusWritten(t *testing.T) {
 			// stream to the caller, and the attempt is still waiting for
 			// the first event when the timeout ends it.
 			release := make(chan struct{})
-			t.Cleanup(func() { close(release) })
+			var releaseOnce sync.Once
+			releaseApp := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(releaseApp)
+			lateWrite := make(chan error, 1)
 			mockDirectMessaging.
 				On(
 					"Invoke",
@@ -1311,7 +1315,8 @@ func TestV1DirectMessagingTimeoutAfterStatusWritten(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 					w.(http.Flusher).Flush()
 					<-release
-					w.Write([]byte("data: late\n\n"))
+					_, err := w.Write([]byte("data: late\n\n"))
+					lateWrite <- err
 				}).
 				Return(nil, context.DeadlineExceeded)
 
@@ -1321,6 +1326,16 @@ func TestV1DirectMessagingTimeoutAfterStatusWritten(t *testing.T) {
 			// Neither a retry's events nor an error is added to the stream.
 			assert.Empty(t, string(resp.RawBody))
 			mockDirectMessaging.AssertNumberOfCalls(t, "Invoke", 1)
+
+			// The attempt the timeout gave up on writes only once the
+			// handler is done with the response, and that write is dropped.
+			releaseApp()
+			select {
+			case err := <-lateWrite:
+				require.ErrorIs(t, err, errResponseStarted)
+			case <-time.After(5 * time.Second):
+				require.Fail(t, "the abandoned attempt did not write")
+			}
 		})
 	}
 }
