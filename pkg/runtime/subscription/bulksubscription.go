@@ -139,10 +139,9 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 			} else {
 				var cloudEvent map[string]any
 
-				err = json.Unmarshal(message.Event, &cloudEvent)
-				if err != nil {
-					log.Errorf("error deserializing one of the messages in bulk cloud event in pubsub %s and topic %s: %s", psName, topic, err)
-					bulkResponses[i].Error = err
+				if unmarshalErr := json.Unmarshal(message.Event, &cloudEvent); unmarshalErr != nil {
+					log.Errorf("error deserializing one of the messages in bulk cloud event in pubsub %s and topic %s: %s", psName, topic, unmarshalErr)
+					bulkResponses[i].Error = unmarshalErr
 					bulkResponses[i].EntryId = message.EntryId
 					hasAnyError = true
 
@@ -205,6 +204,12 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 			dlqErr := s.sendBulkToDLQIfConfigured(ctx, &bulkSubCallData, msg, false, route)
 			if dlqErr != nil {
 				todo.ReportBulkSubDiagnostics(ctx, topic, bulkSubDiag)
+				if err == nil {
+					// Some entries failed before reaching the app (blank entry ID,
+					// invalid event or routing error) and no dead-letter topic took
+					// them. Return an error so the component does not ack them.
+					err = firstBulkResponseError(bulkResponses)
+				}
 				return bulkResponses, err
 			}
 
@@ -256,6 +261,17 @@ func (f deliveryFilter) Subscribe(ctx context.Context, req contribpubsub.Subscri
 		}
 		return handler(ctx, msg)
 	})
+}
+
+// firstBulkResponseError returns the first error set on a bulk response entry.
+func firstBulkResponseError(responses []contribpubsub.BulkSubscribeResponseEntry) error {
+	for _, r := range responses {
+		if r.Error != nil {
+			return r.Error
+		}
+	}
+
+	return errors.New("one or more bulk subscribe entries failed")
 }
 
 // sendBulkToDLQIfConfigured sends the message to the dead letter queue if configured.
