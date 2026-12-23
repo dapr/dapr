@@ -53,8 +53,11 @@ type attemptsCtxKey struct{}
 
 // PolicyDefinition contains a definition for a policy, used to create a Runner.
 type PolicyDefinition struct {
-	log                       logger.Logger
-	name                      string
+	log  logger.Logger
+	name string
+	// Names of the timeout and retry policies in the Resiliency spec, for log lines.
+	timeoutName               string
+	retryName                 string
 	t                         time.Duration
 	r                         *Retry
 	cb                        *breaker.CircuitBreaker
@@ -89,6 +92,27 @@ func NewPolicyDefinition(log logger.Logger, name string, t time.Duration, r *Ret
 		r:    r,
 		cb:   cb,
 	}
+}
+
+// policyName returns the configured policy name, falling back to the policy
+// definition's name for policies built without one.
+func (p PolicyDefinition) policyName(name string) string {
+	if name != "" {
+		return name
+	}
+	return p.name
+}
+
+// logTimeout logs a timeout at warning level the first time it fires for an
+// operation, and at debug level after that, to keep log volume down.
+func (p PolicyDefinition) logTimeout(ctx context.Context, first bool) {
+	logf := p.log.Debugf
+	if first {
+		logf = p.log.Warnf
+	}
+	// Without a retry policy there is no attempt number in the context.
+	attempt := max(GetAttempt(ctx), 1)
+	logf("Resiliency timeout (%s): operation %s timed out after %v (attempt %d)", p.policyName(p.timeoutName), p.name, p.t, attempt)
 }
 
 // String implements fmt.Stringer and is used for debugging.
@@ -215,13 +239,29 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 	var zero T
 	timeoutMetricsActivated := atomic.Bool{}
 	return func(oper Operation[T]) (T, error) {
+		timeoutLogged := atomic.Bool{}
 		operation := oper
 		if def.t > 0 {
 			// Handle timeout
 			operCopy := operation
 			operation = func(ctx context.Context) (T, error) {
+				callerCtx := ctx
 				ctx, cancel := context.WithTimeout(ctx, def.t)
 				defer cancel()
+
+				// The attempt also ends when the caller cancels or its own, earlier
+				// deadline passes. The policy did not fire then, so don't log it.
+				deadline, _ := ctx.Deadline()
+				callerDeadline, ok := callerCtx.Deadline()
+				callerFirst := ok && !deadline.Before(callerDeadline)
+				logTimeout := func() {
+					// Once the policy timeout fired, a later cancel by the caller doesn't matter.
+					policyFired := errors.Is(ctx.Err(), context.DeadlineExceeded)
+					if callerFirst || (!policyFired && callerCtx.Err() != nil) {
+						return
+					}
+					def.logTimeout(ctx, timeoutLogged.CompareAndSwap(false, true))
+				}
 
 				done := make(chan doneCh[T], 1)
 				go func() {
@@ -244,6 +284,7 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 				select {
 				case v := <-done:
 					if terr := timeoutError(ctx, v.err); terr != nil {
+						logTimeout()
 						if opts.Disposer != nil && !isZero(v.res) {
 							opts.Disposer(v.res)
 						}
@@ -254,6 +295,7 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 					}
 					return v.res, v.err
 				case <-ctx.Done():
+					logTimeout()
 					// Because done has a capacity of 1, adding a message on the channel signals that there was a timeout
 					// However, the response may have arrived in the meanwhile, so we need to also check if something was added
 					select {
@@ -321,7 +363,9 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 		// Use retry/back off
 		b := def.r.NewBackOffWithContext(ctx)
 		attempts := atomic.Int32{}
-		return retry.NotifyRecoverWithData(
+		retried := atomic.Bool{}
+		retryName := def.policyName(def.retryName)
+		res, err := backoff.RetryNotifyWithData(
 			func() (T, error) {
 				attempt := attempts.Add(1)
 				opCtx := context.WithValue(ctx, attemptsCtxKey{}, attempt)
@@ -342,17 +386,25 @@ func NewRunnerWithOptions[T any](ctx context.Context, def *PolicyDefinition, opt
 				return rRes, rErr
 			},
 			b,
+			// Called before every retry. The first retry of an operation is logged
+			// at warning level and the rest at debug level, to keep log volume down.
 			func(opErr error, d time.Duration) {
-				if def.addRetryActivatedMetric != nil {
-					def.addRetryActivatedMetric()
+				logf := def.log.Debugf
+				if retried.CompareAndSwap(false, true) {
+					logf = def.log.Warnf
+					// The activation metric counts operations that needed a retry, not retries.
+					if def.addRetryActivatedMetric != nil {
+						def.addRetryActivatedMetric()
+					}
 				}
-				def.log.Warnf("Error processing operation %s. Retrying in %v…", def.name, d)
+				logf("Resiliency retry (%s): error processing operation %s (attempt %d). Retrying in %v…", retryName, def.name, attempts.Load(), d)
 				def.log.Debugf("Error for operation %s was: %v", def.name, opErr)
 			},
-			func() {
-				def.log.Infof("Recovered processing operation %s after %d attempts", def.name, attempts.Load())
-			},
 		)
+		if err == nil && retried.Load() {
+			def.log.Infof("Resiliency retry (%s): recovered processing operation %s after %d attempts", retryName, def.name, attempts.Load())
+		}
+		return res, err
 	}
 }
 
