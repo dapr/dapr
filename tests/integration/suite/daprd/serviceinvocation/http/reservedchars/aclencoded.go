@@ -49,10 +49,9 @@ func init() {
 
 // aclencoded verifies that a method which still contains a percent-encoded
 // '/', '\' or '.' after the caller daprd decodes the URL once is rejected.
-// The callee ACL treats such a sequence as a literal character, but the
-// callee's HTTP app decodes it, so it would see a path the ACL never checked.
-// Other escapes and ";" path parameters reach the app, so a deny rule must
-// match them in the form the app decodes and routes on.
+// Other percent sequences are dispatched as literal path text and must be
+// matched literally by the ACL. Semicolon path parameters are checked both
+// with and without the parameters in case the app strips them before routing.
 type aclencoded struct {
 	caller    *procdaprd.Daprd
 	denyList  *procdaprd.Daprd
@@ -63,6 +62,10 @@ type aclencoded struct {
 func (a *aclencoded) Setup(t *testing.T) []framework.Option {
 	srv := prochttp.New(t, prochttp.WithHandler(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		a.appHits.Add(1)
+		if req.URL.Path == "/%70ublic" {
+			http.Error(w, "distinct literal-percent route", http.StatusTeapot)
+			return
+		}
 		fmt.Fprintf(w, "Path=%s RawPath=%s", req.URL.Path, req.URL.RawPath)
 	})))
 
@@ -128,6 +131,7 @@ func (a *aclencoded) Setup(t *testing.T) []framework.Option {
 					configapi.AppOperationAction{Operation: "/admin/**", HTTPVerb: []string{"*"}, Action: "deny"},
 				),
 				config("allow-list", "deny",
+					configapi.AppOperationAction{Operation: "/public", HTTPVerb: []string{"*"}, Action: "allow"},
 					configapi.AppOperationAction{Operation: "/public/*", HTTPVerb: []string{"*"}, Action: "allow"},
 				),
 			},
@@ -208,13 +212,11 @@ func (a *aclencoded) Run(t *testing.T, ctx context.Context) {
 	}{
 		{name: "deny-list: denied method", target: a.denyList, method: "admin/secret"},
 		{name: "deny-list: single-encoded slash", target: a.denyList, method: "admin%2Fsecret"},
-		{name: "deny-list: double-encoded letter", target: a.denyList, method: "%2561dmin/secret"},
 		{name: "deny-list: path parameter", target: a.denyList, method: "admin;x/secret"},
-		{name: "deny-list: double-encoded path parameter", target: a.denyList, method: "admin%253Bx/secret"},
-		{name: "deny-list: double-encoded invalid escape", target: a.denyList, method: "%2561dmin/secret%25zz"},
 		{name: "deny-list: dot segment with path parameter", target: a.denyList, method: "public/..;x/admin"},
 		{name: "allow-list: path parameter", target: a.allowList, method: "public;x/admin"},
 		{name: "allow-list: denied method", target: a.allowList, method: "admin/secret"},
+		{name: "allow-list: literal percent does not match public", target: a.allowList, method: "%2570ublic"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := a.appHits.Load()
@@ -222,6 +224,26 @@ func (a *aclencoded) Run(t *testing.T, ctx context.Context) {
 			assert.Equal(t, http.StatusForbidden, status)
 			assert.Contains(t, body, "access control policy has denied access")
 			assert.Equalf(t, before, a.appHits.Load(), "app was reached: %s", body)
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		target   *procdaprd.Daprd
+		method   string
+		wantPath string
+	}{
+		{name: "allow-list: exact public route", target: a.allowList, method: "public", wantPath: "/public"},
+		{name: "deny-list: literal encoded letter", target: a.denyList, method: "%2561dmin/secret", wantPath: "/%61dmin/secret"},
+		{name: "deny-list: literal encoded semicolon", target: a.denyList, method: "admin%253Bx/secret", wantPath: "/admin%3Bx/secret"},
+		{name: "deny-list: literal invalid escape", target: a.denyList, method: "%2561dmin/secret%25zz", wantPath: "/%61dmin/secret%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := a.appHits.Load()
+			status, body := invoke(t, tc.target, tc.method)
+			assert.Equal(t, http.StatusOK, status)
+			assert.Equal(t, "Path="+tc.wantPath+" RawPath=", body)
+			assert.Equal(t, before+1, a.appHits.Load())
 		})
 	}
 
