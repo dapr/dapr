@@ -3,6 +3,7 @@ package diagnostics
 import (
 	"context"
 	"strconv"
+	"sync"
 	"time"
 
 	"go.opencensus.io/stats"
@@ -32,6 +33,14 @@ const (
 	JobTriggerOp             = "job_trigger_op"
 )
 
+// inFlightKey identifies one in-flight series. A struct rather than a joined
+// string: component names and topics can both contain any separator we might
+// pick, so joining them lets distinct pairs collide on one key.
+type inFlightKey struct {
+	component string
+	topic     string
+}
+
 // componentMetrics holds dapr runtime metrics for components.
 type componentMetrics struct {
 	pubsubIngressCount          *stats.Int64Measure
@@ -39,6 +48,7 @@ type componentMetrics struct {
 	bulkPubsubIngressCount      *stats.Int64Measure
 	bulkPubsubEventIngressCount *stats.Int64Measure
 	bulkPubsubIngressLatency    *stats.Float64Measure
+	pubsubIngressInFlight       *stats.Int64Measure
 	pubsubEgressCount           *stats.Int64Measure
 	pubsubEgressLatency         *stats.Float64Measure
 	bulkPubsubEgressCount       *stats.Int64Measure
@@ -75,6 +85,13 @@ type componentMetrics struct {
 	jobFailureCount *stats.Int64Measure
 	jobLatency      *stats.Float64Measure
 
+	// pubsubInFlight totals the in-flight count per component and topic.
+	// Several subscriptions can share one series — two streaming connections
+	// on the same topic, for instance — so each reports a delta and the sum is
+	// what gets published.
+	pubsubInFlight     map[inFlightKey]int64
+	pubsubInFlightLock sync.Mutex
+
 	appID     string
 	enabled   bool
 	namespace string
@@ -104,6 +121,10 @@ func newComponentMetrics() *componentMetrics {
 			"component/pubsub_ingress/bulk/latencies",
 			"The consuming app event processing latency for the bulk pub/sub component.",
 			stats.UnitMilliseconds),
+		pubsubIngressInFlight: stats.Int64(
+			"component/pubsub_ingress/in_flight",
+			"The number of messages a subscription has taken in and not yet resolved.",
+			stats.UnitDimensionless),
 		pubsubEgressCount: stats.Int64(
 			"component/pubsub_egress/count",
 			"The number of outgoing messages published to the pub/sub component.",
@@ -211,6 +232,7 @@ func newComponentMetrics() *componentMetrics {
 			"The latency of the response from the app that processed the triggered job.",
 			stats.UnitMilliseconds,
 		),
+		pubsubInFlight: make(map[inFlightKey]int64),
 	}
 }
 
@@ -221,12 +243,22 @@ func (c *componentMetrics) Init(meter view.Meter, appID, namespace string, laten
 	c.namespace = namespace
 	c.meter = meter
 
+	// Start the in-flight totals from zero for the runtime being initialised.
+	// A runtime inits once, before it takes any message in, so this only
+	// matters when a process initialises a second runtime on these
+	// package-level metrics: the second one's gauge then counts its own
+	// deliveries rather than inheriting the first one's.
+	c.pubsubInFlightLock.Lock()
+	clear(c.pubsubInFlight)
+	c.pubsubInFlightLock.Unlock()
+
 	return meter.Register(
 		diagUtils.NewMeasureView(c.pubsubIngressLatency, []tag.Key{appIDKey, componentKey, namespaceKey, processStatusKey, topicKey, statusKey}, latencyDistribution),
 		diagUtils.NewMeasureView(c.pubsubIngressCount, []tag.Key{appIDKey, componentKey, namespaceKey, processStatusKey, topicKey, statusKey}, view.Count()),
 		diagUtils.NewMeasureView(c.bulkPubsubIngressLatency, []tag.Key{appIDKey, componentKey, namespaceKey, processStatusKey, topicKey}, latencyDistribution),
 		diagUtils.NewMeasureView(c.bulkPubsubIngressCount, []tag.Key{appIDKey, componentKey, namespaceKey, processStatusKey, topicKey}, view.Count()),
 		diagUtils.NewMeasureView(c.bulkPubsubEventIngressCount, []tag.Key{appIDKey, componentKey, namespaceKey, processStatusKey, topicKey}, view.Count()),
+		diagUtils.NewMeasureView(c.pubsubIngressInFlight, []tag.Key{appIDKey, componentKey, namespaceKey, topicKey}, view.LastValue()),
 		diagUtils.NewMeasureView(c.pubsubEgressLatency, []tag.Key{appIDKey, componentKey, namespaceKey, successKey, topicKey}, latencyDistribution),
 		diagUtils.NewMeasureView(c.pubsubEgressCount, []tag.Key{appIDKey, componentKey, namespaceKey, successKey, topicKey}, view.Count()),
 		diagUtils.NewMeasureView(c.bulkPubsubEgressLatency, []tag.Key{appIDKey, componentKey, namespaceKey, successKey, topicKey}, latencyDistribution),
@@ -274,6 +306,36 @@ func (c *componentMetrics) PubsubIngressEvent(ctx context.Context, component, pr
 				stats.WithTags(diagUtils.WithTags(c.pubsubIngressLatency.Name(), appIDKey, c.appID, componentKey, component, namespaceKey, c.namespace, processStatusKey, processStatus, statusKey, status, topicKey, topic)...),
 				stats.WithMeasurements(c.pubsubIngressLatency.M(elapsed)))
 		}
+	}
+}
+
+// PubsubIngressInFlight adjusts the number of messages a subscription has
+// taken in and not yet resolved, by delta, and publishes the new total for the
+// component and topic. Callers report deltas rather than their own totals
+// because more than one subscription can share a series; the lock keeps the
+// published value in step with the running total.
+func (c *componentMetrics) PubsubIngressInFlight(ctx context.Context, component, topic string, delta int64) {
+	if c.enabled {
+		c.pubsubInFlightLock.Lock()
+		defer c.pubsubInFlightLock.Unlock()
+
+		// Key on the labels as they will be exported: configured metric
+		// rules can rewrite two topics onto one label, and those deltas
+		// belong to the one series they end up in. WithTags normalises the
+		// raw values again below, so each label is rewritten exactly once
+		// either way.
+		name := c.pubsubIngressInFlight.Name()
+		key := inFlightKey{
+			component: diagUtils.NormalizeTagValue(name, componentKey, component),
+			topic:     diagUtils.NormalizeTagValue(name, topicKey, topic),
+		}
+		c.pubsubInFlight[key] += delta
+
+		stats.RecordWithOptions(
+			ctx,
+			stats.WithRecorder(c.meter),
+			stats.WithTags(diagUtils.WithTags(name, appIDKey, c.appID, componentKey, component, namespaceKey, c.namespace, topicKey, topic)...),
+			stats.WithMeasurements(c.pubsubIngressInFlight.M(c.pubsubInFlight[key])))
 	}
 }
 

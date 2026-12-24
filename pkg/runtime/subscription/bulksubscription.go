@@ -84,6 +84,15 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 		}
 
 		msg.Metadata[rtpubsub.MetadataKeyPubSub] = s.pubsubName
+
+		// Bulk delivers a batch to the app in one call, so every entry in it is
+		// in flight for the duration of the handler. This reports the gauge
+		// only: the drain counter stays out of the bulk path, so Stop waits on
+		// exactly the work it waited on before.
+		entries := int64(len(msg.Entries))
+		diag.DefaultComponentMonitoring.PubsubIngressInFlight(ctx, s.pubsubName, s.topic, entries)
+		defer diag.DefaultComponentMonitoring.PubsubIngressInFlight(ctx, s.pubsubName, s.topic, -entries)
+
 		bulkSubDiag := todo.NewBulkSubIngressDiagnostics()
 		bulkResponses := make([]contribpubsub.BulkSubscribeResponseEntry, len(msg.Entries))
 		routePathBulkMessageMap := make(map[string]todo.BulkSubscribedMessage)

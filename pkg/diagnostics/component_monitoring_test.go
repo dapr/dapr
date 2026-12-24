@@ -9,6 +9,7 @@ import (
 	"go.opencensus.io/stats/view"
 
 	"github.com/dapr/dapr/pkg/config"
+	diagUtils "github.com/dapr/dapr/pkg/diagnostics/utils"
 )
 
 const (
@@ -49,6 +50,121 @@ func TestPubSub(t *testing.T) {
 		assert.Len(t, viewData, 2)
 		assert.Equal(t, int64(1), viewData[0].Data.(*view.CountData).Value)
 		assert.Equal(t, int64(1), viewData[1].Data.(*view.CountData).Value)
+	})
+
+	t.Run("record in-flight as a gauge", func(t *testing.T) {
+		c, meter := componentsMetrics()
+		t.Cleanup(func() {
+			meter.Stop()
+		})
+
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", 3)
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", -1)
+
+		viewData, err := meter.RetrieveData("component/pubsub_ingress/in_flight")
+		require.NoError(t, err)
+		require.Len(t, viewData, 1)
+
+		v := meter.Find("component/pubsub_ingress/in_flight")
+		allTagsPresent(t, v, viewData[0].Tags)
+
+		// Callers report deltas; the published value is the running total.
+		assert.InDelta(t, float64(2), viewData[0].Data.(*view.LastValueData).Value, 0)
+	})
+
+	t.Run("in-flight sums callers sharing one series", func(t *testing.T) {
+		c, meter := componentsMetrics()
+		t.Cleanup(func() {
+			meter.Stop()
+		})
+
+		// Two subscriptions on the same component and topic, one delivery
+		// each: the series must read 2, not whichever reported last.
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", 1)
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", 1)
+		// A third, on another topic, must not be folded in.
+		c.PubsubIngressInFlight(t.Context(), componentName, "B", 1)
+
+		valueFor := func(t *testing.T, topic string) float64 {
+			t.Helper()
+
+			viewData, err := meter.RetrieveData("component/pubsub_ingress/in_flight")
+			require.NoError(t, err)
+			for _, row := range viewData {
+				for _, tg := range row.Tags {
+					if tg.Key == topicKey && tg.Value == topic {
+						return row.Data.(*view.LastValueData).Value
+					}
+				}
+			}
+			t.Fatalf("no in-flight series for topic %q", topic)
+			return 0
+		}
+
+		assert.InDelta(t, float64(2), valueFor(t, "A"), 0)
+		assert.InDelta(t, float64(1), valueFor(t, "B"), 0)
+
+		// One of the two finishing leaves the other's delivery counted.
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", -1)
+		assert.InDelta(t, float64(1), valueFor(t, "A"), 0)
+	})
+
+	t.Run("in-flight sums topics that rules rewrite onto one label", func(t *testing.T) {
+		// Two topics collapsed onto one exported label must sum into the one
+		// series they land in, not keep separate totals under their raw names.
+		require.NoError(t, diagUtils.CreateRulesMap([]config.MetricsRule{{
+			Name: "component/pubsub_ingress/in_flight",
+			Labels: []config.MetricLabel{{
+				Name:  topicKey.Name(),
+				Regex: map[string]string{"orders": "orders-.+"},
+			}},
+		}}))
+		t.Cleanup(func() {
+			require.NoError(t, diagUtils.CreateRulesMap(nil))
+		})
+
+		c, meter := componentsMetrics()
+		t.Cleanup(func() {
+			meter.Stop()
+		})
+
+		c.PubsubIngressInFlight(t.Context(), componentName, "orders-eu", 1)
+		c.PubsubIngressInFlight(t.Context(), componentName, "orders-us", 1)
+
+		viewData, err := meter.RetrieveData("component/pubsub_ingress/in_flight")
+		require.NoError(t, err)
+		require.Len(t, viewData, 1, "both topics should export as one series")
+		assert.InDelta(t, float64(2), viewData[0].Data.(*view.LastValueData).Value, 0)
+
+		// One of them finishing must not clear the other.
+		c.PubsubIngressInFlight(t.Context(), componentName, "orders-eu", -1)
+		viewData, err = meter.RetrieveData("component/pubsub_ingress/in_flight")
+		require.NoError(t, err)
+		assert.InDelta(t, float64(1), viewData[0].Data.(*view.LastValueData).Value, 0)
+	})
+
+	t.Run("in-flight starts from zero for a newly initialised runtime", func(t *testing.T) {
+		c := newComponentMetrics()
+		first := view.NewMeter()
+		first.Start()
+		t.Cleanup(first.Stop)
+		require.NoError(t, c.Init(first, "first", "default", config.LoadDefaultConfiguration().GetMetricsSpec().GetLatencyDistribution(log)))
+
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", 1)
+
+		// A second runtime on the same package-level metrics must count its
+		// own deliveries, not carry over the first runtime's total.
+		second := view.NewMeter()
+		second.Start()
+		t.Cleanup(second.Stop)
+		require.NoError(t, c.Init(second, "second", "default", config.LoadDefaultConfiguration().GetMetricsSpec().GetLatencyDistribution(log)))
+
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", 1)
+
+		viewData, err := second.RetrieveData("component/pubsub_ingress/in_flight")
+		require.NoError(t, err)
+		require.Len(t, viewData, 1)
+		assert.InDelta(t, float64(1), viewData[0].Data.(*view.LastValueData).Value, 0)
 	})
 
 	t.Run("record ingress count", func(t *testing.T) {

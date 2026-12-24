@@ -167,7 +167,7 @@ func New(opts Options) (*Subscription, error) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		s.inflight.Add(1)
+		s.addInFlight(ctx, 1)
 
 		// closed signals shutdown is in progress; block on ctx.Done
 		// rather than returning an error (which would cause the broker
@@ -175,7 +175,7 @@ func New(opts Options) (*Subscription, error) {
 		// instead of redelivering on rebalance). Decrement before
 		// blocking so Stop's inflight wait can proceed.
 		if s.closed.Load() {
-			s.inflight.Add(-1)
+			s.addInFlight(ctx, -1)
 			<-ctx.Done()
 			return ctx.Err()
 		}
@@ -183,7 +183,7 @@ func New(opts Options) (*Subscription, error) {
 		released := false
 		defer func() {
 			if !released {
-				s.inflight.Add(-1)
+				s.addInFlight(ctx, -1)
 			}
 		}()
 
@@ -448,7 +448,7 @@ func New(opts Options) (*Subscription, error) {
 		// blocking so Stop's wait can proceed.
 		if err != nil && (s.closed.Load() || errors.Is(err, rtpubsub.ErrSubscriptionClosed)) {
 			released = true
-			s.inflight.Add(-1)
+			s.addInFlight(ctx, -1)
 			<-ctx.Done()
 			return ctx.Err()
 		}
@@ -520,6 +520,15 @@ func New(opts Options) (*Subscription, error) {
 	}
 
 	return s, nil
+}
+
+// addInFlight moves this subscription's drain counter and the shared gauge by
+// the same delta. The counter is local because the drain is this
+// subscription's alone; the gauge is shared, because other subscriptions can
+// be publishing under the same labels.
+func (s *Subscription) addInFlight(ctx context.Context, delta int64) {
+	s.inflight.Add(delta)
+	diag.DefaultComponentMonitoring.PubsubIngressInFlight(ctx, s.pubsubName, s.topic, delta)
 }
 
 func (s *Subscription) Stop(err ...error) {
