@@ -88,7 +88,7 @@ func (p *defaultBulkSubscriber) BulkSubscribe(ctx context.Context, req contribPu
 	}
 
 	// Subscribe to the topic and listen for messages.
-	return p.p.Subscribe(ctx, req, func(ctx context.Context, msg *contribPubsub.NewMessage) error {
+	return p.p.Subscribe(ctx, req, func(msgCtx context.Context, msg *contribPubsub.NewMessage) error {
 		entryId, err := uuid.NewRandom() //nolint:stylecheck
 		if err != nil {
 			return err
@@ -104,21 +104,32 @@ func (p *defaultBulkSubscriber) BulkSubscribe(ctx context.Context, req contribPu
 			bulkMsgEntry.ContentType = *msg.ContentType
 		}
 
-		done := make(chan struct{})
+		done := make(chan error, 1)
 
-		msgCbChan <- msgWithCallback{
+		msgCb := msgWithCallback{
 			msg: bulkMsgEntry,
 			cb: func(ierr error) {
-				err = ierr
-
-				close(done)
+				done <- ierr
 			},
 		}
 
-		// Wait for the message to be processed.
-		<-done
+		select {
+		case msgCbChan <- msgCb:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-msgCtx.Done():
+			return msgCtx.Err()
+		}
 
-		return err
+		// Wait for the message to be processed.
+		select {
+		case err = <-done:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-msgCtx.Done():
+			return msgCtx.Err()
+		}
 	})
 }
 
@@ -139,6 +150,7 @@ func processBulkMessagesImmediate(ctx context.Context, topic string, msgCbChan <
 	for {
 		select {
 		case <-ctx.Done():
+			failQueuedCallbacks(msgCbChan, ctx.Err())
 			return
 		case msgCb := <-msgCbChan:
 			messages[0] = msgCb.msg
@@ -196,6 +208,7 @@ func processBulkMessagesBatch(ctx context.Context, topic string, msgCbChan <-cha
 		select {
 		case <-ctx.Done():
 			flushMessages(ctx, topic, messages[:n], msgCbMap, handler)
+			failQueuedCallbacks(msgCbChan, ctx.Err())
 			return
 		case msgCb := <-msgCbChan:
 			if n == 0 {
@@ -252,6 +265,19 @@ func drainChannel(msgCbChan <-chan msgWithCallback, messages []contribPubsub.Bul
 	return count
 }
 
+// failQueuedCallbacks drains any remaining buffered messages from msgCbChan
+// and invokes their callbacks with err so callers waiting on them do not hang.
+func failQueuedCallbacks(msgCbChan <-chan msgWithCallback, err error) {
+	for {
+		select {
+		case msgCb := <-msgCbChan:
+			msgCb.cb(err)
+		default:
+			return
+		}
+	}
+}
+
 // flushMessages writes messages to a BulkHandler and clears the messages slice.
 func flushMessages(ctx context.Context, topic string, messages []contribPubsub.BulkMessageEntry, msgCbMap map[string]func(error), handler contribPubsub.BulkHandler) {
 	if len(messages) == 0 {
@@ -265,10 +291,23 @@ func flushMessages(ctx context.Context, topic string, messages []contribPubsub.B
 	})
 	if err != nil {
 		if responses != nil {
-			// invoke callbacks for each message
+			invoked := make(map[string]struct{}, len(msgCbMap))
+			// Invoke callbacks for each message present in responses (at most
+			// once per EntryId to avoid duplicate callback invocations).
 			for _, r := range responses {
+				if _, already := invoked[r.EntryId]; already {
+					continue
+				}
 				if cb, ok := msgCbMap[r.EntryId]; ok {
+					invoked[r.EntryId] = struct{}{}
 					cb(r.Error)
+				}
+			}
+			// Ensure any entry omitted from responses still receives err so
+			// callers waiting on its callback do not deadlock.
+			for id, cb := range msgCbMap {
+				if _, ok := invoked[id]; !ok {
+					cb(err)
 				}
 			}
 		} else {
