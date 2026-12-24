@@ -243,6 +243,15 @@ func (c *componentMetrics) Init(meter view.Meter, appID, namespace string, laten
 	c.namespace = namespace
 	c.meter = meter
 
+	// Start the in-flight totals from zero for the runtime being initialised.
+	// A runtime inits once, before it takes any message in, so this only
+	// matters when a process initialises a second runtime on these
+	// package-level metrics: the second one's gauge then counts its own
+	// deliveries rather than inheriting the first one's.
+	c.pubsubInFlightLock.Lock()
+	clear(c.pubsubInFlight)
+	c.pubsubInFlightLock.Unlock()
+
 	return meter.Register(
 		diagUtils.NewMeasureView(c.pubsubIngressLatency, []tag.Key{appIDKey, componentKey, namespaceKey, processStatusKey, topicKey, statusKey}, latencyDistribution),
 		diagUtils.NewMeasureView(c.pubsubIngressCount, []tag.Key{appIDKey, componentKey, namespaceKey, processStatusKey, topicKey, statusKey}, view.Count()),

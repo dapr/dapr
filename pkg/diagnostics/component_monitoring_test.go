@@ -143,6 +143,30 @@ func TestPubSub(t *testing.T) {
 		assert.InDelta(t, float64(1), viewData[0].Data.(*view.LastValueData).Value, 0)
 	})
 
+	t.Run("in-flight starts from zero for a newly initialised runtime", func(t *testing.T) {
+		c := newComponentMetrics()
+		first := view.NewMeter()
+		first.Start()
+		t.Cleanup(first.Stop)
+		require.NoError(t, c.Init(first, "first", "default", config.LoadDefaultConfiguration().GetMetricsSpec().GetLatencyDistribution(log)))
+
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", 1)
+
+		// A second runtime on the same package-level metrics must count its
+		// own deliveries, not carry over the first runtime's total.
+		second := view.NewMeter()
+		second.Start()
+		t.Cleanup(second.Stop)
+		require.NoError(t, c.Init(second, "second", "default", config.LoadDefaultConfiguration().GetMetricsSpec().GetLatencyDistribution(log)))
+
+		c.PubsubIngressInFlight(t.Context(), componentName, "A", 1)
+
+		viewData, err := second.RetrieveData("component/pubsub_ingress/in_flight")
+		require.NoError(t, err)
+		require.Len(t, viewData, 1)
+		assert.InDelta(t, float64(1), viewData[0].Data.(*view.LastValueData).Value, 0)
+	})
+
 	t.Run("record ingress count", func(t *testing.T) {
 		c, meter := componentsMetrics()
 		t.Cleanup(func() {
