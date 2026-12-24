@@ -1245,6 +1245,19 @@ func TestValidateWorkflowSpec(t *testing.T) {
 	require.ErrorContains(t, conf(&WorkflowSpec{StateRetentionPolicy: &WorkflowStateRetentionPolicy{
 		Workflows: []NamedWorkflowStateRetentionPolicy{{Name: "order", RetainForever: true, Completed: &sec}},
 	}}).validateWorkflowSpec(), `workflow name "order" in workflow stateRetentionPolicy.workflows sets both retainForever and a retention duration`)
+
+	neg := -time.Hour
+	require.ErrorContains(t, conf(&WorkflowSpec{StateRetentionPolicy: &WorkflowStateRetentionPolicy{
+		AnyTerminal: &neg,
+	}}).validateWorkflowSpec(), "workflow stateRetentionPolicy anyTerminal must not be negative")
+	require.ErrorContains(t, conf(&WorkflowSpec{StateRetentionPolicy: &WorkflowStateRetentionPolicy{
+		Workflows: []NamedWorkflowStateRetentionPolicy{{Name: "order", Completed: &neg}},
+	}}).validateWorkflowSpec(), `workflow name "order" in workflow stateRetentionPolicy.workflows completed must not be negative`)
+	zero := time.Duration(0)
+	require.NoError(t, conf(&WorkflowSpec{StateRetentionPolicy: &WorkflowStateRetentionPolicy{
+		AnyTerminal: &zero,
+		Workflows:   []NamedWorkflowStateRetentionPolicy{{Name: "order", Failed: &zero}},
+	}}).validateWorkflowSpec(), "zero means purge immediately")
 }
 
 func TestLoadStandaloneConfigurationWorkflowRetention(t *testing.T) {

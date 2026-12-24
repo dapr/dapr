@@ -654,6 +654,19 @@ func (c *Configuration) validateWorkflowSpec() error {
 	}
 
 	if w.StateRetentionPolicy != nil {
+		// A negative TTL would schedule the purge reminder in the past, so
+		// the state is deleted as soon as the workflow terminates. Zero is
+		// the documented way to purge immediately.
+		for field, ttl := range map[string]*time.Duration{
+			"anyTerminal": w.StateRetentionPolicy.AnyTerminal,
+			"completed":   w.StateRetentionPolicy.Completed,
+			"failed":      w.StateRetentionPolicy.Failed,
+			"terminated":  w.StateRetentionPolicy.Terminated,
+		} {
+			if ttl != nil && *ttl < 0 {
+				return fmt.Errorf("workflow stateRetentionPolicy %s must not be negative", field)
+			}
+		}
 		names := make(map[string]bool, len(w.StateRetentionPolicy.Workflows))
 		for _, r := range w.StateRetentionPolicy.Workflows {
 			if r.Name == "" {
@@ -668,6 +681,16 @@ func (c *Configuration) validateWorkflowSpec() error {
 			}
 			if !r.RetainForever && !hasTTL {
 				return fmt.Errorf("workflow name %q in workflow stateRetentionPolicy.workflows sets neither retainForever nor a retention duration", r.Name)
+			}
+			for field, ttl := range map[string]*time.Duration{
+				"anyTerminal": r.AnyTerminal,
+				"completed":   r.Completed,
+				"failed":      r.Failed,
+				"terminated":  r.Terminated,
+			} {
+				if ttl != nil && *ttl < 0 {
+					return fmt.Errorf("workflow name %q in workflow stateRetentionPolicy.workflows %s must not be negative", r.Name, field)
+				}
 			}
 			names[r.Name] = true
 		}
