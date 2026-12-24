@@ -136,6 +136,7 @@ func Run() {
 	cfg.JWT.JWKSPath = jwksPath
 	cfg.JWT.SigningAlgorithm = opts.JWT.SigningAlgorithm
 	cfg.TrustDomain = opts.TrustDomain
+	cfg.CAKeyAlgorithm = opts.CAKeyAlgorithm
 	cfg.Port = opts.Port
 	cfg.ListenAddress = opts.ListenAddress
 	cfg.Mode = modes.DaprMode(opts.Mode)
@@ -157,11 +158,12 @@ func Run() {
 	caMngrFactory := func(ctx context.Context) error {
 		healthz := healthz.New()
 		metricsExporter := metrics.New(metrics.Options{
-			Log:       log,
-			Enabled:   opts.Metrics.Enabled(),
-			Namespace: metrics.DefaultMetricNamespace,
-			Port:      opts.Metrics.Port(),
-			Healthz:   healthz,
+			Log:           log,
+			Enabled:       opts.Metrics.Enabled(),
+			Namespace:     metrics.DefaultMetricNamespace,
+			Port:          opts.Metrics.Port(),
+			Healthz:       healthz,
+			ListenAddress: opts.Metrics.ListenAddress(),
 		})
 
 		sentry, serr := sentry.New(ctx, sentry.Options{

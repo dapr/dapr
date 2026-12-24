@@ -55,11 +55,12 @@ func Run() {
 
 	healthz := healthz.New()
 	metricsExporter := metrics.New(metrics.Options{
-		Log:       log,
-		Enabled:   opts.Metrics.Enabled(),
-		Namespace: metrics.DefaultMetricNamespace,
-		Port:      opts.Metrics.Port(),
-		Healthz:   healthz,
+		Log:           log,
+		Enabled:       opts.Metrics.Enabled(),
+		Namespace:     metrics.DefaultMetricNamespace,
+		Port:          opts.Metrics.Port(),
+		Healthz:       healthz,
+		ListenAddress: opts.Metrics.ListenAddress(),
 	})
 
 	err = utils.SetEnvVariables(map[string]string{
@@ -114,7 +115,7 @@ func Run() {
 		// The injector serves a mutating admission webhook to the Kubernetes
 		// API server, which on some cloud distributions rejects Ed25519
 		// serving certs.
-		KeyAlgorithm: ptr.Of(spiffe.KeyAlgorithmRSA),
+		KeyAlgorithm: ptr.Of(spiffe.KeyAlgorithmRSA3072),
 	})
 	if err != nil {
 		log.Fatal(err)

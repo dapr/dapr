@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/baggage"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	compapi "github.com/dapr/dapr/pkg/apis/components/v1alpha1"
@@ -788,6 +789,53 @@ func TestContentLength(t *testing.T) {
 	testServer.Close()
 }
 
+func TestInvokeMethodSSE(t *testing.T) {
+	ctx := t.Context()
+
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("data: hello\n\n"))
+	}))
+	t.Cleanup(testServer.Close)
+	c := Channel{
+		baseAddress: testServer.URL,
+		client:      http.DefaultClient,
+		compStore:   compstore.New(),
+		middleware:  httpMiddleware.New().BuildPipelineFromSpec("test", nil),
+	}
+
+	t.Run("response writer attached streams to the caller and returns no response", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := invokev1.NewInvokeMethodRequest("method").
+			WithMetadata(map[string][]string{"Accept": {"text/event-stream"}}).
+			WithHTTPExtension(http.MethodGet, "").
+			WithHTTPResponseWriter(rec)
+		defer req.Close()
+
+		resp, err := c.InvokeMethod(ctx, req, "")
+		require.NoError(t, err)
+		assert.Nil(t, resp)
+		assert.Equal(t, "data: hello\n\n", rec.Body.String())
+	})
+
+	t.Run("no response writer returns a regular response", func(t *testing.T) {
+		req := invokev1.NewInvokeMethodRequest("method").
+			WithMetadata(map[string][]string{"Accept": {"text/event-stream"}}).
+			WithHTTPExtension(http.MethodGet, "")
+		defer req.Close()
+
+		resp, err := c.InvokeMethod(ctx, req, "")
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Close()
+		assert.Equal(t, int32(http.StatusOK), resp.Status().GetCode())
+		body, err := resp.RawDataFull()
+		require.NoError(t, err)
+		assert.Equal(t, "data: hello\n\n", string(body))
+	})
+}
+
 func TestAppToken(t *testing.T) {
 	t.Run("token present", func(t *testing.T) {
 		ctx := t.Context()
@@ -921,6 +969,21 @@ func TestNoInvalidTraceContext(t *testing.T) {
 		assert.NotEqual(t, "00-00000000000000000000000000000000-0000000000000000-00", traceparent)
 	}
 	testServer.Close()
+}
+
+func TestConstructRequestInjectsBaggage(t *testing.T) {
+	bag, err := baggage.Parse("key=value")
+	require.NoError(t, err)
+
+	ctx := baggage.ContextWithBaggage(t.Context(), bag)
+
+	c := Channel{baseAddress: "http://localhost", compStore: compstore.New()}
+	req := invokev1.NewInvokeMethodRequest("method").WithHTTPExtension(http.MethodPost, "")
+	defer req.Close()
+
+	channelReq, err := c.constructRequest(ctx, req, "")
+	require.NoError(t, err)
+	assert.Equal(t, "key=value", channelReq.Header.Get("baggage"))
 }
 
 func TestConcurrencyLimiterContext(t *testing.T) {

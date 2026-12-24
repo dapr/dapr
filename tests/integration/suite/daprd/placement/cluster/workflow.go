@@ -95,6 +95,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
 			Namespace: "default",
 			Entities: []string{
 				"dapr.internal.default." + w.daprd1.AppID() + ".activity",
+				"dapr.internal.default." + w.daprd1.AppID() + ".ordering",
 				"dapr.internal.default." + w.daprd1.AppID() + ".retentioner",
 				"dapr.internal.default." + w.daprd1.AppID() + ".workflow",
 			},
@@ -124,6 +125,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
 			Namespace: "default",
 			Entities: []string{
 				"dapr.internal.default." + w.daprd2.AppID() + ".activity",
+				"dapr.internal.default." + w.daprd2.AppID() + ".ordering",
 				"dapr.internal.default." + w.daprd2.AppID() + ".retentioner",
 				"dapr.internal.default." + w.daprd2.AppID() + ".workflow",
 			},
@@ -135,7 +137,8 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
 			return
 		}
 		assert.Greater(c, table.Tables["default"].Version, versionAfterWf1)
-		assert.Equal(c, expHosts, table.Tables["default"].Hosts)
+		// Placement orders hosts by address, not by registration.
+		assert.ElementsMatch(c, expHosts, table.Tables["default"].Hosts)
 	}, time.Second*10, time.Second)
 
 	versionAfterWf2 := table.Tables["default"].Version
@@ -157,6 +160,7 @@ func (w *workflow) Run(t *testing.T, ctx context.Context) {
 				Namespace: "default",
 				Entities: []string{
 					"dapr.internal.default." + w.daprd2.AppID() + ".activity",
+					"dapr.internal.default." + w.daprd2.AppID() + ".ordering",
 					"dapr.internal.default." + w.daprd2.AppID() + ".retentioner",
 					"dapr.internal.default." + w.daprd2.AppID() + ".workflow",
 				},

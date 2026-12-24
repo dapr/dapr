@@ -16,8 +16,10 @@ package fork
 import (
 	"fmt"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -107,7 +109,7 @@ func (f *Fork) Build() (*state.State, error) {
 
 	// Ensure incomplete activities are also rerun.
 	for _, unfin := range f.unfinishedActivities {
-		f.newState.AddToInbox(unfin)
+		f.newState.AddToInbox(rescheduled(unfin))
 	}
 
 	// Ensure incomplete timers are also rerun.
@@ -118,7 +120,7 @@ func (f *Fork) Build() (*state.State, error) {
 	// Ensure incomplete child workflows are also rerun.
 	for _, unfin := range f.unfinishedChildWorkflows {
 		sub := unfin.GetChildWorkflowInstanceCreated()
-		sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, unfin.EventId)
+		sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, unfin.GetEventId())
 		f.newState.AddToInbox(unfin)
 	}
 
@@ -137,6 +139,9 @@ func (f *Fork) handleBefore(his *backend.HistoryEvent) {
 	// Track activities which have not been completed yet so they are also
 	// rerun.
 	switch his.GetEventType().(type) {
+	case *protos.HistoryEvent_ExecutionStarted:
+		f.newState.AddToHistory(newExecution(his))
+
 	case *protos.HistoryEvent_TaskScheduled:
 		f.unfinishedActivities[his.GetEventId()] = his
 
@@ -152,6 +157,16 @@ func (f *Fork) handleBefore(his *backend.HistoryEvent) {
 
 	case *protos.HistoryEvent_TimerCreated:
 		f.activeTimers[his.GetEventId()] = his
+
+	case *protos.HistoryEvent_TimerFired:
+		// A timer that fired before the rerun point is done, like a completed
+		// activity: keep its creation just before the firing. Recreating it
+		// would fire it twice and leave this firing ahead of its creation.
+		if created, ok := f.activeTimers[his.GetTimerFired().GetTimerId()]; ok {
+			f.newState.AddToHistory(created)
+			delete(f.activeTimers, his.GetTimerFired().GetTimerId())
+		}
+		f.newState.AddToHistory(his)
 
 	case *protos.HistoryEvent_ChildWorkflowInstanceCreated:
 		f.unfinishedChildWorkflows[his.GetEventId()] = his
@@ -171,9 +186,40 @@ func (f *Fork) handleBefore(his *backend.HistoryEvent) {
 	}
 }
 
+// newExecution returns a copy of the source's ExecutionStarted event with an
+// execution ID of its own. The SDK derives the TaskExecutionIds of the tasks a
+// workflow schedules from its instance and execution IDs, and daprd recognises
+// a repeated activity dispatch by its TaskExecutionId. Two reruns into the
+// same instance ID (the first purged in between) would derive the same IDs
+// from a copied execution ID. The second rerun's activity would then follow
+// the first rerun's finished call instead of running, and the second rerun
+// would never complete.
+func newExecution(his *backend.HistoryEvent) *backend.HistoryEvent {
+	his = proto.Clone(his).(*backend.HistoryEvent)
+	es := his.GetExecutionStarted()
+	if es.GetWorkflowInstance() == nil {
+		es.WorkflowInstance = new(protos.WorkflowInstance)
+	}
+	es.WorkflowInstance.ExecutionId = wrapperspb.String(uuid.NewString())
+	return his
+}
+
+// rescheduled returns a copy of a TaskScheduled event the rerun dispatches
+// again, with a TaskExecutionId of its own. daprd recognises a repeated
+// activity dispatch by its TaskExecutionId, so a rerun that kept the source's
+// would follow an earlier dispatch of the same activity instead of running it:
+// that of a previous rerun into the same instance ID, purged in between. The
+// copy leaves the source's history as it was.
+func rescheduled(his *backend.HistoryEvent) *backend.HistoryEvent {
+	his = proto.Clone(his).(*backend.HistoryEvent)
+	his.GetTaskScheduled().TaskExecutionId = uuid.NewString()
+	return his
+}
+
 func (f *Fork) handleFound(i int, his *backend.HistoryEvent) (*protos.HistoryEvent, error) {
 	switch his.GetEventType().(type) {
 	case *protos.HistoryEvent_TaskScheduled:
+		his = rescheduled(his)
 		sched := his.GetTaskScheduled()
 		sched.RerunParentInstanceInfo = &protos.RerunParentInstanceInfo{
 			InstanceID: f.instanceID,
@@ -208,7 +254,7 @@ func (f *Fork) handleFound(i int, his *backend.HistoryEvent) (*protos.HistoryEve
 		if f.newChildWorkflowInstanceID != nil {
 			sub.InstanceId = *f.newChildWorkflowInstanceID
 		} else {
-			sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, his.EventId)
+			sub.InstanceId = fmt.Sprintf("%s:%04x", f.newInstanceID, his.GetEventId())
 		}
 
 		if f.overwriteInput {

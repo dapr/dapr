@@ -12,7 +12,7 @@ This includes dockerfiles to build Dapr release and debug images and development
 
 The Dev Container can be rebuilt with custom options. Relevant args (and their default values) include:
 
-* `GOVERSION` (default: `1.26.6`)
+* `GOVERSION` (default: `1.27.5`)
 * `INSTALL_ZSH` (default: `true`)
 * `KUBECTL_VERSION` (default: `latest`)
 * `HELM_VERSION` (default: `latest`)
@@ -21,7 +21,7 @@ The Dev Container can be rebuilt with custom options. Relevant args (and their d
 * `PROTOC_VERSION` (default: `25.4`)
 * `PROTOC_GEN_GO_VERSION` (default: `1.32`)
 * `PROTOC_GEN_GO_GRPC_VERSION` (default: `1.3`)
-* `GOLANGCI_LINT_VERSION` (default: `1.45.2`)
+* `GOLANGCI_LINT_VERSION` (default: `2.14.0`)
 
 ### Setup multi-arch Docker builds
 

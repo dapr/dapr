@@ -211,6 +211,47 @@ func TestPendingAddOutlivesStaleRefresh(t *testing.T) {
 	assert.False(t, h.PlacementPresent())
 }
 
+func TestPendingAddPresumptionIsBounded(t *testing.T) {
+	t.Parallel()
+
+	h := New(Options{PlacementDNSName: "dapr-placement-server"})
+	changes := 0
+	h.SetOnChange(func() { changes++ })
+	// A client reporting one more new address while every refresh is in
+	// flight keeps the generations apart for as long as it likes.
+	reporting := true
+	h.lookupHost = func(context.Context, string) ([]string, error) {
+		if reporting {
+			h.RequestDetection(true)
+		}
+		return nil, assert.AnError
+	}
+
+	h.RequestDetection(true)
+	assert.True(t, h.PlacementPresent())
+
+	// The presumption must still end, leaving the decision to the
+	// detection, and the refresh ending it must recompute the leadership.
+	for range maxPendingRefreshes - 1 {
+		h.refreshDetection(t.Context())
+		assert.NotEqual(t, h.reqGen, h.doneGen, "the last addition is still unanswered")
+		assert.True(t, h.PlacementPresent())
+	}
+	changes = 0
+	h.refreshDetection(t.Context())
+	assert.NotEqual(t, h.reqGen, h.doneGen, "the last addition is still unanswered")
+	assert.False(t, h.PlacementPresent())
+	assert.False(t, h.PlacementConfirmed())
+	assert.Positive(t, changes, "the presumption ending must recompute the leadership")
+
+	// Once a refresh answers every request, a later addition presumes
+	// again from the start.
+	reporting = false
+	h.refreshDetection(t.Context())
+	h.RequestDetection(true)
+	assert.True(t, h.PlacementPresent())
+}
+
 func TestKubernetesAbsenceRequestsRefresh(t *testing.T) {
 	t.Parallel()
 
@@ -367,6 +408,37 @@ func TestReadyFiresOnChange(t *testing.T) {
 	require.Error(t, h.Run(ctx))
 	assert.True(t, h.Ready())
 	assert.Positive(t, fired.Load())
+}
+
+func TestCancelledDetectionIsNotASighting(t *testing.T) {
+	t.Parallel()
+
+	h := New(Options{Security: fake.New()})
+	var changes atomic.Int64
+	h.SetOnChange(func() { changes.Add(1) })
+	h.SetPlacementAddresses(func() []string { return []string{"127.0.0.1:1"} })
+	h.RequestDetection(true)
+	changes.Store(0)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	// The scheduler shuts down while the probe is in flight: the probe's
+	// stream fails with Canceled, which the protocol check reads as a
+	// placement service.
+	h.probe = func(context.Context, string, spiffeid.ID) bool {
+		cancel()
+		return true
+	}
+
+	h.refreshDetection(ctx)
+
+	assert.False(t, h.PlacementConfirmed(), "a cancelled detection must not sight a placement service")
+	assert.Zero(t, changes.Load(), "a cancelled detection changes nothing")
+	assert.True(t, h.PlacementPresent(), "the unprobed address is still pending")
+
+	// The same probe answer on a live context is a sighting.
+	h.probe = func(context.Context, string, spiffeid.ID) bool { return true }
+	h.refreshDetection(t.Context())
+	assert.True(t, h.PlacementConfirmed())
 }
 
 func TestProbeReportedAddresses(t *testing.T) {

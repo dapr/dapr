@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/dapr/dapr/pkg/actors/reserved"
 	"github.com/dapr/dapr/pkg/security"
 	"github.com/dapr/dapr/pkg/security/spiffe"
 	"github.com/dapr/kit/logger"
@@ -66,20 +67,34 @@ func Authorize(ctx context.Context, sec security.Handler, r Report) error {
 		}
 	}
 
-	const partDapr = "dapr"
-	const partInternal = "internal"
 	for _, actorType := range r.ActorTypes {
-		split := strings.Split(actorType, ".")
-		if len(split) >= 2 && split[0] == partDapr && split[1] == partInternal {
-			if len(split) < 4 || split[2] != r.Namespace || split[3] != r.AppID {
-				return status.Errorf(
-					codes.PermissionDenied,
-					"entity %s is not allowed for app ID %s in namespace %s",
-					actorType, r.AppID, r.Namespace,
-				)
-			}
+		if internal, owned := InternalActorType(actorType, r.Namespace, r.AppID); internal && !owned {
+			return status.Errorf(
+				codes.PermissionDenied,
+				"entity %s is not allowed for app ID %s in namespace %s",
+				actorType, r.AppID, r.Namespace,
+			)
 		}
 	}
 
 	return nil
+}
+
+// InternalActorType reports whether actorType is a reserved internal actor
+// type (dapr.internal.*) and, if so, whether it belongs to appID in namespace
+// ns, that is whether it is "dapr.internal.<ns>.<appID>" or starts with it
+// followed by a dot. The owner is matched as a prefix rather than parsed out
+// of the type because a self-hosted namespace may contain dots; an app ID
+// cannot, so the match is unambiguous within a namespace. A malformed
+// internal type, such as one with an empty segment, is internal and owned by
+// no one.
+func InternalActorType(actorType, ns, appID string) (internal, owned bool) {
+	if !reserved.IsInternalActorType(actorType) {
+		return false, false
+	}
+	if ns == "" || appID == "" {
+		return true, false
+	}
+	owner := reserved.InternalActorTypePrefix + ns + "." + appID
+	return true, actorType == owner || strings.HasPrefix(actorType, owner+".")
 }

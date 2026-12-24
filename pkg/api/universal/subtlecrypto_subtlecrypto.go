@@ -18,14 +18,13 @@ package universal
 
 import (
 	"context"
-	"crypto"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	contribCrypto "github.com/dapr/components-contrib/crypto"
 	"github.com/dapr/dapr/pkg/buildinfo"
@@ -83,8 +82,10 @@ func (a *Universal) SubtleGetKeyAlpha1(ctx context.Context, in *runtimev1pb.Subt
 
 	// Get the key ID if present
 	kid := in.Name
-	if dk, ok := res.(*contribCrypto.Key); ok && dk.KeyID() != "" {
-		kid = dk.KeyID()
+	if dk, ok := res.(*contribCrypto.Key); ok {
+		if id, _ := dk.KeyID(); id != "" {
+			kid = id
+		}
 	}
 
 	// Format the response
@@ -92,10 +93,10 @@ func (a *Universal) SubtleGetKeyAlpha1(ctx context.Context, in *runtimev1pb.Subt
 	switch in.Format {
 	case runtimev1pb.SubtleGetKeyRequest_PEM: //nolint:nosnakecase
 		var (
-			v   crypto.PublicKey
+			v   any
 			der []byte
 		)
-		err = res.Raw(&v)
+		err = jwk.Export(res, &v)
 		if err != nil {
 			err = fmt.Errorf("failed to marshal public key %s as PKIX: %w", in.Name, err)
 			err = messages.ErrCryptoGetKey.WithFormat(in.Name, err)

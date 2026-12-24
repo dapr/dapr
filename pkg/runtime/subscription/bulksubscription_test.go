@@ -1795,3 +1795,135 @@ func matchDaprRequestMethod(method string) any {
 		return true
 	})
 }
+
+func TestBulkSubscribeNativeDropsProtectedTopic(t *testing.T) {
+	comp := &mockSubscribePubSub{}
+	require.NoError(t, comp.Init(t.Context(), contribpubsub.Metadata{}))
+
+	respB, err := json.Marshal(contribpubsub.AppBulkResponse{AppResponses: []contribpubsub.AppBulkResponseEntry{{
+		EntryId: "0",
+		Status:  contribpubsub.Success,
+	}}})
+	require.NoError(t, err)
+
+	fakeResp := invokev1.NewInvokeMethodResponse(200, "OK", nil).
+		WithRawDataBytes(respB).
+		WithContentType("application/json")
+	defer fakeResp.Close()
+
+	mockAppChannel := new(channelt.MockAppChannel)
+	mockAppChannel.Init()
+	mockAppChannel.On("InvokeMethod", mock.MatchedBy(matchContextInterface), mock.Anything).Return(fakeResp, nil)
+
+	ps, err := New(Options{
+		Resiliency: resiliency.New(log),
+		Postman: http.New(http.Options{
+			Channels: new(channels.Channels).WithAppChannel(mockAppChannel),
+		}),
+		PubSub: &pubsub.PubsubItem{
+			Component:           comp,
+			ProtectedTopics:     []string{"orders/payments"},
+			ScopedSubscriptions: []string{"orders/#"},
+		},
+		AppID:      TestRuntimeConfigID,
+		PubSubName: "bulkSubscribePubSub",
+		Topic:      "orders/#",
+		Route: pubsub.Subscription{
+			Rules:         []*pubsub.Rule{{Path: "orders"}},
+			Metadata:      map[string]string{"rawPayload": "true"},
+			BulkSubscribe: &pubsub.BulkSubscribe{Enabled: true},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { ps.Stop() })
+
+	require.True(t, comp.isBulkSubscribe)
+	handler := comp.bulkHandlers["orders/#"]
+	entries := []contribpubsub.BulkMessageEntry{{EntryId: "0", Event: []byte(`{"orderId":"1"}`)}}
+
+	resp, err := handler(t.Context(), &contribpubsub.BulkMessage{Topic: "orders/payments", Entries: entries})
+	require.NoError(t, err)
+	assert.Empty(t, resp)
+	mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 0)
+
+	_, err = handler(t.Context(), &contribpubsub.BulkMessage{Topic: "orders/new", Entries: entries})
+	require.NoError(t, err)
+	mockAppChannel.AssertNumberOfCalls(t, "InvokeMethod", 1)
+}
+
+func TestRetryBulkDeadLetterWithoutDetails(t *testing.T) {
+	entries := []contribpubsub.BulkMessageEntry{
+		{EntryId: "a"},
+		{EntryId: "b"},
+		{EntryId: "c"},
+	}
+	snapshot := contribpubsub.BulkPublishRequest{
+		PubsubName: "ps",
+		Topic:      "dead",
+		Metadata:   map[string]string{"k": "v"},
+	}
+
+	t.Run("retries only the entries that failed", func(t *testing.T) {
+		var got []contribpubsub.BulkPublishRequest
+		adapter := publisherfake.New().WithBulkPublishFn(func(_ context.Context, req *contribpubsub.BulkPublishRequest) (contribpubsub.BulkPublishResponse, error) {
+			got = append(got, *req)
+			return contribpubsub.BulkPublishResponse{}, nil
+		})
+		s := &Subscription{adapter: adapter}
+
+		err := s.retryBulkDeadLetterWithoutDetails(t.Context(), snapshot, entries, []contribpubsub.BulkPublishResponseFailedEntry{
+			{EntryId: "a"}, {EntryId: "c"},
+		})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "dead", got[0].Topic)
+		assert.Equal(t, "ps", got[0].PubsubName)
+		ids := make([]string, 0, len(got[0].Entries))
+		for _, e := range got[0].Entries {
+			ids = append(ids, e.EntryId)
+		}
+		assert.Equal(t, []string{"a", "c"}, ids)
+	})
+
+	t.Run("reports an error and does not publish when no failed IDs are reported", func(t *testing.T) {
+		calls := 0
+		adapter := publisherfake.New().WithBulkPublishFn(func(_ context.Context, _ *contribpubsub.BulkPublishRequest) (contribpubsub.BulkPublishResponse, error) {
+			calls++
+			return contribpubsub.BulkPublishResponse{}, nil
+		})
+		s := &Subscription{adapter: adapter}
+
+		err := s.retryBulkDeadLetterWithoutDetails(t.Context(), snapshot, entries, nil)
+		require.Error(t, err)
+		assert.Equal(t, 0, calls)
+	})
+
+	t.Run("reports an error when the retry itself has failed entries", func(t *testing.T) {
+		adapter := publisherfake.New().WithBulkPublishFn(func(_ context.Context, _ *contribpubsub.BulkPublishRequest) (contribpubsub.BulkPublishResponse, error) {
+			return contribpubsub.BulkPublishResponse{
+				FailedEntries: []contribpubsub.BulkPublishResponseFailedEntry{{EntryId: "a", Error: errors.New("rejected")}},
+			}, nil
+		})
+		s := &Subscription{adapter: adapter}
+
+		err := s.retryBulkDeadLetterWithoutDetails(t.Context(), snapshot, entries, []contribpubsub.BulkPublishResponseFailedEntry{
+			{EntryId: "a"},
+		})
+		require.Error(t, err)
+	})
+
+	t.Run("reports an error and does not publish when nothing matches", func(t *testing.T) {
+		calls := 0
+		adapter := publisherfake.New().WithBulkPublishFn(func(_ context.Context, _ *contribpubsub.BulkPublishRequest) (contribpubsub.BulkPublishResponse, error) {
+			calls++
+			return contribpubsub.BulkPublishResponse{}, nil
+		})
+		s := &Subscription{adapter: adapter}
+
+		err := s.retryBulkDeadLetterWithoutDetails(t.Context(), snapshot, entries, []contribpubsub.BulkPublishResponseFailedEntry{
+			{EntryId: "unknown"},
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, calls)
+	})
+}

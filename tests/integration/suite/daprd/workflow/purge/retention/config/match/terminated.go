@@ -81,9 +81,10 @@ func (e *terminated) Run(t *testing.T, ctx context.Context) {
 	require.NoError(t, client.StartWorker(ctx, reg))
 
 	// Signing mode stores one signature row per history save plus a sigcert row.
-	rowsRunning, rowsTerminal := 8, 11
+	// A terminal instance also stores its retention decision.
+	rowsRunning, rowsTerminal := 8, 12
 	if e.workflow.Signing() {
-		rowsRunning, rowsTerminal = 12, 16
+		rowsRunning, rowsTerminal = 12, 17
 	}
 
 	t.Run("terminated", func(t *testing.T) {

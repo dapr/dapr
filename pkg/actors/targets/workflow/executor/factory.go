@@ -24,6 +24,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/lock"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/executor/pending"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 )
 
 func newExecutor() *executor {
@@ -41,6 +42,11 @@ type Options struct {
 	// cluster tasks backend. Completions arriving at this actor are
 	// delivered into it when the waiter is registered on this host.
 	Pending *pending.Pending
+
+	// Durables hands a completion delivered into Pending the Durable of the
+	// work item its result ended in, so the completion is answered once the
+	// result is saved. Optional.
+	Durables *todo.Durables
 }
 
 type factory struct {
@@ -50,6 +56,7 @@ type factory struct {
 	placement    placement.Interface
 	deactivateCh chan *executor
 	pending      *pending.Pending
+	durables     *todo.Durables
 
 	table sync.Map
 	lock  sync.Mutex
@@ -61,10 +68,18 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		return nil, err
 	}
 
+	// The worker exits with ctx: a factory is built on every registration of
+	// the workflow actor types. Actors still queued stay in the table until
+	// HaltAll or HaltNonHosted reaps them.
 	deactivateCh := make(chan *executor, 100)
 	go func() {
-		for executor := range deactivateCh {
-			executor.Deactivate(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case executor := <-deactivateCh:
+				executor.Deactivate(ctx)
+			}
 		}
 	}()
 
@@ -74,6 +89,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 		placement:    placement,
 		deactivateCh: deactivateCh,
 		pending:      opts.Pending,
+		durables:     opts.Durables,
 	}, nil
 }
 
@@ -96,6 +112,7 @@ func (f *factory) initExecutor(a any, actorID string) *executor {
 	act.closed.Store(false)
 	act.cancelClosed.Store(false)
 	act.completeCh = make(chan *internalsv1pb.InternalInvokeResponse, 1)
+	act.slotFreed = make(chan struct{})
 	act.cancelCh = make(chan struct{})
 	act.closeCh = make(chan struct{})
 	act.watchLock = make(chan struct{}, 1)
@@ -108,11 +125,18 @@ func (f *factory) HaltAll(ctx context.Context) error {
 	defer f.lock.Unlock()
 
 	f.table.Range(func(key, val any) bool {
-		val.(*executor).Deactivate(ctx)
+		val.(*executor).halt(ctx)
 		return true
 	})
 	f.table.Clear()
 	return nil
+}
+
+// DeactivateAll halts every actor as HaltAll does. HaltAll records no
+// rebalance and leaves the factory serving, so it is also how this factory
+// deactivates the actors of a type which stays hosted.
+func (f *factory) DeactivateAll(ctx context.Context) error {
+	return f.HaltAll(ctx)
 }
 
 func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorRequest) bool) error {
@@ -124,8 +148,10 @@ func (f *factory) HaltNonHosted(ctx context.Context, fn func(*api.LookupActorReq
 			ActorType: f.actorType,
 			ActorID:   key.(string),
 		}) {
-			val.(*executor).Deactivate(ctx)
-			f.table.Delete(key)
+			val.(*executor).halt(ctx)
+			// Only this actor: the halt's forward can already have created
+			// a fresh actor for the key when the key resolves back here.
+			f.table.CompareAndDelete(key, val)
 		}
 		return true
 	})

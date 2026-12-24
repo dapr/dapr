@@ -19,6 +19,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -216,6 +218,86 @@ func TestReplayableRequest(t *testing.T) {
 			assert.Nil(t, rr.replay)
 		})
 	})
+
+	// A resiliency attempt that timed out keeps running and can call RawData() after the next attempt has read the body,
+	// then return without reading because its context is canceled.
+	t.Run("read in full, then RawData not read", func(t *testing.T) {
+		rr := newReplayable()
+		defer rr.Close()
+
+		t.Run("first read in full", func(t *testing.T) {
+			read, err := io.ReadAll(rr.RawData())
+			require.NoError(t, err)
+			assert.Equal(t, message, read)
+		})
+
+		_ = rr.RawData()
+
+		t.Run("third read in full", func(t *testing.T) {
+			read, err := io.ReadAll(rr.RawData())
+			require.NoError(t, err)
+			assert.Equal(t, message, read)
+		})
+	})
+}
+
+// net/http's HTTP/2 transport closes a request body in its own goroutine,
+// which can run while another goroutine is still reading that body.
+func TestReplayableRequestConcurrentReadClose(t *testing.T) {
+	for range 100 {
+		rr := &replayableRequest{}
+		rr.WithRawData(http.NoBody)
+		rr.SetReplay(true)
+
+		body, ok := rr.RawData().(io.ReadCloser)
+		require.True(t, ok)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			assert.NotPanics(t, func() { _, _ = io.ReadAll(body) })
+		})
+		wg.Go(func() {
+			<-start
+			assert.NotPanics(t, func() { _ = body.Close() })
+		})
+		close(start)
+		wg.Wait()
+
+		require.NoError(t, rr.Close())
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// net/http can still read a request body after the invocation is over and
+// the request is closed. Close puts the replay buffer back in the pool, so
+// such a reader must neither read from it nor write into it any more.
+func TestReplayableRequestReadAfterClose(t *testing.T) {
+	rr := &replayableRequest{}
+	// Not an io.Closer, so Close cannot stop the tee from reading more of it.
+	rr.WithRawData(strings.NewReader("hello world"))
+	rr.SetReplay(true)
+
+	// A first attempt reads "hello" into the replay buffer.
+	_, err := io.ReadFull(rr.RawData(), make([]byte, 5))
+	require.NoError(t, err)
+
+	// The reader of a retry is still in use when the request is closed.
+	body := rr.RawData()
+	replay := rr.replay
+	require.NoError(t, rr.Close())
+
+	// Another request takes the buffer from the pool and writes its body.
+	replay.Reset()
+	replay.WriteString("OTHER")
+
+	read, err := io.ReadAll(body)
+	assert.Equal(t, "hello", string(read), "the reader read another request's bytes")
+	assert.Equal(t, "OTHER", replay.String(), "the reader wrote into another request's buffer")
+	assert.ErrorIs(t, err, io.ErrClosedPipe)
 }
 
 // readerCloser is a io.Reader that can be closed. Once the stream is closed, reading from it returns an error.

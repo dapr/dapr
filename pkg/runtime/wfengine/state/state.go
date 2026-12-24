@@ -51,9 +51,11 @@ const (
 	// (history/inbox/signature lengths + generation). Exported so other
 	// packages can refresh just this row to pick up the latest ETag without
 	// reloading the full workflow state.
-	MetadataKey          = "metadata"
+	MetadataKey = "metadata"
+	// ParentNotifyKey is the row whose presence records that a completed
+	// child still owes its parent the completion.
+	ParentNotifyKey      = "parent-notify"
 	propagatedHistoryKey = "propagated-history"
-	parentNotifyKey      = "parent-notify"
 	creationInputKey     = "creation-input"
 
 	// maxStateEntries is the upper bound for any metadata count field
@@ -66,18 +68,20 @@ const (
 var wfLogger = logger.NewLogger("dapr.runtime.actor.target.workflow.state")
 
 type Options struct {
-	AppID             string
-	Namespace         string
-	WorkflowActorType string
-	ActivityActorType string
-	Signer            *signer.Signer
+	AppID               string
+	Namespace           string
+	WorkflowActorType   string
+	ActivityActorType   string
+	Signer              *signer.Signer
+	AllowMissingEntries bool
 }
 
 type State struct {
-	appID             string
-	namespace         string
-	workflowActorType string
-	activityActorType string
+	appID               string
+	namespace           string
+	workflowActorType   string
+	activityActorType   string
+	allowMissingEntries bool
 
 	Inbox                       []*backend.HistoryEvent
 	History                     []*backend.HistoryEvent
@@ -124,6 +128,16 @@ type State struct {
 	creationInputParent creationParent
 	keepCreationInput   bool
 
+	// Ordering is the instance's place in its ordering key's queue, nil for
+	// an instance created without an ordering key. It is kept in the metadata
+	// row, so every save writes it.
+	Ordering *protos.BackendWorkflowOrderingMetadata
+
+	// retention is the retention decision recorded by the save that
+	// committed the run's completion (see SetRetention), nil when none was
+	// recorded or the row was unreadable.
+	retention *retentionRow
+
 	// externalCertDigestIndex maps SHA-256 cert digests (raw 32-byte digest
 	// converted to a string for use as a map key, not hex-encoded) to their
 	// index in ExternalSigningCertificates. Built on load and maintained
@@ -160,6 +174,8 @@ type State struct {
 	parentNotifyChanged        bool
 	creationInputPersisted     bool
 	creationInputChanged       bool
+	retentionPersisted         bool
+	retentionChanged           bool
 
 	// change tracking
 	inboxAddedCount                         int
@@ -174,6 +190,14 @@ type State struct {
 	signaturesRemovedCount                  int
 	incomingHistoryChanged                  bool
 	customStatusChanged                     bool
+
+	// Metadata-declared lengths are retained for force purge so missing
+	// indexed entries do not prevent deletion of the remaining entries.
+	inboxLength                      int
+	historyLength                    int
+	signingCertificateLength         int
+	externalSigningCertificateLength int
+	signatureLength                  int
 }
 
 // TODO: @joshvanl: remove in v1.16
@@ -190,12 +214,13 @@ var ErrMetadataETagLost = errors.New("workflow metadata etag lost after load; re
 
 func NewState(opts Options) *State {
 	return &State{
-		Generation:        1,
-		appID:             opts.AppID,
-		namespace:         opts.Namespace,
-		workflowActorType: opts.WorkflowActorType,
-		activityActorType: opts.ActivityActorType,
-		keepCreationInput: opts.Signer != nil,
+		Generation:          1,
+		appID:               opts.AppID,
+		namespace:           opts.Namespace,
+		workflowActorType:   opts.WorkflowActorType,
+		activityActorType:   opts.ActivityActorType,
+		keepCreationInput:   opts.Signer != nil,
+		allowMissingEntries: opts.AllowMissingEntries,
 	}
 }
 
@@ -234,6 +259,8 @@ func (s *State) Reset() {
 		s.CreationInput = nil
 		s.creationInputChanged = true
 	}
+	s.clearRetention()
+	s.Ordering = nil
 	s.Generation++
 }
 
@@ -257,6 +284,10 @@ func (s *State) ResetChangeTracking() {
 	if s.creationInputChanged {
 		s.creationInputPersisted = s.CreationInput != nil
 		s.creationInputChanged = false
+	}
+	if s.retentionChanged {
+		s.retentionPersisted = s.retention != nil
+		s.retentionChanged = false
 	}
 
 	s.inboxAddedCount = 0
@@ -588,7 +619,7 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 		s.signingCertificatesAddedCount + s.signingCertificatesRemovedCount +
 		s.externalSigningCertificatesAddedCount + s.externalSigningCertificatesRemovedCount +
 		s.signaturesAddedCount + s.signaturesRemovedCount +
-		4 // customStatus + metadata + parent-notify + creation-input
+		5 // customStatus + metadata + parent-notify + creation-input + retention
 	req := &api.TransactionalRequest{
 		ActorType:  s.workflowActorType,
 		ActorID:    actorID,
@@ -661,12 +692,12 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 		if s.ParentNotifyPending {
 			req.Operations = append(req.Operations, api.TransactionalOperation{
 				Operation: api.Upsert,
-				Request:   api.TransactionalUpsert{Key: parentNotifyKey, Value: []byte{1}},
+				Request:   api.TransactionalUpsert{Key: ParentNotifyKey, Value: []byte{1}},
 			})
 		} else if s.parentNotifyPersisted {
 			req.Operations = append(req.Operations, api.TransactionalOperation{
 				Operation: api.Delete,
-				Request:   api.TransactionalDelete{Key: parentNotifyKey},
+				Request:   api.TransactionalDelete{Key: ParentNotifyKey},
 			})
 		}
 	}
@@ -688,6 +719,24 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 		}
 	}
 
+	if s.retentionChanged {
+		if s.retention != nil {
+			data, err := json.Marshal(s.retention)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal retention decision: %w", err)
+			}
+			req.Operations = append(req.Operations, api.TransactionalOperation{
+				Operation: api.Upsert,
+				Request:   api.TransactionalUpsert{Key: retentionKey, Value: data},
+			})
+		} else if s.retentionPersisted {
+			req.Operations = append(req.Operations, api.TransactionalOperation{
+				Operation: api.Delete,
+				Request:   api.TransactionalDelete{Key: retentionKey},
+			})
+		}
+	}
+
 	metaProto, err := proto.Marshal(&backend.BackendWorkflowStateMetadata{
 		InboxLength:                      uint64(len(inbox)),
 		HistoryLength:                    uint64(len(s.History)),
@@ -695,6 +744,7 @@ func (s *State) GetSaveRequest(actorID string) (*api.TransactionalRequest, error
 		SignatureLength:                  uint64(len(s.Signatures)),
 		SigningCertificateLength:         uint64(len(s.SigningCertificates)),
 		ExternalSigningCertificateLength: uint64(len(s.ExternalSigningCertificates)),
+		Ordering:                         s.Ordering,
 	})
 	if err != nil {
 		return nil, err
@@ -967,10 +1017,18 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	//nolint:gosec
 	signatureLen := int(metadata.GetSignatureLength())
 
-	// Load inbox, history, signing certs, external signing certs,
-	// signatures, and custom status using a bulk request.
 	wState := NewState(opts)
 	wState.Generation = metadata.GetGeneration()
+
+	// Retain metadata-declared lengths so force purge can delete every
+	// indexed key, even when some entries are missing from the store.
+	wState.inboxLength = inboxLen
+	wState.historyLength = historyLen
+	wState.signingCertificateLength = signingCertLen
+	wState.externalSigningCertificateLength = extSigningCertLen
+	wState.signatureLength = signatureLen
+
+	wState.Ordering = metadata.GetOrdering()
 	// Capture the metadata ETag for optimistic-concurrency on the next save.
 	// nil here just means the store didn't return one for this row, which is
 	// also fine: the next save will fall through to a blind upsert.
@@ -983,7 +1041,7 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	wState.ExternalSigningCertificates = make([]*backend.ExternalSigningCertificate, 0, extSigningCertLen)
 	wState.Signatures = make([]*backend.HistorySignature, 0, signatureLen)
 
-	totalKeys := inboxLen + historyLen + signingCertLen + extSigningCertLen + signatureLen + 4
+	totalKeys := inboxLen + historyLen + signingCertLen + extSigningCertLen + signatureLen + 5
 	bulkReq := &api.GetBulkStateRequest{
 		ActorType: opts.WorkflowActorType,
 		ActorID:   actorID,
@@ -996,9 +1054,11 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	n++
 	bulkReq.Keys[n] = propagatedHistoryKey
 	n++
-	bulkReq.Keys[n] = parentNotifyKey
+	bulkReq.Keys[n] = ParentNotifyKey
 	n++
 	bulkReq.Keys[n] = creationInputKey
+	n++
+	bulkReq.Keys[n] = retentionKey
 	n++
 
 	for i := range metadata.GetInboxLength() {
@@ -1032,6 +1092,12 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 		return nil, fmt.Errorf("failed to load workflow state: %w", err)
 	}
 
+	// Read before any return below: a force purge of a partly loaded state
+	// must still delete the row.
+	if rr := bulkRes[retentionKey]; rr.ETag != nil || len(rr.Data) > 0 {
+		wState.loadRetention(actorID, rr.Data)
+	}
+
 	defer func() {
 		// TODO: @joshvanl: remove in v1.16 where we will no longer have legacy
 		// state parsing issues.
@@ -1051,6 +1117,9 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	for i := range metadata.GetInboxLength() {
 		key = getMultiEntryKeyName(inboxKeyPrefix, i)
 		if bulkRes[key].Data == nil {
+			if opts.AllowMissingEntries {
+				continue
+			}
 			return nil, &transientKeyMismatchError{
 				err:  fmt.Errorf("workflow '%s': inbox key '%s' declared in metadata (inboxLength=%d) but missing from state store (transient store read failure or partial save?)", actorID, key, metadata.GetInboxLength()),
 				etag: res.ETag,
@@ -1069,6 +1138,9 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 	for i := range metadata.GetHistoryLength() {
 		key = getMultiEntryKeyName(historyKeyPrefix, i)
 		if bulkRes[key].Data == nil {
+			if opts.AllowMissingEntries {
+				continue
+			}
 			return nil, &transientKeyMismatchError{
 				err:  fmt.Errorf("workflow '%s': history key '%s' declared in metadata (historyLength=%d) but missing from state store (transient store read failure or partial save?)", actorID, key, metadata.GetHistoryLength()),
 				etag: res.ETag,
@@ -1184,7 +1256,7 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 		}
 		wState.IncomingHistory = &ph
 	}
-	if pn := bulkRes[parentNotifyKey]; pn.ETag != nil || len(pn.Data) > 0 {
+	if pn := bulkRes[ParentNotifyKey]; pn.ETag != nil || len(pn.Data) > 0 {
 		wState.ParentNotifyPending = true
 		wState.parentNotifyPersisted = true
 	}
@@ -1210,7 +1282,6 @@ func loadWorkflowStateOnce(ctx context.Context, state state.Interface, actorID s
 			}
 		}
 	}
-
 	wfLogger.Debugf("%s: loaded %d state records in %v", actorID, 1+len(bulkRes), time.Since(loadStartTime))
 
 	// A workflow that was previously detected as tampered carries an unsigned
@@ -1316,7 +1387,11 @@ func (s *State) HasTamperMarker() bool {
 //
 // MarkAsTamperFailed is idempotent: if prior already ends in a tamper marker the
 // state is returned unchanged with no store write.
-func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID string, opts Options, prior *State, cause error) (*State, error) {
+//
+// decide, when not nil, runs on the state after the marker is appended and
+// before it is saved, so the save that commits the completion carries what
+// the caller records with it (the retention decision).
+func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID string, opts Options, prior *State, cause error, decide func(*State)) (*State, error) {
 	s := prior
 	if s == nil {
 		s = NewState(opts)
@@ -1339,6 +1414,10 @@ func MarkAsTamperFailed(ctx context.Context, astate state.Interface, actorID str
 			},
 		},
 	})
+
+	if decide != nil {
+		decide(s)
+	}
 
 	req, err := s.GetSaveRequest(actorID)
 	if err != nil {
@@ -1464,18 +1543,34 @@ func verifyCertAppIdentity(certChainDER []byte, expectedAppID, expectedNamespace
 }
 
 func (s *State) GetPurgeRequest(actorID string) (*api.TransactionalRequest, error) {
+	inboxLen := len(s.Inbox)
+	historyLen := len(s.History)
+	signingCertLen := len(s.SigningCertificates)
+	extSigningCertLen := len(s.ExternalSigningCertificates)
+	signatureLen := len(s.Signatures)
+
+	// Force purge must delete every key declared in metadata, including
+	// entries that could not be loaded.
+	if s.allowMissingEntries {
+		inboxLen = s.inboxLength
+		historyLen = s.historyLength
+		signingCertLen = s.signingCertificateLength
+		extSigningCertLen = s.externalSigningCertificateLength
+		signatureLen = s.signatureLength
+	}
+
 	req := &api.TransactionalRequest{
 		ActorType: s.workflowActorType,
 		ActorID:   actorID,
 		// Initial capacity should be enough to contain the entire inbox, history, signing data, and custom status + metadata
-		Operations: make([]api.TransactionalOperation, 0, len(s.Inbox)+len(s.History)+len(s.SigningCertificates)+len(s.ExternalSigningCertificates)+len(s.Signatures)+5),
+		Operations: make([]api.TransactionalOperation, 0, inboxLen+historyLen+signingCertLen+extSigningCertLen+signatureLen+6),
 	}
 
-	addPurgeStateOperations(req, inboxKeyPrefix, len(s.Inbox))
-	addPurgeStateOperations(req, historyKeyPrefix, len(s.History))
-	addPurgeStateOperations(req, sigcertKeyPrefix, len(s.SigningCertificates))
-	addPurgeStateOperations(req, extSigCertKeyPrefix, len(s.ExternalSigningCertificates))
-	addPurgeStateOperations(req, signatureKeyPrefix, len(s.Signatures))
+	addPurgeStateOperations(req, inboxKeyPrefix, inboxLen)
+	addPurgeStateOperations(req, historyKeyPrefix, historyLen)
+	addPurgeStateOperations(req, sigcertKeyPrefix, signingCertLen)
+	addPurgeStateOperations(req, extSigCertKeyPrefix, extSigningCertLen)
+	addPurgeStateOperations(req, signatureKeyPrefix, signatureLen)
 
 	// Only emit deletes for optional keys that we know are persisted.
 	if s.customStatusPersisted {
@@ -1493,13 +1588,19 @@ func (s *State) GetPurgeRequest(actorID string) (*api.TransactionalRequest, erro
 	if s.parentNotifyPersisted {
 		req.Operations = append(req.Operations, api.TransactionalOperation{
 			Operation: api.Delete,
-			Request:   api.TransactionalDelete{Key: parentNotifyKey},
+			Request:   api.TransactionalDelete{Key: ParentNotifyKey},
 		})
 	}
 	if s.creationInputPersisted {
 		req.Operations = append(req.Operations, api.TransactionalOperation{
 			Operation: api.Delete,
 			Request:   api.TransactionalDelete{Key: creationInputKey},
+		})
+	}
+	if s.retentionPersisted {
+		req.Operations = append(req.Operations, api.TransactionalOperation{
+			Operation: api.Delete,
+			Request:   api.TransactionalDelete{Key: retentionKey},
 		})
 	}
 
@@ -1536,6 +1637,11 @@ func (s *State) FromWorkflowState(state *protos.BackendWorkflowState) {
 	// regardless of what the store row currently holds.
 	s.customStatusChanged = true
 	s.Generation = state.GetGeneration()
+}
+
+// HistoryKey is the row that holds history event i.
+func HistoryKey(i uint64) string {
+	return getMultiEntryKeyName(historyKeyPrefix, i)
 }
 
 func getMultiEntryKeyName(prefix string, i uint64) string {

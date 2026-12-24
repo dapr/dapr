@@ -27,6 +27,8 @@ import (
 	"strconv"
 
 	"github.com/cenkalti/backoff/v4"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
@@ -63,6 +65,9 @@ func New(appChannel channel.AppChannel, resiliency resiliency.Provider, actorTyp
 // the app produced.
 func (t *Transport) Invoke(ctx context.Context, req *internalv1pb.InternalInvokeRequest) (*internalv1pb.InternalInvokeResponse, error) {
 	actorID := req.GetActor().GetActorId()
+	if err := validateActorID(actorID); err != nil {
+		return nil, err
+	}
 
 	imReq, err := invokev1.FromInternalInvokeRequest(req)
 	if err != nil {
@@ -150,7 +155,7 @@ func (t *Transport) Invoke(ctx context.Context, req *internalv1pb.InternalInvoke
 // InvokeReminder delivers a reminder fire. The app-facing payload is the JSON
 // representation of api.ReminderResponse (Data is handled specially so SDKs
 // receive it as a base64-encoded JSON blob rather than an Any wrapper).
-func (t *Transport) InvokeReminder(ctx context.Context, reminder *api.Reminder) error {
+func (t *Transport) InvokeReminder(ctx context.Context, reminder *api.Reminder, md map[string]*internalv1pb.ListStringValue) error {
 	data, err := json.Marshal(&api.ReminderResponse{
 		DueTime: reminder.DueTime,
 		Period:  reminder.Period.String(),
@@ -164,6 +169,7 @@ func (t *Transport) InvokeReminder(ctx context.Context, reminder *api.Reminder) 
 		WithActor(reminder.ActorType, reminder.ActorID).
 		WithData(data).
 		WithContentType(internalv1pb.JSONContentType)
+	req.Metadata = md
 
 	_, err = t.Invoke(ctx, req)
 	return err
@@ -171,7 +177,7 @@ func (t *Transport) InvokeReminder(ctx context.Context, reminder *api.Reminder) 
 
 // InvokeTimer delivers a timer fire. Shape mirrors InvokeReminder with the
 // extra callback field.
-func (t *Transport) InvokeTimer(ctx context.Context, reminder *api.Reminder) error {
+func (t *Transport) InvokeTimer(ctx context.Context, reminder *api.Reminder, md map[string]*internalv1pb.ListStringValue) error {
 	data, err := json.Marshal(&api.TimerResponse{
 		Callback: reminder.Callback,
 		Data:     reminder.Data,
@@ -186,6 +192,7 @@ func (t *Transport) InvokeTimer(ctx context.Context, reminder *api.Reminder) err
 		WithActor(reminder.ActorType, reminder.ActorID).
 		WithData(data).
 		WithContentType(internalv1pb.JSONContentType)
+	req.Metadata = md
 
 	_, err = t.Invoke(ctx, req)
 	return err
@@ -194,6 +201,10 @@ func (t *Transport) InvokeTimer(ctx context.Context, reminder *api.Reminder) err
 // Deactivate issues a DELETE /actors/{type}/{id} to signal the app that the
 // actor instance is being rebalanced or has gone idle.
 func (t *Transport) Deactivate(ctx context.Context, actorType, actorID string) error {
+	if err := validateActorID(actorID); err != nil {
+		return err
+	}
+
 	if t.appChannel == nil {
 		diag.DefaultMonitoring.ActorDeactivationFailed(actorType, "invoke")
 		return fmt.Errorf("app channel for actor type %s is nil", actorType)
@@ -218,5 +229,15 @@ func (t *Transport) Deactivate(ctx context.Context, actorType, actorID string) e
 		return fmt.Errorf("error from actor service: (%d) %s", resp.Status().GetCode(), string(body))
 	}
 
+	return nil
+}
+
+// validateActorID rejects an actor ID which would change the callback URL it
+// is placed in. The API validates the IDs it receives from the app, but an ID
+// also arrives from other daprds and from stored reminders.
+func validateActorID(actorID string) error {
+	if err := method.ValidateName(actorID); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid actor ID: %v", err)
+	}
 	return nil
 }

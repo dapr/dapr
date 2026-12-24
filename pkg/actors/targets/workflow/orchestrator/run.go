@@ -14,15 +14,20 @@ limitations under the License.
 package orchestrator
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -30,6 +35,8 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/pendingstart"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/events"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/messages"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/ordering"
+	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
@@ -41,8 +48,25 @@ import (
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
+// logEmptyInboxAck is logged by every ack of a wake-up with nothing to do.
+const logEmptyInboxAck = "Workflow actor '%s': ignoring run request for reminder '%s' because the workflow inbox is empty"
+
 func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Reminder) (completed todo.RunCompleted, err error) {
+	// A held completion is consumed by a turn, never acked off the record.
+	if o.settled != nil && len(o.foldPending) == 0 {
+		unchanged, serr := o.settledUnchanged(ctx)
+		if serr != nil {
+			return todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to confirm the settled terminal state: %w", serr))
+		}
+		if unchanged {
+			log.Debugf(logEmptyInboxAck, o.actorID, reminder.Name)
+			return todo.RunCompletedTrue, nil
+		}
+	}
+	o.settled = nil
+
 	var state *wfenginestate.State
+	fresh := o.state == nil
 	state, _, err = o.loadInternalState(ctx)
 	if err != nil {
 		// Treat load failures as recoverable so the reminder is retried.
@@ -78,7 +102,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		return c, cerr
 	}
 
-	state, emptyDone, emptyCompleted, emptyErr := o.handleEmptyInbox(ctx, reminder, state)
+	state, emptyDone, emptyCompleted, emptyErr := o.handleEmptyInbox(ctx, reminder, state, fresh)
 	if emptyDone {
 		return emptyCompleted, emptyErr
 	}
@@ -87,7 +111,7 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	for _, e := range state.Inbox {
 		if es := e.GetExecutionStarted(); es != nil {
 			esHistoryEvent = e
-			if esHistoryEvent.Router == nil {
+			if esHistoryEvent.GetRouter() == nil {
 				// Set the source app ID for cross-app routing in durabletask-go
 				esHistoryEvent.Router = &protos.TaskRouter{
 					SourceAppID: o.appID,
@@ -100,6 +124,25 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	state, startDone, startCompleted, startErr := o.classifyStartability(ctx, state, esHistoryEvent)
 	if startDone {
 		return startCompleted, startErr
+	}
+	run, term := ordering.Gate(reminder, state)
+	if term != nil {
+		if err = o.ordering.TerminateQueued(ctx, state, term); err != nil {
+			return todo.RunCompletedFalse, err
+		}
+		diag.DefaultWorkflowMonitoring.WorkflowExecutionEvent(ctx, esHistoryEvent.GetExecutionStarted().GetName(), executionStatusForRuntimeStatus(api.RUNTIME_STATUS_TERMINATED))
+		// Settled from what was just saved: the cache may be dropped by a
+		// failed read-back after the save.
+		if err = o.settleTerminal(ctx, state, runtimestate.NewWorkflowRuntimeState(o.actorID, state.CustomStatus, state.History), true); err != nil {
+			return todo.RunCompletedFalse, err
+		}
+		if o.fastPath || o.janitorAsserted.Load() {
+			o.deleteJanitor(ctx)
+		}
+		return todo.RunCompletedTrue, nil
+	}
+	if !run {
+		return todo.RunCompletedTrue, nil
 	}
 
 	// Take any held completions into this turn (WorkflowsFastPath):
@@ -131,17 +174,20 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			newEvents = append(newEvents, f.event)
 		}
 	}
+	newEvents = unscheduledLast(state.History, newEvents)
 	wi := &backend.WorkflowWorkItem{
 		InstanceID: api.InstanceID(rs.GetInstanceId()),
 		NewEvents:  newEvents,
 		RetryCount: -1, // TODO
 		State:      rs,
-		Properties: make(map[string]any, 1),
+		Properties: make(map[string]any, 3),
 	}
 
 	wi.IncomingHistory = state.IncomingHistory
 
-	workflowName := o.getExecutionStartedEvent(state).GetName()
+	started := o.getExecutionStartedEvent(state)
+	workflowName := started.GetName()
+	wi.Properties[todo.TurnPriorityProperty] = o.turnPriority(started)
 	if done, committed, perr := o.guardPayloadSize(ctx, state, rs, folded, workflowName); done {
 		foldedCommitted = committed
 		return todo.RunCompletedFalse, perr
@@ -150,8 +196,15 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	// will trigger this callback channel.
 	callback := make(chan bool, 1)
 	wi.Properties[todo.CallbackChannelProperty] = callback
-	// Setting diagnoseStatus to failed by default to record metrics for non-recoverable errors.
-	diagnoseStatus := diag.StatusFailed
+	// The backend answers the worker's completion call once this is settled:
+	// nil as soon as a save commits the turn, including a stall or a save
+	// followed by an error, and the turn's error on any other return.
+	durable := todo.NewDurable()
+	wi.Properties[todo.DurableProperty] = durable
+	defer func() { durable.Settle(cmp.Or(err, errTurnNotSaved)) }()
+	// A turn that returns before its save commits is retried, so it is recorded
+	// as recoverable. The terminal status is set only once the save commits.
+	diagnoseStatus := diag.StatusRecoverable
 	if rs != nil && runtimestate.IsCompleted(rs) {
 		// If workflow is already completed, set executionStatus to empty string
 		// which will skip recording metrics for this execution.
@@ -167,6 +220,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	// refired reminder reloads durable truth from the store. This avoids
 	// deep-cloning the entire history on every turn for a rollback that
 	// almost never happens.
+
+	// The work item ends with this turn: if the turn returns first, as when a
+	// placement round drains it because the workflow's key moved, the engine
+	// stops waiting for the worker's result and frees the work item's slot,
+	// rather than holding it until the worker's stream closes.
+	wi.Context = ctx
 
 	// TODO: @joshvanl remove.
 	err = o.scheduler(ctx, wi)
@@ -193,9 +252,15 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		// wi.State pointer before the context was cancelled. Drop the cache
 		// so the retry reloads from the store.
 		o.invalidateCachedState()
-		diagnoseStatus = diag.StatusRecoverable
 		return todo.RunCompletedFalse, ctx.Err()
 	case completed := <-callback:
+		if !completed && ctx.Err() != nil {
+			// The turn ended, so the engine abandoned its work item (see
+			// wi.Context), or aborted it as the turn ended: either way the
+			// turn's end, and the retry reloads from the store.
+			o.invalidateCachedState()
+			return todo.RunCompletedFalse, ctx.Err()
+		}
 		if !completed {
 			// The engine abandoned this work item (e.g. MaxContinueAsNewCount
 			// exceeded, or the execution result was lost). The engine's
@@ -265,8 +330,10 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 				// scheduleWorkflowStart: a reminder created first can fire on
 				// another host before the save commits, ack SUCCESS off the
 				// old state and be deleted, stranding the pending start.
-				if err = o.signAndSaveState(ctx, state); err != nil {
-					// signAndSaveState already invalidated the cache.
+				// The newest generation the worker's results produced is
+				// saved by this, so the worker is told they were.
+				if err = o.signAndSaveTurn(ctx, state, durable); err != nil {
+					// signAndSaveTurn already invalidated the cache.
 					return todo.RunCompletedFalse, err
 				}
 				// The CAN save persisted the effect of every consumed event,
@@ -297,7 +364,6 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 				// rstate. Drop the cache so the retry reloads from the store.
 				o.invalidateCachedState()
 			}
-			diagnoseStatus = diag.StatusRecoverable
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(todo.ErrExecutionAborted)
 		}
 	}
@@ -314,11 +380,11 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		}
 	}()
 
-	if err = o.handleStalled(ctx, state, rs); err != nil {
+	if err = o.handleStalled(ctx, state, rs, durable); err != nil {
 		return todo.RunCompletedFalse, err
 	}
 	compactPatches(rs)
-	o.stripUnmatchedResolutions(state, rs)
+	early := o.stripUnmatchedResolutions(state, rs)
 
 	// Reject a turn whose response provably came from a stale or duplicate
 	// completion delivery  BEFORE any side effect.
@@ -331,7 +397,6 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 			log.Warnf("Workflow actor '%s': rejecting turn whose response re-creates committed %s operation '%d' (stale completion delivery adopted across turns); retrying the turn", o.actorID, kind, id)
 			diag.DefaultWorkflowMonitoring.WorkflowLocalWake(ctx, diag.StatusStaleTurnRejected)
 			o.invalidateCachedState()
-			diagnoseStatus = diag.StatusRecoverable
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("turn response re-creates committed %s operation %d; stale completion delivery rejected", kind, id))
 		}
 	}
@@ -357,12 +422,10 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 		// Delete timer reminders for WaitForSingleEvent timers where the event has
 		// been received before the timer fired.
 		if err = o.deleteCancelledEventTimers(ctx, rs); err != nil {
-			diagnoseStatus = diag.StatusRecoverable
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 
-		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation); err != nil {
-			diagnoseStatus = diag.StatusRecoverable
+		if err = o.createTimers(ctx, rs.GetPendingTimers(), state.Generation, o.getExecutionStartedEvent(state).GetName()); err != nil {
 			return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 		}
 	}
@@ -372,6 +435,12 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	createWorkflows, oerr := o.classifyOutboundMessages(rs)
 	if oerr != nil {
 		return todo.RunCompletedTrue, oerr
+	}
+	for _, msg := range createWorkflows {
+		// A detached workflow has no parent and inherits nothing.
+		if es := msg.GetHistoryEvent().GetExecutionStarted(); es.GetParentInstance() != nil {
+			es.Priority = o.childStartPriority(rs.GetStartEvent())
+		}
 	}
 
 	if err = o.signOutgoingHistories(wi, createWorkflows); err != nil {
@@ -396,16 +465,14 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	dispatchErr := errors.Join(activityResult.Err, createResult.Err)
 	if dispatchErr != nil {
 		if errors.Is(dispatchErr, errPayloadSizeExceeded) {
-			return todo.RunCompletedFalse, o.stallWorkflow(ctx, state, rs,
+			return todo.RunCompletedFalse, o.stallWorkflow(ctx, state, rs, durable,
 				protos.StalledReason_PAYLOAD_SIZE_EXCEEDED, dispatchErr.Error())
 		}
 		if len(state.History) == 0 && (hasRemoteTasks(pendingTasks) || hasRemoteMessages(createWorkflows)) {
 			cacheSettled = true
-			diagnoseStatus = diag.StatusRecoverable
-			return todo.RunCompletedFalse, o.savePartialDispatch(ctx, state, rs, activityResult, createResult, dispatchErr)
+			return todo.RunCompletedFalse, o.savePartialDispatch(ctx, state, rs, durable, activityResult, createResult, dispatchErr)
 		}
 
-		diagnoseStatus = diag.StatusRecoverable
 		return todo.RunCompletedFalse, wferrors.NewRecoverable(dispatchErr)
 	}
 
@@ -419,11 +486,17 @@ func (o *orchestrator) runWorkflow(ctx context.Context, reminder *actorapi.Remin
 	}
 	state.ApplyRuntimeStateChanges(rs)
 	state.ClearInbox()
+	for _, e := range early {
+		state.AddToInbox(e)
+	}
 	if !wasCompleted && runtimestate.IsCompleted(rs) && o.getExecutionStartedEvent(state).GetParentInstance() != nil {
 		state.SetParentNotifyPending(true)
 	}
 
-	err = o.signAndSaveState(ctx, state)
+	if err = holdOrFailTurnSaveForTest(ctx); err != nil {
+		return todo.RunCompletedFalse, err
+	}
+	err = o.signAndSaveTurn(ctx, state, durable)
 	cacheSettled = true
 	if err != nil {
 		return todo.RunCompletedFalse, err
@@ -570,6 +643,14 @@ func (o *orchestrator) injectCascadeTerminateEvent(reminder *actorapi.Reminder, 
 	if cascadeEvent.GetExecutionTerminated() == nil {
 		return true, todo.RunCompletedTrue, fmt.Errorf("workflow actor '%s': cascade-terminate reminder contains non-ExecutionTerminated event type %T", o.actorID, cascadeEvent.GetEventType())
 	}
+	// Only a child workflow is terminated by its parent, and this reminder
+	// only comes from a parent on this app. An instance recorded as a child in
+	// another workflow's history without being one (a rerun copies child IDs
+	// its caller chose) is left alone.
+	if parent := o.getExecutionStartedEvent(state).GetParentInstance(); parent == nil || cmp.Or(parent.GetAppID(), o.appID) != o.appID {
+		log.Warnf("Workflow actor '%s': dropping cascade-terminate reminder: not a child workflow of this app", o.actorID)
+		return true, todo.RunCompletedTrue, nil
+	}
 	cascadeEvent.Timestamp = timestamppb.Now()
 	state.Inbox = append(state.Inbox, &cascadeEvent)
 	return false, todo.RunCompletedFalse, nil
@@ -578,7 +659,7 @@ func (o *orchestrator) injectCascadeTerminateEvent(reminder *actorapi.Reminder, 
 // handleEmptyInbox covers a fire with nothing to process: reload in case the
 // cache trails a peer, then settle a terminal instance and ack. Returns the
 // possibly reloaded state.
-func (o *orchestrator) handleEmptyInbox(ctx context.Context, reminder *actorapi.Reminder, state *wfenginestate.State) (*wfenginestate.State, bool, todo.RunCompleted, error) {
+func (o *orchestrator) handleEmptyInbox(ctx context.Context, reminder *actorapi.Reminder, state *wfenginestate.State, fresh bool) (*wfenginestate.State, bool, todo.RunCompleted, error) {
 	if len(state.Inbox) == 0 && len(o.foldPending) == 0 {
 		// The in-memory cache may be stale: during a placement cluster failure
 		// daprds will roll over the actor, so a peer host may have written a new
@@ -590,15 +671,32 @@ func (o *orchestrator) handleEmptyInbox(ctx context.Context, reminder *actorapi.
 		// instance-ID reuse the store may already hold the new generation's
 		// pending start, and acking off the stale cache would delete its
 		// reminder.
-		o.invalidateCachedState()
-		var lerr error
-		state, _, lerr = o.loadInternalState(ctx)
-		if lerr != nil {
-			return state, true, todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to reload state on empty-inbox path: %w", lerr))
+		// The reload reads every history row, and a fan-out leaves about one
+		// already-drained wake-up per activity, so it runs only when the
+		// cache cannot be shown current: a state this turn loaded is, and so
+		// is a cached running one the store's metadata row agrees with. A
+		// terminal cache always reloads: settling it reads what the row does
+		// not cover (the parent-notify row a peer may have set, and the
+		// completion time of an instance recreated after a purge restarted
+		// its generation).
+		current := fresh
+		if !current && !runtimestate.IsCompleted(o.rstate) {
+			var cerr error
+			if current, cerr = o.cachedInboxCurrent(ctx, state); cerr != nil {
+				return state, true, todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to confirm the cached state on empty-inbox path: %w", cerr))
+			}
 		}
-		if state == nil {
-			log.Warnf("No workflow state found for actor '%s' after reload, terminating execution", o.actorID)
-			return state, true, todo.RunCompletedTrue, nil
+		if !current {
+			o.invalidateCachedState()
+			var lerr error
+			state, _, lerr = o.loadInternalState(ctx)
+			if lerr != nil {
+				return state, true, todo.RunCompletedFalse, wferrors.NewRecoverable(fmt.Errorf("failed to reload state on empty-inbox path: %w", lerr))
+			}
+			if state == nil {
+				log.Warnf("No workflow state found for actor '%s' after reload, terminating execution", o.actorID)
+				return state, true, todo.RunCompletedTrue, nil
+			}
 		}
 	}
 
@@ -617,13 +715,27 @@ func (o *orchestrator) handleEmptyInbox(ctx context.Context, reminder *actorapi.
 		rst := o.rstate
 		completed := runtimestate.IsCompleted(rst)
 		if completed {
+			owed := state.ParentNotifyPending || state.OrderingDoneOwed()
 			// A failure nacks the driving reminder; any driver other than the
 			// dedicated retry reminder also arms it.
 			if serr := o.settleTerminal(ctx, state, rst, reminder.Name != reminderNameParentNotify); serr != nil {
 				return state, true, todo.RunCompletedFalse, serr
 			}
+			// A terminal cache always reloads above, so this state was read
+			// whole this turn. A re-sent notification saved, and the refreshed
+			// ETag may be a peer's: leave that to the next wake-up's reload.
+			// The first row is cloned so the record does not pin the load's
+			// buffers.
+			if etag := state.MetadataETag(); !owed && etag != nil && len(state.RawHistory) > 0 {
+				o.settled = &settledTerminal{
+					etag:          *etag,
+					generation:    state.Generation,
+					historyLength: uint64(len(state.History)),
+					firstRow:      bytes.Clone(state.RawHistory[0]),
+				}
+			}
 		}
-		log.Debugf("Workflow actor '%s': ignoring run request for reminder '%s' because the workflow inbox is empty", o.actorID, reminder.Name)
+		log.Debugf(logEmptyInboxAck, o.actorID, reminder.Name)
 		if o.fastPath && !completed {
 			// Returning RunCompletedTrue deactivates the actor, and a
 			// concurrent fold submit can append a held completion the moment
@@ -678,8 +790,9 @@ func (o *orchestrator) classifyStartability(ctx context.Context, state *wfengine
 // savePartialDispatch commits a first turn whose remote dispatches partly
 // failed: dispatched events stay in history, failed ones are withheld, and
 // the inbox is kept so the existing reminder retries. The caller owns the
-// cache-settled and diagnostic bookkeeping its deferred closures read.
-func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState, activityResult, createResult messages.DispatchResult, dispatchErr error) error {
+// cache-settled and diagnostic bookkeeping its deferred closures read. The
+// turn is saved, so turn is settled as saved although an error is returned.
+func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState, turn *todo.Durable, activityResult, createResult messages.DispatchResult, dispatchErr error) error {
 	// Save state without the events that failed to dispatch so the
 	// workflow transitions to RUNNING. Successfully dispatched items
 	// keep their events in history so they are not re-dispatched on
@@ -694,7 +807,7 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	// ApplyRuntimeStateChanges. This works because ApplyRuntimeStateChanges
 	// reads rs.NewEvents by reference (via GetNewEvents()) and appends
 	// directly to state.History. It does not copy or retain the slice.
-	origNewEvents := rs.NewEvents
+	origNewEvents := rs.GetNewEvents()
 	filtered := origNewEvents[:0:0]
 	for _, e := range origNewEvents {
 		if isDispatchableEvent(e) {
@@ -707,7 +820,7 @@ func (o *orchestrator) savePartialDispatch(ctx context.Context, state *wfengines
 	rs.NewEvents = filtered
 	state.ApplyRuntimeStateChanges(rs)
 	rs.NewEvents = origNewEvents
-	if saveErr := o.signAndSaveState(ctx, state); saveErr != nil {
+	if saveErr := o.signAndSaveTurn(ctx, state, turn); saveErr != nil {
 		return saveErr
 	}
 	o.reapEscalatedCompletions(state)
@@ -743,7 +856,7 @@ func (o *orchestrator) guardPayloadSize(ctx context.Context, state *wfenginestat
 		}
 		committed = true
 	}
-	return true, committed, o.stallWorkflow(ctx, state, rs, reason, description)
+	return true, committed, o.stallWorkflow(ctx, state, rs, nil, reason, description)
 }
 
 // executionStatusForRuntimeStatus maps a terminal workflow runtime status to
@@ -811,8 +924,9 @@ const retentionReminderName = "retention"
 // settleTerminal runs what a completed instance owes after its terminal
 // commit, idempotently, so every driver (the terminal turn, an empty-inbox
 // fire, the janitor) leaves the same state behind: the pending parent
-// notification, the retention reminder and the recursive terminate. rst is
-// read before the re-send, whose save may drop the cached runtime state.
+// notification, the ordering key's release, the retention reminder and the
+// recursive terminate. rst is read before the re-send, whose save may drop
+// the cached runtime state.
 func (o *orchestrator) settleTerminal(ctx context.Context, state *wfenginestate.State, rst *protos.WorkflowRuntimeState, arm bool) error {
 	status := runtimestate.RuntimeStatus(rst)
 	completedAt, err := runtimestate.CompletedTime(rst)
@@ -823,11 +937,15 @@ func (o *orchestrator) settleTerminal(ctx context.Context, state *wfenginestate.
 	}
 	// Retention and the cascade first: an unreachable parent must not hold
 	// them back, and both are idempotent re-asserts.
-	if err = o.handleRetention(ctx, status, completedAt); err != nil {
+	if err = o.handleRetention(ctx, state, status, completedAt); err != nil {
 		return wferrors.NewRecoverable(fmt.Errorf("failed to (re)create the retention reminder: %w", err))
 	}
 	if err = o.terminateChildren(ctx, state); err != nil {
 		return wferrors.NewRecoverable(fmt.Errorf("failed to (re)deliver the recursive terminate to children: %w", err))
+	}
+	// Before the parent: an unreachable parent must not hold the key.
+	if err = o.ordering.Deliver(ctx, state, arm); err != nil {
+		return err
 	}
 	if state.ParentNotifyPending {
 		return o.resendParentNotification(ctx, state, arm)
@@ -835,33 +953,95 @@ func (o *orchestrator) settleTerminal(ctx context.Context, state *wfenginestate.
 	return nil
 }
 
-func (o *orchestrator) handleRetention(ctx context.Context, status protos.OrchestrationStatus, completedAt time.Time) error {
-	if o.retentionPolicy == nil {
+// handleRetention (re)creates the retention reminder at the deadline recorded
+// when the run completed (decideRetention), so a policy reloaded since does
+// not move it, nor drop it when the policy was removed. A run with no
+// recorded decision (completed by an older binary, or while no policy was
+// loaded) resolves the policy loaded now.
+func (o *orchestrator) handleRetention(ctx context.Context, state *wfenginestate.State, status protos.OrchestrationStatus, completedAt time.Time) error {
+	started := o.getExecutionStartedEvent(state)
+	name := started.GetName()
+	deadline, decided := state.RetentionDeadline()
+	if !decided {
+		if o.retentionPolicy == nil {
+			return nil
+		}
+		if dueTime := o.retentionDueTime(name, status); dueTime != nil {
+			deadline = new(completedAt.Add(*dueTime))
+		}
+	}
+	if deadline == nil {
+		if o.retentionPolicy == nil {
+			return nil
+		}
+		// Only a reused ID (Reset bumps the generation) can hold a previous
+		// run's reminder, which would purge this run at that run's deadline.
+		// A failed delete is returned so the settle is retried: the reminder
+		// left behind would otherwise fire for this run.
+		if state.Generation > 1 {
+			err := o.reminders.Delete(ctx, &actorapi.DeleteReminderRequest{
+				Name:      retentionReminderName,
+				ActorType: o.retentionActorType,
+				ActorID:   o.actorID,
+			})
+			if grpcstatus.Code(err) != codes.NotFound {
+				return err
+			}
+		}
 		return nil
 	}
 
-	var dueTime *time.Duration
-	switch {
-	case o.retentionPolicy.Completed != nil &&
-		status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED:
-		dueTime = o.retentionPolicy.Completed
-	case o.retentionPolicy.Terminated != nil &&
-		status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED:
-		dueTime = o.retentionPolicy.Terminated
-	case o.retentionPolicy.Failed != nil &&
-		status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED:
-		dueTime = o.retentionPolicy.Failed
-	case o.retentionPolicy.AnyTerminal != nil:
-		dueTime = o.retentionPolicy.AnyTerminal
-	}
-
-	if dueTime == nil {
-		return nil
-	}
-
-	log.Debugf("Workflow actor '%s': setting retention reminder for status '%s' with due time '%v'", o.actorID, status.String(), dueTime)
-	_, err := o.createRetentionReminder(ctx, retentionReminderName, completedAt.Add(*dueTime))
+	log.Debugf("Workflow actor '%s': setting retention reminder for workflow '%s' with status '%s' due at '%v'", o.actorID, name, status.String(), *deadline)
+	_, err := o.createRetentionReminder(ctx, retentionReminderName, started.GetWorkflowInstance().GetExecutionId().GetValue(), *deadline)
 	return err
+}
+
+// decideRetention records, in the save that commits a run's completion, when
+// that run's state is purged, from the policy loaded now. Every later settle
+// re-creates the retention reminder from this decision. Nothing is recorded
+// while no policy is loaded.
+func (o *orchestrator) decideRetention(state *wfenginestate.State) {
+	if o.retentionPolicy == nil || !state.CommitsCompletion() {
+		return
+	}
+	completed := state.History[len(state.History)-1]
+	dueTime := o.retentionDueTime(o.getExecutionStartedEvent(state).GetName(), completed.GetExecutionCompleted().GetWorkflowStatus())
+	if dueTime == nil {
+		state.SetRetention(nil)
+		return
+	}
+	state.SetRetention(new(completed.GetTimestamp().AsTime().Add(*dueTime)))
+}
+
+// retentionDueTime resolves the loaded policy's TTL for a run of the named
+// workflow that ended with status, most specific first. Nil when the run is
+// kept.
+func (o *orchestrator) retentionDueTime(name string, status protos.OrchestrationStatus) *time.Duration {
+	entry := o.retentionPolicy.Workflow(name)
+	if entry != nil && entry.RetainForever {
+		return nil
+	}
+	if dueTime := retentionTTL(entry.Policy(), status); dueTime != nil {
+		return dueTime
+	}
+	return retentionTTL(o.retentionPolicy, status)
+}
+
+// retentionTTL returns the policy's TTL for a terminal status: the
+// status-specific value if set, otherwise anyTerminal. Nil if neither is set.
+func retentionTTL(p *config.WorkflowStateRetentionPolicy, status protos.OrchestrationStatus) *time.Duration {
+	if p == nil {
+		return nil
+	}
+	switch {
+	case p.Completed != nil && status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED:
+		return p.Completed
+	case p.Terminated != nil && status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED:
+		return p.Terminated
+	case p.Failed != nil && status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED:
+		return p.Failed
+	}
+	return p.AnyTerminal
 }
 
 // staleTurnDuplicate reports whether rs.NewEvents re-creates an operation
@@ -905,27 +1085,30 @@ func staleTurnDuplicate(state *wfenginestate.State, rs *backend.WorkflowRuntimeS
 	return "", 0, false
 }
 
-// stripUnmatchedResolutions removes from rs.NewEvents any task or child
-// workflow resolution event that resolves nothing: no matching TaskScheduled
-// or ChildWorkflowInstanceCreated with the same event ID exists in persisted
-// history or among this execution's new events. The app-side SDK silently
-// ignores such events, so without this they would be persisted into history
-// with no effect, where they poison dedup.IsDuplicateCompletion for a later
-// operation that legitimately reuses the same event ID (the ID sequence resets
-// on ContinueAsNew, so a straggler completion from an abandoned
-// previous-generation child collides with the current generation's
-// operations). Timer events are not stripped: stale timer firings are already
-// rejected by the generation check on the timer reminder path.
-func (o *orchestrator) stripUnmatchedResolutions(state *wfenginestate.State, rs *backend.WorkflowRuntimeState) {
-	scheduledTaskIDs := make(map[int32]struct{})
-	createdChildIDs := make(map[int32]struct{})
+// stripUnmatchedResolutions removes from rs.NewEvents any resolution that
+// resolves nothing: an activity result, timer firing or child workflow result
+// with no matching TaskScheduled, TimerCreated or ChildWorkflowInstanceCreated
+// in persisted history or among this execution's new events. The app-side
+// SDK ignores such events, so without this they would be persisted into
+// history with no effect, where they poison dedup for a later operation that
+// legitimately reuses the same event ID.
+//
+// It returns early: the removed activity and child workflow results that may
+// still be consumed, to be kept in the inbox for a later turn. A turn dispatches its activities,
+// creates its timers and starts its child workflows before it saves, so when
+// that save fails a resolution can arrive before the event that schedules it
+// is saved, and the workflow may schedule the step again only in a later
+// turn. A resolution is dropped instead once it can never be consumed: the
+// workflow completed or continued as new, or this generation has already
+// passed the event ID it resolves, the rule admission applies (activityDrop).
+// A straggler from a previous generation is dropped at admission by the
+// execution ID it carries back.
+func (o *orchestrator) stripUnmatchedResolutions(state *wfenginestate.State, rs *backend.WorkflowRuntimeState) (early []*backend.HistoryEvent) {
+	scheduled := make(map[scheduling]struct{})
 	index := func(events []*backend.HistoryEvent) {
 		for _, e := range events {
-			switch {
-			case e.GetTaskScheduled() != nil:
-				scheduledTaskIDs[e.GetEventId()] = struct{}{}
-			case e.GetChildWorkflowInstanceCreated() != nil:
-				createdChildIDs[e.GetEventId()] = struct{}{}
+			if k, ok := schedules(e); ok {
+				scheduled[k] = struct{}{}
 			}
 		}
 	}
@@ -933,43 +1116,184 @@ func (o *orchestrator) stripUnmatchedResolutions(state *wfenginestate.State, rs 
 	index(rs.GetNewEvents())
 
 	matched := func(e *backend.HistoryEvent) bool {
-		switch {
-		case e.GetTaskCompleted() != nil:
-			_, ok := scheduledTaskIDs[e.GetTaskCompleted().GetTaskScheduledId()]
-			return ok
-		case e.GetTaskFailed() != nil:
-			_, ok := scheduledTaskIDs[e.GetTaskFailed().GetTaskScheduledId()]
-			return ok
-		case e.GetChildWorkflowInstanceCompleted() != nil:
-			_, ok := createdChildIDs[e.GetChildWorkflowInstanceCompleted().GetTaskScheduledId()]
-			return ok
-		case e.GetChildWorkflowInstanceFailed() != nil:
-			_, ok := createdChildIDs[e.GetChildWorkflowInstanceFailed().GetTaskScheduledId()]
-			return ok
-		default:
+		k, ok := resolves(e)
+		if !ok {
 			return true
 		}
+		_, found := scheduled[k]
+		return found
 	}
 
 	events := rs.GetNewEvents()
-	for _, e := range events {
-		if matched(e) {
+	if !slices.ContainsFunc(events, func(e *backend.HistoryEvent) bool { return !matched(e) }) {
+		return nil
+	}
+	keep := !runtimestate.IsCompleted(rs) && !rs.GetContinuedAsNew()
+	// Rebuild into a fresh backing array so callers holding the original
+	// slice are unaffected.
+	filtered := make([]*backend.HistoryEvent, 0, len(events)-1)
+	for _, ev := range events {
+		if matched(ev) {
+			filtered = append(filtered, ev)
 			continue
 		}
+		k, _ := resolves(ev)
+		if ev.GetTimerFired() != nil {
+			// A timer firing has no inbox row to keep: its durable home is
+			// the timer's reminder. The timer is not recorded as fired, so
+			// when the workflow creates it again it gets a new reminder,
+			// which fires at once.
+			log.Warnf("Workflow actor '%s': dropping the firing of timer %d, which the workflow has not created; it fires again when the workflow creates it", o.actorID, k.id)
+			continue
+		}
+		if keep && !passedID(state.History, k.id) && !passedID(events, k.id) {
+			log.Warnf("Workflow actor '%s': keeping the resolution of %s %d in the inbox until the workflow schedules it", o.actorID, k.kind, k.id)
+			early = append(early, ev)
+			continue
+		}
+		log.Warnf("Workflow actor '%s': discarding resolution event %T that matches no operation scheduled in persisted history or in this execution (stale event from a previous generation?)", o.actorID, ev.GetEventType())
+	}
+	rs.NewEvents = filtered
+	return early
+}
 
-		// At least one orphan: rebuild into a fresh backing array so callers
-		// holding the original slice are unaffected.
-		filtered := make([]*backend.HistoryEvent, 0, len(events)-1)
-		for _, ev := range events {
-			if !matched(ev) {
-				log.Warnf("Workflow actor '%s': discarding resolution event %T that matches no operation scheduled in persisted history or in this execution (stale event from a previous generation?)", o.actorID, ev.GetEventType())
+// unscheduledLast returns events with the resolutions whose step history has
+// not scheduled moved to the end, keeping the order within each group. A
+// worker replays new events in order, and a worker that does not buffer an
+// early resolution ignores one whose step does not exist yet; handed after
+// the events that lead the workflow to schedule the step, it resolves the
+// step in the same turn.
+func unscheduledLast(history, events []*backend.HistoryEvent) []*backend.HistoryEvent {
+	var scheduled map[scheduling]struct{}
+	unscheduled := func(e *backend.HistoryEvent) bool {
+		k, ok := resolves(e)
+		if !ok {
+			return false
+		}
+		if scheduled == nil {
+			scheduled = make(map[scheduling]struct{})
+			for _, h := range history {
+				if hk, isScheduling := schedules(h); isScheduling {
+					scheduled[hk] = struct{}{}
+				}
+			}
+		}
+		_, found := scheduled[k]
+		return !found
+	}
+	i := slices.IndexFunc(events, unscheduled)
+	if i < 0 {
+		return events
+	}
+	out := make([]*backend.HistoryEvent, 0, len(events))
+	out = append(out, events[:i]...)
+	var last []*backend.HistoryEvent
+	for _, e := range events[i:] {
+		if unscheduled(e) {
+			last = append(last, e)
+			continue
+		}
+		out = append(out, e)
+	}
+	return append(out, last...)
+}
+
+// onlyUnscheduled reports whether every event in events is a resolution whose
+// step history has not scheduled. A turn only keeps such events in the inbox
+// again, so an inbox holding nothing else gives a turn nothing to consume.
+func onlyUnscheduled(history, events []*backend.HistoryEvent) bool {
+	for _, e := range events {
+		k, ok := resolves(e)
+		if !ok || slices.ContainsFunc(history, func(h *backend.HistoryEvent) bool {
+			hk, isScheduling := schedules(h)
+			return isScheduling && hk == k
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolutionsAfterScheduling returns history with each activity result,
+// timer firing or child workflow result that precedes the event scheduling
+// its step moved to just after that event. A worker that does not buffer an
+// early resolution ignores one replayed before the workflow has scheduled
+// the step, so a history persisted in that shape (release 1.17 could persist
+// a completion ahead of the event that led the workflow to schedule the
+// step) would never resolve it. Only the replayed view is reordered; the
+// persisted rows are untouched. A resolution of a step the history never
+// schedules stays where it is. The slice is returned as is when nothing has
+// to move.
+func resolutionsAfterScheduling(history []*backend.HistoryEvent) []*backend.HistoryEvent {
+	var at map[scheduling]int
+	var out []*backend.HistoryEvent
+	var moved map[int][]*backend.HistoryEvent
+	for i, e := range history {
+		if k, ok := resolves(e); ok {
+			if at == nil {
+				at = make(map[scheduling]int)
+				for j, h := range history {
+					if sk, isScheduling := schedules(h); isScheduling {
+						at[sk] = j
+					}
+				}
+			}
+			if j, found := at[k]; found && j > i {
+				if out == nil {
+					out = append(make([]*backend.HistoryEvent, 0, len(history)), history[:i]...)
+					moved = make(map[int][]*backend.HistoryEvent)
+				}
+				moved[j] = append(moved[j], e)
 				continue
 			}
-			filtered = append(filtered, ev)
 		}
-		rs.NewEvents = filtered
-		return
+		if out != nil {
+			out = append(append(out, e), moved[i]...)
+		}
 	}
+	if out == nil {
+		return history
+	}
+	return out
+}
+
+// scheduling names a step of a workflow by its kind and the event ID of the
+// history event that scheduled it.
+type scheduling struct {
+	kind string
+	id   int32
+}
+
+// schedules returns the step e schedules, if e is a TaskScheduled,
+// TimerCreated or ChildWorkflowInstanceCreated.
+func schedules(e *backend.HistoryEvent) (scheduling, bool) {
+	switch {
+	case e.GetTaskScheduled() != nil:
+		return scheduling{"task", e.GetEventId()}, true
+	case e.GetTimerCreated() != nil:
+		return scheduling{"timer", e.GetEventId()}, true
+	case e.GetChildWorkflowInstanceCreated() != nil:
+		return scheduling{"child workflow", e.GetEventId()}, true
+	}
+	return scheduling{}, false
+}
+
+// resolves returns the step e resolves, if e is an activity result, a timer
+// firing or a child workflow result.
+func resolves(e *backend.HistoryEvent) (scheduling, bool) {
+	switch {
+	case e.GetTaskCompleted() != nil:
+		return scheduling{"task", e.GetTaskCompleted().GetTaskScheduledId()}, true
+	case e.GetTaskFailed() != nil:
+		return scheduling{"task", e.GetTaskFailed().GetTaskScheduledId()}, true
+	case e.GetTimerFired() != nil:
+		return scheduling{"timer", e.GetTimerFired().GetTimerId()}, true
+	case e.GetChildWorkflowInstanceCompleted() != nil:
+		return scheduling{"child workflow", e.GetChildWorkflowInstanceCompleted().GetTaskScheduledId()}, true
+	case e.GetChildWorkflowInstanceFailed() != nil:
+		return scheduling{"child workflow", e.GetChildWorkflowInstanceFailed().GetTaskScheduledId()}, true
+	}
+	return scheduling{}, false
 }
 
 // filterValidInboxEvents returns inbox events that pass validation. Result
@@ -1092,10 +1416,20 @@ func (o *orchestrator) failUnstartableWorkflow(ctx context.Context, state *wfeng
 		return todo.RunCompletedFalse, err
 	}
 	diag.DefaultWorkflowMonitoring.WorkflowLocalWake(ctx, diag.StatusUnstartableFailed)
-	if err := o.handleRetention(ctx, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, time.Now()); err != nil {
+	if err := o.handleRetention(ctx, state, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, time.Now()); err != nil {
 		return todo.RunCompletedFalse, wferrors.NewRecoverable(err)
 	}
 	return todo.RunCompletedTrue, nil
+}
+
+// generationExecutionID is the execution ID pinGenerationExecutionID gives
+// generation, continued as new from state's execution.
+func (o *orchestrator) generationExecutionID(state *wfenginestate.State, generation uint64) string {
+	seed := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
+	if seed == "" {
+		seed = o.actorID
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%s/%d", seed, generation)).String()
 }
 
 // pinGenerationExecutionID gives the generation the engine just started a
@@ -1110,11 +1444,7 @@ func (o *orchestrator) failUnstartableWorkflow(ctx context.Context, state *wfeng
 // and recreate starts a new chain, since its first generation carries a fresh
 // ID.
 func (o *orchestrator) pinGenerationExecutionID(state *wfenginestate.State, rs *backend.WorkflowRuntimeState) {
-	seed := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
-	if seed == "" {
-		seed = o.actorID
-	}
-	id := uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%s/%d", seed, state.Generation)).String()
+	id := o.generationExecutionID(state, state.Generation)
 	for _, e := range rs.GetNewEvents() {
 		if es := e.GetExecutionStarted(); es.GetWorkflowInstance() != nil {
 			es.WorkflowInstance.ExecutionId = wrapperspb.String(id)

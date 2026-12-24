@@ -24,6 +24,7 @@ import (
 
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/durabletask-go/backend"
 	"github.com/dapr/durabletask-go/client"
 )
 
@@ -40,7 +41,7 @@ func WaitForRuntimeStatus(t *testing.T, ctx context.Context, client *client.Task
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		md, err := client.FetchWorkflowMetadata(ctx, id)
 		require.NoError(c, err)
-		require.Equal(c, status.String(), md.RuntimeStatus.String())
+		require.Equal(c, status.String(), md.GetRuntimeStatus().String())
 	}, 20*time.Second, 10*time.Millisecond)
 }
 
@@ -48,11 +49,11 @@ func GetLastHistoryEventOfType[T any](t *testing.T, ctx context.Context, client 
 	t.Helper()
 	hist, err := client.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
-	for i := len(hist.Events) - 1; i >= 0; i-- {
-		t := hist.Events[i].GetEventType()
+	for i := len(hist.GetEvents()) - 1; i >= 0; i-- {
+		t := hist.GetEvents()[i].GetEventType()
 		_, ok := t.(any).(*T)
 		if ok {
-			return hist.Events[i]
+			return hist.GetEvents()[i]
 		}
 	}
 	return nil
@@ -63,7 +64,7 @@ func CountHistoryEventsOfType[T any](t *testing.T, ctx context.Context, client *
 	hist, err := client.GetInstanceHistory(ctx, id)
 	require.NoError(t, err)
 	count := 0
-	for _, event := range hist.Events {
+	for _, event := range hist.GetEvents() {
 		_, ok := event.GetEventType().(any).(*T)
 		if ok {
 			count++
@@ -87,6 +88,17 @@ func ChildCompletions(t *testing.T, ctx context.Context, client *client.TaskHubG
 		}
 	}
 	return completed, failed
+}
+
+// WaitForCompleted waits for the instance to complete, asserts that it
+// reached COMPLETED, and returns its metadata.
+func WaitForCompleted(t *testing.T, ctx context.Context, client *client.TaskHubGrpcClient, id api.InstanceID) *backend.WorkflowMetadata {
+	t.Helper()
+
+	meta, err := client.WaitForWorkflowCompletion(ctx, id)
+	require.NoError(t, err, id)
+	assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, meta.GetRuntimeStatus(), id)
+	return meta
 }
 
 // WaitForAllCompleted waits for every instance to reach COMPLETED and fails
@@ -114,5 +126,6 @@ func WaitForAllCompleted(t *testing.T, ctx context.Context, client *client.TaskH
 	}
 	wg.Wait()
 
+	require.NoError(t, ctx.Err(), "suite context expired while waiting for completions")
 	assert.Empty(t, failed, "%d of %d instances did not complete", len(failed), len(ids))
 }

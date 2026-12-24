@@ -22,29 +22,30 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 	"github.com/dapr/durabletask-go/backend/runtimestate"
 )
 
-func (o *orchestrator) handleStalled(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState) error {
+func (o *orchestrator) handleStalled(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState, turn *todo.Durable) error {
 	for _, msg := range rs.GetPendingMessages() {
 		if executionStalledEvent := msg.GetHistoryEvent().GetExecutionStalled(); executionStalledEvent != nil {
-			return o.stallWorkflow(ctx, state, rs, executionStalledEvent.GetReason(), executionStalledEvent.GetDescription())
+			return o.stallWorkflow(ctx, state, rs, turn, executionStalledEvent.GetReason(), executionStalledEvent.GetDescription())
 		}
 	}
 
 	patchMismatch, patchMismatchDescription := o.hasPatchMismatch(rs)
 	if patchMismatch {
-		return o.stallWorkflow(ctx, state, rs, protos.StalledReason_PATCH_MISMATCH, patchMismatchDescription)
+		return o.stallWorkflow(ctx, state, rs, turn, protos.StalledReason_PATCH_MISMATCH, patchMismatchDescription)
 	}
 	return nil
 }
 
 func (o *orchestrator) hasPatchMismatch(rs *backend.WorkflowRuntimeState) (bool, string) {
-	historyPatches := collectAllPatches(rs.OldEvents)
-	currentPatches := getLastPatches(rs.NewEvents)
+	historyPatches := collectAllPatches(rs.GetOldEvents())
+	currentPatches := getLastPatches(rs.GetNewEvents())
 	if len(historyPatches) == 0 {
 		return false, ""
 	}
@@ -60,17 +61,21 @@ func (o *orchestrator) hasPatchMismatch(rs *backend.WorkflowRuntimeState) (bool,
 		strings.Join(currentPatches, ", "))
 }
 
-func (o *orchestrator) stallWorkflow(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState, reason protos.StalledReason, description string) error {
+// stallWorkflow saves the stall and holds the turn until ctx ends or the
+// stall is released. The stall is the turn's outcome, so turn, the Durable
+// of the worker's result when there is one, is settled as saved before the
+// hold: the worker is answered at once rather than when the hold ends.
+func (o *orchestrator) stallWorkflow(ctx context.Context, state *wfenginestate.State, rs *backend.WorkflowRuntimeState, turn *todo.Durable, reason protos.StalledReason, description string) error {
 	rs.CompletedEvent = nil
 	rs.CompletedTime = nil
 
-	hasFilteredNewEvents := len(rs.NewEvents) > 0
+	hasFilteredNewEvents := len(rs.GetNewEvents()) > 0
 	rs.NewEvents = []*protos.HistoryEvent{}
 
 	hasStalledEvent := false
 	var lastStalledEvent *protos.ExecutionStalledEvent
-	if n := len(rs.OldEvents); n > 0 {
-		lastStalledEvent = rs.OldEvents[n-1].GetExecutionStalled()
+	if n := len(rs.GetOldEvents()); n > 0 {
+		lastStalledEvent = rs.GetOldEvents()[n-1].GetExecutionStalled()
 	}
 	if lastStalledEvent == nil || lastStalledEvent.GetDescription() != description {
 		hasStalledEvent = true
@@ -87,10 +92,13 @@ func (o *orchestrator) stallWorkflow(ctx context.Context, state *wfenginestate.S
 	}
 	if hasFilteredNewEvents || hasStalledEvent {
 		state.ApplyRuntimeStateChanges(rs)
-		err := o.signAndSaveState(ctx, state)
+		err := o.signAndSaveTurn(ctx, state, turn)
 		if err != nil {
 			return err
 		}
+	}
+	if turn != nil {
+		turn.Settle(nil)
 	}
 	log.Infof("Workflow actor '%s': workflow is stalled; holding execution until context is canceled", o.actorID)
 
@@ -133,11 +141,11 @@ func getLastPatches(events []*protos.HistoryEvent) []string {
 }
 
 func compactPatches(rs *backend.WorkflowRuntimeState) {
-	for _, e := range rs.NewEvents {
+	for _, e := range rs.GetNewEvents() {
 		if os := e.GetWorkflowStarted(); os != nil {
 			if v := os.GetVersion(); v != nil && len(v.GetPatches()) > 0 {
 				existingPatchCounts := make(map[string]int)
-				for _, oldEvent := range rs.OldEvents {
+				for _, oldEvent := range rs.GetOldEvents() {
 					if oldOS := oldEvent.GetWorkflowStarted(); oldOS != nil {
 						if oldV := oldOS.GetVersion(); oldV != nil {
 							for _, p := range oldV.GetPatches() {

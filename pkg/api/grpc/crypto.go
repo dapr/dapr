@@ -131,11 +131,13 @@ func (a *api) DecryptAlpha1(stream runtimev1pb.Dapr_DecryptAlpha1Server) (err er
 func (a *api) cryptoProcessStream(stream grpc.ServerStream, reqProto runtimev1pb.CryptoRequests, opts any) (err error) {
 	// Create a pipe to send the data to encrypt
 	inReader, inWriter := io.Pipe()
+	// If this method returns early, unblock the goroutine below, which may be waiting to write to the pipe
+	defer inReader.Close()
 
 	ctx := stream.Context()
 
 	// Process the data coming from the stream
-	a.wg.Go(func() {
+	if gerr := a.goUnlessClosed(func() {
 		var (
 			readSeq   uint64
 			expectSeq uint64
@@ -185,12 +187,14 @@ func (a *api) cryptoProcessStream(stream grpc.ServerStream, reqProto runtimev1pb
 				return
 			}
 		}
-	})
+	}); gerr != nil {
+		return gerr
+	}
 
 	// Start the encryption or decryption
 	// Errors here are synchronous and can be returned to the user right away
 	var (
-		out      io.Reader
+		out      io.ReadCloser
 		resProto runtimev1pb.CryptoResponses
 	)
 	switch o := opts.(type) {
@@ -209,6 +213,8 @@ func (a *api) cryptoProcessStream(stream grpc.ServerStream, reqProto runtimev1pb
 		a.logger.Debug(err)
 		return err
 	}
+	// If this method returns before reading everything, for example because the client went away, stop the goroutine that produces the output
+	defer out.Close()
 
 	// Get a buffer from the pool
 	buf := encv1.BufPool.Get().(*[]byte)
@@ -276,12 +282,14 @@ func (a *api) cryptoGetFirstChunk(stream grpc.ServerStream, reqProto any) error 
 	defer cancel()
 
 	firstMsgCh := make(chan error, 1)
-	a.wg.Go(func() {
+	if gerr := a.goUnlessClosed(func() {
 		select {
 		case firstMsgCh <- stream.RecvMsg(reqProto):
 		case <-firstChunkCtx.Done():
 		}
-	})
+	}); gerr != nil {
+		return gerr
+	}
 
 	select {
 	case <-firstChunkCtx.Done():

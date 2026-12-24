@@ -21,8 +21,6 @@ import (
 	// Blank import for the embed package.
 	_ "embed"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
-
 	contribCrypto "github.com/dapr/components-contrib/crypto"
 )
 
@@ -40,14 +38,14 @@ var (
 
 type FakeSubtleCrypto struct{}
 
-func (c FakeSubtleCrypto) GetKey(ctx context.Context, keyName string) (pubKey jwk.Key, err error) {
+func (c FakeSubtleCrypto) GetKey(ctx context.Context, keyName string) (pubKey contribCrypto.JWK, err error) {
 	switch keyName {
 	case "good-key":
-		return jwk.ParseKey(rsaPubJWK)
+		return contribCrypto.ParseJWK(rsaPubJWK)
 	case "error-key":
 		return nil, errors.New("error occurs with error-key")
 	case "with-name":
-		pubKey, _ = jwk.ParseKey(rsaPubJWK)
+		pubKey, _ = contribCrypto.ParseJWK(rsaPubJWK)
 		pubKey = contribCrypto.NewKey(pubKey, "my-name-is-giovanni-giorgio", nil, nil)
 		return
 	}
@@ -80,7 +78,7 @@ func (c FakeSubtleCrypto) Decrypt(ctx context.Context, ciphertext []byte, algori
 	return
 }
 
-func (c FakeSubtleCrypto) WrapKey(ctx context.Context, plaintextKey jwk.Key, algorithm string, keyName string, nonce []byte, associatedData []byte) (wrappedKey []byte, tag []byte, err error) {
+func (c FakeSubtleCrypto) WrapKey(ctx context.Context, plaintextKey contribCrypto.JWK, algorithm string, keyName string, nonce []byte, associatedData []byte) (wrappedKey []byte, tag []byte, err error) {
 	// Doesn't actually do any encryption
 	switch keyName {
 	case "good-notag":
@@ -91,20 +89,20 @@ func (c FakeSubtleCrypto) WrapKey(ctx context.Context, plaintextKey jwk.Key, alg
 	case "error":
 		err = errors.New("simulated error")
 	case "aes-passthrough":
-		err = plaintextKey.Raw(&wrappedKey)
+		err = contribCrypto.ExportJWK(plaintextKey, &wrappedKey)
 	}
 	return
 }
 
-func (c FakeSubtleCrypto) UnwrapKey(ctx context.Context, wrappedKey []byte, algorithm string, keyName string, nonce []byte, tag []byte, associatedData []byte) (plaintextKey jwk.Key, err error) {
+func (c FakeSubtleCrypto) UnwrapKey(ctx context.Context, wrappedKey []byte, algorithm string, keyName string, nonce []byte, tag []byte, associatedData []byte) (plaintextKey contribCrypto.JWK, err error) {
 	// Doesn't actually do any encryption
 	switch keyName {
 	case "good", "good-notag", "good-tag":
-		return jwk.FromRaw(oneHundredTwentyEightBits)
+		return contribCrypto.ImportJWK(oneHundredTwentyEightBits)
 	case "error":
 		err = errors.New("simulated error")
 	case "aes-passthrough":
-		return jwk.FromRaw(wrappedKey)
+		return contribCrypto.ImportJWK(wrappedKey)
 	}
 	return
 }
@@ -156,7 +154,7 @@ type FailingSubtleCrypto struct {
 	Failure Failure
 }
 
-func (c FailingSubtleCrypto) GetKey(ctx context.Context, keyName string) (pubKey jwk.Key, err error) {
+func (c FailingSubtleCrypto) GetKey(ctx context.Context, keyName string) (pubKey contribCrypto.JWK, err error) {
 	err = c.Failure.PerformFailure(keyName)
 	if err != nil {
 		return
@@ -183,7 +181,7 @@ func (c FailingSubtleCrypto) Decrypt(ctx context.Context, ciphertext []byte, alg
 	return c.FakeSubtleCrypto.Decrypt(ctx, ciphertext, algorithm, keyName, nonce, tag, associatedData)
 }
 
-func (c FailingSubtleCrypto) WrapKey(ctx context.Context, plaintextKey jwk.Key, algorithm string, keyName string, nonce []byte, associatedData []byte) (wrappedKey []byte, tag []byte, err error) {
+func (c FailingSubtleCrypto) WrapKey(ctx context.Context, plaintextKey contribCrypto.JWK, algorithm string, keyName string, nonce []byte, associatedData []byte) (wrappedKey []byte, tag []byte, err error) {
 	err = c.Failure.PerformFailure(algorithm)
 	if err != nil {
 		return
@@ -192,7 +190,7 @@ func (c FailingSubtleCrypto) WrapKey(ctx context.Context, plaintextKey jwk.Key, 
 	return c.FakeSubtleCrypto.WrapKey(ctx, plaintextKey, algorithm, keyName, nonce, associatedData)
 }
 
-func (c FailingSubtleCrypto) UnwrapKey(ctx context.Context, wrappedKey []byte, algorithm string, keyName string, nonce []byte, tag []byte, associatedData []byte) (plaintextKey jwk.Key, err error) {
+func (c FailingSubtleCrypto) UnwrapKey(ctx context.Context, wrappedKey []byte, algorithm string, keyName string, nonce []byte, tag []byte, associatedData []byte) (plaintextKey contribCrypto.JWK, err error) {
 	err = c.Failure.PerformFailure(algorithm)
 	if err != nil {
 		return

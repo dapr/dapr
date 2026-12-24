@@ -16,10 +16,13 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,10 +31,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	core "k8s.io/client-go/testing"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	configapi "github.com/dapr/dapr/pkg/apis/configuration/v1alpha1"
+	"github.com/dapr/dapr/pkg/healthz"
 	sentryv1pb "github.com/dapr/dapr/pkg/proto/sentry/v1"
 	"github.com/dapr/dapr/pkg/sentry/server/images"
 )
@@ -59,11 +64,13 @@ func TestValidate(t *testing.T) {
 		config  *configapi.Configuration
 
 		sentryAudience string
+		uncachedPod    *corev1.Pod
 
-		expTD     spiffeid.TrustDomain
-		expAud    []string
-		expErr    bool
-		expImages []images.ContainerImage
+		expTD           spiffeid.TrustDomain
+		expAud          []string
+		expErr          bool
+		expImages       []images.ContainerImage
+		expUncachedGets int
 	}{
 		"if pod in different namespace, expect error": {
 			sentryAudience: "spiffe://cluster.local/ns/dapr-test/dapr-sentry",
@@ -108,8 +115,9 @@ func TestValidate(t *testing.T) {
 					},
 				},
 			},
-			expErr: true,
-			expTD:  spiffeid.TrustDomain{},
+			expErr:          true,
+			expTD:           spiffeid.TrustDomain{},
+			expUncachedGets: 1,
 		},
 
 		"if config in different namespace, expect error": {
@@ -155,8 +163,9 @@ func TestValidate(t *testing.T) {
 					},
 				},
 			},
-			expErr: true,
-			expTD:  spiffeid.TrustDomain{},
+			expErr:          true,
+			expTD:           spiffeid.TrustDomain{},
+			expUncachedGets: 1,
 		},
 
 		"is missing app-id and app-id is the same as the pod name, expect no error": {
@@ -1050,8 +1059,9 @@ func TestValidate(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{ServiceAccountName: "my-sa"},
 			},
-			expErr: true,
-			expTD:  spiffeid.TrustDomain{},
+			expErr:          true,
+			expTD:           spiffeid.TrustDomain{},
+			expUncachedGets: 1,
 		},
 		"if app ID is 64 characters long don't error": {
 			sentryAudience: "spiffe://cluster.local/ns/dapr-test/dapr-sentry",
@@ -1267,6 +1277,60 @@ func TestValidate(t *testing.T) {
 			expTD:  spiffeid.RequireTrustDomainFromString("example.test.dapr.io"),
 			expAud: []string{"custom-audience-1", "custom-audience-2"},
 		},
+		"pod cache miss falls back to the uncached client": {
+			sentryAudience: "spiffe://cluster.local/ns/dapr-test/dapr-sentry",
+			reactor: func(t *testing.T) core.ReactionFunc {
+				return func(action core.Action) (bool, runtime.Object, error) {
+					return true, &kauthapi.TokenReview{Status: kauthapi.TokenReviewStatus{
+						Authenticated: true,
+						User: kauthapi.UserInfo{
+							Username: "system:serviceaccount:my-ns:my-sa",
+						},
+					}}, nil
+				}
+			},
+			req: &sentryv1pb.SignCertificateRequest{
+				CertificateSigningRequest: []byte("csr"),
+				Namespace:                 "my-ns",
+				Token:                     newToken(t, "my-ns", "my-pod"),
+				TrustDomain:               "example.test.dapr.io",
+				Id:                        "my-app-id",
+			},
+			uncachedPod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "my-pod",
+					Namespace: "my-ns",
+					Annotations: map[string]string{
+						"dapr.io/app-id": "my-app-id",
+					},
+				},
+				Spec: corev1.PodSpec{ServiceAccountName: "my-sa"},
+			},
+			expUncachedGets: 1,
+			expTD:           spiffeid.RequireTrustDomainFromString("public"),
+		},
+		"pod missing from cache and API returns an error": {
+			sentryAudience: "spiffe://cluster.local/ns/dapr-test/dapr-sentry",
+			reactor: func(t *testing.T) core.ReactionFunc {
+				return func(action core.Action) (bool, runtime.Object, error) {
+					return true, &kauthapi.TokenReview{Status: kauthapi.TokenReviewStatus{
+						Authenticated: true,
+						User: kauthapi.UserInfo{
+							Username: "system:serviceaccount:my-ns:my-sa",
+						},
+					}}, nil
+				}
+			},
+			req: &sentryv1pb.SignCertificateRequest{
+				CertificateSigningRequest: []byte("csr"),
+				Namespace:                 "my-ns",
+				Token:                     newToken(t, "my-ns", "my-pod"),
+				TrustDomain:               "example.test.dapr.io",
+				Id:                        "my-app-id",
+			},
+			expUncachedGets: 1,
+			expErr:          true,
+		},
 		"valid request returns the pod's container images": {
 			sentryAudience: "spiffe://cluster.local/ns/dapr-test/dapr-sentry",
 			reactor: func(t *testing.T) core.ReactionFunc {
@@ -1324,8 +1388,17 @@ func TestValidate(t *testing.T) {
 				kobjs = append(kobjs, test.pod)
 			}
 
-			kubeCl := kubefake.NewSimpleClientset(kobjs...)
+			kubeObjs := append([]runtime.Object(nil), kobjs...)
+			if test.uncachedPod != nil {
+				kubeObjs = append(kubeObjs, test.uncachedPod)
+			}
+			kubeCl := kubefake.NewSimpleClientset(kubeObjs...)
 			kubeCl.PrependReactor("create", "tokenreviews", test.reactor(t))
+			uncachedGets := 0
+			kubeCl.PrependReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				uncachedGets++
+				return false, nil, nil
+			})
 			scheme := runtime.NewScheme()
 			require.NoError(t, configapi.AddToScheme(scheme))
 			require.NoError(t, corev1.AddToScheme(scheme))
@@ -1338,6 +1411,7 @@ func TestValidate(t *testing.T) {
 			k := &kubernetes{
 				auth:           kubeCl.AuthenticationV1(),
 				client:         client,
+				pods:           kubeCl.CoreV1(),
 				controlPlaneNS: "dapr-test",
 				controlPlaneTD: sentryID.TrustDomain(),
 				sentryAudience: test.sentryAudience,
@@ -1348,6 +1422,7 @@ func TestValidate(t *testing.T) {
 			assert.Equal(t, test.expErr, err != nil, "%v", err)
 			assert.Equal(t, test.expTD, res.TrustDomain, "%v", res.TrustDomain)
 			assert.Equal(t, test.expImages, res.ContainerImages)
+			assert.Equal(t, test.expUncachedGets, uncachedGets)
 		})
 	}
 }
@@ -1501,4 +1576,44 @@ func Test_isControlPlaneService(t *testing.T) {
 			assert.Equal(t, test.exp, isControlPlaneService(test.name))
 		})
 	}
+}
+
+func Test_New(t *testing.T) {
+	t.Run("token review and pod clients should not be rate limited", func(t *testing.T) {
+		// The cache's REST mapper discovers the Pod resource on construction.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api":
+				assert.NoError(t, json.NewEncoder(w).Encode(metav1.APIVersions{Versions: []string{"v1"}}))
+			case "/api/v1":
+				assert.NoError(t, json.NewEncoder(w).Encode(metav1.APIResourceList{
+					GroupVersion: "v1",
+					APIResources: []metav1.APIResource{{Name: "pods", Namespaced: true, Kind: "Pod"}},
+				}))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		val, err := New(Options{
+			RestConfig:     &rest.Config{Host: srv.URL},
+			SentryID:       spiffeid.RequireFromString("spiffe://example.test/ns/dapr-system/dapr-sentry"),
+			ControlPlaneNS: "dapr-system",
+			Healthz:        healthz.New(),
+		})
+		require.NoError(t, err)
+		k, ok := val.(*kubernetes)
+		require.True(t, ok)
+
+		for name, rc := range map[string]rest.Interface{
+			"auth": k.auth.RESTClient(),
+			"pods": k.pods.RESTClient(),
+		} {
+			limiter := rc.(*rest.RESTClient).GetRateLimiter()
+			require.NotNil(t, limiter, name)
+			assert.InDelta(t, float32(math.MaxFloat32), limiter.QPS(), 0, name)
+		}
+	})
 }

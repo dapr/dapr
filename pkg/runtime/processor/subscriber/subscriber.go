@@ -53,6 +53,9 @@ type Options struct {
 	Adapter                         rtpubsub.Adapter
 	AdapterStreamer                 rtpubsub.AdapterStreamer
 	ProgrammaticSubscriptionEnabled bool
+	// DeadLetterErrorDetailsEnabled is true when the
+	// PubsubDeadLetterErrorDetails preview feature is enabled.
+	DeadLetterErrorDetailsEnabled bool
 }
 
 type Subscriber struct {
@@ -77,6 +80,7 @@ type Subscriber struct {
 	retryCtx                        map[string]context.Context
 	retryCancel                     map[string]context.CancelFunc
 	programmaticSubscriptionEnabled bool
+	deadLetterErrorDetailsEnabled   bool
 }
 
 type namedSubscription struct {
@@ -103,11 +107,15 @@ func New(opts Options) *Subscriber {
 		retryCtx:                        make(map[string]context.Context),
 		retryCancel:                     make(map[string]context.CancelFunc),
 		programmaticSubscriptionEnabled: opts.ProgrammaticSubscriptionEnabled,
+		deadLetterErrorDetailsEnabled:   opts.DeadLetterErrorDetailsEnabled,
 	}
 }
 
 func (s *Subscriber) Run(ctx context.Context) error {
 	<-ctx.Done()
+
+	s.lock.Lock()
+	defer s.lock.Unlock()
 	s.closed.Store(true)
 	s.cancelAllRetries()
 
@@ -242,6 +250,33 @@ func (s *Subscriber) ReloadDeclaredAppSubscription(name, pubsubName string) erro
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
+	sub, _ := s.compStore.GetDeclarativeSubscription(name)
+	return s.reloadDeclaredAppSubscription(name, pubsubName, sub)
+}
+
+// AddDeclaredAppSubscription starts the consumer of a declarative subscription
+// and only then writes the subscription to the compstore. The metadata API
+// lists the compstore, and a client may publish the moment it sees the
+// subscription there. Both steps run under the lock so StartAppSubscriptions
+// and ReloadPubSub, which start what the compstore lists, cannot miss it.
+func (s *Subscriber) AddDeclaredAppSubscription(comp *subapi.Subscription, sub rtpubsub.Subscription) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	err := s.reloadDeclaredAppSubscription(comp.Name, sub.PubsubName, &compstore.DeclarativeSubscription{
+		Comp:              comp,
+		NamedSubscription: &compstore.NamedSubscription{Name: new(comp.Name), Subscription: sub},
+	})
+	if err != nil {
+		return err
+	}
+
+	s.compStore.AddDeclarativeSubscription(comp, sub)
+
+	return nil
+}
+
+func (s *Subscriber) reloadDeclaredAppSubscription(name, pubsubName string, sub *compstore.DeclarativeSubscription) error {
 	if !s.appSubActive || s.closed.Load() {
 		return nil
 	}
@@ -257,16 +292,11 @@ func (s *Subscriber) ReloadDeclaredAppSubscription(name, pubsubName string) erro
 	}
 
 	ps, ok := s.compStore.GetPubSub(pubsubName)
-	if !ok {
+	if !ok || sub == nil {
 		return nil
 	}
 
-	sub, ok := s.compStore.GetDeclarativeSubscription(name)
-	if !ok {
-		return nil
-	}
-
-	if !rtpubsub.IsOperationAllowed(sub.Topic, ps, ps.ScopedSubscriptions) {
+	if !rtpubsub.IsSubscriptionAllowed(sub.Topic, sub.Metadata, ps) {
 		return nil
 	}
 
@@ -372,6 +402,12 @@ func (s *Subscriber) StartAppSubscriptions() error {
 }
 
 func (s *Subscriber) retrySubscription(pubsubName string, pubsub *rtpubsub.PubsubItem, sub *compstore.NamedSubscription) {
+	// A refusal does not change until the component is reloaded, which
+	// starts its subscriptions again.
+	if !rtpubsub.IsSubscriptionAllowed(sub.Topic, sub.Metadata, pubsub) {
+		return
+	}
+
 	s.lock.Lock()
 
 	ctx := s.retryCtx[pubsubName]
@@ -634,19 +670,20 @@ func (s *Subscriber) startSubscription(pubsub *rtpubsub.PubsubItem, comp *compst
 	}
 
 	return subscription.New(subscription.Options{
-		AppID:           s.appID,
-		Namespace:       s.namespace,
-		PubSubName:      comp.PubsubName,
-		Topic:           comp.Topic,
-		PubSub:          pubsub,
-		Resiliency:      s.resiliency,
-		TraceSpec:       s.tracingSpec,
-		Route:           comp.Subscription,
-		GRPC:            s.grpc,
-		Adapter:         s.adapter,
-		AdapterStreamer: streamer,
-		ConnectionID:    comp.ConnectionID,
-		Postman:         postman,
+		AppID:                         s.appID,
+		Namespace:                     s.namespace,
+		PubSubName:                    comp.PubsubName,
+		Topic:                         comp.Topic,
+		PubSub:                        pubsub,
+		Resiliency:                    s.resiliency,
+		TraceSpec:                     s.tracingSpec,
+		Route:                         comp.Subscription,
+		GRPC:                          s.grpc,
+		Adapter:                       s.adapter,
+		AdapterStreamer:               streamer,
+		ConnectionID:                  comp.ConnectionID,
+		Postman:                       postman,
+		DeadLetterErrorDetailsEnabled: s.deadLetterErrorDetailsEnabled,
 	})
 }
 

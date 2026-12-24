@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/baggage"
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -39,6 +40,7 @@ import (
 	"github.com/dapr/dapr/pkg/channel"
 	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
+	diagConsts "github.com/dapr/dapr/pkg/diagnostics/consts"
 	diagUtils "github.com/dapr/dapr/pkg/diagnostics/utils"
 	"github.com/dapr/dapr/pkg/messages"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
@@ -286,6 +288,10 @@ func (h *Channel) sendJob(ctx context.Context, name string, data *anypb.Any) (*i
 			}
 			if clientResp != nil {
 				defer clientResp.Body.Close()
+				if !validStatusCode(clientResp.StatusCode) {
+					handlerErr = fmt.Errorf("response has an invalid status code: %d", clientResp.StatusCode)
+					return
+				}
 				copyHeader(w.Header(), clientResp.Header)
 				// Capture Content-Length for metrics before removing it
 				// from forwarded headers, so that the upstream app's stale
@@ -407,7 +413,7 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 	// HTTP/1.1 is unaffected because TCP reads don't check the context.
 	reqCtx := ctx
 	var reqCancel context.CancelFunc
-	if _, ok := h.client.Transport.(*http2.Transport); ok {
+	if _, ok := h.client.Transport.(*http2.Transport); ok { //nolint:staticcheck
 		reqCtx, reqCancel = context.WithCancel(context.WithoutCancel(ctx))
 	}
 
@@ -489,6 +495,10 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 			}
 			if clientResp != nil {
 				defer clientResp.Body.Close()
+				if !validStatusCode(clientResp.StatusCode) {
+					handlerErr = fmt.Errorf("response has an invalid status code: %d", clientResp.StatusCode)
+					return
+				}
 				statusOK := clientResp.StatusCode >= 200 && clientResp.StatusCode < 300
 				if isSse && req.HTTPResponseWriter() != nil && statusOK {
 					callerResponseWriter := req.HTTPResponseWriter()
@@ -542,8 +552,11 @@ func (h *Channel) invokeMethodV1(ctx context.Context, req *invokev1.InvokeMethod
 		return nil, handlerErr
 	}
 
+	// A nil response means the handler streamed the SSE body straight into
+	// the caller's response writer. Without one the handler wrote a regular
+	// response to the recorder, which is returned like any other.
 	statusOK := rw.StatusCode() >= 200 && rw.StatusCode() < 300
-	if isSse && statusOK {
+	if isSse && req.HTTPResponseWriter() != nil && statusOK {
 		pr.Close()
 		return nil, nil
 	}
@@ -659,6 +672,9 @@ func (h *Channel) constructRequest(ctx context.Context, req *invokev1.InvokeMeth
 	if ts != "" {
 		channelReq.Header.Set("tracestate", ts)
 	}
+	if b := baggage.FromContext(ctx); b.Len() > 0 {
+		channelReq.Header.Set(diagConsts.BaggageHeader, b.String())
+	}
 
 	if h.appHeaderToken != "" {
 		channelReq.Header.Set(securityConsts.APITokenHeader, h.appHeaderToken)
@@ -715,4 +731,11 @@ func copyHeader(dst http.Header, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
+}
+
+// validStatusCode reports whether code can be written to a response. The Go
+// HTTP client accepts any three digit code from the server, and any integer
+// over HTTP/2, but WriteHeader panics outside this range.
+func validStatusCode(code int) bool {
+	return code >= 100 && code <= 999
 }

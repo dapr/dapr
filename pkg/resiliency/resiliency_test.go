@@ -759,3 +759,63 @@ func concurrentPolicyExec(t *testing.T, policyDefFn func(idx int) *PolicyDefinit
 	}
 	wg.Wait()
 }
+
+func TestCircuitBreakerCachesConcurrentTargetAndDefault(t *testing.T) {
+	config := &resiliencyV1alpha.Resiliency{
+		Spec: resiliencyV1alpha.ResiliencySpec{
+			Policies: resiliencyV1alpha.Policies{
+				CircuitBreakers: map[string]resiliencyV1alpha.CircuitBreaker{
+					"testCB": {
+						Trip:        "consecutiveFailures > 1",
+						MaxRequests: 1,
+						Timeout:     "60s",
+					},
+					fmt.Sprintf(string(DefaultCircuitBreakerTemplate), ""): {
+						Trip:        "consecutiveFailures > 1",
+						MaxRequests: 1,
+						Timeout:     "60s",
+					},
+				},
+			},
+			Targets: resiliencyV1alpha.Targets{
+				Apps: map[string]resiliencyV1alpha.EndpointPolicyNames{
+					"testApp": {
+						CircuitBreaker: "testCB",
+					},
+				},
+				Actors: map[string]resiliencyV1alpha.ActorPolicyNames{
+					"testActor": {
+						CircuitBreaker:      "testCB",
+						CircuitBreakerScope: "type",
+					},
+				},
+			},
+		},
+	}
+
+	r := FromConfigurations(log, config)
+
+	// Policies for a targeted app/actor type read the circuit breaker caches
+	// while the default policy for any other app/actor type adds to them.
+	wg := sync.WaitGroup{}
+	for i := range 50 {
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			assert.NotNil(t, r.EndpointPolicy("testApp", "localhost").cb)
+		}()
+		go func() {
+			defer wg.Done()
+			assert.NotNil(t, r.EndpointPolicy(fmt.Sprintf("noMatchingTarget-%d", i), "localhost").cb)
+		}()
+		go func() {
+			defer wg.Done()
+			assert.NotNil(t, r.ActorPreLockPolicy("testActor", "actorID").cb)
+		}()
+		go func() {
+			defer wg.Done()
+			assert.NotNil(t, r.ActorPreLockPolicy(fmt.Sprintf("noMatchingActor-%d", i), "actorID").cb)
+		}()
+	}
+	wg.Wait()
+}

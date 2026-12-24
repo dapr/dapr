@@ -58,29 +58,52 @@ func (c *Clients) Disable() {
 	close(c.disabled)
 }
 
-// Reload dials the new address set and atomically swaps it in. It never
-// blocks on borrowers of the previous generation: the old connections are
-// closed asynchronously, which aborts any RPCs still hung against dead
-// schedulers. On dial failure the current (working) generation is preserved.
+// Reload swaps in the new address set atomically. The connection to an
+// address that stays is kept, with the calls in flight on it: aborting a
+// ScheduleJob the scheduler goes on to commit makes the caller schedule the
+// same work again. Only new addresses are dialed. Reload never blocks on
+// borrowers of the previous generation: the connections to the addresses that
+// left are closed asynchronously, which aborts any RPCs still hung against
+// dead schedulers. On dial failure the current (working) generation is
+// preserved.
+//
+// Reload must not be called concurrently: it reads the current generation
+// before it swaps in the new one, so two calls would take over connections
+// of the same generation, and one could close a connection the other kept.
+// Only WatchHosts.Run calls it, from one goroutine.
 func (c *Clients) Reload(ctx context.Context, addresses []string) error {
+	c.lock.RLock()
+	old := c.gen
+	c.lock.RUnlock()
+
 	newGen := &generation{
-		clients:  make([]schedulerv1pb.SchedulerClient, 0, len(addresses)),
-		closeFns: make([]context.CancelFunc, 0, len(addresses)),
+		addresses: make([]string, 0, len(addresses)),
+		clients:   make([]schedulerv1pb.SchedulerClient, 0, len(addresses)),
+		closeFns:  make([]context.CancelFunc, 0, len(addresses)),
 	}
 
+	var dialed []context.CancelFunc
 	for _, address := range addresses {
+		if cl, closeFn, ok := old.get(address); ok {
+			log.Debugf("Keeping the connection to Scheduler at address: %s", address)
+			newGen.add(address, cl, closeFn)
+			continue
+		}
+
 		log.Debugf("Attempting to connect to Scheduler at address: %s", address)
 
 		cl, closeFn, err := client.New(ctx, address, c.security)
 		if err != nil {
-			newGen.close()
+			for _, fn := range dialed {
+				fn()
+			}
 			return errors.New("scheduler client not initialized for address " + address + ": " + err.Error())
 		}
 
 		log.Infof("Scheduler client initialized for address: %s", address)
 
-		newGen.clients = append(newGen.clients, cl)
-		newGen.closeFns = append(newGen.closeFns, closeFn)
+		newGen.add(address, cl, closeFn)
+		dialed = append(dialed, closeFn)
 	}
 
 	if len(newGen.clients) > 0 {
@@ -88,7 +111,6 @@ func (c *Clients) Reload(ctx context.Context, addresses []string) error {
 	}
 
 	c.lock.Lock()
-	old := c.gen
 	c.gen = newGen
 	c.currentAddrs = addresses
 
@@ -100,7 +122,7 @@ func (c *Clients) Reload(ctx context.Context, addresses []string) error {
 	c.lock.Unlock()
 
 	if old != nil {
-		go old.close()
+		go old.close(newGen)
 	}
 
 	return nil
