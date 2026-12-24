@@ -102,3 +102,14 @@ func TestResiliencyFunctions(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRetryConditionMatchRejectsOnlySeparators(t *testing.T) {
+	for _, matching := range []*resiliencyv1alpha.RetryMatching{
+		{HTTPStatusCodes: ","},
+		{HTTPStatusCodes: ",,,"},
+		{GRPCStatusCodes: ","},
+	} {
+		_, err := ParseRetryConditionMatch(matching)
+		require.Error(t, err)
+	}
+}
