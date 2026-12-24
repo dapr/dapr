@@ -26,7 +26,7 @@ import (
 	"time"
 
 	argov1alpha1 "github.com/argoproj/argo-rollouts/pkg/apis/rollouts/v1alpha1"
-	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -106,6 +106,13 @@ type operator struct {
 
 // NewOperator returns a new Dapr Operator.
 func NewOperator(ctx context.Context, opts Options) (Operator, error) {
+	// Without this controller-runtime prints a "log.SetLogger(...) was never
+	// called" stack trace. Set it first, as creating a client also
+	// uses the logger. The manager uses it by default.
+	ctrl.SetLogger(funcr.New(func(prefix, args string) {
+		log.Debugf("controller-runtime: %s %s", prefix, args)
+	}, funcr.Options{}))
+
 	conf, err := ctrl.GetConfig()
 	if err != nil {
 		return nil, fmt.Errorf("unable to get controller runtime configuration, err: %s", err)
@@ -148,7 +155,6 @@ func NewOperator(ctx context.Context, opts Options) (Operator, error) {
 	}
 
 	mgr, err := ctrl.NewManager(conf, ctrl.Options{
-		Logger: logr.Discard(),
 		Scheme: scheme,
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Host: opts.WebhookServerListenAddress,

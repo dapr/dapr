@@ -21,7 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -91,6 +91,13 @@ func (c *Controller) setPlacementPresence(present bool) {
 }
 
 func New(opts Options) (*Controller, error) {
+	// Without this controller-runtime prints a "log.SetLogger(...) was never
+	// called" stack trace. Set it first, as creating a client also
+	// uses the logger. The manager uses it by default.
+	ctrl.SetLogger(funcr.New(func(prefix, args string) {
+		log.Debugf("controller-runtime: %s %s", prefix, args)
+	}, funcr.Options{}))
+
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		return nil, err
@@ -117,7 +124,6 @@ func New(opts Options) (*Controller, error) {
 	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Logger:                 logr.Discard(),
 		Scheme:                 scheme,
 		HealthProbeBindAddress: "0",
 		Metrics:                metricsserver.Options{BindAddress: "0"},
