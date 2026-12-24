@@ -187,5 +187,13 @@ func (o *Options) Validate() error {
 		return fmt.Errorf("invalid value for keepalive-timeout: value should be between %s and %s, got %s", keepAliveTimeoutMin, keepAliveTimeoutMax, o.KeepAliveTimeout)
 	}
 
+	if o.ReplicationFactor < 1 {
+		return fmt.Errorf("invalid value for replicationFactor: value should be at least 1, got %d", o.ReplicationFactor)
+	}
+
+	if o.DisseminateTimeout <= 0 {
+		return fmt.Errorf("invalid value for disseminate-timeout: value should be greater than 0, got %s", o.DisseminateTimeout)
+	}
+
 	return nil
 }
