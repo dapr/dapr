@@ -1603,7 +1603,18 @@ func (c *Configuration) validate() error {
 	if err := c.validateWorkflowSpec(); err != nil {
 		return err
 	}
+	if err := c.validateTracingSpec(); err != nil {
+		return err
+	}
 	return c.Spec.ActorsSpec.Validate()
+}
+
+func (c *Configuration) validateTracingSpec() error {
+	if c.Spec.TracingSpec != nil && c.Spec.TracingSpec.Otel != nil &&
+		c.Spec.TracingSpec.Otel.Timeout != nil && *c.Spec.TracingSpec.Otel.Timeout < 0 {
+		return errors.New("tracing otel timeout must not be negative")
+	}
+	return nil
 }
 
 // Validate the secrets configuration and sort to the allowed and denied lists if present.
