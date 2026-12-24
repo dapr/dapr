@@ -21,7 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -116,12 +116,13 @@ func New(opts Options) (*Controller, error) {
 		}
 	}
 
-	// logr.Discard() has a nil sink, so the manager falls back to the global
-	// controller-runtime logger. Set it to avoid the "log.SetLogger(...) was
-	// never called" stack trace on stderr.
-	ctrl.SetLogger(logr.Discard())
+	// Without this controller-runtime prints a "log.SetLogger(...) was never
+	// called" stack trace. The manager uses this logger by default.
+	ctrl.SetLogger(funcr.New(func(prefix, args string) {
+		log.Debugf("controller-runtime: %s %s", prefix, args)
+	}, funcr.Options{}))
+
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Logger:                 logr.Discard(),
 		Scheme:                 scheme,
 		HealthProbeBindAddress: "0",
 		Metrics:                metricsserver.Options{BindAddress: "0"},

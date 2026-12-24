@@ -26,7 +26,7 @@ import (
 	"time"
 
 	argov1alpha1 "github.com/argoproj/argo-rollouts/pkg/apis/rollouts/v1alpha1"
-	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -147,12 +147,13 @@ func NewOperator(ctx context.Context, opts Options) (Operator, error) {
 		return nil, fmt.Errorf("failed to build operator scheme: %w", err)
 	}
 
-	// logr.Discard() has a nil sink, so the manager falls back to the global
-	// controller-runtime logger. Set it to avoid the "log.SetLogger(...) was
-	// never called" stack trace on stderr.
-	ctrl.SetLogger(logr.Discard())
+	// Without this controller-runtime prints a "log.SetLogger(...) was never
+	// called" stack trace. The manager uses this logger by default.
+	ctrl.SetLogger(funcr.New(func(prefix, args string) {
+		log.Debugf("controller-runtime: %s %s", prefix, args)
+	}, funcr.Options{}))
+
 	mgr, err := ctrl.NewManager(conf, ctrl.Options{
-		Logger: logr.Discard(),
 		Scheme: scheme,
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Host: opts.WebhookServerListenAddress,
