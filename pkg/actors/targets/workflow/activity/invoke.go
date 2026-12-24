@@ -194,6 +194,8 @@ func (a *activity) handleReminder(ctx context.Context, reminder *actorapi.Remind
 	switch {
 	case errors.Is(err, actorerrors.ErrNoCapacity):
 		log.Debugf("%s: no free activity slot for pull delivery of '%s'; the scheduler queues it again", a.actorID, reminder.Name)
+	case errors.Is(err, errResultForOtherExecution):
+		log.Debugf("%s: the workflow dropped the result '%s' waited on as another execution's; the reminder runs it again", a.actorID, reminder.Name)
 	case errors.Is(err, context.Canceled):
 		log.Warnf("%s: received cancellation signal while waiting for activity execution '%s'", a.actorID, reminder.Name)
 	case errors.Is(err, context.DeadlineExceeded), wferrors.IsRecoverable(err):
