@@ -580,18 +580,19 @@ func (a *api) InvokeBinding(ctx context.Context, in *runtimev1pb.InvokeBindingRe
 	}
 	maps.Copy(req.Metadata, in.GetMetadata())
 
+	_, hasTraceparent := req.Metadata[diagConsts.TraceparentHeader]
+	_, hasTracestate := req.Metadata[diagConsts.TracestateHeader]
+
 	// this is for the http binding, so dont need grpc-trace-bin
 	span := diagUtils.SpanFromContext(ctx)
 	sc := span.SpanContext()
 	tp := diag.SpanContextToW3CString(sc)
-	if span != nil {
-		if _, ok := req.Metadata[diagConsts.TraceparentHeader]; !ok {
+	if span != nil && !hasTraceparent {
+		if !sc.Equal(otelTrace.SpanContext{}) {
 			req.Metadata[diagConsts.TraceparentHeader] = tp
 		}
-		if _, ok := req.Metadata[diagConsts.TracestateHeader]; !ok {
-			if sc.TraceState().Len() > 0 {
-				req.Metadata[diagConsts.TracestateHeader] = diag.TraceStateToW3CString(sc)
-			}
+		if !hasTracestate && sc.TraceState().Len() > 0 {
+			req.Metadata[diagConsts.TracestateHeader] = diag.TraceStateToW3CString(sc)
 		}
 	}
 
@@ -612,10 +613,17 @@ func (a *api) InvokeBinding(ctx context.Context, in *runtimev1pb.InvokeBindingRe
 			if strings.HasSuffix(key, "-bin") {
 				continue
 			}
+			if key == diagConsts.TraceparentHeader && hasTraceparent {
+				continue
+			}
+			if key == diagConsts.TracestateHeader && (hasTraceparent || hasTracestate) {
+				continue
+			}
 			sanitizedKey := invokev1.ReservedGRPCMetadataToDaprPrefixHeader(key)
-			// Not to overwrite the existing metadata
-			// But if the key is traceparent or tracestate, we allow overwrite the existing metadata.
-			if _, exist := req.Metadata[sanitizedKey]; !exist || (key == diagConsts.TraceparentHeader || key == diagConsts.TracestateHeader) {
+			// Not to overwrite the existing metadata, except for auto-populated
+			// trace context that the caller did not provide.
+			if _, exist := req.Metadata[sanitizedKey]; !exist ||
+				key == diagConsts.TraceparentHeader || key == diagConsts.TracestateHeader {
 				req.Metadata[sanitizedKey] = val[0]
 			}
 		}

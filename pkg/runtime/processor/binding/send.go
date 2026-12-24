@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
-	md "google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/dapr/components-contrib/bindings"
@@ -265,22 +264,22 @@ func (b *binding) sendBindingEventToApp(ctx context.Context, bindingName string,
 
 	spanName := "bindings/" + bindingName
 	spanContext := trace.SpanContext{}
+	hasIncomingTraceContext := false
 
 	// Check the grpc-trace-bin with fallback to traceparent.
-	validTraceparent := false
-
 	if val, ok := metadata[diagConsts.GRPCTraceContextKey]; ok {
 		if sc, ok := diagUtils.SpanContextFromBinary([]byte(val)); ok {
 			spanContext = sc
+			hasIncomingTraceContext = true
 		}
 	} else if val, ok := metadata[diagConsts.TraceparentHeader]; ok {
 		if sc, ok := diag.SpanContextFromW3CString(val); ok {
 			spanContext = sc
-			validTraceparent = true
+			hasIncomingTraceContext = true
 			// Only parse the tracestate if we've successfully parsed the traceparent.
 			if val, ok := metadata[diagConsts.TracestateHeader]; ok {
 				ts := diag.TraceStateFromW3CString(val)
-				spanContext.WithTraceState(*ts)
+				spanContext = spanContext.WithTraceState(*ts)
 			}
 		}
 	}
@@ -295,24 +294,12 @@ func (b *binding) sendBindingEventToApp(ctx context.Context, bindingName string,
 	}
 
 	if !b.isHTTP {
-		if span != nil {
+		if hasIncomingTraceContext {
+			// Preserve trace context supplied by the external system rather than
+			// replacing it with the sidecar's callback span.
+			ctx = diag.SpanContextToGRPCMetadata(ctx, spanContext)
+		} else if span != nil {
 			ctx = diag.SpanContextToGRPCMetadata(ctx, span.SpanContext())
-		}
-
-		// Add workaround to fallback on checking traceparent header.
-		// As grpc-trace-bin is not yet there in OpenTelemetry unlike OpenCensus, tracking issue https://github.com/open-telemetry/opentelemetry-specification/issues/639
-		// and grpc-dotnet client adheres to OpenTelemetry Spec which only supports http based traceparent header in gRPC path.
-		// TODO: Remove this workaround fix once grpc-dotnet supports grpc-trace-bin header. Tracking issue https://github.com/dapr/dapr/issues/1827.
-		if validTraceparent && span != nil {
-			spanContextHeaders := make(map[string]string, 2)
-
-			diag.SpanContextToHTTPHeaders(span.SpanContext(), func(key string, val string) {
-				spanContextHeaders[key] = val
-			})
-
-			for key, val := range spanContextHeaders {
-				ctx = md.AppendToOutgoingContext(ctx, key, val)
-			}
 		}
 
 		ctx = b.grpc.AddAppTokenToContext(ctx)
@@ -397,8 +384,15 @@ func (b *binding) sendBindingEventToApp(ctx context.Context, bindingName string,
 
 		defer req.Close()
 
+		appCtx := ctx
+		if hasIncomingTraceContext {
+			// The app channel injects trace headers from the context, so keep the
+			// incoming span context as the active one for the outbound request.
+			appCtx = trace.ContextWithSpanContext(ctx, spanContext)
+		}
+
 		respErr := errors.New("error sending binding event to application")
-		policyRunner := resiliency.NewRunnerWithOptions(ctx, policyDef,
+		policyRunner := resiliency.NewRunnerWithOptions(appCtx, policyDef,
 			resiliency.RunnerOpts[*invokev1.InvokeMethodResponse]{
 				Disposer: resiliency.DisposerCloser[*invokev1.InvokeMethodResponse],
 			},

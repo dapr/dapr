@@ -2799,6 +2799,17 @@ func TestInvokeBinding(t *testing.T) {
 	assert.NotContains(t, resp.GetMetadata(), "grpc-trace-bin")
 	assert.NotContains(t, resp.GetMetadata(), "dapr-grpc-trace-bin")
 	assert.NotContains(t, resp.GetMetadata(), "foo-bin")
+
+	callerTraceparent := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	callerTracestate := "vendor=caller"
+	resp, err = client.InvokeBinding(ctx, &runtimev1pb.InvokeBindingRequest{Metadata: map[string]string{
+		"traceparent": callerTraceparent,
+		"tracestate":  callerTracestate,
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, callerTraceparent, resp.GetMetadata()["traceparent"])
+	assert.Equal(t, callerTracestate, resp.GetMetadata()["tracestate"])
 }
 
 func TestTransactionStateStoreNotConfigured(t *testing.T) {
