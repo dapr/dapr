@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/dapr/dapr/pkg/injector/annotations"
@@ -348,11 +350,11 @@ func TestEnsureDaprServiceAbsent(t *testing.T) {
 	testDaprHandler := getTestDaprHandler()
 	testDaprHandler.Client = cli
 
-	err := testDaprHandler.ensureDaprServiceAbsent(
+	err := testDaprHandler.cleanupDaprServices(
 		t.Context(),
 		namespace,
 		&appsv1.Deployment{ObjectMeta: metaV1.ObjectMeta{Name: ownerName, Namespace: namespace, UID: ownerUID}},
-		appID,
+		"",
 	)
 	require.NoError(t, err)
 
@@ -416,6 +418,58 @@ func TestReconcileDeletesServiceWhenDaprDisabled(t *testing.T) {
 	require.NoError(t, err)
 
 	err = cli.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: companionService.Name}, &corev1.Service{})
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestReconcileAppIDChangeCreatesNewServiceBeforeRemovingOld(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+	deploymentWrapper := getDeployment("new-app", "true")
+	deployment := deploymentWrapper.GetObject().(*appsv1.Deployment)
+	deployment.Namespace = "test"
+	deployment.UID = types.UID("deployment-uid")
+	oldService := getDaprCompanionService("test", "old-app-dapr", "old-app", "Deployment", deployment.Name, deployment.UID)
+	otherService := getDaprCompanionService("test", "other-dapr", "other", "Deployment", "other-workload", types.UID("other-uid"))
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(deployment, oldService, otherService).Build()
+	handler := getTestDaprHandler()
+	handler.Client = cli
+	handler.Scheme = s
+	reconciler := &Reconciler{DaprHandler: handler, newWrapper: func() ObjectWrapper { return &DeploymentWrapper{} }}
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "test", Name: deployment.Name}})
+	require.NoError(t, err)
+	var newService corev1.Service
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: "test", Name: "new-app-dapr"}, &newService))
+	require.Equal(t, deployment.UID, newService.OwnerReferences[0].UID)
+	err = cli.Get(t.Context(), types.NamespacedName{Namespace: "test", Name: oldService.Name}, &corev1.Service{})
+	require.True(t, apierrors.IsNotFound(err))
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: "test", Name: otherService.Name}, &corev1.Service{}))
+}
+
+type failingServiceDeleteClient struct {
+	client.Client
+	failedName string
+}
+
+func (c *failingServiceDeleteClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if obj.GetName() == c.failedName {
+		return fmt.Errorf("injected delete failure")
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func TestCleanupAttemptsRemainingServicesAfterDeleteError(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(s))
+	workload := &appsv1.Deployment{ObjectMeta: metaV1.ObjectMeta{Name: "app", Namespace: "test", UID: types.UID("owner-uid")}}
+	first := getDaprCompanionService("test", "a-dapr", "a", "Deployment", workload.Name, workload.UID)
+	second := getDaprCompanionService("test", "b-dapr", "b", "Deployment", workload.Name, workload.UID)
+	base := fake.NewClientBuilder().WithScheme(s).WithObjects(first, second).Build()
+	handler := getTestDaprHandler()
+	handler.Client = &failingServiceDeleteClient{Client: base, failedName: first.Name}
+	err := handler.cleanupDaprServices(t.Context(), "test", workload, "")
+	require.ErrorContains(t, err, "injected delete failure")
+	require.NoError(t, base.Get(t.Context(), types.NamespacedName{Namespace: "test", Name: first.Name}, &corev1.Service{}))
+	err = base.Get(t.Context(), types.NamespacedName{Namespace: "test", Name: second.Name}, &corev1.Service{})
 	require.True(t, apierrors.IsNotFound(err))
 }
 

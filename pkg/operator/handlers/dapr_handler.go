@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	stdstrings "strings"
@@ -191,7 +192,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		} else {
 			expectedService = r.isAnnotatedForDapr(wrapper)
 			if !expectedService {
-				if err = r.ensureDaprServiceAbsent(ctx, req.Namespace, wrapper.GetObject(), r.getAppID(wrapper)); err != nil {
+				if err = r.cleanupDaprServices(ctx, req.Namespace, wrapper.GetObject(), ""); err != nil {
 					log.Errorf("failed to ensure dapr service absent, err: %v", err)
 					return ctrl.Result{Requeue: true}, err
 				}
@@ -203,6 +204,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		err := r.ensureDaprServicePresent(ctx, req.Namespace, wrapper)
 		if err != nil {
 			log.Errorf("failed to ensure dapr service present, err: %v", err)
+			return ctrl.Result{Requeue: true}, err
+		}
+		if err := r.cleanupDaprServices(ctx, req.Namespace, wrapper.GetObject(), r.daprServiceName(r.getAppID(wrapper))); err != nil {
+			log.Errorf("failed to remove old dapr services, err: %v", err)
 			return ctrl.Result{Requeue: true}, err
 		}
 	}
@@ -227,15 +232,19 @@ func (r *Reconciler) ownerKindForObject(workload client.Object) string {
 	}
 }
 
-// ensureDaprServiceAbsent removes Dapr companion Services owned by the workload.
-func (h *DaprHandler) ensureDaprServiceAbsent(ctx context.Context, namespace string, workload client.Object, appID string) error {
+// cleanupDaprServices removes companion Services owned by the workload, except the current one when enabled.
+func (h *DaprHandler) cleanupDaprServices(ctx context.Context, namespace string, workload client.Object, keepServiceName string) error {
 	var services corev1.ServiceList
 	if err := h.List(ctx, &services, client.InNamespace(namespace)); err != nil {
 		return err
 	}
 
+	var deleteErrors []error
 	for i := range services.Items {
 		service := &services.Items[i]
+		if service.Name == keepServiceName {
+			continue
+		}
 		owner := metaV1.GetControllerOf(service)
 		if owner == nil ||
 			!h.isReconciled(owner) ||
@@ -256,21 +265,18 @@ func (h *DaprHandler) ensureDaprServiceAbsent(ctx context.Context, namespace str
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			log.Errorf("unable to delete Dapr service, service: %s/%s, err: %s", namespace, service.Name, err)
-			return err
+			deleteErrors = append(deleteErrors, fmt.Errorf("unable to delete Dapr service %s/%s: %w", namespace, service.Name, err))
+			continue
 		}
 
 		deletedAppID := service.Annotations[annotations.KeyAppID]
-		if deletedAppID == "" {
-			deletedAppID = appID
-		}
 		if deletedAppID != "" {
 			monitoring.RecordServiceDeletedCount(deletedAppID)
 		}
 		log.Debugf("deleted service: %s/%s", namespace, service.Name)
 	}
 
-	return nil
+	return errors.Join(deleteErrors...)
 }
 
 func (h *DaprHandler) isDaprCompanionService(service *corev1.Service) bool {
