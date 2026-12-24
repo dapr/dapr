@@ -91,6 +91,13 @@ func (c *Controller) setPlacementPresence(present bool) {
 }
 
 func New(opts Options) (*Controller, error) {
+	// Without this controller-runtime prints a "log.SetLogger(...) was never
+	// called" stack trace. Set it first, as creating a client also
+	// uses the logger. The manager uses it by default.
+	ctrl.SetLogger(funcr.New(func(prefix, args string) {
+		log.Debugf("controller-runtime: %s %s", prefix, args)
+	}, funcr.Options{}))
+
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		return nil, err
@@ -115,12 +122,6 @@ func New(opts Options) (*Controller, error) {
 			return nil, err
 		}
 	}
-
-	// Without this controller-runtime prints a "log.SetLogger(...) was never
-	// called" stack trace. The manager uses this logger by default.
-	ctrl.SetLogger(funcr.New(func(prefix, args string) {
-		log.Debugf("controller-runtime: %s %s", prefix, args)
-	}, funcr.Options{}))
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,

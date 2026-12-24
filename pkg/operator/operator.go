@@ -106,6 +106,13 @@ type operator struct {
 
 // NewOperator returns a new Dapr Operator.
 func NewOperator(ctx context.Context, opts Options) (Operator, error) {
+	// Without this controller-runtime prints a "log.SetLogger(...) was never
+	// called" stack trace. Set it first, as creating a client also
+	// uses the logger. The manager uses it by default.
+	ctrl.SetLogger(funcr.New(func(prefix, args string) {
+		log.Debugf("controller-runtime: %s %s", prefix, args)
+	}, funcr.Options{}))
+
 	conf, err := ctrl.GetConfig()
 	if err != nil {
 		return nil, fmt.Errorf("unable to get controller runtime configuration, err: %s", err)
@@ -146,12 +153,6 @@ func NewOperator(ctx context.Context, opts Options) (Operator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build operator scheme: %w", err)
 	}
-
-	// Without this controller-runtime prints a "log.SetLogger(...) was never
-	// called" stack trace. The manager uses this logger by default.
-	ctrl.SetLogger(funcr.New(func(prefix, args string) {
-		log.Debugf("controller-runtime: %s %s", prefix, args)
-	}, funcr.Options{}))
 
 	mgr, err := ctrl.NewManager(conf, ctrl.Options{
 		Scheme: scheme,
