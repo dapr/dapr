@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -39,6 +42,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	"github.com/dapr/dapr/pkg/config"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
+	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	wfenginestate "github.com/dapr/dapr/pkg/runtime/wfengine/state"
 	staterrors "github.com/dapr/dapr/pkg/runtime/wfengine/state/errors"
@@ -1605,18 +1609,35 @@ func etagStore(t *testing.T, etag string, generation uint64, history, inbox []*b
 		rows[fmt.Sprintf("history-%06d", i)] = data
 	}
 
-	return statefake.New().
+	// The metadata and parent-notify rows are served by Get in a bulk read
+	// too, so a test overriding Get controls them on both paths. A bulk read
+	// counts as a history read unless it reads only those rows and the first
+	// history row, as the settled check does.
+	f := statefake.New()
+	return f.
 		WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
 			if req.Key == wfenginestate.MetadataKey {
 				return &actorapi.StateResponse{Data: meta, ETag: &etag}, nil
 			}
 			return &actorapi.StateResponse{}, nil
 		}).
-		WithGetBulkFn(func(_ context.Context, req *actorapi.GetBulkStateRequest, _ bool) (actorapi.BulkStateResponse, error) {
-			bulkGets.Add(1)
+		WithGetBulkFn(func(ctx context.Context, req *actorapi.GetBulkStateRequest, lock bool) (actorapi.BulkStateResponse, error) {
 			res := make(actorapi.BulkStateResponse, len(req.Keys))
+			history := false
 			for _, k := range req.Keys {
-				res[k] = actorapi.BulkStateEntry{Data: rows[k]}
+				if k != wfenginestate.MetadataKey && k != wfenginestate.ParentNotifyKey {
+					history = history || k != wfenginestate.HistoryKey(0)
+					res[k] = actorapi.BulkStateEntry{Data: rows[k]}
+					continue
+				}
+				r, err := f.Get(ctx, &actorapi.GetStateRequest{ActorType: req.ActorType, ActorID: req.ActorID, Key: k}, lock)
+				if err != nil {
+					return nil, err
+				}
+				res[k] = actorapi.BulkStateEntry{Data: r.Data, ETag: r.ETag}
+			}
+			if history {
+				bulkGets.Add(1)
 			}
 			return res, nil
 		})
@@ -1682,13 +1703,14 @@ func Test_runWorkflow_emptyInboxDrivesAPendingDurableEvent(t *testing.T) {
 	assert.Equal(t, "go", driven[0].GetEventRaised().GetName())
 }
 
-// Test_runWorkflow_emptyInboxReloadsATerminalCache verifies that a terminal
-// cache is reloaded on an empty-inbox wake-up even when the store's metadata
-// row matches it. Settling a terminal instance reads what the row does not
+// Test_runWorkflow_emptyInboxReloadsATerminalCache verifies that an
+// empty-inbox wake-up of a completed instance reads the stored state even when
+// the store's metadata row matches what the actor holds, a terminal cache or a
+// settled record. Settling a terminal instance reads what the row does not
 // cover: here the instance was purged and recreated, so its generation
 // restarted at 1, and it completed again with as many events under an ETag
 // the store reused. Retention must be armed from the stored completion, not
-// the cached one, which would purge the new execution early.
+// the held one, which would purge the new execution early or not at all.
 func Test_runWorkflow_emptyInboxReloadsATerminalCache(t *testing.T) {
 	t.Parallel()
 
@@ -1697,51 +1719,68 @@ func Test_runWorkflow_emptyInboxReloadsATerminalCache(t *testing.T) {
 	storedHistory := terminalHistory(instanceID)
 	cachedAt := time.Now().Add(-time.Hour).UTC()
 	storedAt := time.Now().UTC()
+	cachedHistory[0].Timestamp = timestamppb.New(cachedAt.Add(-time.Minute))
+	storedHistory[0].Timestamp = timestamppb.New(storedAt.Add(-time.Minute))
 	cachedHistory[2].Timestamp = timestamppb.New(cachedAt)
 	storedHistory[2].Timestamp = timestamppb.New(storedAt)
-
-	var (
-		bulkGets atomic.Int32
-		mu       sync.Mutex
-		dues     = map[string]string{}
-	)
-	retention := time.Hour
-	fact, err := New(t.Context(), Options{
-		AppID:              "testapp",
-		WorkflowActorType:  "workflow",
-		ActivityActorType:  "activity",
-		RetentionActorType: "retentioner",
-		ActorTypeBuilder:   common.NewActorTypeBuilder("default"),
-		RetentionPolicy:    &config.WorkflowStateRetentionPolicy{AnyTerminal: &retention},
-		Actors: fake.New().
-			WithReminders(func(context.Context) (actorreminders.Interface, error) {
-				return remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
-					mu.Lock()
-					defer mu.Unlock()
-					dues[req.Name] = req.DueTime
-					return nil
-				}), nil
-			}).
-			WithState(func(context.Context) (actorstate.Interface, error) {
-				return etagStore(t, "meta-v1", 1, storedHistory, nil, &bulkGets), nil
-			}),
-	})
+	cachedFirstRow, err := proto.Marshal(cachedHistory[0])
 	require.NoError(t, err)
 
-	o := fact.GetOrCreate(instanceID).(*orchestrator)
-	o.state = cachedWithETag(cachedHistory, "meta-v1")
-	o.primeCachedState(o.state, nil)
-	require.True(t, runtimestate.IsCompleted(o.rstate), "precondition: the cache is terminal")
+	for name, hold := range map[string]func(o *orchestrator){
+		"terminal cache": func(o *orchestrator) {
+			o.state = cachedWithETag(cachedHistory, "meta-v1")
+			o.primeCachedState(o.state, nil)
+			require.True(t, runtimestate.IsCompleted(o.rstate), "precondition: the cache is terminal")
+		},
+		"settled record": func(o *orchestrator) {
+			o.settled = &settledTerminal{etag: "meta-v1", generation: 1, historyLength: uint64(len(cachedHistory)), firstRow: cachedFirstRow}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	completed, err := o.runWorkflow(t.Context(), &actorapi.Reminder{Name: "new-event-late"})
-	require.NoError(t, err)
-	assert.Equal(t, todo.RunCompletedTrue, completed)
-	assert.Equal(t, int32(1), bulkGets.Load(), "the terminal cache must be reloaded")
+			var (
+				bulkGets atomic.Int32
+				mu       sync.Mutex
+				dues     = map[string]string{}
+			)
+			retention := time.Hour
+			fact, err := New(t.Context(), Options{
+				AppID:              "testapp",
+				WorkflowActorType:  "workflow",
+				ActivityActorType:  "activity",
+				RetentionActorType: "retentioner",
+				ActorTypeBuilder:   common.NewActorTypeBuilder("default"),
+				RetentionPolicy:    &config.WorkflowStateRetentionPolicy{AnyTerminal: &retention},
+				Actors: fake.New().
+					WithReminders(func(context.Context) (actorreminders.Interface, error) {
+						return remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+							mu.Lock()
+							defer mu.Unlock()
+							dues[req.Name] = req.DueTime
+							return nil
+						}), nil
+					}).
+					WithState(func(context.Context) (actorstate.Interface, error) {
+						return etagStore(t, "meta-v1", 1, storedHistory, nil, &bulkGets), nil
+					}),
+			})
+			require.NoError(t, err)
 
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Equal(t, storedAt.Add(retention).Format(time.RFC3339Nano), dues[retentionReminderName],
-		"retention must run from the stored completion")
+			o := fact.GetOrCreate(instanceID).(*orchestrator)
+			hold(o)
+
+			completed, err := o.runWorkflow(t.Context(), &actorapi.Reminder{Name: "new-event-late"})
+			require.NoError(t, err)
+			assert.Equal(t, todo.RunCompletedTrue, completed)
+			assert.Equal(t, int32(1), bulkGets.Load(), "the stored state must be read")
+
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, storedAt.Add(retention).Format(time.RFC3339Nano), dues[retentionReminderName],
+				"retention must run from the stored completion")
+		})
+	}
 }
 
 // Test_confirmCachedState_checksMoreThanTheETag verifies that a drop is
@@ -1792,4 +1831,340 @@ func Test_confirmCachedState_checksMoreThanTheETag(t *testing.T) {
 			assert.Nil(t, o.state, "a stale cache is dropped")
 		})
 	}
+}
+
+// Test_runWorkflowFromReminder_settledTerminalSkipsTheFullLoad verifies that a
+// fan-out's leftover wake-ups of a completed instance ack after one metadata
+// read once the instance was loaded whole and settled with nothing owed, and
+// that any write to the instance brings the full load back.
+func Test_runWorkflowFromReminder_settledTerminalSkipsTheFullLoad(t *testing.T) {
+	t.Parallel()
+
+	const instanceID = "wf-settled"
+	history := terminalHistory(instanceID)
+	meta, err := proto.Marshal(&backend.BackendWorkflowStateMetadata{Generation: 1, HistoryLength: uint64(len(history))})
+	require.NoError(t, err)
+
+	var (
+		bulkGets atomic.Int32
+		turns    atomic.Int32
+		etag     atomic.Pointer[string]
+	)
+	v1 := "meta-v1"
+	etag.Store(&v1)
+	store := etagStore(t, v1, 1, history, nil, &bulkGets).
+		WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
+			if req.Key == wfenginestate.MetadataKey {
+				return &actorapi.StateResponse{Data: meta, ETag: etag.Load()}, nil
+			}
+			return &actorapi.StateResponse{}, nil
+		})
+	fact, err := New(t.Context(), Options{
+		AppID:              "testapp",
+		WorkflowActorType:  "workflow",
+		ActivityActorType:  "activity",
+		RetentionActorType: "retentioner",
+		ActorTypeBuilder:   common.NewActorTypeBuilder("default"),
+		Scheduler: func(context.Context, *backend.WorkflowWorkItem) error {
+			turns.Add(1)
+			return errors.New("no engine in this test")
+		},
+		Actors: fake.New().
+			WithReminders(func(context.Context) (actorreminders.Interface, error) {
+				return remindersfake.New(), nil
+			}).
+			WithState(func(context.Context) (actorstate.Interface, error) {
+				return store, nil
+			}),
+	})
+	require.NoError(t, err)
+	o := fact.GetOrCreate(instanceID).(*orchestrator)
+	// The rest of the fan-out's wake-ups wait on the lock behind each one.
+	o.lockWaiters.Store(1)
+
+	wake := func(name string) {
+		t.Helper()
+		require.NoError(t, o.runWorkflowFromReminder(t.Context(), &actorapi.Reminder{Name: name}))
+		assert.False(t, o.closed.Load(), "a settled terminal instance must stay resident while wake-ups wait")
+		assert.Nil(t, o.state, "the settled instance must not keep its history")
+	}
+
+	wake("new-event-tc-1")
+	require.Equal(t, int32(1), bulkGets.Load(), "the first wake-up loads the instance whole")
+	wake("new-event-tc-2")
+	wake("new-event-tc-3")
+	assert.Equal(t, int32(1), bulkGets.Load(), "later wake-ups must not reload the history")
+
+	v2 := "meta-v2"
+	etag.Store(&v2)
+	wake("new-event-tc-4")
+	assert.Equal(t, int32(2), bulkGets.Load(), "a write to the instance must bring the full load back")
+	wake("new-event-tc-5")
+	assert.Equal(t, int32(2), bulkGets.Load(), "the reload settles the instance again")
+
+	o.foldPending = []*foldEntry{{
+		event: &backend.HistoryEvent{EventId: -1, EventType: &protos.HistoryEvent_TaskCompleted{
+			TaskCompleted: &protos.TaskCompletedEvent{TaskScheduledId: 0},
+		}},
+		gen:       1,
+		committed: make(chan struct{}),
+	}}
+	require.Error(t, o.runWorkflowFromReminder(t.Context(), &actorapi.Reminder{Name: "new-event-tc-6"}))
+	assert.Equal(t, int32(1), turns.Load(), "a held completion must reach a turn, not an ack off the record")
+	assert.Equal(t, int32(3), bulkGets.Load())
+	assert.Nil(t, o.settled)
+
+	o.settled = &settledTerminal{etag: v2, generation: 1, historyLength: uint64(len(history))}
+	_, _, err = o.executeMethod(t.Context(), "unknown", nil, nil, nil, nil)
+	require.Error(t, err)
+	assert.Nil(t, o.settled, "a method call must drop the settled record")
+
+	o.lockWaiters.Store(0)
+	require.NoError(t, o.runWorkflowFromReminder(t.Context(), &actorapi.Reminder{Name: "new-event-tc-7"}))
+	assert.True(t, o.closed.Load(), "an ack no call waits behind must deactivate the instance")
+}
+
+// Test_settledUnchanged_needsTheWholeRowAndNoOwedNotification covers the two
+// ways a store can show a settled record a different instance: a peer write
+// (a new ETag, as every save rewrites the metadata row), and a purge then
+// recreate on a store that restarts a row's version, whose row can repeat the
+// ETag but not, while it owes its parent the completion, the empty
+// parent-notify row.
+func Test_settledUnchanged_needsTheWholeRowAndNoOwedNotification(t *testing.T) {
+	t.Parallel()
+
+	const instanceID = "wf-settled-check"
+	history := terminalHistory(instanceID)
+	firstRow, err := proto.Marshal(history[0])
+	require.NoError(t, err)
+	settled := &settledTerminal{etag: "meta-v1", generation: 1, historyLength: uint64(len(history)), firstRow: firstRow}
+	recreated := slices.Clone(history)
+	recreated[0] = proto.Clone(history[0]).(*backend.HistoryEvent)
+	recreated[0].Timestamp = timestamppb.New(history[0].GetTimestamp().AsTime().Add(time.Hour))
+
+	for _, tc := range []struct {
+		name         string
+		etag         string
+		generation   uint64
+		history      []*backend.HistoryEvent
+		inbox        []*backend.HistoryEvent
+		parentNotify bool
+		want         bool
+	}{
+		{name: "unchanged", etag: "meta-v1", generation: 1, history: history, want: true},
+		{name: "written since", etag: "meta-v2", generation: 1, history: history},
+		{name: "same etag, other generation", etag: "meta-v1", generation: 2, history: history},
+		{name: "same etag, other history length", etag: "meta-v1", generation: 1, history: history[:2]},
+		{name: "pending inbox event", etag: "meta-v1", generation: 1, history: history, inbox: history[:1]},
+		{name: "notification owed to a parent", etag: "meta-v1", generation: 1, history: history, parentNotify: true},
+		{name: "recreated with the same row", etag: "meta-v1", generation: 1, history: recreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var bulkGets atomic.Int32
+			meta, err := proto.Marshal(&backend.BackendWorkflowStateMetadata{
+				Generation: tc.generation, InboxLength: uint64(len(tc.inbox)), HistoryLength: uint64(len(tc.history)),
+			})
+			require.NoError(t, err)
+			store := etagStore(t, tc.etag, tc.generation, tc.history, tc.inbox, &bulkGets).
+				WithGetFn(func(_ context.Context, req *actorapi.GetStateRequest, _ bool) (*actorapi.StateResponse, error) {
+					switch {
+					case req.Key == wfenginestate.MetadataKey:
+						return &actorapi.StateResponse{Data: meta, ETag: &tc.etag}, nil
+					case req.Key == wfenginestate.ParentNotifyKey && tc.parentNotify:
+						return &actorapi.StateResponse{Data: []byte{1}}, nil
+					}
+					return &actorapi.StateResponse{}, nil
+				})
+			o := &orchestrator{
+				factory: &factory{actorType: "workflow", actorState: store},
+				actorID: instanceID,
+				settled: settled,
+			}
+
+			got, err := o.settledUnchanged(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Zero(t, bulkGets.Load(), "the check must not read the history")
+		})
+	}
+}
+
+func Test_handleRetention_perWorkflowPrecedence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		order = "order"
+		audit = "audit"
+		legal = "legal"
+		other = "other"
+	)
+	d := func(v time.Duration) *time.Duration { return &v }
+	appWide := &config.WorkflowStateRetentionPolicy{
+		Completed:   d(time.Minute),
+		Failed:      d(2 * time.Minute),
+		AnyTerminal: d(time.Hour),
+		Workflows: []config.NamedWorkflowStateRetentionPolicy{
+			{Name: order, Completed: d(0), AnyTerminal: d(10 * time.Minute)},
+			{Name: audit, Failed: d(5 * time.Minute)},
+			{Name: legal, RetainForever: true},
+		},
+	}
+	namesOnly := &config.WorkflowStateRetentionPolicy{
+		Workflows: []config.NamedWorkflowStateRetentionPolicy{{Name: order, Completed: d(time.Second)}},
+	}
+
+	const (
+		completed  = protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED
+		failed     = protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED
+		terminated = protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED
+	)
+
+	tests := map[string]struct {
+		policy *config.WorkflowStateRetentionPolicy
+		name   string
+		status protos.OrchestrationStatus
+		want   *time.Duration
+		reused bool
+	}{
+		"per-name specific wins":                       {appWide, order, completed, d(0), false},
+		"per-name anyTerminal beats app-wide specific": {appWide, order, failed, d(10 * time.Minute), false},
+		"unset per-name falls to app-wide specific":    {appWide, audit, completed, d(time.Minute), false},
+		"unset per-name falls to app-wide anyTerminal": {appWide, audit, terminated, d(time.Hour), false},
+		"unknown name uses app-wide":                   {appWide, other, completed, d(time.Minute), false},
+		"nothing configured for the status":            {namesOnly, order, failed, nil, false},
+		"nothing configured, reused ID":                {namesOnly, order, failed, nil, true},
+		"retainForever entry ignores app-wide":         {appWide, legal, completed, nil, false},
+		"retainForever entry, reused ID":               {appWide, legal, failed, nil, true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var creates []*actorapi.CreateReminderRequest
+			var deletes []*actorapi.DeleteReminderRequest
+			o := &orchestrator{
+				factory: &factory{
+					retentionActorType: "dapr.internal.default.testapp.retentioner",
+					reminders: remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+						creates = append(creates, req)
+						return nil
+					}).WithDelete(func(_ context.Context, req *actorapi.DeleteReminderRequest) error {
+						deletes = append(deletes, req)
+						return nil
+					}),
+					retentionPolicy: tc.policy,
+				},
+				actorID: "wf-1",
+			}
+
+			completedAt := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
+			state := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+			if tc.reused {
+				state.Generation = 2
+			}
+			state.AddToHistory(&backend.HistoryEvent{EventType: &protos.HistoryEvent_ExecutionStarted{
+				ExecutionStarted: &protos.ExecutionStartedEvent{Name: tc.name},
+			}})
+			require.NoError(t, o.handleRetention(t.Context(), state, tc.status, completedAt))
+
+			if tc.want == nil {
+				assert.Empty(t, creates)
+				if !tc.reused {
+					assert.Empty(t, deletes, "a fresh instance cannot hold a previous run's reminder")
+					return
+				}
+				require.Len(t, deletes, 1)
+				assert.Equal(t, "retention", deletes[0].Name)
+				return
+			}
+			require.Len(t, creates, 1)
+			assert.Equal(t, "retention", creates[0].Name)
+			assert.Empty(t, deletes)
+			assert.Equal(t, completedAt.Add(*tc.want).Format(time.RFC3339Nano), creates[0].DueTime)
+		})
+	}
+}
+
+// Test_handleRetention_staleRun covers what keeps a previous run's retention
+// reminder from purging a later run of the same instance ID.
+func Test_handleRetention_staleRun(t *testing.T) {
+	t.Parallel()
+
+	const actorID = "wf-stale"
+	stateOf := func(executionID string, generation uint64) *wfenginestate.State {
+		state := wfenginestate.NewState(wfenginestate.Options{AppID: "testapp", WorkflowActorType: "workflow", ActivityActorType: "activity"})
+		state.Generation = generation
+		es := &protos.ExecutionStartedEvent{Name: "wf", WorkflowInstance: &protos.WorkflowInstance{InstanceId: actorID}}
+		if executionID != "" {
+			es.WorkflowInstance.ExecutionId = wrapperspb.String(executionID)
+		}
+		state.AddToHistory(&backend.HistoryEvent{EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: es}})
+		return state
+	}
+	const completed = protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED
+
+	t.Run("a failed delete fails the settle, a missing reminder does not", func(t *testing.T) {
+		t.Parallel()
+		for name, tc := range map[string]struct {
+			err     error
+			wantErr bool
+		}{
+			"unavailable": {grpcstatus.Error(codes.Unavailable, "down"), true},
+			"not found":   {grpcstatus.Error(codes.NotFound, "gone"), false},
+			"deleted":     {nil, false},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				o := &orchestrator{
+					factory: &factory{
+						reminders: remindersfake.New().WithDelete(func(context.Context, *actorapi.DeleteReminderRequest) error {
+							return tc.err
+						}),
+						retentionPolicy: &config.WorkflowStateRetentionPolicy{},
+					},
+					actorID: actorID,
+				}
+				err := o.handleRetention(t.Context(), stateOf("run-2", 2), completed, time.Now())
+				assert.Equal(t, tc.wantErr, err != nil, "%v", err)
+			})
+		}
+	})
+
+	t.Run("the reminder carries the run's execution ID", func(t *testing.T) {
+		t.Parallel()
+		var creates []*actorapi.CreateReminderRequest
+		ttl := time.Minute
+		o := &orchestrator{
+			factory: &factory{
+				reminders: remindersfake.New().WithCreate(func(_ context.Context, req *actorapi.CreateReminderRequest) error {
+					creates = append(creates, req)
+					return nil
+				}),
+				retentionPolicy: &config.WorkflowStateRetentionPolicy{AnyTerminal: &ttl},
+			},
+			actorID: actorID,
+		}
+		require.NoError(t, o.handleRetention(t.Context(), stateOf("run-1", 1), completed, time.Now()))
+		require.Len(t, creates, 1)
+		var got wrapperspb.StringValue
+		require.NoError(t, creates[0].Data.UnmarshalTo(&got))
+		assert.Equal(t, "run-1", got.GetValue())
+	})
+
+	t.Run("a purge for another run is stale", func(t *testing.T) {
+		t.Parallel()
+		o := &orchestrator{factory: &factory{}, actorID: actorID}
+		meta := func(id string) map[string]*internalsv1pb.ListStringValue {
+			return map[string]*internalsv1pb.ListStringValue{
+				todo.MetadataPurgeRetentionExecutionID: {Values: []string{id}},
+			}
+		}
+		assert.True(t, o.retentionPurgeIsStale(meta("run-1"), stateOf("run-2", 2)))
+		assert.False(t, o.retentionPurgeIsStale(meta("run-2"), stateOf("run-2", 2)))
+		assert.False(t, o.retentionPurgeIsStale(nil, stateOf("run-2", 2)), "a reminder from an older host carries no ID")
+		assert.False(t, o.retentionPurgeIsStale(meta("run-1"), stateOf("", 1)), "a run without an ID cannot be judged")
+	})
 }

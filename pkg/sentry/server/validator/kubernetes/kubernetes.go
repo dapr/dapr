@@ -20,7 +20,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	kauthapi "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -83,6 +83,13 @@ type kubernetes struct {
 
 func New(opts Options) (validator.Validator, error) {
 	opts.RestConfig.ContentType = runtime.ContentTypeJSON
+	// Disable client-side rate limiting before any client is built, as each
+	// client takes its rate limiter from the config at construction time. The
+	// token review client in particular must not be limited: every sign
+	// request takes a slot of the limiter before it is authenticated.
+	opts.RestConfig.RateLimiter = nil
+	opts.RestConfig.QPS = math.MaxFloat32
+	opts.RestConfig.Burst = math.MaxInt
 	kubeClient, err := cl.NewForConfig(opts.RestConfig)
 	if err != nil {
 		return nil, err
@@ -96,9 +103,6 @@ func New(opts Options) (validator.Validator, error) {
 		return nil, err
 	}
 
-	opts.RestConfig.RateLimiter = nil
-	opts.RestConfig.QPS = math.MaxFloat32
-	opts.RestConfig.Burst = math.MaxInt
 	podSelector, err := labels.Parse(injectorConsts.SidecarInjectedLabel)
 	if err != nil {
 		return nil, err
@@ -181,12 +185,8 @@ func (k *kubernetes) Validate(ctx context.Context, req *sentryv1pb.SignCertifica
 	if err != nil {
 		return validator.ValidateResult{}, fmt.Errorf("failed to parse Kubernetes token: %s", err)
 	}
-	claimsT, ok := ptoken.Get("kubernetes.io")
-	if !ok {
-		return validator.ValidateResult{}, errMissingPodClaim
-	}
-	claims, ok := claimsT.(*k8sClaims)
-	if !ok || len(claims.Pod.Name) == 0 {
+	var claims *k8sClaims
+	if err = ptoken.Get("kubernetes.io", &claims); err != nil || claims == nil || len(claims.Pod.Name) == 0 {
 		return validator.ValidateResult{}, errMissingPodClaim
 	}
 

@@ -17,12 +17,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	actorsapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/orchestrator/signing"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	"github.com/dapr/dapr/pkg/messages"
@@ -67,6 +71,21 @@ var errPublishAbandoned = wferrors.NewRecoverable(errors.New(
 // to re-dispatch, so nothing re-executes for it.
 var errResultUndelivered = errors.New("activity result refused by the parent workflow as instance not found")
 
+// forceResultReminderForTest is a test-only fault injection: with
+// DAPR_WORKFLOW_TEST_FORCE_RESULT_REMINDER set, every result is published
+// through an activity-result reminder, as when the parent cannot be reached.
+// Not a supported production knob.
+var forceResultReminderForTest = sync.OnceValue(func() bool {
+	return os.Getenv("DAPR_WORKFLOW_TEST_FORCE_RESULT_REMINDER") != ""
+})
+
+// errResultForOtherExecution settles an execution whose result the parent
+// workflow refused as dispatched under another of its executions. Like
+// errResultUndelivered it is acked and not cached as delivered, so a turn
+// that runs again after a failed save, and dispatches the task under the same
+// key, runs the activity again.
+var errResultForOtherExecution = errors.New("activity result refused by the parent workflow as for another execution")
+
 // watchAndPublish hands an execution whose owner's ctx cancelled to the
 // factory's runtime-lifetime runner, so the WorkItem already in the
 // durabletask queue still has its result published and its inflight entry
@@ -77,21 +96,33 @@ var errResultUndelivered = errors.New("activity result refused by the parent wor
 // abandoned at shutdown rather than parking forever.
 func (f *factory) watchAndPublish(origCtx context.Context, ex *execution) {
 	started := f.detached.Go(func(ctx context.Context) {
-		select {
-		case completed := <-ex.callback:
-			// There is no caller left to return the outcome to: it is
-			// recorded in metrics and carried on the settled call, which is
-			// what parked followers read.
-			_ = f.publishAndSettle(context.WithoutCancel(origCtx), ex, completed)
-		case <-ctx.Done():
-			// The callback can be ready too, and select picks a ready case at
-			// random. A result already in hand goes through the shutdown
-			// grace like any other.
+		evicted := ex.call.Done()
+		for {
 			select {
 			case completed := <-ex.callback:
+				// There is no caller left to return the outcome to: it is
+				// recorded in metrics and carried on the settled call, which
+				// is what parked followers read.
 				_ = f.publishAndSettle(context.WithoutCancel(origCtx), ex, completed)
-			default:
-				f.abandonPublish(ex)
+				return
+			case <-evicted:
+				// The claim was evicted as stale and a fresh owner re-runs the
+				// activity. A late result is still published, but a
+				// completion call waiting on this execution is told now that
+				// its result was not saved.
+				ex.durable.Settle(ex.call.Err())
+				evicted = nil
+			case <-ctx.Done():
+				// The callback can be ready too, and select picks a ready case
+				// at random. A result already in hand goes through the
+				// shutdown grace like any other.
+				select {
+				case completed := <-ex.callback:
+					_ = f.publishAndSettle(context.WithoutCancel(origCtx), ex, completed)
+				default:
+					f.abandonPublish(ex)
+				}
+				return
 			}
 		}
 	})
@@ -104,7 +135,27 @@ func (f *factory) watchAndPublish(origCtx context.Context, ex *execution) {
 // invocation context is cancelled before the result is published, making the
 // placement-drain race deterministic. Execution stays at-least-once either
 // way; the point is that a result already in hand is not thrown away.
-var cancelBeforePublishForTest = testBudget("DAPR_WORKFLOW_TEST_CANCEL_BEFORE_PUBLISH")
+var cancelBeforePublishForTest = common.TestBudget("DAPR_WORKFLOW_TEST_CANCEL_BEFORE_PUBLISH")
+
+// testPublishHold is a test-only fault injection: every result publish waits
+// this long before it starts. Not a supported production knob.
+var testPublishHold = sync.OnceValue(func() time.Duration {
+	return common.EnvDurationOr("DAPR_WORKFLOW_TEST_ACTIVITY_PUBLISH_HOLD", 0)
+})
+
+func holdPublishForTest(ctx context.Context) error {
+	hold := testPublishHold()
+	if hold <= 0 {
+		return nil
+	}
+	log.Warnf("TEST INJECTION: holding the activity result publish for %s", hold)
+	select {
+	case <-time.After(hold):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // abandonPublish gives up on an execution's result at shutdown: the outcome
 // dies with this host and the parent workflow's janitor re-dispatches the
@@ -113,7 +164,7 @@ var cancelBeforePublishForTest = testBudget("DAPR_WORKFLOW_TEST_CANCEL_BEFORE_PU
 func (f *factory) abandonPublish(ex *execution) {
 	log.Warnf("Activity actor '%s': abandoning the result publish to workflow '%s' at shutdown; the work item is re-dispatched on the next owner", ex.actorID, ex.workflowID)
 	ex.unregister()
-	f.settle(ex.key, ex.call, errPublishAbandoned)
+	f.settleExecution(ex, errPublishAbandoned)
 }
 
 // publishOwned delivers the outcome an owner holds in hand. The publish must
@@ -179,10 +230,11 @@ func (f *factory) publishAndSettle(base context.Context, ex *execution, complete
 		f.abandonPublish(ex)
 		return errPublishAbandoned
 	}
-	f.settle(ex.key, ex.call, execErr)
+	f.settleExecution(ex, execErr)
 	ex.unregister()
-	if errors.Is(execErr, errResultUndelivered) {
-		// Acked: retrying the publish into a purged instance cannot succeed.
+	if errors.Is(execErr, errResultUndelivered) || errors.Is(execErr, errResultForOtherExecution) {
+		// Acked: retrying the publish into a purged instance, or into an
+		// execution that dropped the result, cannot succeed.
 		return nil
 	}
 	return execErr
@@ -194,6 +246,9 @@ func (f *factory) publishAndSettle(base context.Context, ex *execution, complete
 // it must remain safe to invoke from a background goroutine after the
 // owning *activity may have been recycled.
 func (f *factory) publishResult(ctx context.Context, ex *execution, completed bool) error {
+	if err := holdPublishForTest(ctx); err != nil {
+		return err
+	}
 	executionStatus := ""
 	elapsed := diag.ElapsedSince(ex.start)
 	defer func() {
@@ -238,7 +293,7 @@ func (f *factory) publishResult(ctx context.Context, ex *execution, completed bo
 	var err error
 	// TODO: @joshvanl: remove `workflowsRemoteActivityReminder` check in later
 	// version.
-	if f.workflowsRemoteActivityReminder && f.actorNotReachable(ctx, wfActorType, ex.workflowID) {
+	if f.workflowsRemoteActivityReminder && (forceResultReminderForTest() || f.actorNotReachable(ctx, wfActorType, ex.workflowID)) {
 		err = f.createWorkflowResultReminder(ctx, wfActorType, ex.workflowID, ex.parentExecutionID, ex.wi.Result)
 	} else {
 		// publish the result back to the workflow actor as a new event to be processed
@@ -255,14 +310,20 @@ func (f *factory) publishResult(ctx context.Context, ex *execution, completed bo
 			WithActor(wfActorType, ex.workflowID).
 			WithData(resultData).
 			WithContentType(invokev1.ProtobufContentType)
+		md := map[string][]string{todo.MetadataAcceptsResultRefusal: {strconv.FormatBool(true)}}
 		if ex.parentExecutionID != "" {
-			req = req.WithMetadata(map[string][]string{todo.MetadataParentExecutionID: {ex.parentExecutionID}})
+			md[todo.MetadataParentExecutionID] = []string{ex.parentExecutionID}
 		}
+		req = req.WithMetadata(md)
 		_, err = f.router.Call(ctx, req)
 	}
 
 	switch {
 	case err != nil:
+		if common.IsResultForOtherExecution(err) {
+			log.Debugf("Activity actor '%s': workflow '%s' dropped the activity result as for another execution", ex.actorID, ex.wi.InstanceID)
+			return errResultForOtherExecution
+		}
 		if strings.HasSuffix(err.Error(), api.ErrInstanceNotFound.Error()) {
 			log.Errorf("Activity actor '%s': workflow actor instance not found when reporting activity result for workflow with instanceId '%s': %s", ex.actorID, ex.wi.InstanceID, err)
 			executionStatus = diag.StatusFailed

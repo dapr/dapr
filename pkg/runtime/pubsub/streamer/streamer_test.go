@@ -15,6 +15,7 @@ package streamer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -34,11 +35,16 @@ type fakeStream struct {
 	recv chan *rtv1pb.SubscribeTopicEventsRequestAlpha1
 	// unblock, when set, holds each Send after its message was taken.
 	unblock chan struct{}
+	// sendErr, when set, fails every Send.
+	sendErr error
 }
 
 func (f *fakeStream) Context() context.Context { return f.ctx }
 
 func (f *fakeStream) Send(resp *rtv1pb.SubscribeTopicEventsResponseAlpha1) error {
+	if f.sendErr != nil {
+		return f.sendErr
+	}
 	f.sent <- resp
 	if f.unblock != nil {
 		<-f.unblock
@@ -81,10 +87,11 @@ func TestSubscribePublishDuringStart(t *testing.T) {
 		subErr <- s.Subscribe(stream, req, 1, func() error {
 			go func() {
 				resp, err := s.Publish(ctx, &rtpubsub.SubscribedMessage{
-					CloudEvent:   map[string]any{"id": "msg1"},
-					Topic:        "a",
-					PubSub:       "mypub",
-					SubscriberID: 1,
+					CloudEvent:        map[string]any{"id": "msg1"},
+					Topic:             "a",
+					SubscriptionTopic: "a",
+					PubSub:            "mypub",
+					SubscriberID:      1,
 				})
 				pubCh <- result{resp, err}
 			}()
@@ -155,6 +162,7 @@ func TestPublishAckBeforeClose(t *testing.T) {
 			closeCh:          make(chan struct{}),
 			ready:            make(chan struct{}),
 			publishResponses: make(PublishResponses),
+			inFlight:         make(map[string]chan struct{}),
 		}
 		close(c.ready)
 		s.subscribers[s.StreamerKey("mypub", "a")] = Connections{1: c}
@@ -166,10 +174,11 @@ func TestPublishAckBeforeClose(t *testing.T) {
 		pubCh := make(chan result, 1)
 		go func() {
 			resp, err := s.Publish(t.Context(), &rtpubsub.SubscribedMessage{
-				CloudEvent:   map[string]any{"id": "msg1"},
-				Topic:        "a",
-				PubSub:       "mypub",
-				SubscriberID: 1,
+				CloudEvent:        map[string]any{"id": "msg1"},
+				Topic:             "a",
+				SubscriptionTopic: "a",
+				PubSub:            "mypub",
+				SubscriberID:      1,
 			})
 			pubCh <- result{resp, err}
 		}()
@@ -184,5 +193,177 @@ func TestPublishAckBeforeClose(t *testing.T) {
 		res := <-pubCh
 		require.NoError(t, res.err, "the client acked before the stream closed")
 		assert.Equal(t, "msg1", res.resp.GetId())
+	}
+}
+
+// A message delivered on a different topic than the one subscribed to (a
+// pattern, wildcard or shared subscription) reaches the stream, and the client
+// sees the topic it arrived on.
+func TestPublishDeliveredTopic(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	s := New(t.Context(), Options{}).(*streamer)
+	stream := &fakeStream{
+		ctx:  ctx,
+		sent: make(chan *rtv1pb.SubscribeTopicEventsResponseAlpha1, 2),
+		recv: make(chan *rtv1pb.SubscribeTopicEventsRequestAlpha1),
+	}
+	req := &rtv1pb.SubscribeTopicEventsRequestInitialAlpha1{PubsubName: "mypub", Topic: "orders-pattern"}
+
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- s.Subscribe(stream, req, 1, func() error { return nil })
+	}()
+
+	select {
+	case resp := <-stream.sent:
+		require.NotNil(t, resp.GetInitialResponse())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for initial response")
+	}
+
+	pubErr := make(chan error, 1)
+	go func() {
+		_, err := s.Publish(ctx, &rtpubsub.SubscribedMessage{
+			CloudEvent:        map[string]any{"id": "msg1"},
+			Topic:             "orders-a",
+			SubscriptionTopic: "orders-pattern",
+			PubSub:            "mypub",
+			SubscriberID:      1,
+		})
+		pubErr <- err
+	}()
+
+	select {
+	case resp := <-stream.sent:
+		assert.Equal(t, "orders-a", resp.GetEventMessage().GetTopic())
+	case err := <-pubErr:
+		require.Fail(t, "publish returned before the message was sent", "err: %v", err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for event message")
+	}
+
+	stream.recv <- &rtv1pb.SubscribeTopicEventsRequestAlpha1{
+		SubscribeTopicEventsRequestType: &rtv1pb.SubscribeTopicEventsRequestAlpha1_EventProcessed{
+			EventProcessed: &rtv1pb.SubscribeTopicEventsRequestProcessedAlpha1{
+				Id:     "msg1",
+				Status: &rtv1pb.TopicEventResponse{Status: rtv1pb.TopicEventResponse_SUCCESS},
+			},
+		},
+	}
+
+	select {
+	case err := <-pubErr:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for publish response")
+	}
+
+	cancel()
+	select {
+	case <-subErr:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for Subscribe to return")
+	}
+}
+
+// A stream that closes while a message is in flight, or is gone by the time a
+// retry publishes, reports a closed subscription. The subscription then leaves
+// the message for the broker to redeliver, instead of settling it as a
+// failed delivery.
+func TestPublishOnClosedStreamIsSubscriptionClosed(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	s := New(t.Context(), Options{}).(*streamer)
+	stream := &fakeStream{
+		ctx:  ctx,
+		sent: make(chan *rtv1pb.SubscribeTopicEventsResponseAlpha1, 2),
+		recv: make(chan *rtv1pb.SubscribeTopicEventsRequestAlpha1),
+	}
+	req := &rtv1pb.SubscribeTopicEventsRequestInitialAlpha1{PubsubName: "mypub", Topic: "a"}
+
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- s.Subscribe(stream, req, 1, func() error { return nil })
+	}()
+	select {
+	case resp := <-stream.sent:
+		require.NotNil(t, resp.GetInitialResponse())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for initial response")
+	}
+
+	msg := &rtpubsub.SubscribedMessage{
+		CloudEvent:        map[string]any{"id": "msg1"},
+		Topic:             "a",
+		SubscriptionTopic: "a",
+		PubSub:            req.GetPubsubName(),
+		SubscriberID:      1,
+	}
+	pubErr := make(chan error, 1)
+	go func() {
+		_, err := s.Publish(t.Context(), msg)
+		pubErr <- err
+	}()
+	select {
+	case resp := <-stream.sent:
+		require.Equal(t, msg.CloudEvent["id"], resp.GetEventMessage().GetId())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for event message")
+	}
+
+	cancel()
+	select {
+	case err := <-pubErr:
+		require.ErrorIs(t, err, rtpubsub.ErrSubscriptionClosed)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for the in-flight publish")
+	}
+	select {
+	case <-subErr:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for Subscribe to return")
+	}
+
+	_, err := s.Publish(t.Context(), msg)
+	require.ErrorIs(t, err, rtpubsub.ErrSubscriptionClosed)
+}
+
+// A send that fails because the stream closed is a closed subscription, so the
+// subscription leaves the message for redelivery. Any other send failure stays
+// retriable.
+func TestPublishSendFailure(t *testing.T) {
+	for _, closed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream closed %t", closed), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if closed {
+				cancel()
+			}
+
+			s := New(t.Context(), Options{}).(*streamer)
+			c := &conn{
+				stream:           &fakeStream{ctx: ctx, sendErr: errors.New("transport is closing")},
+				connectionID:     1,
+				closeCh:          make(chan struct{}),
+				ready:            make(chan struct{}),
+				publishResponses: make(PublishResponses),
+				inFlight:         make(map[string]chan struct{}),
+			}
+			close(c.ready)
+			s.subscribers[s.StreamerKey("mypub", "a")] = Connections{1: c}
+
+			_, err := s.Publish(t.Context(), &rtpubsub.SubscribedMessage{
+				CloudEvent:        map[string]any{"id": "msg1"},
+				Topic:             "a",
+				SubscriptionTopic: "a",
+				PubSub:            "mypub",
+				SubscriberID:      1,
+			})
+			require.Error(t, err)
+			assert.Equal(t, closed, errors.Is(err, rtpubsub.ErrSubscriptionClosed))
+		})
 	}
 }

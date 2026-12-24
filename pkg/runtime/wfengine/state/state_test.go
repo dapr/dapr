@@ -883,7 +883,7 @@ func TestMarkAsTamperFailed_AppendsMarkerAndPersists(t *testing.T) {
 		},
 	)
 
-	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("chain broken"))
+	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("chain broken"), nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 
@@ -934,7 +934,7 @@ func TestMarkAsTamperFailed_Idempotent(t *testing.T) {
 		},
 	)
 
-	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("ignored"))
+	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("ignored"), nil)
 	require.NoError(t, err)
 	assert.Same(t, prior, got)
 	assert.Len(t, got.History, 2, "history must not grow when marker already present")
@@ -946,7 +946,7 @@ func TestMarkAsTamperFailed_NilPriorCreatesFreshState(t *testing.T) {
 
 	store := statefake.New()
 
-	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), nil, errors.New("no prior"))
+	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), nil, errors.New("no prior"), nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Len(t, got.History, 1)
@@ -1462,13 +1462,13 @@ func TestGetSaveRequest_ParentNotify(t *testing.T) {
 		s.AddToHistory(testEvent(0))
 		s.SetParentNotifyPending(true)
 		upserts, _ := ops(t, s)
-		assert.True(t, upserts[parentNotifyKey])
+		assert.True(t, upserts[ParentNotifyKey])
 
 		s.ResetChangeTracking()
 		assert.True(t, s.parentNotifyPersisted)
 		s.SetParentNotifyPending(false)
 		_, deletes := ops(t, s)
-		assert.True(t, deletes[parentNotifyKey], "clearing a persisted marker deletes the row")
+		assert.True(t, deletes[ParentNotifyKey], "clearing a persisted marker deletes the row")
 	})
 
 	t.Run("clearing an absent marker writes nothing", func(t *testing.T) {
@@ -1477,8 +1477,8 @@ func TestGetSaveRequest_ParentNotify(t *testing.T) {
 		s.AddToHistory(testEvent(0))
 		s.SetParentNotifyPending(false)
 		upserts, deletes := ops(t, s)
-		assert.False(t, upserts[parentNotifyKey])
-		assert.False(t, deletes[parentNotifyKey])
+		assert.False(t, upserts[ParentNotifyKey])
+		assert.False(t, deletes[ParentNotifyKey])
 	})
 
 	t.Run("reset clears a persisted marker", func(t *testing.T) {
@@ -1489,7 +1489,7 @@ func TestGetSaveRequest_ParentNotify(t *testing.T) {
 		s.Reset()
 		assert.False(t, s.ParentNotifyPending)
 		_, deletes := ops(t, s)
-		assert.True(t, deletes[parentNotifyKey])
+		assert.True(t, deletes[ParentNotifyKey])
 	})
 
 	t.Run("purge deletes a persisted marker only", func(t *testing.T) {
@@ -1504,7 +1504,7 @@ func TestGetSaveRequest_ParentNotify(t *testing.T) {
 		req, err = s.GetPurgeRequest("actor1")
 		require.NoError(t, err)
 		assert.Len(t, req.Operations, 2)
-		assert.Equal(t, parentNotifyKey, req.Operations[0].Request.(api.TransactionalDelete).Key)
+		assert.Equal(t, ParentNotifyKey, req.Operations[0].Request.(api.TransactionalDelete).Key)
 	})
 }
 

@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	workflowacl "github.com/dapr/dapr/pkg/acl/workflow"
+	"github.com/dapr/dapr/pkg/actors/reserved"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	internalv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/security/spiffe"
@@ -30,6 +31,10 @@ import (
 // without a TOCTOU race. This handler only authenticates the caller and
 // stamps identity for the in-actor check.
 func (a *api) callActorValidateWorkflowACL(ctx context.Context, in *internalv1pb.InternalInvokeRequest) error {
+	if err := a.checkActorCallerNamespace(ctx); err != nil {
+		return err
+	}
+
 	if _, isWorkflowOrActivityActor := workflowacl.ParseActorType(in.GetActor().GetActorType()); !isWorkflowOrActivityActor {
 		return a.validateSameAppInternalActor(ctx, in.GetActor().GetActorType(), "invoke")
 	}
@@ -49,12 +54,26 @@ func (a *api) callActorValidateWorkflowACL(ctx context.Context, in *internalv1pb
 		return nil
 	}
 
-	if nsErr := a.checkNamespace(callerNamespace); nsErr != nil {
-		return nsErr
-	}
-
 	workflowacl.SetCallerIdentity(in, callerAppID, callerNamespace)
 	return nil
+}
+
+// Actors are scoped to a namespace: the router only dials hosts in its own
+// namespace, so a peer from another namespace is never a legitimate caller of
+// any actor type, whether or not a workflow access policy is loaded. Without
+// a peer identity (mTLS off) there is no namespace to check.
+func (a *api) checkActorCallerNamespace(ctx context.Context) error {
+	peer, ok, err := spiffe.FromGRPCContext(ctx)
+	if err != nil {
+		a.logger.Errorf("Failed to extract the caller identity of an actor call: %v", err)
+		return status.Error(codes.Internal, "failed to extract caller identity")
+	}
+	if !ok || peer.Namespace() == a.Namespace() {
+		return nil
+	}
+
+	a.logger.Warnf("Denied actor call from namespace '%s' (this daprd is in '%s')", peer.Namespace(), a.Namespace())
+	return status.Error(codes.PermissionDenied, "actors cannot be called across namespaces")
 }
 
 // Reminders are scheduled internally by the workflow engine on the same
@@ -68,7 +87,9 @@ func (a *api) callActorReminderValidateWorkflowACL(ctx context.Context, in *inte
 
 	policies := a.workflowAccessPolicies.Load()
 	if policies == nil {
-		return nil
+		// Only replicas of this app forward a reminder, with or without a
+		// policy.
+		return a.validateSameAppInternalActor(ctx, in.GetActorType(), "reminder")
 	}
 
 	callerAppID, callerNamespace, err := a.extractCallerIdentity(ctx)
@@ -96,7 +117,7 @@ func (a *api) callActorReminderValidateWorkflowACL(ctx context.Context, in *inte
 // loaded. Without mTLS there is no caller identity, so these calls are
 // denied when a policy is loaded and allowed otherwise.
 func (a *api) validateSameAppInternalActor(ctx context.Context, actorType, operation string) error {
-	if !workflowacl.IsInternalActorType(actorType) {
+	if !reserved.IsInternalActorType(actorType) {
 		return nil
 	}
 

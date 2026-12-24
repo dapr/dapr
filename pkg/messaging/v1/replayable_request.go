@@ -18,19 +18,15 @@ import (
 	"io"
 	"sync"
 
-	"github.com/dapr/kit/byteslicepool"
 	streamutils "github.com/dapr/kit/streams"
 )
 
 // Minimum capacity for the slices is 2KB
 const minByteSliceCapacity = 2 << 10
 
-// Contain pools of *bytes.Buffer and []byte objects.
+// Contains a pool of *bytes.Buffer objects.
 // Used to reduce the number of allocations in replayableRequest for buffers and relieve pressure on the GC.
-var (
-	bufPool = sync.Pool{New: newBuffer}
-	bsPool  = byteslicepool.NewByteSlicePool(minByteSliceCapacity)
-)
+var bufPool = sync.Pool{New: newBuffer}
 
 func newBuffer() any {
 	return new(bytes.Buffer)
@@ -40,9 +36,9 @@ func newBuffer() any {
 type replayableRequest struct {
 	data             io.Reader
 	replay           *bytes.Buffer
+	replayWriter     *replayWriter
 	lock             sync.Mutex
 	currentTeeReader *streamutils.TeeReadCloser
-	currentData      []byte
 }
 
 // WithRawData sets message data.
@@ -69,6 +65,7 @@ func (rr *replayableRequest) SetReplay(enabled bool) {
 	} else if rr.replay == nil {
 		rr.replay = bufPool.Get().(*bytes.Buffer)
 		rr.replay.Reset()
+		rr.replayWriter = &replayWriter{buf: rr.replay}
 	}
 }
 
@@ -91,28 +88,16 @@ func (rr *replayableRequest) RawData() (r io.Reader) {
 		// If there's no data, and there's never been, just return a reader with no data
 		r = bytes.NewReader(nil)
 	} else if rr.replay != nil {
-		// If there's replaying enabled, we need to create a new TeeReadCloser
-		// We need to copy the data read insofar from the reply buffer because the buffer becomes invalid after new data is written into the it, then reset the buffer
-		l := rr.replay.Len()
-
-		// Get a new byte slice from the pool if we don't have one, and ensure it has enough capacity
-		if rr.currentData == nil {
-			rr.currentData = bsPool.Get(l)
+		// Replay is enabled: everything read so far stays in the replay buffer (it is never reset),
+		// so a RawData() call that is never read from cannot lose data.
+		// New readers get a copy of the bytes read so far, followed by the rest of the stream,
+		// which is teed into the replay buffer. A reader can outlive Close, which returns the
+		// buffer to the pool, so it must not keep a slice of the buffer.
+		snapshot := bytes.Clone(rr.replay.Bytes())
+		rr.currentTeeReader = streamutils.NewTeeReadCloser(rr.data, rr.replayWriter)
+		r = &replayReader{
+			mr: streamutils.NewMultiReaderCloser(bytes.NewReader(snapshot), rr.currentTeeReader),
 		}
-		rr.currentData = bsPool.Resize(rr.currentData, l)
-
-		// Copy the data from the replay buffer into the byte slice
-		copy(rr.currentData[0:l], rr.replay.Bytes())
-		rr.replay.Reset()
-
-		// Create a new TeeReadCloser that reads from the previously-read data and then the data not yet processed
-		// The TeeReadCloser also keeps all the data it reads into the replay buffer
-		mr := streamutils.NewMultiReaderCloser(
-			bytes.NewReader(rr.currentData[0:l]),
-			rr.data,
-		)
-		rr.currentTeeReader = streamutils.NewTeeReadCloser(mr, rr.replay)
-		r = rr.currentTeeReader
 	} else {
 		// No replay enabled
 		r = rr.data
@@ -121,15 +106,57 @@ func (rr *replayableRequest) RawData() (r io.Reader) {
 	return r
 }
 
+// replayReader serializes Read and Close of a streams.MultiReaderCloser, which
+// is not safe for concurrent use. The reader becomes the body of an outgoing
+// HTTP request, and net/http's HTTP/2 transport closes a request body in its
+// own goroutine while it can still be reading it.
+type replayReader struct {
+	lock sync.Mutex
+	mr   *streamutils.MultiReaderCloser
+}
+
+func (r *replayReader) Read(p []byte) (int, error) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	return r.mr.Read(p)
+}
+
+func (r *replayReader) Close() error {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	return r.mr.Close()
+}
+
+// replayWriter writes into the replay buffer until the buffer is detached.
+// It does not implement io.Closer, so TeeReadCloser.Stop and Close leave it
+// in place for the next reader.
+type replayWriter struct {
+	lock sync.Mutex
+	buf  *bytes.Buffer
+}
+
+func (w *replayWriter) Write(p []byte) (int, error) {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+	if w.buf == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return w.buf.Write(p)
+}
+
+func (w *replayWriter) detach() {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+	w.buf = nil
+}
+
 func (rr *replayableRequest) closeReplay() {
-	// Return the buffer and byte slice to the pools if we got one
+	// Return the buffer to the pool if we got one, once no reader can write into it
 	if rr.replay != nil {
+		rr.replayWriter.detach()
+		rr.replayWriter = nil
 		bufPool.Put(rr.replay)
 		rr.replay = nil
-	}
-	if rr.currentData != nil {
-		bsPool.Put(rr.currentData)
-		rr.currentData = nil
 	}
 }
 

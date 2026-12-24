@@ -50,13 +50,18 @@ func TestGetStablePort(t *testing.T) {
 	})
 
 	t.Run("Invoking with different appIDs returns different ports", func(t *testing.T) {
+		// Two app IDs can hash to the same stable port: for these 10 IDs, in
+		// about 1 environment (working directory, user, hostname) in 1100.
+		// Two such collisions in one environment happen about 1 time in 3
+		// million, so allow one. If the app ID were not hashed, all 10 would
+		// get the same port.
 		ports := make(map[int]bool)
 		for i := range 10 {
 			port := getPort(t, fmt.Sprintf("different-app-%d", i))
 			ports[port] = true
 		}
-		assert.Len(t, ports, 10,
-			"all 10 different app IDs should produce different stable ports")
+		assert.GreaterOrEqual(t, len(ports), 9,
+			"10 different app IDs should get at least 9 different stable ports: %v", ports)
 	})
 
 	t.Run("returns a random port if the stable one is busy", func(t *testing.T) {

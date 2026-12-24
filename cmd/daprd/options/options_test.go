@@ -22,6 +22,7 @@ import (
 
 	"github.com/dapr/dapr/pkg/modes"
 	"github.com/dapr/dapr/pkg/runtime"
+	"github.com/dapr/kit/crypto/spiffe"
 )
 
 func TestAppFlag(t *testing.T) {
@@ -132,6 +133,7 @@ func TestMaxBodySize(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, runtime.DefaultMaxRequestBodySize, opts.MaxRequestSize)
+		assert.Equal(t, 16<<20, opts.MaxRequestSize)
 	})
 
 	t.Run("max-body-size is unitless", func(t *testing.T) {
@@ -385,5 +387,87 @@ func TestDisableInitEndpoints(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Empty(t, opts.DisableInitEndpoints)
+	})
+}
+
+func TestWorkloadKeyAlgorithm(t *testing.T) {
+	t.Run("defaults to ECDSA P-384", func(t *testing.T) {
+		opts, err := New([]string{})
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.KeyAlgorithmECDSAP384, *opts.WorkloadKeyAlgorithm)
+	})
+
+	t.Run("ecdsa", func(t *testing.T) {
+		opts, err := New([]string{"--workload-key-algorithm", "ECDSA"})
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.KeyAlgorithmECDSA, *opts.WorkloadKeyAlgorithm)
+	})
+
+	t.Run("ecdsa-p256 is the same as ecdsa", func(t *testing.T) {
+		opts, err := New([]string{"--workload-key-algorithm", "ecdsa-p256"})
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.KeyAlgorithmECDSA, *opts.WorkloadKeyAlgorithm)
+	})
+
+	for name, exp := range map[string]spiffe.KeyAlgorithm{
+		"mldsa65":   spiffe.KeyAlgorithmMLDSA65,
+		"ml-dsa-65": spiffe.KeyAlgorithmMLDSA65,
+		"mldsa87":   spiffe.KeyAlgorithmMLDSA87,
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, err := New([]string{"--workload-key-algorithm", name})
+			require.NoError(t, err)
+			require.NotNil(t, opts.WorkloadKeyAlgorithm)
+			assert.Equal(t, exp, *opts.WorkloadKeyAlgorithm)
+		})
+	}
+
+	t.Run("mldsa65 from the environment", func(t *testing.T) {
+		t.Setenv("DAPR_WORKLOAD_KEY_ALGORITHM", "mldsa65")
+		opts, err := New(nil)
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.KeyAlgorithmMLDSA65, *opts.WorkloadKeyAlgorithm)
+	})
+
+	t.Run("ecdsa-p384", func(t *testing.T) {
+		opts, err := New([]string{"--workload-key-algorithm", "ecdsa-p384"})
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.KeyAlgorithmECDSAP384, *opts.WorkloadKeyAlgorithm)
+	})
+
+	for _, alg := range []string{"rsa", "rsa-2048", "rsa-3072", "rsa-4096", "ecdsa-p521", ""} {
+		t.Run("invalid "+alg, func(t *testing.T) {
+			_, err := New([]string{"--workload-key-algorithm", alg})
+			require.ErrorContains(t, err, "workload-key-algorithm")
+		})
+	}
+
+	t.Run("from env var", func(t *testing.T) {
+		t.Setenv("DAPR_WORKLOAD_KEY_ALGORITHM", "ecdsa")
+		opts, err := New([]string{})
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.KeyAlgorithmECDSA, *opts.WorkloadKeyAlgorithm)
+	})
+
+	t.Run("an empty env var is the default", func(t *testing.T) {
+		t.Setenv("DAPR_WORKLOAD_KEY_ALGORITHM", "")
+		opts, err := New([]string{})
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.DefaultKeyAlgorithm, *opts.WorkloadKeyAlgorithm)
+	})
+
+	t.Run("flag overrides env var", func(t *testing.T) {
+		t.Setenv("DAPR_WORKLOAD_KEY_ALGORITHM", "ecdsa")
+		opts, err := New([]string{"--workload-key-algorithm", "ed25519"})
+		require.NoError(t, err)
+		require.NotNil(t, opts.WorkloadKeyAlgorithm)
+		assert.Equal(t, spiffe.KeyAlgorithmEd25519, *opts.WorkloadKeyAlgorithm)
 	})
 }
