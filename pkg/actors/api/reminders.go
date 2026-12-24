@@ -14,10 +14,12 @@ limitations under the License.
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -93,8 +95,8 @@ func (req *CreateReminderRequest) UnmarshalJSON(data []byte) error {
 	*req = CreateReminderRequest{}
 
 	m := &struct {
-		Data          json.RawMessage            `json:"data"`
-		FailurePolicy *commonv1.JobFailurePolicy `json:"failure_policy,omitempty"`
+		Data          json.RawMessage `json:"data"`
+		FailurePolicy json.RawMessage `json:"failure_policy,omitempty"`
 		*createReminderAlias
 	}{
 		createReminderAlias: (*createReminderAlias)(req),
@@ -112,7 +114,14 @@ func (req *CreateReminderRequest) UnmarshalJSON(data []byte) error {
 		}
 	}
 
-	req.FailurePolicy = m.FailurePolicy
+	// JobFailurePolicy holds a oneof, which encoding/json cannot decode.
+	if len(m.FailurePolicy) > 0 && !bytes.Equal(m.FailurePolicy, []byte("null")) {
+		req.FailurePolicy = new(commonv1.JobFailurePolicy)
+		err = protojson.Unmarshal(m.FailurePolicy, req.FailurePolicy)
+		if err != nil {
+			return fmt.Errorf("failed to unmarshal failure_policy: %w", err)
+		}
+	}
 
 	return nil
 }
