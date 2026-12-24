@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -62,6 +63,9 @@ type completionSender struct {
 	// namedAppID is the app the sender named as its own, unverified; set by
 	// a parent terminating its children.
 	namedAppID string
+	// acceptsRefusal marks a sender that understands
+	// ErrResultForOtherExecution.
+	acceptsRefusal bool
 }
 
 // admitOutcome is the completion-admission decision for an inbound event.
@@ -124,7 +128,7 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 	}
 
 	// Only reject user events when the workflow is stalled.
-	if o.rstate.Stalled != nil && e.GetEventRaised() != nil {
+	if o.rstate.GetStalled() != nil && e.GetEventRaised() != nil {
 		return admission{err: api.ErrStalled}
 	}
 
@@ -149,7 +153,7 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 	}
 	if sender.parentExecutionID != "" {
 		if cur := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue(); cur != "" && cur != sender.parentExecutionID {
-			return admission{reason: "it was created or dispatched under another execution"}
+			return admission{reason: reasonOtherExecution}
 		}
 	}
 
@@ -244,6 +248,8 @@ func (o *orchestrator) classifyEvent(e *backend.HistoryEvent, state *wfenginesta
 // already recorded.
 const reasonDuplicateOfCompleted = "it duplicates an event of the completed workflow"
 
+const reasonOtherExecution = "it was created or dispatched under another execution"
+
 // admitEvent runs the completion-admission decision for an inbound event and
 // applies its outcome. With canFold (the WorkflowsFastPath AddWorkflowEvent
 // entry) a held event's entry is returned for the caller to wait on after
@@ -278,6 +284,16 @@ func (o *orchestrator) admitEvent(ctx context.Context, e *backend.HistoryEvent, 
 			o.activityResultAwaited.CompareAndSwap(true, false)
 		}
 		log.Debugf("Workflow actor '%s': dropping completion (sender '%s'): %s", o.actorID, sender.instanceID, a.reason)
+		if a.reason == reasonOtherExecution && (e.GetTaskCompleted() != nil || e.GetTaskFailed() != nil) &&
+			sender.acceptsRefusal && sender.parentExecutionID == o.generationExecutionID(state, state.Generation+1) {
+			// The result of the next generation, which a ContinueAsNew turn
+			// whose save failed started (see pinGenerationExecutionID). Not an
+			// ack: the activity actor must not keep its success, so the turn
+			// that runs again runs the activity again. A result of an execution
+			// the history moved past is still acked, so its duplicates follow
+			// the cached call.
+			return nil, common.ErrResultForOtherExecution
+		}
 		return nil, nil
 	}
 	if a.outcome == admitDuplicate {
@@ -511,5 +527,6 @@ func senderFromMetadata(md map[string]*internalsv1pb.ListStringValue) completion
 		parentExecutionID: first(todo.MetadataParentExecutionID),
 		callerAppID:       workflowacl.CallerAppID(md),
 		namedAppID:        namedAppID(md),
+		acceptsRefusal:    first(todo.MetadataAcceptsResultRefusal) == strconv.FormatBool(true),
 	}
 }

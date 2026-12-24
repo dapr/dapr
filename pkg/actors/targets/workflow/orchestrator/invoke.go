@@ -225,9 +225,13 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 		sender := completionSender{
 			parentExecutionID: common.ActivityResultParentExecutionID(reminder.Name),
 			appID:             reminder.SourceAppID,
+			acceptsRefusal:    true,
 		}
 		err := o.addWorkflowEvent(ctx, &ev, sender)
-		if common.IsSchedulingNotDurable(err) {
+		// A result of an execution whose save failed is refused like one
+		// whose scheduling is still committing: the turn that runs again
+		// saves that execution, and a later fire is admitted.
+		if common.IsSchedulingNotDurable(err) || common.IsResultForOtherExecution(err) {
 			// This reminder IS the retry chain for the refusal, and it
 			// retries forever, so each fire drops the cache and reads again
 			// across the store's lag. Bounded, though: a completion whose
@@ -247,6 +251,13 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 			// than the window behind it.
 			o.invalidateCachedState()
 			window := common.SchedulingDurableWindow()
+			if common.IsResultForOtherExecution(err) {
+				// The activity actor kept its success, so a turn that runs
+				// again within InflightCacheTTL follows the cached call and
+				// leaves this reminder as the result's only copy: refuse it
+				// until that turn's save is past its own bound too.
+				window += common.InflightCacheTTL()
+			}
 			if age := time.Since(ev.GetTimestamp().AsTime()); -window < age && age < window {
 				return err
 			}
@@ -254,7 +265,7 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 			// judged on whatever history the actor held: judge once more on
 			// the reload the invalidate above forces before giving up.
 			err = o.addWorkflowEvent(ctx, &ev, sender)
-			if common.IsSchedulingNotDurable(err) {
+			if common.IsSchedulingNotDurable(err) || common.IsResultForOtherExecution(err) {
 				log.Warnf("Workflow actor '%s': dropping activity-result reminder '%s', its scheduling did not become durable: %v", o.actorID, reminder.Name, err)
 				return nil
 			}
@@ -379,24 +390,27 @@ func (o *orchestrator) runJanitor(ctx context.Context, reminder *actorapi.Remind
 func (o *orchestrator) runWorkflowFromReminder(ctx context.Context, reminder *actorapi.Reminder) error {
 	completed, err := o.runWorkflow(ctx, reminder)
 	if o.rstate != nil && completed != todo.RunCompletedTrue && runtimestate.IsCompleted(o.rstate) {
-		// The workflow completed on THIS turn (which reports RunCompletedFalse
-		// because it consumed events). Release the cached state graph right here:
-		// the history is the heavy part of a resident completed actor, and
-		// dropping it in-turn frees the memory with no teardown machinery, no
-		// channel, and no race with the drive-loop reclaim handshake.
-		// The actor SHELL stays until swept by a follow-up empty-inbox ack that
-		// no other call waits behind, or by the factory's idle reaper;
-		// post-completion client calls (status, purge) reload the terminal
-		// state from the store.
+		// The state is terminal, but the turn did not report RunCompletedTrue:
+		// the work after the terminal save failed, and the driving reminder
+		// retries it. Release the cached state graph right here: the history is
+		// the heavy part of a resident completed actor, and dropping it in-turn
+		// frees the memory with no teardown machinery, no channel, and no race
+		// with the drive-loop reclaim handshake.
+		// The actor SHELL stays until a later turn reports RunCompletedTrue, or
+		// until the factory's idle reaper sweeps it; post-completion client
+		// calls (status, purge) reload the terminal state from the store.
 		o.invalidateCachedState()
 	}
 	if completed == todo.RunCompletedTrue && (o.rstate == nil || runtimestate.IsCompleted(o.rstate)) {
-		// Deactivate on empty-inbox acks only for terminal (or unknown-state)
-		// workflows. A live workflow acking an empty-inbox reminder (routine after
-		// batched turns) stays resident: its next event arrives shortly and the
-		// cached state saves a full history reload. Residency is bounded by the
-		// factory idle reaper; placement churn and host shutdown still halt
-		// resident actors.
+		// Deactivate terminal (or unknown-state) workflows: on the turn that
+		// completes the workflow, and on later empty-inbox acks. A call that
+		// got this actor from the table before the deactivation is refused as
+		// closed, and the built-in retry policy of the router calls the new
+		// actor at once. A live workflow acking an empty-inbox reminder
+		// (routine after batched turns) stays resident: its next event arrives
+		// shortly and the cached state saves a full history reload. Residency
+		// is bounded by the factory idle reaper; placement churn and host
+		// shutdown still halt resident actors.
 		if o.settled != nil && o.lockWaiters.Load() > 0 {
 			// The exception: while calls wait behind this ack, typically the
 			// rest of a fan-out's wake-ups, a settled terminal instance stays

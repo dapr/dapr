@@ -52,6 +52,11 @@ type Options struct {
 	Authorizer                  *authorizer.Authorizer
 	DisseminationTimeout        time.Duration
 	DisseminationCoalesceWindow time.Duration
+
+	// Closing is set by the owner of the loop before it closes it. From then
+	// on the disseminator drops what is still queued ahead of the Shutdown
+	// rather than working through it.
+	Closing *atomic.Bool
 }
 
 type streamConn struct {
@@ -80,6 +85,8 @@ type disseminator struct {
 	coalesceWindow time.Duration
 
 	namespace string
+
+	closing *atomic.Bool
 
 	timeoutQ *timeout.Timeout
 
@@ -123,6 +130,7 @@ func New(opts Options) loop.Interface[loops.EventDisseminator] {
 	diss.coalesceWindow = opts.DisseminationCoalesceWindow
 	diss.streamsInTargetState = 0
 	diss.coalesceTimer = nil
+	diss.closing = opts.Closing
 
 	diss.waitingToDisseminate = nil
 	diss.waitingToDelete = nil
@@ -144,6 +152,11 @@ func New(opts Options) loop.Interface[loops.EventDisseminator] {
 }
 
 func (d *disseminator) Handle(ctx context.Context, event loops.EventDisseminator) error {
+	if d.closing != nil && d.closing.Load() {
+		d.handleClosing(event)
+		return nil
+	}
+
 	log.Debugf("Disseminator handling event (%s): %T", d.namespace, event)
 
 	switch e := event.(type) {
@@ -166,6 +179,25 @@ func (d *disseminator) Handle(ctx context.Context, event loops.EventDisseminator
 	}
 
 	return nil
+}
+
+// handleClosing handles an event which is still queued when the loop is being
+// closed. The Shutdown at the end of the queue closes every stream, so
+// reports, closes and timers queued ahead of it no longer matter. Working
+// through them costs up to a table push per report, on a queue whose length
+// is up to the clients of the namespace, and placement does not exit until
+// the queue is empty.
+func (d *disseminator) handleClosing(event loops.EventDisseminator) {
+	switch e := event.(type) {
+	case *loops.Shutdown:
+		d.handleShutdown(e)
+	case *loops.ConnAdd:
+		// The RPC waits for its cancel: leave it for handleShutdown.
+		d.waitingToDisseminate = append(d.waitingToDisseminate, e)
+	case *loops.NamespaceTableRequest:
+		// The requester waits for an answer.
+		d.handleTableRequest(e)
+	}
 }
 
 // addStream creates a stream loop for the connection and registers it in the
