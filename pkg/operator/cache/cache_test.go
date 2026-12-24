@@ -152,7 +152,17 @@ func Test_deployTransformer(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, store.Add(obj))
 		}
-		require.Len(t, store.List(), 1)
+		require.Len(t, store.List(), len(deployments))
+		for i := range deployments {
+			obj, exists, err := store.Get(&deployments[i])
+			require.NoError(t, err)
+			require.True(t, exists)
+			dep := obj.(*appsv1.Deployment)
+			require.Equal(t, deployments[i].Name, dep.Name)
+			require.Equal(t, deployments[i].Namespace, dep.Namespace)
+			require.Equal(t, deployments[i].Spec.Template.Annotations, dep.Spec.Template.Annotations)
+			require.Equal(t, podEmptySpec, dep.Spec.Template.Spec)
+		}
 	})
 	t.Run("allNonDaprPlusInjectorDeployment", func(t *testing.T) {
 		store := getNewTestStore()
@@ -171,7 +181,7 @@ func Test_deployTransformer(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, store.Add(obj))
 		}
-		require.Len(t, store.List(), 2)
+		require.Len(t, store.List(), len(deployments))
 	})
 }
 
@@ -217,6 +227,64 @@ func Test_stsTransformer(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, store.Add(obj))
 		}
-		require.Len(t, store.List(), 1)
+		require.Len(t, store.List(), len(statefulsets))
+		for i := range statefulsets {
+			obj, exists, err := store.Get(&statefulsets[i])
+			require.NoError(t, err)
+			require.True(t, exists)
+			sts := obj.(*appsv1.StatefulSet)
+			require.Equal(t, statefulsets[i].Name, sts.Name)
+			require.Equal(t, statefulsets[i].Namespace, sts.Namespace)
+			require.Equal(t, statefulsets[i].Spec.Template.Annotations, sts.Spec.Template.Annotations)
+			require.Equal(t, podEmptySpec, sts.Spec.Template.Spec)
+		}
 	})
 }
+
+func Test_workloadTransformersPreserveOptOutUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		enabled  client.Object
+		disabled client.Object
+	}{
+		{
+			name:     "Deployment",
+			enabled:  ptrDeployment(testobjects.GetDeployment("test", "true", testobjects.NameNamespace("app", "ns"))),
+			disabled: ptrDeployment(testobjects.GetDeployment("test", "false", testobjects.NameNamespace("app", "ns"))),
+		},
+		{
+			name:     "StatefulSet",
+			enabled:  ptrStatefulSet(testobjects.GetStatefulSet("test", "true", testobjects.NameNamespace("app", "ns"))),
+			disabled: ptrStatefulSet(testobjects.GetStatefulSet("test", "false", testobjects.NameNamespace("app", "ns"))),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			switch workload := tc.disabled.(type) {
+			case *appsv1.Deployment:
+				delete(workload.Spec.Template.Annotations, "dapr.io/enabled")
+			case *appsv1.StatefulSet:
+				delete(workload.Spec.Template.Annotations, "dapr.io/enabled")
+			}
+			transform := getObjectTransformer(t, tc.enabled)
+			store := getNewTestStore()
+			for _, input := range []client.Object{tc.enabled, tc.disabled} {
+				obj, err := transform(input)
+				require.NoError(t, err)
+				require.NoError(t, store.Update(obj))
+			}
+			obj, exists, err := store.Get(tc.enabled)
+			require.NoError(t, err)
+			require.True(t, exists)
+			require.Len(t, store.List(), 1)
+			switch workload := obj.(type) {
+			case *appsv1.Deployment:
+				require.NotContains(t, workload.Spec.Template.Annotations, "dapr.io/enabled")
+			case *appsv1.StatefulSet:
+				require.NotContains(t, workload.Spec.Template.Annotations, "dapr.io/enabled")
+			}
+		})
+	}
+}
+
+func ptrDeployment(obj appsv1.Deployment) *appsv1.Deployment    { return &obj }
+func ptrStatefulSet(obj appsv1.StatefulSet) *appsv1.StatefulSet { return &obj }
