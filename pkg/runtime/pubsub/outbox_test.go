@@ -210,6 +210,32 @@ func TestAddOrUpdateOutbox(t *testing.T) {
 		assert.Equal(t, "a", c.outboxPubsub)
 		assert.Equal(t, "a", c.publishPubSub)
 		assert.Equal(t, "1", c.publishTopic)
+		assert.Equal(t, defaultStateScanDelay, c.stateScanDelay)
+	})
+
+	t.Run("state scan delay", func(t *testing.T) {
+		for value, want := range map[string]time.Duration{
+			"100ms": 100 * time.Millisecond,
+			"0s":    0,
+			"-1s":   defaultStateScanDelay,
+			"soon":  defaultStateScanDelay,
+		} {
+			o := newTestOutbox(nil).(*outboxImpl)
+			o.AddOrUpdateOutbox(v1alpha1.Component{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test",
+				},
+				Spec: v1alpha1.ComponentSpec{
+					Metadata: []common.NameValuePair{
+						{Name: outboxPublishPubsubKey, Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("a")}}},
+						{Name: outboxPublishTopicKey, Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("1")}}},
+						{Name: outboxStateScanDelayKey, Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte(value)}}},
+					},
+				},
+			})
+
+			assert.Equal(t, want, o.outboxStores["test"].stateScanDelay, value)
+		}
 	})
 }
 
@@ -1127,6 +1153,71 @@ func TestSubscribeToInternalTopics(t *testing.T) {
 
 		// Publishing should not have errored
 		require.NoError(t, <-errCh)
+
+	})
+
+	t.Run("outbox state not present is redelivered when the context is cancelled", func(t *testing.T) {
+		const outboxTopic = "test1outbox"
+
+		// before: cancelled before the scan delay ends, the wait itself ends.
+		// during: cancelled while the state lookup is retried, the delivery
+		// is returned for redelivery, never discarded, even with discarding on.
+		for name, tc := range map[string]struct {
+			scanDelay string
+			cancelIn  time.Duration
+		}{
+			"before": {scanDelay: "1m", cancelIn: 0},
+			"during": {scanDelay: "0s", cancelIn: 200 * time.Millisecond},
+		} {
+			psMock := &outboxPubsubMock{
+				expectedOutboxTopic: outboxTopic,
+				t:                   t,
+			}
+
+			o := newTestOutbox(nil).(*outboxImpl)
+			o.getPubsubFn = func(s string) (contribPubsub.PubSub, bool) {
+				return psMock, true
+			}
+			o.getStateFn = func(s string) (state.Store, bool) {
+				return &outboxStateMock{returnEmptyOnGet: true}, true
+			}
+
+			o.AddOrUpdateOutbox(v1alpha1.Component{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test",
+				},
+				Spec: v1alpha1.ComponentSpec{
+					Metadata: []common.NameValuePair{
+						{Name: outboxPublishPubsubKey, Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("a")}}},
+						{Name: outboxPublishTopicKey, Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("1")}}},
+						{Name: outboxDiscardWhenMissingStateKey, Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("true")}}},
+						{Name: outboxStateScanDelayKey, Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte(tc.scanDelay)}}},
+					},
+				},
+			})
+
+			require.NoError(t, o.SubscribeToInternalTopics(t.Context(), "test"))
+
+			// The id must be a real outbox state key (outbox-<uuid>): the
+			// handler drops any other id before it reads state.
+			data, err := json.Marshal(map[string]any{contribPubsub.IDField: "outbox-" + uuid.NewString()})
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			time.AfterFunc(tc.cancelIn, cancel)
+
+			hErrCh := make(chan error, 1)
+			go func() {
+				hErrCh <- psMock.handler(ctx, &contribPubsub.NewMessage{Data: data, Topic: outboxTopic})
+			}()
+
+			select {
+			case hErr := <-hErrCh:
+				require.ErrorIs(t, hErr, context.Canceled, name)
+			case <-time.After(2 * time.Second):
+				require.Fail(t, "outbox handler ignored its cancelled context", name)
+			}
+		}
 	})
 
 	outboxComp := v1alpha1.Component{
