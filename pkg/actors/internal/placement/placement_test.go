@@ -98,8 +98,8 @@ func TestGRPCOptionsBoundConnectAttempt(t *testing.T) {
 	t.Cleanup(func() { lis.Close() })
 	go func() {
 		for {
-			conn, err := lis.Accept()
-			if err != nil {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
 				return
 			}
 			t.Cleanup(func() { conn.Close() })
@@ -116,8 +116,12 @@ func TestGRPCOptionsBoundConnectAttempt(t *testing.T) {
 	conn.Connect()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
-	for conn.GetState() != connectivity.TransientFailure {
-		if !conn.WaitForStateChange(ctx, conn.GetState()) {
+	for {
+		state := conn.GetState()
+		if state == connectivity.TransientFailure {
+			break
+		}
+		if !conn.WaitForStateChange(ctx, state) {
 			t.Fatalf("connection attempt still hanging after %s; MinConnectTimeout is not bounding it", time.Since(start))
 		}
 	}
