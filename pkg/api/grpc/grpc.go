@@ -30,12 +30,11 @@ import (
 
 	otelbaggage "go.opentelemetry.io/otel/baggage"
 	otelTrace "go.opentelemetry.io/otel/trace"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcMetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/dapr/components-contrib/bindings"
@@ -729,16 +728,25 @@ func (a *api) GetBulkState(ctx context.Context, in *runtimev1pb.GetBulkStateRequ
 	return bulkResp, nil
 }
 
+// statusError is an error with its own gRPC status. The wrapped error is still
+// used for the error code metrics.
+type statusError struct {
+	error
+	status *status.Status
+}
+
+func (e *statusError) GRPCStatus() *status.Status { return e.status }
+
+func (e *statusError) Unwrap() error { return e.error }
+
 // bulkGetError returns the rich error for a failed bulk get. Errors which
 // already carry a specific gRPC code are returned as they are. For the others,
 // the error code and the details set by the component are kept.
 func bulkGetError(storeName string, err error) error {
 	st, ok := status.FromError(err)
-	httpCode, errCode := http.StatusInternalServerError, errorcodes.StateBulkGet
-	if kerr, isKitErr := kiterrors.FromError(err); isKitErr {
+	kerr, isKitErr := kiterrors.FromError(err)
+	if isKitErr {
 		err, st, ok = kerr, kerr.GRPCStatus(), true
-		httpCode = kerr.HTTPStatusCode()
-		errCode.Code, errCode.Category = kerr.ErrorCode(), errorcodes.Category(kerr.Category())
 	}
 
 	if ok && st.Code() != codes.Unknown {
@@ -754,28 +762,27 @@ func bulkGetError(storeName string, err error) error {
 		code = codes.Internal
 	}
 
-	var hasErrorInfo bool
-	details := make([]proto.Message, 0, len(st.Details()))
-	for _, detail := range st.Details() {
-		if msg, isMsg := detail.(proto.Message); isMsg {
-			_, isErrorInfo := msg.(*errdetails.ErrorInfo)
-			hasErrorInfo = hasErrorInfo || isErrorInfo
-			details = append(details, msg)
-		}
-	}
-	if hasErrorInfo {
-		return kiterrors.NewBuilder(code, httpCode, st.Message(), errCode.Code, string(errCode.Category)).
-			WithDetails(details...).
-			Build()
+	richErr := apierrors.StateStore(storeName).BulkGetFailed(code, http.StatusInternalServerError, st.Message())
+	statusProto := st.Proto()
+	if len(statusProto.GetDetails()) == 0 {
+		return richErr
 	}
 
-	richErr := apierrors.StateStore(storeName).BulkGetFailed(code, httpCode, st.Message())
-	if kerr, isKitErr := kiterrors.FromError(richErr); isKitErr {
-		return kerr.AddDetails(details...)
+	// Add only the details the component did not set. The ones it did set are
+	// copied without decoding them, because Dapr may not know their types.
+	missing := slices.DeleteFunc(status.Convert(richErr).Proto().GetDetails(), func(detail *anypb.Any) bool {
+		return slices.ContainsFunc(statusProto.GetDetails(), func(existing *anypb.Any) bool {
+			return existing.MessageName() == detail.MessageName()
+		})
+	})
+	statusProto.Code = int32(code)
+	statusProto.Details = append(missing, statusProto.GetDetails()...)
+
+	if isKitErr {
+		richErr = kerr
 	}
-	return richErr
+	return &statusError{error: richErr, status: status.FromProto(statusProto)}
 }
-
 func (a *api) GetState(ctx context.Context, in *runtimev1pb.GetStateRequest) (*runtimev1pb.GetStateResponse, error) {
 	store, err := a.GetStateStore(in.GetStoreName())
 	if err != nil {
@@ -806,9 +813,8 @@ func (a *api) GetState(ctx context.Context, in *runtimev1pb.GetStateRequest) (*r
 	diag.DefaultComponentMonitoring.StateInvoked(ctx, in.GetStoreName(), diag.Get, err == nil, elapsed)
 
 	if err != nil {
-		kerr, ok := kiterrors.FromError(err)
-		if ok {
-			err = kerr.GRPCStatus().Err()
+		if kerr, ok := kiterrors.FromError(err); ok {
+			err = kerr
 		} else {
 			err = apierrors.StateStore(in.GetStoreName()).GetFailed(codes.Internal, http.StatusInternalServerError, in.GetKey(), err.Error())
 		}

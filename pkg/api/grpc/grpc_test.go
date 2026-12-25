@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/trace"
 	epb "google.golang.org/genproto/googleapis/rpc/errdetails"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1322,6 +1323,11 @@ func TestGetState(t *testing.T) {
 	})).Return(
 		nil,
 		errors.New("failed to get state with error-key"))
+	fakeStore.On("Get", mock.MatchedBy(matchContextInterface), mock.MatchedBy(func(req *state.GetRequest) bool {
+		return req.Key == "fakeAPI||kit-error-key"
+	})).Return(
+		nil,
+		apierrors.Basic(codes.Aborted, http.StatusConflict, errorcodes.StateGet, "boom"))
 
 	compStore := compstore.New()
 	compStore.AddStateStore("store1", fakeStore)
@@ -1398,8 +1404,13 @@ func TestGetState(t *testing.T) {
 			}
 		})
 	}
-}
 
+	t.Run("standardized error keeps its error code", func(t *testing.T) {
+		_, err := fakeAPI.GetState(t.Context(), &runtimev1pb.GetStateRequest{StoreName: "store1", Key: "kit-error-key"})
+		assertErrorCode(t, err, errorcodes.StateGet.Code, errorcodes.StateGet.Category)
+		assert.Equal(t, codes.Aborted, status.Code(err))
+	})
+}
 func TestGetConfiguration(t *testing.T) {
 	fakeConfigurationStore := &daprt.MockConfigurationStore{}
 	fakeConfigurationStore.On("Get",
@@ -3030,12 +3041,13 @@ func TestBulkGetError(t *testing.T) {
 		unknown, err := status.New(codes.Unknown, "boom").WithDetails(&epb.QuotaFailure{})
 		require.NoError(t, err)
 
-		kerr, ok := kiterrors.FromError(bulkGetError("mystore", unknown.Err()))
-		require.True(t, ok)
-		assert.Equal(t, "ERR_STATE_BULK_GET", kerr.ErrorCode())
-		assert.Equal(t, codes.Internal, kerr.GrpcStatusCode())
+		err = bulkGetError("mystore", unknown.Err())
+		assertErrorCode(t, err, "ERR_STATE_BULK_GET", errorcodes.StateBulkGet.Category)
 
-		details := kerr.GRPCStatus().Details()
+		st, ok := status.FromError(err)
+		require.True(t, ok)
+		assert.Equal(t, codes.Internal, st.Code())
+		details := st.Details()
 		require.Len(t, details, 3)
 		assert.IsType(t, &epb.ResourceInfo{}, details[0])
 		assert.IsType(t, &epb.ErrorInfo{}, details[1])
@@ -3046,30 +3058,68 @@ func TestBulkGetError(t *testing.T) {
 		unknown, err := status.New(codes.Unknown, "boom").WithDetails(&epb.ErrorInfo{Reason: "COMPONENT_REASON"})
 		require.NoError(t, err)
 
-		kerr, ok := kiterrors.FromError(bulkGetError("mystore", unknown.Err()))
-		require.True(t, ok)
-		assert.Equal(t, "ERR_STATE_BULK_GET", kerr.ErrorCode())
-		assert.Equal(t, codes.Internal, kerr.GrpcStatusCode())
+		err = bulkGetError("mystore", unknown.Err())
+		assertErrorCode(t, err, "ERR_STATE_BULK_GET", errorcodes.StateBulkGet.Category)
 
-		details := kerr.GRPCStatus().Details()
-		require.Len(t, details, 1)
-		info, ok := details[0].(*epb.ErrorInfo)
+		details := status.Convert(err).Details()
+		require.Len(t, details, 2)
+		resource, ok := details[0].(*epb.ResourceInfo)
+		require.True(t, ok)
+		assert.Equal(t, "mystore", resource.GetResourceName())
+		info, ok := details[1].(*epb.ErrorInfo)
 		require.True(t, ok)
 		assert.Equal(t, "COMPONENT_REASON", info.GetReason())
 	})
 
-	t.Run("standardized error with unknown code keeps its error code", func(t *testing.T) {
-		unknown := apierrors.Basic(codes.Unknown, http.StatusConflict, errorcodes.StateGet, "boom")
+	t.Run("unknown status keeps the component's resource", func(t *testing.T) {
+		unknown, err := status.New(codes.Unknown, "boom").WithDetails(&epb.ResourceInfo{ResourceName: "component-resource"})
+		require.NoError(t, err)
 
-		kerr, ok := kiterrors.FromError(bulkGetError("mystore", unknown))
+		details := status.Convert(bulkGetError("mystore", unknown.Err())).Details()
+		require.Len(t, details, 2)
+		assert.IsType(t, &epb.ErrorInfo{}, details[0])
+		resource, ok := details[1].(*epb.ResourceInfo)
 		require.True(t, ok)
-		assert.Equal(t, codes.Internal, kerr.GrpcStatusCode())
-		assert.Equal(t, http.StatusConflict, kerr.HTTPStatusCode())
-		assert.Equal(t, errorcodes.StateGet.Code, kerr.ErrorCode())
-		assert.Equal(t, string(errorcodes.StateGet.Category), kerr.Category())
+		assert.Equal(t, "component-resource", resource.GetResourceName())
+	})
+
+	t.Run("unknown status keeps details of unregistered types", func(t *testing.T) {
+		custom := &anypb.Any{TypeUrl: "type.googleapis.com/my.component.Detail", Value: []byte{0x0a, 0x01, 0x61}}
+		unknown := status.FromProto(&spb.Status{Code: int32(codes.Unknown), Message: "boom", Details: []*anypb.Any{custom}})
+
+		details := status.Convert(bulkGetError("mystore", unknown.Err())).Proto().GetDetails()
+		require.Len(t, details, 3)
+		assert.True(t, proto.Equal(custom, details[2]))
+	})
+
+	t.Run("standardized error with unknown code keeps its error code", func(t *testing.T) {
+		unknown := kiterrors.NewBuilder(codes.Unknown, http.StatusConflict, "boom", "COMPONENT_TAG", string(errorcodes.CategoryPluggable)).
+			WithErrorInfo("COMPONENT_REASON", nil).
+			Build()
+
+		err := bulkGetError("mystore", unknown)
+		assertErrorCode(t, err, "COMPONENT_TAG", errorcodes.CategoryPluggable)
+
+		st, ok := status.FromError(err)
+		require.True(t, ok)
+		assert.Equal(t, codes.Internal, st.Code())
+		details := st.Details()
+		require.Len(t, details, 2)
+		assert.IsType(t, &epb.ResourceInfo{}, details[0])
+		info, ok := details[1].(*epb.ErrorInfo)
+		require.True(t, ok)
+		assert.Equal(t, "COMPONENT_REASON", info.GetReason())
 	})
 }
 
+// assertErrorCode checks the values which are recorded in the error code metrics.
+func assertErrorCode(t *testing.T, err error, code string, category errorcodes.Category) {
+	t.Helper()
+	kerr, ok := kiterrors.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, code, kerr.ErrorCode())
+	assert.Equal(t, string(category), kerr.Category())
+}
 func TestStateStoreErrors(t *testing.T) {
 	t.Run("save etag mismatch", func(t *testing.T) {
 		a := &api{}
