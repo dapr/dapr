@@ -85,7 +85,8 @@ message ConversationRequestAlpha2 {
   // NOTE: In the next iteration of this API, this will be within the HTTP/gRPC headers instead.
   map<string, string> metadata = 5;
 
-  // Scrub PII data that comes back from the LLM
+  // Scrub PII data that comes back from the LLM: the content and the reasoning.
+  // The arguments of tool calls are returned as the model sent them.
   optional bool scrub_pii = 6;
 
   // Temperature for the LLM to optimize for creativity or predictability
@@ -137,11 +138,13 @@ message ConversationRequestAlpha2 {
   optional int64 max_tokens = 12;
 
   // Reasoning effort for reasoning models, trading cost against quality
-  // (e.g. `low`, `medium`, `high`). Leading and trailing whitespace is trimmed,
-  // and a value that is empty after trimming is rejected with InvalidArgument.
-  // The trimmed value is forwarded to the component, which maps it to its
-  // provider's equivalent parameter and ignores it when the provider or
-  // component does not support it.
+  // (e.g. `low`, `medium`, `high`). Leading and trailing whitespace is trimmed
+  // and the value is lowercased; a value that is empty after trimming is
+  // rejected with InvalidArgument.
+  // The value is forwarded to the component, which maps it to its
+  // provider's equivalent parameter. A component that does not support
+  // reasoning effort, or does not know the value, ignores it. A provider can
+  // reject the request when its model does not accept the parameter.
   // inspired by openai.ChatCompletionNewParams.ReasoningEffort
   // ref: https://github.com/openai/openai-go/blob/main/chatcompletion.go#L2224
   optional string reasoning_effort = 13;
@@ -176,7 +179,9 @@ message ConversationInputAlpha2 {
   // The content to send to the llm
   repeated ConversationMessage messages = 1;
 
-  // Scrub PII data that goes into the LLM
+  // Scrub PII data that goes into the LLM: the content of every message and the
+  // reasoning sent back on assistant messages. The arguments of assistant tool
+  // calls are sent as they are.
   optional bool scrub_pii = 2;
 }
 

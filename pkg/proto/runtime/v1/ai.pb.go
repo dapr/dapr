@@ -163,7 +163,8 @@ type ConversationRequestAlpha2 struct {
 	// Values are strings with a maximum length of 512 characters.
 	// NOTE: In the next iteration of this API, this will be within the HTTP/gRPC headers instead.
 	Metadata map[string]string `protobuf:"bytes,5,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
-	// Scrub PII data that comes back from the LLM
+	// Scrub PII data that comes back from the LLM: the content and the reasoning.
+	// The arguments of tool calls are returned as the model sent them.
 	ScrubPii *bool `protobuf:"varint,6,opt,name=scrub_pii,json=scrubPii,proto3,oneof" json:"scrub_pii,omitempty"`
 	// Temperature for the LLM to optimize for creativity or predictability
 	Temperature *float64 `protobuf:"fixed64,7,opt,name=temperature,proto3,oneof" json:"temperature,omitempty"`
@@ -208,11 +209,13 @@ type ConversationRequestAlpha2 struct {
 	// ref: https://github.com/openai/openai-go/blob/main/chatcompletion.go#L2131
 	MaxTokens *int64 `protobuf:"varint,12,opt,name=max_tokens,json=maxTokens,proto3,oneof" json:"max_tokens,omitempty"`
 	// Reasoning effort for reasoning models, trading cost against quality
-	// (e.g. `low`, `medium`, `high`). Leading and trailing whitespace is trimmed,
-	// and a value that is empty after trimming is rejected with InvalidArgument.
-	// The trimmed value is forwarded to the component, which maps it to its
-	// provider's equivalent parameter and ignores it when the provider or
-	// component does not support it.
+	// (e.g. `low`, `medium`, `high`). Leading and trailing whitespace is trimmed
+	// and the value is lowercased; a value that is empty after trimming is
+	// rejected with InvalidArgument.
+	// The value is forwarded to the component, which maps it to its
+	// provider's equivalent parameter. A component that does not support
+	// reasoning effort, or does not know the value, ignores it. A provider can
+	// reject the request when its model does not accept the parameter.
 	// inspired by openai.ChatCompletionNewParams.ReasoningEffort
 	// ref: https://github.com/openai/openai-go/blob/main/chatcompletion.go#L2224
 	ReasoningEffort *string `protobuf:"bytes,13,opt,name=reasoning_effort,json=reasoningEffort,proto3,oneof" json:"reasoning_effort,omitempty"`
@@ -421,7 +424,9 @@ type ConversationInputAlpha2 struct {
 
 	// The content to send to the llm
 	Messages []*ConversationMessage `protobuf:"bytes,1,rep,name=messages,proto3" json:"messages,omitempty"`
-	// Scrub PII data that goes into the LLM
+	// Scrub PII data that goes into the LLM: the content of every message and the
+	// reasoning sent back on assistant messages. The arguments of assistant tool
+	// calls are sent as they are.
 	ScrubPii *bool `protobuf:"varint,2,opt,name=scrub_pii,json=scrubPii,proto3,oneof" json:"scrub_pii,omitempty"`
 }
 

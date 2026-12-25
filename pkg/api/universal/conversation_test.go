@@ -2,6 +2,7 @@ package universal
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -228,13 +229,14 @@ func TestConverseAlpha2Reasoning(t *testing.T) {
 			messages:       []*runtimev1pb.ConversationMessage{user},
 			expectedResult: ptr.Of("reasoning effort: high"),
 		},
+		"reasoning effort reaches the component lowercased": {
+			effort:         ptr.Of(" High\n"),
+			messages:       []*runtimev1pb.ConversationMessage{user},
+			expectedResult: ptr.Of("reasoning effort: high"),
+		},
 		"reasoning on an assistant message reaches the component": {
 			messages:       []*runtimev1pb.ConversationMessage{user, assistantWithReasoning("earlier thought")},
 			expectedResult: ptr.Of("earlier thought"),
-		},
-		"empty reasoning on an assistant message is not sent": {
-			messages:       []*runtimev1pb.ConversationMessage{user, assistantWithReasoning("")},
-			expectedResult: nil,
 		},
 		"reasoning sent back is scrubbed when the input is": {
 			messages:       []*runtimev1pb.ConversationMessage{user, assistantWithReasoning("my email is test@example.com")},
@@ -277,13 +279,24 @@ type captureConversation struct {
 	messages []llms.MessageContent
 }
 
+// reasoningOf returns the reasoning a message carries for the component, and
+// whether it carries any.
+func reasoningOf(message llms.MessageContent) (string, bool) {
+	for _, part := range message.Parts {
+		if r, ok := part.(conversation.ReasoningContent); ok {
+			return r.Text, true
+		}
+	}
+	return "", false
+}
+
 func (c *captureConversation) Init(context.Context, conversation.Metadata) error { return nil }
 
 func (c *captureConversation) Converse(_ context.Context, req *conversation.Request) (*conversation.Response, error) {
 	c.messages = *req.Message
 	return &conversation.Response{Outputs: []conversation.Result{{
 		StopReason: "stop",
-		Choices:    []conversation.Choice{{FinishReason: "stop", Message: conversation.Message{Content: c.reply}}},
+		Choices:    []conversation.Choice{{FinishReason: "stop", Message: conversation.Message{Content: c.reply, Reasoning: c.reply}}},
 	}}}, nil
 }
 
@@ -291,9 +304,10 @@ func (c *captureConversation) GetComponentMetadata() contribmeta.MetadataMap { r
 
 func (c *captureConversation) Close() error { return nil }
 
-// TestConverseAlpha2ScrubPII verifies that every alpha2 message type is
-// scrubbed when the input asks for it, and the returned content when the
-// request does, and that nothing is scrubbed otherwise.
+// TestConverseAlpha2ScrubPII verifies that every alpha2 message type, and the
+// reasoning sent back on an assistant message, is scrubbed when the input asks
+// for it, and the returned content and reasoning when the request does, and
+// that nothing is scrubbed otherwise.
 func TestConverseAlpha2ScrubPII(t *testing.T) {
 	const (
 		componentName = "test-capture"
@@ -306,15 +320,20 @@ func TestConverseAlpha2ScrubPII(t *testing.T) {
 		{MessageTypes: &runtimev1pb.ConversationMessage_OfDeveloper{OfDeveloper: &runtimev1pb.ConversationMessageOfDeveloper{Content: content}}},
 		{MessageTypes: &runtimev1pb.ConversationMessage_OfSystem{OfSystem: &runtimev1pb.ConversationMessageOfSystem{Content: content}}},
 		{MessageTypes: &runtimev1pb.ConversationMessage_OfUser{OfUser: &runtimev1pb.ConversationMessageOfUser{Content: content}}},
-		{MessageTypes: &runtimev1pb.ConversationMessage_OfAssistant{OfAssistant: &runtimev1pb.ConversationMessageOfAssistant{Content: content}}},
+		{MessageTypes: &runtimev1pb.ConversationMessage_OfAssistant{OfAssistant: &runtimev1pb.ConversationMessageOfAssistant{Content: content, Reasoning: ptr.Of(email)}}},
 		{MessageTypes: &runtimev1pb.ConversationMessage_OfTool{OfTool: &runtimev1pb.ConversationMessageOfTool{ToolId: ptr.Of("call-1"), Name: "lookup", Content: content}}},
 	}
 
-	// textOf returns the text the component received for a message.
+	// textOf returns the text the component received for a message, leaving
+	// out the reasoning.
 	textOf := func(t *testing.T, message llms.MessageContent) string {
 		t.Helper()
-		require.Len(t, message.Parts, 1)
-		switch part := message.Parts[0].(type) {
+		parts := slices.DeleteFunc(slices.Clone(message.Parts), func(part llms.ContentPart) bool {
+			_, ok := part.(conversation.ReasoningContent)
+			return ok
+		})
+		require.Len(t, parts, 1)
+		switch part := parts[0].(type) {
 		case llms.TextContent:
 			return part.Text
 		case llms.ToolCallResponse:
@@ -361,9 +380,47 @@ func TestConverseAlpha2ScrubPII(t *testing.T) {
 			for i, message := range component.messages {
 				require.Equal(t, tc.wantInput, textOf(t, message), "message %d (%s)", i, message.Role)
 			}
+			reasoning, ok := reasoningOf(component.messages[3])
+			require.True(t, ok, "the assistant message must carry its reasoning")
+			require.Equal(t, tc.wantInput, reasoning)
 			require.Len(t, resp.GetOutputs(), 1)
 			require.Len(t, resp.GetOutputs()[0].GetChoices(), 1)
 			require.Equal(t, tc.wantOutput, resp.GetOutputs()[0].GetChoices()[0].GetMessage().GetContent())
+			require.Equal(t, tc.wantOutput, resp.GetOutputs()[0].GetChoices()[0].GetMessage().GetReasoning())
 		})
 	}
+}
+
+// TestConverseAlpha2EmptyReasoning verifies that an empty reasoning on an
+// assistant message is not handed to the component.
+func TestConverseAlpha2EmptyReasoning(t *testing.T) {
+	const componentName = "test-capture"
+
+	component := new(captureConversation)
+	compStore := compstore.New()
+	compStore.AddConversation(componentName, component)
+	fakeAPI := &Universal{
+		logger:     testLogger,
+		resiliency: resiliency.New(nil),
+		compStore:  compStore,
+	}
+
+	_, err := fakeAPI.ConverseAlpha2(t.Context(), &runtimev1pb.ConversationRequestAlpha2{
+		Name: componentName,
+		Inputs: []*runtimev1pb.ConversationInputAlpha2{{
+			Messages: []*runtimev1pb.ConversationMessage{{
+				MessageTypes: &runtimev1pb.ConversationMessage_OfAssistant{
+					OfAssistant: &runtimev1pb.ConversationMessageOfAssistant{
+						Content:   []*runtimev1pb.ConversationMessageContent{{Text: "hi"}},
+						Reasoning: ptr.Of(""),
+					},
+				},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, component.messages, 1)
+	_, ok := reasoningOf(component.messages[0])
+	require.False(t, ok, "an empty reasoning must not reach the component")
 }

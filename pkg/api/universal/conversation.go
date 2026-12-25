@@ -424,7 +424,7 @@ func (a *Universal) ConverseAlpha2(ctx context.Context, req *runtimev1pb.Convers
 		request.MaxTokens = &maxTokens
 	}
 	if req.ReasoningEffort != nil {
-		reasoningEffort := strings.TrimSpace(req.GetReasoningEffort())
+		reasoningEffort := strings.ToLower(strings.TrimSpace(req.GetReasoningEffort()))
 		if reasoningEffort == "" {
 			err = messages.ErrConversationInvalidParams.WithFormat(req.GetName(), "reasoning_effort must not be empty when set")
 			a.logger.Debug(err)
