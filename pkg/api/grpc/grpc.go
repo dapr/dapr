@@ -728,16 +728,21 @@ func (a *api) GetBulkState(ctx context.Context, in *runtimev1pb.GetBulkStateRequ
 }
 
 // bulkGetError returns the rich error for a failed bulk get. Errors which
-// already carry a specific gRPC code are returned as they are, so that the
-// details set by the component are not lost.
+// already carry a specific gRPC code are returned as they are, and details set
+// by the component are always kept.
 func bulkGetError(storeName string, err error) error {
-	if kerr, ok := kiterrors.FromError(err); ok {
-		return kerr
+	st, ok := status.FromError(err)
+	if kerr, isKitErr := kiterrors.FromError(err); isKitErr {
+		err, st, ok = kerr, kerr.GRPCStatus(), true
 	}
 
-	st, ok := status.FromError(err)
 	if ok && st.Code() != codes.Unknown {
 		return err
+	}
+	if ok && len(st.Proto().GetDetails()) > 0 {
+		p := st.Proto()
+		p.Code = int32(codes.Internal)
+		return status.ErrorProto(p)
 	}
 	if !ok {
 		// Matches the code used by the gRPC server for context errors.

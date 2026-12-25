@@ -2999,6 +2999,9 @@ func TestBulkGetError(t *testing.T) {
 		"deadline exceeded":   {context.DeadlineExceeded, codes.DeadlineExceeded, context.DeadlineExceeded.Error(), "ERR_STATE_BULK_GET"},
 		"cancelled by caller": {context.Canceled, codes.Canceled, context.Canceled.Error(), "ERR_STATE_BULK_GET"},
 		"standardized error":  {apierrors.Basic(codes.Aborted, http.StatusConflict, errorcodes.StateGet, "boom"), codes.Aborted, "boom", "ERR_STATE_GET"},
+		"standardized error, unknown code": {
+			apierrors.Basic(codes.Unknown, http.StatusConflict, errorcodes.StateGet, "boom"), codes.Internal, "boom", "ERR_STATE_GET",
+		},
 	}
 
 	for name, test := range tests {
@@ -3020,6 +3023,18 @@ func TestBulkGetError(t *testing.T) {
 
 	t.Run("specific status keeps the component's details", func(t *testing.T) {
 		assert.Equal(t, withDetails.Err(), bulkGetError("mystore", withDetails.Err()))
+	})
+
+	t.Run("unknown status keeps the component's details", func(t *testing.T) {
+		unknown, err := status.New(codes.Unknown, "boom").WithDetails(&epb.QuotaFailure{})
+		require.NoError(t, err)
+
+		st, ok := status.FromError(bulkGetError("mystore", unknown.Err()))
+		require.True(t, ok)
+		assert.Equal(t, codes.Internal, st.Code())
+		assert.Equal(t, "boom", st.Message())
+		require.Len(t, st.Details(), 1)
+		assert.IsType(t, &epb.QuotaFailure{}, st.Details()[0])
 	})
 }
 
