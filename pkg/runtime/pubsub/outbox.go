@@ -16,6 +16,7 @@ package pubsub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -43,6 +44,11 @@ const (
 )
 
 var outboxLogger = logger.NewLogger("dapr.outbox")
+
+// errOutboxStateNotFound means the state store answered and the outbox state
+// is not there. Only this error lets outboxDiscardWhenMissingState discard a
+// message; a store that cannot be read says nothing about the state.
+var errOutboxStateNotFound = errors.New("outbox state not found")
 
 type outboxConfig struct {
 	publishPubSub                 string
@@ -317,14 +323,17 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 
 			time.Sleep(defaultStateScanDelay)
 
-			bo := &backoff.ExponentialBackOff{
-				InitialInterval:     time.Millisecond * 500,
-				MaxInterval:         time.Second * 3,
-				MaxElapsedTime:      time.Second * 10,
-				Multiplier:          3,
-				Clock:               backoff.SystemClock,
-				RandomizationFactor: 0.1,
-			}
+			// NewExponentialBackOff sets Stop, which ends the retries once
+			// MaxElapsedTime has passed. A struct literal leaves it at zero, and
+			// backoff.Retry then retries without delay and never returns.
+			// WithContext ends the retries when the message context is done.
+			bo := backoff.WithContext(backoff.NewExponentialBackOff(
+				backoff.WithInitialInterval(time.Millisecond*500),
+				backoff.WithMaxInterval(time.Second*3),
+				backoff.WithMaxElapsedTime(time.Second*10),
+				backoff.WithMultiplier(3),
+				backoff.WithRandomizationFactor(0.1),
+			), ctx)
 
 			err = backoff.Retry(func() error {
 				resp, sErr := store.Get(ctx, &state.GetRequest{
@@ -338,10 +347,16 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 					return nil
 				}
 
-				return fmt.Errorf("cannot publish outbox message to topic %s with pubsub %s: outbox state not found", c.publishTopic, c.publishPubSub)
+				return fmt.Errorf("cannot publish outbox message to topic %s with pubsub %s: %w", c.publishTopic, c.publishPubSub, errOutboxStateNotFound)
 			}, bo)
 			if err != nil {
-				if c.outboxDiscardWhenMissingState {
+				// A message whose context ended was not looked up to the end,
+				// so it is rejected rather than discarded.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+
+				if errors.Is(err, errOutboxStateNotFound) && c.outboxDiscardWhenMissingState {
 					outboxLogger.Errorf("failed to publish outbox topic to pubsub %s: %s, discarding message", c.publishPubSub, err)
 					//lint:ignore nilerr dropping message
 					return nil

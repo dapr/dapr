@@ -1175,6 +1175,145 @@ func TestSubscribeToInternalTopics(t *testing.T) {
 		}
 	})
 
+	t.Run("outbox state not present stops looking after the retry limit", func(t *testing.T) {
+		for _, discard := range []bool{false, true} {
+			t.Run(fmt.Sprintf("discard %t", discard), func(t *testing.T) {
+				t.Parallel()
+
+				psMock := &outboxPubsubMock{expectedOutboxTopic: "test1outbox", t: t}
+				stateMock := &outboxStateMock{returnEmptyOnGet: true}
+
+				var published atomic.Bool
+				o := newTestOutbox(func(context.Context, *contribPubsub.PublishRequest) error {
+					published.Store(true)
+					return nil
+				}).(*outboxImpl)
+				o.getPubsubFn = func(string) (contribPubsub.PubSub, bool) { return psMock, true }
+				o.getStateFn = func(string) (state.Store, bool) { return stateMock, true }
+
+				comp := *outboxComp.DeepCopy()
+				if discard {
+					comp.Spec.Metadata = append(comp.Spec.Metadata, common.NameValuePair{
+						Name:  outboxDiscardWhenMissingStateKey,
+						Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("true")}},
+					})
+				}
+				o.AddOrUpdateOutbox(comp)
+				require.NoError(t, o.SubscribeToInternalTopics(t.Context(), "test"))
+
+				// The transaction of this message failed, so its state is never
+				// written. The handler gives up after the scan delay and the
+				// retry limit instead of looking for the state without end.
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- psMock.handler(t.Context(), &contribPubsub.NewMessage{
+						Data: []byte(`{"id":"outbox-` + uuid.NewString() + `","datacontenttype":"text/plain","data":"hello"}`),
+					})
+				}()
+
+				select {
+				case err := <-errCh:
+					if discard {
+						require.NoError(t, err)
+					} else {
+						require.Error(t, err)
+					}
+				case <-time.After(defaultStateScanDelay + 15*time.Second):
+					require.FailNow(t, "the handler did not return after the retry limit")
+				}
+				assert.False(t, published.Load())
+				// Without a stop condition the lookup retries without delay
+				// once the limit has passed, millions of times in seconds.
+				assert.Less(t, stateMock.gets.Load(), int64(20))
+			})
+		}
+	})
+
+	t.Run("outbox state that cannot be read is rejected, not discarded", func(t *testing.T) {
+		t.Parallel()
+
+		psMock := &outboxPubsubMock{expectedOutboxTopic: "test1outbox", t: t}
+		getErr := errors.New("state store unavailable")
+		stateMock := &outboxStateMock{getErr: getErr}
+
+		var published atomic.Bool
+		o := newTestOutbox(func(context.Context, *contribPubsub.PublishRequest) error {
+			published.Store(true)
+			return nil
+		}).(*outboxImpl)
+		o.getPubsubFn = func(string) (contribPubsub.PubSub, bool) { return psMock, true }
+		o.getStateFn = func(string) (state.Store, bool) { return stateMock, true }
+
+		comp := *outboxComp.DeepCopy()
+		comp.Spec.Metadata = append(comp.Spec.Metadata, common.NameValuePair{
+			Name:  outboxDiscardWhenMissingStateKey,
+			Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("true")}},
+		})
+		o.AddOrUpdateOutbox(comp)
+		require.NoError(t, o.SubscribeToInternalTopics(t.Context(), "test"))
+
+		// The state may have been committed; a store that cannot be read
+		// does not show it is missing, so the message is kept for redelivery.
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- psMock.handler(t.Context(), &contribPubsub.NewMessage{
+				Data: []byte(`{"id":"outbox-` + uuid.NewString() + `","datacontenttype":"text/plain","data":"hello"}`),
+			})
+		}()
+
+		select {
+		case err := <-errCh:
+			require.ErrorIs(t, err, getErr)
+		case <-time.After(defaultStateScanDelay + 15*time.Second):
+			require.FailNow(t, "the handler did not return after the retry limit")
+		}
+		assert.False(t, published.Load())
+	})
+
+	t.Run("outbox state lookup stops when the message context ends", func(t *testing.T) {
+		t.Parallel()
+
+		psMock := &outboxPubsubMock{expectedOutboxTopic: "test1outbox", t: t}
+		stateMock := &outboxStateMock{returnEmptyOnGet: true}
+
+		var published atomic.Bool
+		o := newTestOutbox(func(context.Context, *contribPubsub.PublishRequest) error {
+			published.Store(true)
+			return nil
+		}).(*outboxImpl)
+		o.getPubsubFn = func(string) (contribPubsub.PubSub, bool) { return psMock, true }
+		o.getStateFn = func(string) (state.Store, bool) { return stateMock, true }
+
+		comp := *outboxComp.DeepCopy()
+		comp.Spec.Metadata = append(comp.Spec.Metadata, common.NameValuePair{
+			Name:  outboxDiscardWhenMissingStateKey,
+			Value: common.DynamicValue{JSON: v1.JSON{Raw: []byte("true")}},
+		})
+		o.AddOrUpdateOutbox(comp)
+		require.NoError(t, o.SubscribeToInternalTopics(t.Context(), "test"))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		// The lookup did not run to its end, so the message is rejected even
+		// though missing state would be discarded.
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- psMock.handler(ctx, &contribPubsub.NewMessage{
+				Data: []byte(`{"id":"outbox-` + uuid.NewString() + `","datacontenttype":"text/plain","data":"hello"}`),
+			})
+		}()
+
+		select {
+		case err := <-errCh:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(defaultStateScanDelay + 5*time.Second):
+			require.FailNow(t, "the handler did not stop when its context ended")
+		}
+		assert.False(t, published.Load())
+		assert.Equal(t, int64(1), stateMock.gets.Load())
+	})
+
 	t.Run("outbox id without datacontenttype is published with the default content type", func(t *testing.T) {
 		psMock := &outboxPubsubMock{expectedOutboxTopic: "test1outbox", t: t}
 		id := "outbox-" + uuid.NewString()
@@ -1251,6 +1390,8 @@ type outboxStateMock struct {
 	receivedKey      chan string
 	deletedKey       chan string
 	returnEmptyOnGet bool
+	getErr           error
+	gets             atomic.Int64
 }
 
 func (o *outboxStateMock) Init(ctx context.Context, metadata state.Metadata) error {
@@ -1270,6 +1411,12 @@ func (o *outboxStateMock) Delete(ctx context.Context, req *state.DeleteRequest) 
 }
 
 func (o *outboxStateMock) Get(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
+	o.gets.Add(1)
+
+	if o.getErr != nil {
+		return nil, o.getErr
+	}
+
 	if o.returnEmptyOnGet {
 		return &state.GetResponse{}, nil
 	}
