@@ -120,13 +120,17 @@ func TestMain(m *testing.M) {
 			Replicas:       1,
 			IngressEnabled: true,
 			MetricsEnabled: true,
+			// service_large_data_http and service_large_data_grpc check the edges
+			// of a 4 MB limit.
+			MaxRequestSizeMB: 4,
 		},
 		{
-			AppName:        "serviceinvocation-callee-0",
-			DaprEnabled:    true,
-			ImageName:      "e2e-service_invocation",
-			Replicas:       1,
-			MetricsEnabled: true,
+			AppName:          "serviceinvocation-callee-0",
+			DaprEnabled:      true,
+			ImageName:        "e2e-service_invocation",
+			Replicas:         1,
+			MetricsEnabled:   true,
+			MaxRequestSizeMB: 4,
 		},
 		{
 			AppName:        "serviceinvocation-callee-1",

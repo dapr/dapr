@@ -227,7 +227,7 @@ func New(ctx context.Context, opts Options) (targets.Factory, error) {
 	// least one janitor period.
 	claimRetention := max(common.EnvDurationOr(
 		"DAPR_WORKFLOW_ACTIVITY_CLAIM_RETENTION",
-		InflightCacheTTL,
+		common.InflightCacheTTL(),
 	), common.JanitorPeriod())
 
 	return &factory{
