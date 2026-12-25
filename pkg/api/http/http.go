@@ -1104,8 +1104,8 @@ func storeErrorCodes(err error) (int, codes.Code) {
 	}
 
 	statusCode := kerr.HTTPStatusCode()
-	if statusCode < 100 || statusCode > 999 {
-		// Pluggable components may not set a valid HTTP code, and writing an invalid one panics.
+	if statusCode < 400 || statusCode > 599 {
+		// Pluggable components may not set a valid HTTP error code, and writing an invalid one panics.
 		statusCode = nethttp.StatusInternalServerError
 	}
 	return statusCode, kerr.GrpcStatusCode()

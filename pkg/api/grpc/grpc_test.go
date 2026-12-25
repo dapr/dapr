@@ -79,6 +79,7 @@ import (
 	wfenginefake "github.com/dapr/dapr/pkg/runtime/wfengine/fake"
 	daprt "github.com/dapr/dapr/pkg/testing"
 	testtrace "github.com/dapr/dapr/pkg/testing/trace"
+	kiterrors "github.com/dapr/kit/errors"
 	"github.com/dapr/kit/logger"
 )
 
@@ -3029,12 +3030,43 @@ func TestBulkGetError(t *testing.T) {
 		unknown, err := status.New(codes.Unknown, "boom").WithDetails(&epb.QuotaFailure{})
 		require.NoError(t, err)
 
-		st, ok := status.FromError(bulkGetError("mystore", unknown.Err()))
+		kerr, ok := kiterrors.FromError(bulkGetError("mystore", unknown.Err()))
 		require.True(t, ok)
-		assert.Equal(t, codes.Internal, st.Code())
-		assert.Equal(t, "boom", st.Message())
-		require.Len(t, st.Details(), 1)
-		assert.IsType(t, &epb.QuotaFailure{}, st.Details()[0])
+		assert.Equal(t, "ERR_STATE_BULK_GET", kerr.ErrorCode())
+		assert.Equal(t, codes.Internal, kerr.GrpcStatusCode())
+
+		details := kerr.GRPCStatus().Details()
+		require.Len(t, details, 3)
+		assert.IsType(t, &epb.ResourceInfo{}, details[0])
+		assert.IsType(t, &epb.ErrorInfo{}, details[1])
+		assert.IsType(t, &epb.QuotaFailure{}, details[2])
+	})
+
+	t.Run("unknown status keeps the component's reason", func(t *testing.T) {
+		unknown, err := status.New(codes.Unknown, "boom").WithDetails(&epb.ErrorInfo{Reason: "COMPONENT_REASON"})
+		require.NoError(t, err)
+
+		kerr, ok := kiterrors.FromError(bulkGetError("mystore", unknown.Err()))
+		require.True(t, ok)
+		assert.Equal(t, "ERR_STATE_BULK_GET", kerr.ErrorCode())
+		assert.Equal(t, codes.Internal, kerr.GrpcStatusCode())
+
+		details := kerr.GRPCStatus().Details()
+		require.Len(t, details, 1)
+		info, ok := details[0].(*epb.ErrorInfo)
+		require.True(t, ok)
+		assert.Equal(t, "COMPONENT_REASON", info.GetReason())
+	})
+
+	t.Run("standardized error with unknown code keeps its error code", func(t *testing.T) {
+		unknown := apierrors.Basic(codes.Unknown, http.StatusConflict, errorcodes.StateGet, "boom")
+
+		kerr, ok := kiterrors.FromError(bulkGetError("mystore", unknown))
+		require.True(t, ok)
+		assert.Equal(t, codes.Internal, kerr.GrpcStatusCode())
+		assert.Equal(t, http.StatusConflict, kerr.HTTPStatusCode())
+		assert.Equal(t, errorcodes.StateGet.Code, kerr.ErrorCode())
+		assert.Equal(t, string(errorcodes.StateGet.Category), kerr.Category())
 	})
 }
 

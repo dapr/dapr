@@ -30,10 +30,12 @@ import (
 
 	otelbaggage "go.opentelemetry.io/otel/baggage"
 	otelTrace "go.opentelemetry.io/otel/trace"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcMetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/dapr/components-contrib/bindings"
@@ -728,21 +730,19 @@ func (a *api) GetBulkState(ctx context.Context, in *runtimev1pb.GetBulkStateRequ
 }
 
 // bulkGetError returns the rich error for a failed bulk get. Errors which
-// already carry a specific gRPC code are returned as they are, and details set
-// by the component are always kept.
+// already carry a specific gRPC code are returned as they are. For the others,
+// the error code and the details set by the component are kept.
 func bulkGetError(storeName string, err error) error {
 	st, ok := status.FromError(err)
+	httpCode, errCode := http.StatusInternalServerError, errorcodes.StateBulkGet
 	if kerr, isKitErr := kiterrors.FromError(err); isKitErr {
 		err, st, ok = kerr, kerr.GRPCStatus(), true
+		httpCode = kerr.HTTPStatusCode()
+		errCode.Code, errCode.Category = kerr.ErrorCode(), errorcodes.Category(kerr.Category())
 	}
 
 	if ok && st.Code() != codes.Unknown {
 		return err
-	}
-	if ok && len(st.Proto().GetDetails()) > 0 {
-		p := st.Proto()
-		p.Code = int32(codes.Internal)
-		return status.ErrorProto(p)
 	}
 	if !ok {
 		// Matches the code used by the gRPC server for context errors.
@@ -753,7 +753,27 @@ func bulkGetError(storeName string, err error) error {
 	if code == codes.Unknown {
 		code = codes.Internal
 	}
-	return apierrors.StateStore(storeName).BulkGetFailed(code, http.StatusInternalServerError, st.Message())
+
+	var hasErrorInfo bool
+	details := make([]proto.Message, 0, len(st.Details()))
+	for _, detail := range st.Details() {
+		if msg, isMsg := detail.(proto.Message); isMsg {
+			_, isErrorInfo := msg.(*errdetails.ErrorInfo)
+			hasErrorInfo = hasErrorInfo || isErrorInfo
+			details = append(details, msg)
+		}
+	}
+	if hasErrorInfo {
+		return kiterrors.NewBuilder(code, httpCode, st.Message(), errCode.Code, string(errCode.Category)).
+			WithDetails(details...).
+			Build()
+	}
+
+	richErr := apierrors.StateStore(storeName).BulkGetFailed(code, httpCode, st.Message())
+	if kerr, isKitErr := kiterrors.FromError(richErr); isKitErr {
+		return kerr.AddDetails(details...)
+	}
+	return richErr
 }
 
 func (a *api) GetState(ctx context.Context, in *runtimev1pb.GetStateRequest) (*runtimev1pb.GetStateResponse, error) {

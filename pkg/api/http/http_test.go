@@ -5117,6 +5117,8 @@ func TestStoreErrorCodes(t *testing.T) {
 		"standardized error, no code": {noHTTPCode, 500, codes.Aborted},
 		"negative HTTP code":          {daprerrors.Basic(codes.Aborted, -1, errorcodes.StateGet, "error"), 500, codes.Aborted},
 		"HTTP code too large":         {daprerrors.Basic(codes.Aborted, 1000, errorcodes.StateGet, "error"), 500, codes.Aborted},
+		"interim HTTP code":           {daprerrors.Basic(codes.Aborted, 102, errorcodes.StateGet, "error"), 500, codes.Aborted},
+		"success HTTP code":           {daprerrors.Basic(codes.Aborted, 200, errorcodes.StateGet, "error"), 500, codes.Aborted},
 	}
 
 	for name, test := range tests {
