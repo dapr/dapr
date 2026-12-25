@@ -25,6 +25,7 @@ import (
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 
 	"github.com/dapr/dapr/pkg/actors/api"
 	"github.com/dapr/dapr/pkg/actors/internal/placement/connector"
@@ -271,7 +272,22 @@ func New(opts Options) (Interface, error) {
 type streamFactory = func(ctx context.Context, conn *grpc.ClientConn) (transport.Transport, error)
 
 func grpcOptions(sec security.Handler, id spiffeid.ID) []grpc.DialOption {
-	gopts := []grpc.DialOption{sec.GRPCDialOptionMTLS(id)}
+	gopts := []grpc.DialOption{
+		// Bound each connection attempt, mirroring the scheduler client:
+		// without MinConnectTimeout, gRPC's 20s default leaves the sidecar
+		// waiting on the address of a dead placement server while the new
+		// leader is already serving.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  time.Millisecond * 500,
+				Multiplier: 1.6,
+				Jitter:     0.2,
+				MaxDelay:   time.Second * 3,
+			},
+			MinConnectTimeout: time.Second * 5,
+		}),
+		sec.GRPCDialOptionMTLS(id),
+	}
 
 	if diag.DefaultGRPCMonitoring.IsEnabled() {
 		gopts = append(
