@@ -43,6 +43,7 @@ var buildTags = []string{
 	"middleware_http_wasm",
 	"conversation_echo",
 	"conversation_anthropic",
+	"conversation_ollama",
 	"conversation_openai",
 	"search_inmemory",
 	"vector_inmemory",
