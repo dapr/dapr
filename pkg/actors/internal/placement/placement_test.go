@@ -15,13 +15,18 @@ package placement
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 
 	"github.com/dapr/dapr/pkg/actors/internal/placement/loops"
+	securityfake "github.com/dapr/dapr/pkg/security/fake"
 	"github.com/dapr/kit/events/loop"
 	loopfake "github.com/dapr/kit/events/loop/fake"
 )
@@ -82,4 +87,43 @@ func TestWatchRemoteHosts(t *testing.T) {
 			require.Fail(t, "watch did not return once ctx was done")
 		}
 	})
+}
+
+func TestGRPCOptionsBoundConnectAttempt(t *testing.T) {
+	// A listener that accepts but never speaks HTTP/2 stands in for the
+	// address of a dead placement server: the connection attempt hangs
+	// until MinConnectTimeout gives up on it.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { lis.Close() })
+	go func() {
+		for {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			t.Cleanup(func() { conn.Close() })
+		}
+	}()
+
+	id := spiffeid.RequireFromString("spiffe://example.org/ns/dapr-test/dapr-placement")
+	conn, err := grpc.NewClient("passthrough:///"+lis.Addr().String(),
+		grpcOptions(securityfake.New(), id)...)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+
+	start := time.Now()
+	conn.Connect()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	for {
+		state := conn.GetState()
+		if state == connectivity.TransientFailure {
+			break
+		}
+		if !conn.WaitForStateChange(ctx, state) {
+			t.Fatalf("connection attempt still hanging after %s; MinConnectTimeout is not bounding it", time.Since(start))
+		}
+	}
+	assert.Less(t, time.Since(start), 12*time.Second)
 }
