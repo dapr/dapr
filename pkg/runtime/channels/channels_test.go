@@ -214,3 +214,60 @@ func TestGetHTTPEndpointAppChannel(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestHTTPEndpointCheckRedirect(t *testing.T) {
+	endpoint := httpendpapi.HTTPEndpoint{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test",
+		},
+		Spec: httpendpapi.HTTPEndpointSpec{
+			BaseURL: "http://localhost:8080",
+			Headers: []commonapi.NameValuePair{
+				{Name: "X-Api-Key", Value: commonapi.DynamicValue{JSON: v1.JSON{Raw: []byte("s3cr3t")}}},
+			},
+		},
+	}
+
+	newReq := func(t *testing.T, url string) *http.Request {
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Api-Key", "s3cr3t")
+		req.Header.Set("X-Other", "kept")
+		return req
+	}
+
+	tests := map[string]struct {
+		location     string
+		expectHeader bool
+	}{
+		"same origin":    {location: "http://localhost:8080/other", expectHeader: true},
+		"different host": {location: "http://127.0.0.1:8080/collect", expectHeader: false},
+		"different port": {location: "http://localhost:9090/collect", expectHeader: false},
+		"scheme change":  {location: "https://localhost:8080/collect", expectHeader: false},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			orig := newReq(t, "http://localhost:8080/method")
+			req := newReq(t, test.location)
+
+			require.NoError(t, httpEndpointCheckRedirect(endpoint)(req, []*http.Request{orig}))
+
+			if test.expectHeader {
+				assert.Equal(t, "s3cr3t", req.Header.Get("X-Api-Key"))
+			} else {
+				assert.Empty(t, req.Header.Values("X-Api-Key"))
+			}
+			assert.Equal(t, "kept", req.Header.Get("X-Other"))
+		})
+	}
+
+	t.Run("too many redirects", func(t *testing.T) {
+		via := make([]*http.Request, 10)
+		for i := range via {
+			via[i] = newReq(t, "http://localhost:8080/method")
+		}
+
+		require.Error(t, httpEndpointCheckRedirect(endpoint)(newReq(t, "http://localhost:8080/method"), via))
+	})
+}

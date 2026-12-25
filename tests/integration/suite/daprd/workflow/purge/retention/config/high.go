@@ -81,9 +81,10 @@ func (h *high) Run(t *testing.T, ctx context.Context) {
 	db := h.workflow.DB().GetConnection(t)
 	tableName := h.workflow.DB().TableName()
 	// Signing mode stores one signature row per history save plus a sigcert row.
-	retainedCount := 8
+	// A retained instance also stores its retention decision.
+	retainedCount := 9
 	if h.workflow.Signing() {
-		retainedCount = 12
+		retainedCount = 13
 	}
 
 	var count int

@@ -16,7 +16,9 @@ package ca
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -26,9 +28,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	jwx_jwt "github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	jwx_jwt "github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,6 +41,7 @@ import (
 	"github.com/dapr/dapr/pkg/sentry/server/ca/jwt"
 	"github.com/dapr/dapr/pkg/sentry/server/images"
 	"github.com/dapr/kit/crypto/pem"
+	"github.com/dapr/kit/crypto/spiffe"
 	"github.com/dapr/kit/ptr"
 )
 
@@ -187,11 +190,13 @@ func TestNew(t *testing.T) {
 			// Key should have the expected key ID and algorithm
 			thumbprint, err := key.Thumbprint(ca_bundle.DefaultKeyThumbprintAlgorithm)
 			require.NoError(t, err)
-			kid, ok := key.Get(jwk.KeyIDKey)
+			var kid any
+			ok = key.Get(jwk.KeyIDKey, &kid) == nil
 			require.True(t, ok, "Key should have a key ID")
 			require.Equal(t, base64.StdEncoding.EncodeToString(thumbprint), kid)
 
-			alg, ok := key.Get(jwk.AlgorithmKey)
+			var alg any
+			ok = key.Get(jwk.AlgorithmKey, &alg) == nil
 			require.True(t, ok, "Key should have an algorithm")
 			algStr := alg.(jwa.SignatureAlgorithm).String()
 			require.Equal(t, ca_bundle.DefaultJWTSignatureAlgorithm.String(), algStr)
@@ -199,7 +204,8 @@ func TestNew(t *testing.T) {
 			// JWT key should be valid
 			jwtKeyPK, err := pem.DecodePEMPrivateKey(jwtKey)
 			require.NoError(t, err)
-			require.NotNil(t, jwtKeyPK)
+			require.IsType(t, &rsa.PrivateKey{}, jwtKeyPK)
+			assert.Equal(t, 3072, jwtKeyPK.(*rsa.PrivateKey).N.BitLen())
 
 			// Verify JWT functionality by generating a token
 			caInstance := caObj.(*ca)
@@ -223,7 +229,8 @@ func TestNew(t *testing.T) {
 			require.NoError(t, err)
 
 			// Verify token claims
-			sub, ok := parsedToken.Get("sub")
+			var sub any
+			ok = parsedToken.Get("sub", &sub) == nil
 			require.True(t, ok, "subject claim should exist")
 			require.Equal(t, "spiffe://test.example.com/ns/test-namespace/test-app", sub)
 		})
@@ -316,6 +323,257 @@ func TestNew(t *testing.T) {
 			_, err := New(t.Context(), config)
 			require.Error(t, err)
 		})
+}
+
+func TestNewCAKeyAlgorithm(t *testing.T) {
+	dir := t.TempDir()
+	conf := config.Config{
+		RootCertPath:   filepath.Join(dir, "root.cert"),
+		IssuerCertPath: filepath.Join(dir, "issuer.cert"),
+		IssuerKeyPath:  filepath.Join(dir, "issuer.key"),
+		TrustDomain:    "test.example.com",
+		Mode:           modes.StandaloneMode,
+		CAKeyAlgorithm: ptr.Of(spiffe.KeyAlgorithmECDSAP384),
+	}
+
+	readAll := func() [3][]byte {
+		var files [3][]byte
+		for i, path := range []string{conf.RootCertPath, conf.IssuerCertPath, conf.IssuerKeyPath} {
+			var err error
+			files[i], err = os.ReadFile(path)
+			require.NoError(t, err)
+		}
+		return files
+	}
+
+	assertP384 := func(t *testing.T, pub any) {
+		t.Helper()
+		key, ok := pub.(*ecdsa.PublicKey)
+		require.True(t, ok, "expected *ecdsa.PublicKey, got %T", pub)
+		assert.Equal(t, elliptic.P384(), key.Curve)
+	}
+
+	_, err := New(t.Context(), conf)
+	require.NoError(t, err)
+	generated := readAll()
+
+	t.Run("a new CA uses the configured key algorithm", func(t *testing.T) {
+		roots, err := pem.DecodePEMCertificates(generated[0])
+		require.NoError(t, err)
+		require.Len(t, roots, 1)
+		assertP384(t, roots[0].PublicKey)
+
+		issuers, err := pem.DecodePEMCertificates(generated[1])
+		require.NoError(t, err)
+		require.Len(t, issuers, 1)
+		assertP384(t, issuers[0].PublicKey)
+		require.NoError(t, issuers[0].CheckSignatureFrom(roots[0]))
+
+		issKey, err := pem.DecodePEMPrivateKey(generated[2])
+		require.NoError(t, err)
+		assertP384(t, issKey.Public())
+	})
+
+	t.Run("a stored CA is kept when the configured key algorithm differs", func(t *testing.T) {
+		conf.CAKeyAlgorithm = ptr.Of(spiffe.KeyAlgorithmRSA3072)
+		caImp, err := New(t.Context(), conf)
+		require.NoError(t, err)
+
+		assert.Equal(t, generated, readAll())
+		assertP384(t, caImp.(*ca).bundle.X509.IssChain[0].PublicKey)
+	})
+}
+
+func TestNewCADefaultKeyAlgorithm(t *testing.T) {
+	dir := t.TempDir()
+	caImp, err := New(t.Context(), config.Config{
+		RootCertPath:   filepath.Join(dir, "root.cert"),
+		IssuerCertPath: filepath.Join(dir, "issuer.cert"),
+		IssuerKeyPath:  filepath.Join(dir, "issuer.key"),
+		TrustDomain:    "test.example.com",
+		Mode:           modes.StandaloneMode,
+	})
+	require.NoError(t, err)
+
+	rootPEM, err := os.ReadFile(filepath.Join(dir, "root.cert"))
+	require.NoError(t, err)
+	roots, err := pem.DecodePEMCertificates(rootPEM)
+	require.NoError(t, err)
+
+	for _, cert := range []*x509.Certificate{roots[0], caImp.(*ca).bundle.X509.IssChain[0]} {
+		key, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		require.True(t, ok, "expected *ecdsa.PublicKey, got %T", cert.PublicKey)
+		assert.Equal(t, elliptic.P384(), key.Curve)
+	}
+}
+
+func TestStoredCAKeyAlgorithmDiffers(t *testing.T) {
+	p384, err := spiffe.GenerateKey(spiffe.KeyAlgorithmECDSAP384)
+	require.NoError(t, err)
+
+	assert.False(t, storedCAKeyAlgorithmDiffers(nil, p384.Public()), "an unset algorithm never warns")
+	assert.False(t, storedCAKeyAlgorithmDiffers(ptr.Of(spiffe.KeyAlgorithmECDSAP384), p384.Public()))
+	assert.True(t, storedCAKeyAlgorithmDiffers(ptr.Of(spiffe.KeyAlgorithmEd25519), p384.Public()), "explicit Ed25519 differs from a stored P-384 key")
+	assert.True(t, storedCAKeyAlgorithmDiffers(ptr.Of(spiffe.KeyAlgorithmRSA3072), p384.Public()))
+}
+
+func TestPublicKeyAlgorithm(t *testing.T) {
+	for _, name := range []string{"ed25519", "ecdsa-p256", "ecdsa-p384", "rsa-2048", "rsa-3072", "mldsa65", "mldsa87"} {
+		alg, err := spiffe.ParseKeyAlgorithm(name)
+		require.NoError(t, err)
+		key, err := spiffe.GenerateKey(alg)
+		require.NoError(t, err)
+		assert.Equal(t, alg.String(), publicKeyAlgorithm(key.Public()))
+	}
+}
+
+func TestSignIdentityKeyAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := New(t.Context(), config.Config{
+		RootCertPath:   filepath.Join(dir, "root.cert"),
+		IssuerCertPath: filepath.Join(dir, "issuer.cert"),
+		IssuerKeyPath:  filepath.Join(dir, "issuer.key"),
+		TrustDomain:    "test.example.com",
+		Mode:           modes.StandaloneMode,
+	})
+	require.NoError(t, err)
+
+	rsa1024, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec
+	require.NoError(t, err)
+	p224, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+	require.NoError(t, err)
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+
+	sign := func(pub any) error {
+		_, err := ca.SignIdentity(t.Context(), &SignRequest{
+			PublicKey:   pub,
+			TrustDomain: "test.example.com",
+			Namespace:   "my-namespace",
+			AppID:       "my-app-id",
+		})
+		return err
+	}
+
+	require.NoError(t, sign(p384.Public()))
+	require.ErrorIs(t, sign(rsa1024.Public()), ErrPublicKeyNotAllowed)
+	require.ErrorIs(t, sign(p224.Public()), ErrPublicKeyNotAllowed)
+	require.ErrorIs(t, sign(nil), ErrPublicKeyNotAllowed)
+}
+
+func TestSignIdentityMLDSA(t *testing.T) {
+	newCA := func(t *testing.T, alg spiffe.KeyAlgorithm, jwtEnabled bool) Signer {
+		t.Helper()
+		dir := t.TempDir()
+		conf := config.Config{
+			RootCertPath:    filepath.Join(dir, "root.cert"),
+			IssuerCertPath:  filepath.Join(dir, "issuer.cert"),
+			IssuerKeyPath:   filepath.Join(dir, "issuer.key"),
+			TrustDomain:     "test.example.com",
+			Mode:            modes.StandaloneMode,
+			WorkloadCertTTL: time.Hour,
+			CAKeyAlgorithm:  &alg,
+		}
+		if jwtEnabled {
+			conf.JWT = config.ConfigJWT{
+				Enabled:        true,
+				SigningKeyPath: filepath.Join(dir, "jwt.key"),
+				JWKSPath:       filepath.Join(dir, "jwks.json"),
+				TTL:            time.Hour,
+			}
+		}
+		signer, err := New(t.Context(), conf)
+		require.NoError(t, err)
+		return signer
+	}
+
+	leafAlgs := []spiffe.KeyAlgorithm{
+		spiffe.KeyAlgorithmEd25519,
+		spiffe.KeyAlgorithmECDSAP384,
+		spiffe.KeyAlgorithmMLDSA65,
+		spiffe.KeyAlgorithmMLDSA87,
+	}
+
+	for issAlg, expSigAlg := range map[spiffe.KeyAlgorithm]x509.SignatureAlgorithm{
+		spiffe.KeyAlgorithmMLDSA65: x509.MLDSA65,
+		spiffe.KeyAlgorithmMLDSA87: x509.MLDSA87,
+		spiffe.KeyAlgorithmEd25519: x509.PureEd25519,
+	} {
+		for _, leafAlg := range leafAlgs {
+			t.Run(issAlg.String()+" issuer signs "+leafAlg.String()+" leaf", func(t *testing.T) {
+				t.Parallel()
+				signer := newCA(t, issAlg, false)
+
+				key, err := spiffe.GenerateKey(leafAlg)
+				require.NoError(t, err)
+
+				// Go through a CSR, as a workload does.
+				csrDER, err := x509.CreateCertificateRequest(rand.Reader, new(x509.CertificateRequest), key)
+				require.NoError(t, err)
+				csr, err := x509.ParseCertificateRequest(csrDER)
+				require.NoError(t, err)
+				require.NoError(t, csr.CheckSignature())
+
+				chain, err := signer.SignIdentity(t.Context(), &SignRequest{
+					PublicKey:   csr.PublicKey,
+					TrustDomain: "test.example.com",
+					Namespace:   "my-namespace",
+					AppID:       "my-app-id",
+				})
+				require.NoError(t, err)
+				require.Len(t, chain, 2)
+				assert.Equal(t, expSigAlg, chain[0].SignatureAlgorithm)
+				assert.Equal(t, leafAlg.String(), publicKeyAlgorithm(chain[0].PublicKey))
+
+				roots := x509.NewCertPool()
+				require.True(t, roots.AppendCertsFromPEM(signer.TrustAnchors()))
+				ints := x509.NewCertPool()
+				ints.AddCert(chain[1])
+				_, err = chain[0].Verify(x509.VerifyOptions{
+					Roots:         roots,
+					Intermediates: ints,
+					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+				})
+				require.NoError(t, err)
+			})
+		}
+	}
+
+	t.Run("JWT issuing works with an ML-DSA CA and keeps an RSA JWT key", func(t *testing.T) {
+		signer := newCA(t, spiffe.KeyAlgorithmMLDSA65, true)
+		imp := signer.(*ca)
+		assert.IsType(t, new(mldsa.PrivateKey), imp.bundle.X509.IssKey)
+		assert.IsType(t, new(rsa.PrivateKey), imp.bundle.JWT.SigningKey)
+
+		token, err := signer.Generate(t.Context(), &jwt.Request{
+			TrustDomain: spiffeid.RequireTrustDomainFromString("test.example.com"),
+			Audiences:   []string{"test.example.com"},
+			Namespace:   "my-namespace",
+			AppID:       "my-app-id",
+			TTL:         time.Minute,
+		})
+		require.NoError(t, err)
+		assert.NotEmpty(t, token)
+	})
+}
+
+func TestUsesMLDSA(t *testing.T) {
+	for alg, exp := range map[spiffe.KeyAlgorithm]bool{
+		spiffe.KeyAlgorithmEd25519: false,
+		spiffe.KeyAlgorithmMLDSA65: true,
+	} {
+		bndle, err := ca_bundle.GenerateX509(ca_bundle.OptionsX509{KeyAlgorithm: alg, TrustDomain: "test.example.com"})
+		require.NoError(t, err)
+		assert.Equal(t, exp, usesMLDSA(bndle.IssChain))
+	}
+
+	t.Run("a classical issuer signed by an ML-DSA root", func(t *testing.T) {
+		rootKey, err := spiffe.GenerateKey(spiffe.KeyAlgorithmMLDSA87)
+		require.NoError(t, err)
+		bndle, err := ca_bundle.GenerateX509(ca_bundle.OptionsX509{X509RootKey: rootKey, TrustDomain: "test.example.com"})
+		require.NoError(t, err)
+		assert.True(t, usesMLDSA(bndle.IssChain))
+	})
 }
 
 func TestSignIdentity(t *testing.T) {

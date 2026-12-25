@@ -103,7 +103,7 @@ func (o *orchestrator) handleStream(ctx context.Context,
 		// Short-circuit when the workflow is already in a terminal state.
 		if err != nil || ok || api.WorkflowMetadataIsComplete(ometa) {
 			if api.WorkflowMetadataIsComplete(ometa) {
-				o.deactivate(o)
+				o.deactivate(o, deactivationReasonWorkflowDriven)
 			}
 			return false, err
 		}

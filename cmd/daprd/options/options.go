@@ -35,7 +35,6 @@ import (
 	"github.com/dapr/dapr/pkg/security/consts"
 	"github.com/dapr/kit/crypto/spiffe"
 	"github.com/dapr/kit/logger"
-	"github.com/dapr/kit/ptr"
 )
 
 type Options struct {
@@ -151,7 +150,7 @@ func New(origArgs []string) (*Options, error) {
 	fs.StringVar(&opts.ControlPlaneNamespace, "control-plane-namespace", "default", "Namespace of the Dapr control plane")
 	fs.StringSliceVar(&opts.SentryRequestJwtAudiences, "sentry-request-jwt-audiences", nil, "JWT audience list for certificate signing requests. If not specified, the trust domain will be used")
 	fs.MarkDeprecated("sentry-request-jwt-audiences", "components now mint JWT SVIDs for any audience on demand")
-	fs.StringVar(&workloadKeyAlgorithm, "workload-key-algorithm", "ed25519", "Algorithm of the private key of the workload's X.509 SVID: 'ed25519' or 'ecdsa'. Set 'ecdsa' for components that authenticate with AWS IAM Roles Anywhere")
+	fs.StringVar(&workloadKeyAlgorithm, "workload-key-algorithm", spiffe.DefaultKeyAlgorithm.String(), "Algorithm of the private key of the workload's X.509 SVID: 'ed25519', 'ecdsa-p256' (alias 'ecdsa'), 'ecdsa-p384', 'mldsa65' or 'mldsa87'. The ML-DSA (post-quantum) values need Go 1.27 or later builds of every Dapr sidecar and control plane service this sidecar talks to. Components that authenticate with AWS IAM Roles Anywhere need an ECDSA algorithm")
 	fs.StringVar(&opts.AllowedOrigins, "allowed-origins", cors.DefaultAllowedOrigins, "Allowed HTTP origins")
 	fs.BoolVar(&opts.EnableProfiling, "enable-profiling", false, "Enable profiling")
 	fs.BoolVar(&opts.RuntimeVersion, "version", false, "Prints the runtime version")
@@ -162,7 +161,7 @@ func New(origArgs []string) (*Options, error) {
 	fs.BoolVar(&opts.AppSSL, "app-ssl", false, "Sets the URI scheme of the app to https and attempts a TLS connection")
 	fs.MarkDeprecated("app-ssl", "use '--app-protocol https|grpcs'")
 	fs.IntVar(&maxRequestSizeMB, "dapr-http-max-request-size", runtime.DefaultMaxRequestBodySize>>20, "Max size of request body in MB")
-	fs.MarkDeprecated("dapr-http-max-request-size", "use '--max-body-size "+strconv.Itoa(runtime.DefaultMaxRequestBodySize>>20)+"Mi'")
+	fs.MarkDeprecated("dapr-http-max-request-size", "use '--max-body-size' with the same number and an 'Mi' suffix, for example '--max-body-size 4Mi'")
 	fs.StringVar(&maxBodySize, "max-body-size", strconv.Itoa(runtime.DefaultMaxRequestBodySize>>20)+"Mi", "Max size of request body for the Dapr HTTP and gRPC servers, as a resource quantity")
 	fs.IntVar(&readBufferSizeKB, "dapr-http-read-buffer-size", runtime.DefaultReadBufferSize>>10, "Max size of read buffer, in KB (also used to handle request headers)")
 	fs.MarkDeprecated("dapr-http-read-buffer-size", "use '--read-buffer-size "+strconv.Itoa(runtime.DefaultReadBufferSize>>10)+"Ki'")
@@ -287,18 +286,22 @@ func New(origArgs []string) (*Options, error) {
 	}
 
 	if !fs.Changed("workload-key-algorithm") {
-		alg, ok := os.LookupEnv(consts.WorkloadKeyAlgorithmEnvVar)
-		if ok {
+		// A variable that is set but empty counts as unset.
+		if alg := os.Getenv(consts.WorkloadKeyAlgorithmEnvVar); alg != "" {
 			workloadKeyAlgorithm = alg
 		}
 	}
 
-	switch strings.ToLower(workloadKeyAlgorithm) {
-	case "ed25519":
-	case "ecdsa":
-		opts.WorkloadKeyAlgorithm = ptr.Of(spiffe.KeyAlgorithmECDSA)
+	keyAlg, err := spiffe.ParseKeyAlgorithm(workloadKeyAlgorithm)
+	if err != nil {
+		return nil, fmt.Errorf("invalid value for 'workload-key-algorithm' option: %w", err)
+	}
+	switch keyAlg {
+	case spiffe.KeyAlgorithmRSA, spiffe.KeyAlgorithmRSA3072, spiffe.KeyAlgorithmRSA4096:
+		// RSA has never been accepted for sidecars.
+		return nil, fmt.Errorf("invalid value for 'workload-key-algorithm' option: RSA is not supported for workloads, got %q", workloadKeyAlgorithm)
 	default:
-		return nil, fmt.Errorf("invalid value for 'workload-key-algorithm' option: must be 'ed25519' or 'ecdsa', got %q", workloadKeyAlgorithm)
+		opts.WorkloadKeyAlgorithm = &keyAlg
 	}
 
 	if opts.ActorsDisseminationTimeout <= 0 {

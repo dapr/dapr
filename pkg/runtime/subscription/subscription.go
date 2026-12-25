@@ -19,8 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cenkalti/backoff/v4"
 
 	contribContenttype "github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
@@ -52,6 +55,9 @@ type Options struct {
 	AdapterStreamer rtpubsub.AdapterStreamer
 	ConnectionID    rtpubsub.ConnectionID
 	Postman         postman.Interface
+	// DeadLetterErrorDetailsEnabled is true when the
+	// PubsubDeadLetterErrorDetails preview feature is enabled.
+	DeadLetterErrorDetailsEnabled bool
 }
 
 type Subscription struct {
@@ -75,6 +81,8 @@ type Subscription struct {
 	inflight    atomic.Int64
 
 	postman postman.Interface
+
+	deadLetterErrorDetails rtpubsub.DeadLetterErrorDetailsConfig
 }
 
 var log = logger.NewLogger("dapr.runtime.processor.subscription")
@@ -98,7 +106,7 @@ const (
 )
 
 func New(opts Options) (*Subscription, error) {
-	allowed := rtpubsub.IsOperationAllowed(opts.Topic, opts.PubSub, opts.PubSub.ScopedSubscriptions)
+	allowed := rtpubsub.IsSubscriptionAllowed(opts.Topic, opts.Route.Metadata, opts.PubSub)
 	if !allowed {
 		return nil, fmt.Errorf("subscription to topic '%s' on pubsub '%s' is not allowed", opts.Topic, opts.PubSubName)
 	}
@@ -120,6 +128,9 @@ func New(opts Options) (*Subscription, error) {
 		connectionID:    opts.ConnectionID,
 		adapterStreamer: opts.AdapterStreamer,
 		postman:         opts.Postman,
+		deadLetterErrorDetails: rtpubsub.DeadLetterErrorDetailsConfigFromMetadata(
+			opts.Route.Metadata, opts.DeadLetterErrorDetailsEnabled, opts.PubSubName, opts.Topic,
+		),
 	}
 
 	name := s.pubsubName
@@ -197,12 +208,18 @@ func New(opts Options) (*Subscription, error) {
 			msgTopic = strings.Replace(msgTopic, s.namespace, "", 1)
 		}
 
+		if !rtpubsub.IsDeliveryAllowed(s.topic, msgTopic, s.pubsub) {
+			log.Debugf("dropping message from protected topic %s received by subscription to topic %s on pubsub %s", msgTopic, s.topic, name)
+			diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
+			return nil
+		}
+
 		rawPayload, err := metadata.IsRawPayload(route.Metadata)
 		if err != nil {
 			log.Errorf("error deserializing pubsub metadata: %s", err)
 
 			if route.DeadLetterTopic != "" {
-				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, "")
 				if dlqErr == nil {
 					// dlq has been configured and message is successfully sent to dlq.
 					diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
@@ -245,7 +262,7 @@ func New(opts Options) (*Subscription, error) {
 				log.Errorf("error serializing cloud event in pubsub %s and topic %s: %s", name, msgTopic, err)
 
 				if route.DeadLetterTopic != "" {
-					dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+					dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, "")
 					if dlqErr == nil {
 						// dlq has been configured and message is successfully sent to dlq.
 						diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
@@ -276,7 +293,7 @@ func New(opts Options) (*Subscription, error) {
 				log.Errorf("error deserializing cloud event in pubsub %s and topic %s: %s", name, msgTopic, err)
 
 				if route.DeadLetterTopic != "" {
-					dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+					dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, "")
 					if dlqErr == nil {
 						// dlq has been configured and message is successfully sent to dlq.
 						diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
@@ -287,6 +304,13 @@ func New(opts Options) (*Subscription, error) {
 				diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Retry)), "", msgTopic, 0)
 
 				return err
+			}
+
+			// A JSON `null` body (e.g. a Kafka tombstone) decodes without
+			// error into a nil map; allocate one so the tracing fallback
+			// below can write into it.
+			if cloudEvent == nil {
+				cloudEvent = make(map[string]any)
 			}
 
 			// fallback to message metadata to propagate the tracing information
@@ -322,7 +346,7 @@ func New(opts Options) (*Subscription, error) {
 			diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
 
 			if route.DeadLetterTopic != "" {
-				_ = s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+				_ = s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, "")
 			}
 
 			return nil
@@ -333,7 +357,7 @@ func New(opts Options) (*Subscription, error) {
 			log.Errorf("error finding matching route for event %v in pubsub %s and topic %s: %s", cloudEvent[contribpubsub.IDField], name, msgTopic, err)
 
 			if route.DeadLetterTopic != "" {
-				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, "")
 				if dlqErr == nil {
 					// dlq has been configured and message is successfully sent to dlq.
 					diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
@@ -352,24 +376,49 @@ func New(opts Options) (*Subscription, error) {
 			diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), strings.ToLower(string(contribpubsub.Success)), msgTopic, 0)
 
 			if route.DeadLetterTopic != "" {
-				_ = s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+				_ = s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, "")
 			}
 
 			return nil
 		}
 
 		sm := &rtpubsub.SubscribedMessage{
-			CloudEvent:   cloudEvent,
-			Data:         data,
-			Topic:        msgTopic,
-			Metadata:     msg.Metadata,
-			Path:         routePath,
-			PubSub:       name,
-			SubscriberID: s.connectionID,
+			CloudEvent:        cloudEvent,
+			Data:              data,
+			Topic:             msgTopic,
+			SubscriptionTopic: s.topic,
+			Metadata:          msg.Metadata,
+			Path:              routePath,
+			PubSub:            name,
+			SubscriberID:      s.connectionID,
 		}
+		// Preserve the last app-provided details across resiliency attempts.
+		// The final error can be a circuit-breaker open or timeout with no
+		// details even though an earlier attempt returned a message. Guarded
+		// with a mutex because resiliency's timeout wrapper can return before
+		// a timed-out attempt goroutine finishes.
+		var (
+			lastErrorDetailsMu sync.Mutex
+			lastErrorDetails   string
+		)
 		policyRunner := resiliency.NewRunner[any](ctx, policyDef)
 		_, err = policyRunner(func(ctx context.Context) (any, error) {
 			pErr := s.postman.Deliver(ctx, sm)
+			// Details are only read when a dead-letter publish can use them.
+			if s.deadLetterErrorDetails.Enabled && route.DeadLetterTopic != "" {
+				if d := rtpubsub.ErrorDetails(pErr); d != "" {
+					lastErrorDetailsMu.Lock()
+					lastErrorDetails = d
+					lastErrorDetailsMu.Unlock()
+				}
+			}
+
+			if errors.Is(pErr, rtpubsub.ErrSubscriptionClosed) {
+				// Retrying cannot reach a closed stream, and a later attempt,
+				// such as one an open circuit breaker rejects, would replace
+				// the closure that leaves the message for redelivery.
+				return nil, backoff.Permanent(pErr)
+			}
 
 			var rErr *rterrors.RetriableError
 			if errors.As(pErr, &rErr) {
@@ -377,7 +426,7 @@ func New(opts Options) (*Subscription, error) {
 			} else if errors.Is(pErr, rtpubsub.ErrMessageDropped) {
 				// send dropped message to dead letter queue if configured
 				if route.DeadLetterTopic != "" {
-					derr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+					derr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, rtpubsub.ErrorDetails(pErr))
 					if derr != nil {
 						log.Warnf("failed to send dropped message to dead letter queue for topic %s: %v", msgTopic, derr)
 						return nil, pErr
@@ -409,7 +458,13 @@ func New(opts Options) (*Subscription, error) {
 			// Sending msg to dead letter queue.
 			// If no DLQ is configured, return error for backwards compatibility (component-level retry).
 			if route.DeadLetterTopic != "" {
-				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic)
+				details := rtpubsub.ErrorDetails(err)
+				if details == "" {
+					lastErrorDetailsMu.Lock()
+					details = lastErrorDetails
+					lastErrorDetailsMu.Unlock()
+				}
+				dlqErr := s.sendToDeadLetter(ctx, name, msg, route.DeadLetterTopic, details)
 				if dlqErr == nil {
 					// dlq has been configured and message is successfully sent to dlq.
 					diag.DefaultComponentMonitoring.PubsubIngressEvent(ctx, name, strings.ToLower(string(contribpubsub.Drop)), "", msgTopic, 0)
@@ -572,7 +627,7 @@ func (s *Subscription) Stop(err ...error) {
 	s.cancel(nil)
 }
 
-func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *contribpubsub.NewMessage, deadLetterTopic string) error {
+func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *contribpubsub.NewMessage, deadLetterTopic string, errorDetails string) error {
 	req := &contribpubsub.PublishRequest{
 		Data:        msg.Data,
 		PubsubName:  name,
@@ -580,6 +635,11 @@ func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *c
 		Metadata:    msg.Metadata,
 		ContentType: msg.ContentType,
 	}
+
+	// The content type is copied into metadata when the message arrives, so
+	// it is also set when the broker reported it only as a header.
+	binaryCE := !s.deadLetterErrorDetails.RawPayload &&
+		contribContenttype.IsBinaryContentType(msg.Metadata[ContentTypeMetadataKey])
 
 	// If the parent context was explicitly canceled (e.g. shutdown), skip
 	// the DLQ publish: detaching the deadline below would otherwise let this
@@ -600,7 +660,10 @@ func (s *Subscription) sendToDeadLetter(ctx context.Context, name string, msg *c
 	// detached publish so it cannot block indefinitely.
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterPublishTimeout)
 	defer cancel()
-	err := s.adapter.Publish(pubCtx, req, rtpubsub.TransportModeGRPC)
+	err := rtpubsub.PublishDeadLetter(pubCtx, req, errorDetails, s.deadLetterErrorDetails, binaryCE,
+		func(ctx context.Context, r *contribpubsub.PublishRequest) error {
+			return s.adapter.Publish(ctx, r, rtpubsub.TransportModeGRPC)
+		})
 	if err != nil {
 		log.Errorf("error sending message to dead letter, origin topic: %s dead letter topic %s err: %v", msg.Topic, deadLetterTopic, err)
 		return err

@@ -392,7 +392,6 @@ type JobTargetMetadata struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Type:
-	//
 	//	*JobTargetMetadata_Job
 	//	*JobTargetMetadata_Actor
 	Type isJobTargetMetadata_Type `protobuf_oneof:"type"`
@@ -640,7 +639,6 @@ type WatchJobsRequest struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to WatchJobRequestType:
-	//
 	//	*WatchJobsRequest_Initial
 	//	*WatchJobsRequest_Result
 	//	*WatchJobsRequest_PullSlots
@@ -1034,7 +1032,6 @@ type ConcurrencyLimit struct {
 	// Jobs (non-actor triggers) when needed.
 	//
 	// Types that are assignable to Target:
-	//
 	//	*ConcurrencyLimit_Actor
 	Target isConcurrencyLimit_Target `protobuf_oneof:"target"`
 }

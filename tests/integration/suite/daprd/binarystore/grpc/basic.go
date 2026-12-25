@@ -57,7 +57,8 @@ spec:
 `
 
 func (b *basic) Setup(t *testing.T) []framework.Option {
-	b.daprd = daprd.New(t, daprd.WithResourceFiles(componentYAML))
+	// The body limit subtests expect a 4 MiB limit.
+	b.daprd = daprd.New(t, daprd.WithResourceFiles(componentYAML), daprd.WithMaxBodySize("4Mi"))
 	return []framework.Option{
 		framework.WithProcesses(b.daprd),
 	}
@@ -134,21 +135,21 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 						},
 					},
 				}))
-				require.NoError(t, stream.Send(&rtv1.SetBinaryFileRequestAlpha1{
+				sendAfterReject(t, stream, &rtv1.SetBinaryFileRequestAlpha1{
 					SetBinaryFileRequestType: &rtv1.SetBinaryFileRequestAlpha1_Payload{
 						Payload: &commonv1pb.StreamPayload{
 							Data: []byte("payload"),
 							Seq:  0,
 						},
 					},
-				}))
+				})
 				_, err = stream.CloseAndRecv()
 				assert.Equal(t, test.code, status.Code(err))
 			})
 		}
 	})
 
-	// Runs before "total upload larger than default body limit succeeds" so
+	// Runs before "total upload larger than 4 MiB body limit succeeds" so
 	// the store still has enough total headroom to surface ErrFileTooLarge
 	// (per-file limit) rather than ErrStoreFull.
 	t.Run("upload exceeding component maxSize fails", func(t *testing.T) {
@@ -189,7 +190,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		assert.Contains(t, status.Convert(err).Message(), "exceeds the maximum size")
 	})
 
-	t.Run("total upload larger than default body limit succeeds with smaller chunks", func(t *testing.T) {
+	t.Run("total upload larger than 4 MiB body limit succeeds with smaller chunks", func(t *testing.T) {
 		payload := bytes.Repeat([]byte{0xAB}, 5<<20)
 		stream, err := client.SetBinaryFileAlpha1(ctx)
 		require.NoError(t, err)
@@ -276,7 +277,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		assert.Contains(t, status.Convert(err).Message(), "store is full")
 	})
 
-	t.Run("chunk larger than default body limit fails", func(t *testing.T) {
+	t.Run("chunk larger than 4 MiB body limit fails", func(t *testing.T) {
 		stream, err := client.SetBinaryFileAlpha1(ctx)
 		require.NoError(t, err)
 
@@ -329,14 +330,14 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 				},
 			},
 		}))
-		require.NoError(t, stream.Send(&rtv1.SetBinaryFileRequestAlpha1{
+		sendAfterReject(t, stream, &rtv1.SetBinaryFileRequestAlpha1{
 			SetBinaryFileRequestType: &rtv1.SetBinaryFileRequestAlpha1_Payload{
 				Payload: &commonv1pb.StreamPayload{
 					Data: []byte("first"),
 					Seq:  0,
 				},
 			},
-		}))
+		})
 
 		_, err = stream.CloseAndRecv()
 		require.Error(t, err)
@@ -356,11 +357,11 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 				},
 			},
 		}))
-		require.NoError(t, stream.Send(&rtv1.SetBinaryFileRequestAlpha1{
+		sendAfterReject(t, stream, &rtv1.SetBinaryFileRequestAlpha1{
 			SetBinaryFileRequestType: &rtv1.SetBinaryFileRequestAlpha1_Payload{
 				Payload: &commonv1pb.StreamPayload{Data: []byte("second"), Seq: 0},
 			},
-		}))
+		})
 		_, err = stream.CloseAndRecv()
 		require.Error(t, err)
 		st, ok := status.FromError(err)
@@ -429,4 +430,16 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		require.True(t, ok)
 		assert.Equal(t, codes.InvalidArgument, st.Code())
 	})
+}
+
+// sendAfterReject sends a message that daprd may already have answered: it
+// rejects an upload as soon as it has read enough to do so, without waiting
+// for the rest of the stream. Once that status has reached the client, grpc-go
+// fails Send with io.EOF and reports the status from CloseAndRecv, which is
+// where the caller asserts it.
+func sendAfterReject(t *testing.T, stream rtv1.Dapr_SetBinaryFileAlpha1Client, req *rtv1.SetBinaryFileRequestAlpha1) {
+	t.Helper()
+	if err := stream.Send(req); err != nil {
+		require.ErrorIs(t, err, io.EOF)
+	}
 }

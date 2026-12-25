@@ -29,6 +29,9 @@ const (
 	// backend refuses it, instead of queueing it, when the sidecar has no free
 	// activity slot.
 	PullProperty = "dapr.pull"
+	// TurnPriorityProperty is the resolved TurnPriority of a workflow work
+	// item, which orders it among the turns waiting for a workflow slot.
+	TurnPriorityProperty = "dapr.turnpriority"
 
 	CreateWorkflowInstanceMethod      = "CreateWorkflowInstance"
 	AddWorkflowEventMethod            = "AddWorkflowEvent"
@@ -59,6 +62,9 @@ const (
 	MetadataActivityPriorityLevel     = "priorityLevel"
 	MetadataActivityFairnessWeight    = "fairnessWeight"
 	MetadataPurgeRetentionCall        = "PurgeRetentionCall"
+	// MetadataPurgeRetentionExecutionID carries the execution ID of the run a
+	// retention purge was scheduled for. Ignored by older hosts.
+	MetadataPurgeRetentionExecutionID = "PurgeRetentionExecutionID"
 	MetadataPurgeForce                = "PurgeForce"
 	// Set on a WaitForRuntimeStatus call to request that a terminal workflow
 	// also verify all of its child workflows, recursively, are terminal
@@ -80,6 +86,14 @@ const (
 	// completion delivered after the workflow continued as new is dropped:
 	// task IDs restart with each generation.
 	MetadataParentExecutionID = "ParentExecutionID"
+	// MetadataAcceptsResultRefusal marks an activity result from a sender
+	// that understands the orchestrator's ErrResultForOtherExecution refusal.
+	// A sender without it, an older daprd, is acked as before.
+	MetadataAcceptsResultRefusal = "AcceptsResultRefusal"
+	// MetadataSenderAppID carries the app ID of the workflow terminating or
+	// purging its children, so a child can check the sender is its parent
+	// when the call carries no mTLS caller identity.
+	MetadataSenderAppID = "SenderAppID"
 
 	ActorTypePrefix = reserved.InternalActorTypePrefix
 
@@ -106,3 +120,12 @@ const (
 	RunCompletedFalse RunCompleted = false
 	RunCompletedTrue  RunCompleted = true
 )
+
+// TurnPriority is the resolved priority of a workflow turn: its workflow
+// name, level name and fairness weight. An empty level is normal and a zero
+// weight is 1.
+type TurnPriority struct {
+	Name   string
+	Level  string
+	Weight uint32
+}

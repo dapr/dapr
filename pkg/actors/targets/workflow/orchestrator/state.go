@@ -139,7 +139,9 @@ func (o *orchestrator) loadInternalState(ctx context.Context) (*wfenginestate.St
 // tamper marker + delete reminders) and refreshes the orchestrator's
 // cached state/runtime/metadata views with the new failed state.
 func (o *orchestrator) tombstoneTamperedState(ctx context.Context, opts wfenginestate.Options, prior *wfenginestate.State, cause error) (*wfenginestate.State, *backend.WorkflowMetadata, error) {
-	failed, err := o.signing.Tombstone(ctx, o.actorState, opts, prior, cause)
+	// The marker commits the run's completion, so it carries the retention
+	// decision like every other terminal save.
+	failed, err := o.signing.Tombstone(ctx, o.actorState, opts, prior, cause, o.decideRetention)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -368,6 +370,8 @@ func (o *orchestrator) resetForPurgedInstance() {
 }
 
 func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginestate.State, turn *todo.Durable) error {
+	o.decideRetention(state)
+
 	// generate and run a state store operation that saves all changes
 	req, err := state.GetSaveRequest(o.actorID)
 	if err != nil {
@@ -467,7 +471,7 @@ func (o *orchestrator) saveInternalState(ctx context.Context, state *wfenginesta
 		}
 		log.Warnf("Workflow actor '%s': metadata row missing after save; the state was purged concurrently", o.actorID)
 		o.invalidateCachedState()
-		o.deactivate(o)
+		o.deactivate(o, deactivationReasonWorkflowDriven)
 		return fmt.Errorf("state purged after save: %w", api.ErrInstanceNotFound)
 	default:
 		state.SetMetadataETag(metaRes.ETag)
@@ -549,7 +553,7 @@ func (o *orchestrator) cleanupWorkflowStateInternal(ctx context.Context, state *
 		return err
 	}
 
-	o.deactivate(o)
+	o.deactivate(o, deactivationReasonWorkflowDriven)
 
 	return nil
 }
@@ -605,7 +609,7 @@ func (o *orchestrator) ometaFromState(rstate *backend.WorkflowRuntimeState, star
 
 // This method purges all the completed activity data from a workflow associated with the given actorID
 func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*internalsv1pb.ListStringValue) error {
-	defer o.deactivate(o)
+	defer o.deactivate(o, deactivationReasonWorkflowDriven)
 
 	log.Debugf("Workflow actor '%s': purging workflow state", o.actorID)
 
@@ -617,7 +621,7 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 		return api.ErrInstanceNotFound
 	}
 
-	if o.rstate.Stalled != nil {
+	if o.rstate.GetStalled() != nil {
 		return api.ErrStalled
 	}
 
@@ -628,6 +632,14 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	if !runtimestate.IsCompleted(o.rstate) || state.ParentNotifyPending {
 		return api.ErrNotCompleted
 	}
+	// A reminder that fired for a previous run of this instance ID is not
+	// this run's to act on, however it got past that run's reminder delete.
+	if o.retentionPurgeIsStale(meta, state) {
+		return api.ErrNotCompleted
+	}
+	if err = o.ordering.Purged(ctx, state); err != nil {
+		return err
+	}
 
 	s, ok := meta[todo.MetadataPurgeRetentionCall]
 	retentionCall := ok && len(s.GetValues()) > 0 && s.GetValues()[0] == "true"
@@ -635,16 +647,17 @@ func (o *orchestrator) purgeWorkflowState(ctx context.Context, meta map[string]*
 	return o.cleanupWorkflowStateInternal(ctx, state, !retentionCall)
 }
 
+// retentionPurgeIsStale reports whether a retention purge names a different
+// run than the one stored. A side without an execution ID cannot be judged.
+func (o *orchestrator) retentionPurgeIsStale(meta map[string]*internalsv1pb.ListStringValue, state *wfenginestate.State) bool {
+	want := meta[todo.MetadataPurgeRetentionExecutionID].GetValues()
+	got := o.getExecutionStartedEvent(state).GetWorkflowInstance().GetExecutionId().GetValue()
+	return len(want) > 0 && want[0] != "" && got != "" && want[0] != got
+}
+
 func (o *orchestrator) getExecutionStartedEvent(state *wfenginestate.State) *protos.ExecutionStartedEvent {
-	for _, e := range state.History {
-		if es := e.GetExecutionStarted(); es != nil {
-			return es
-		}
-	}
-	for _, e := range state.Inbox {
-		if es := e.GetExecutionStarted(); es != nil {
-			return es
-		}
+	if es := state.ExecutionStarted(); es != nil {
+		return es
 	}
 	return &protos.ExecutionStartedEvent{}
 }

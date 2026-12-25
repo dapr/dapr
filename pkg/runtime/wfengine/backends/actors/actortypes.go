@@ -25,6 +25,7 @@ type ActorTypes struct {
 	Activity    string
 	Executor    string
 	Retentioner string
+	Ordering    string
 }
 
 // NewActorTypes returns the names of the workflow actor types of the app
@@ -36,10 +37,11 @@ func NewActorTypes(namespace, appID string) ActorTypes {
 		Activity:    prefix + ActivityNameLabelKey,
 		Executor:    prefix + ExecutorNameLabelKey,
 		Retentioner: prefix + RetentionerNameLabelKey,
+		Ordering:    prefix + OrderingNameLabelKey,
 	}
 }
 
 // All returns the names of all the workflow actor types.
 func (t ActorTypes) All() []string {
-	return []string{t.Workflow, t.Activity, t.Executor, t.Retentioner}
+	return []string{t.Workflow, t.Activity, t.Executor, t.Retentioner, t.Ordering}
 }

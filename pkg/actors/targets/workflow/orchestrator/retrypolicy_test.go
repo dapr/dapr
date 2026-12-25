@@ -85,14 +85,14 @@ func Test_reminderRetryPoliciesAreJittered(t *testing.T) {
 
 	o := fact.GetOrCreate("policy-test-wf").(*orchestrator)
 
-	_, err = o.createRetentionReminder(t.Context(), "retention", time.Now())
+	_, err = o.createRetentionReminder(t.Context(), "retention", "", time.Now())
 	require.NoError(t, err)
 
 	require.NoError(t, o.createCascadeTerminateReminder(t.Context(),
 		childRef{instanceID: "child-1"}, &protos.ExecutionTerminatedEvent{}))
 
 	require.NoError(t, o.createTimerReminder(t.Context(), "timer",
-		wrapperspb.String("payload"), time.Now()))
+		wrapperspb.String("payload"), time.Now(), ""))
 
 	mu.Lock()
 	require.Len(t, creates, 3)
