@@ -31,6 +31,7 @@ import (
 	"github.com/mitchellh/mapstructure"
 	otelBaggage "go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
 
 	"github.com/dapr/components-contrib/bindings"
 	"github.com/dapr/components-contrib/configuration"
@@ -569,13 +570,8 @@ func (a *api) onBulkGetState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	diag.DefaultComponentMonitoring.StateInvoked(context.Background(), storeName, diag.BulkGet, err == nil, elapsed)
 
 	if err != nil {
-		code := nethttp.StatusInternalServerError
-		kerr, ok := kiterrors.FromError(err)
-		if ok {
-			code = kerr.HTTPStatusCode()
-		}
-
-		resp := messages.NewAPIErrorHTTP(err.Error(), errorcodes.StateBulkGet, code)
+		statusCode, grpcCode := storeErrorCodes(err)
+		resp := apierrors.StateStore(storeName).BulkGetFailed(grpcCode, statusCode, err.Error())
 		respondWithError(w, resp)
 		log.Debug(resp)
 		return
@@ -675,13 +671,8 @@ func (a *api) onGetState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	diag.DefaultComponentMonitoring.StateInvoked(context.Background(), storeName, diag.Get, err == nil, elapsed)
 
 	if err != nil {
-		code := nethttp.StatusInternalServerError
-		kerr, ok := kiterrors.FromError(err)
-		if ok {
-			code = kerr.HTTPStatusCode()
-		}
-
-		resp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrStateGet, key, storeName, err.Error()), errorcodes.StateGet, code)
+		statusCode, grpcCode := storeErrorCodes(err)
+		resp := apierrors.StateStore(storeName).GetFailed(grpcCode, statusCode, key, err.Error())
 		respondWithError(w, resp)
 		log.Debug(resp)
 		return
@@ -695,7 +686,7 @@ func (a *api) onGetState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	if encryption.EncryptedStateStore(storeName) {
 		val, err := encryption.TryDecryptValue(storeName, resp.Data)
 		if err != nil {
-			resp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrStateGet, key, storeName, err.Error()), errorcodes.StateGet, nethttp.StatusInternalServerError)
+			resp := apierrors.StateStore(storeName).GetFailed(codes.Internal, nethttp.StatusInternalServerError, key, err.Error())
 			respondWithError(w, resp)
 			log.Debug(resp)
 			return
@@ -987,8 +978,8 @@ func (a *api) onDeleteState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	diag.DefaultComponentMonitoring.StateInvoked(r.Context(), storeName, diag.Delete, err == nil, elapsed)
 
 	if err != nil {
-		statusCode, errMsg := a.stateErrorResponse(err)
-		apiResp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrStateDelete, key, errMsg), errorcodes.StateDelete, statusCode)
+		statusCode, grpcCode, errMsg := a.stateErrorResponse(err)
+		apiResp := apierrors.StateStore(storeName).DeleteFailed(grpcCode, statusCode, key, errMsg)
 		respondWithError(w, apiResp)
 		log.Debug(apiResp)
 		return
@@ -1051,8 +1042,8 @@ func (a *api) onPostState(w nethttp.ResponseWriter, r *nethttp.Request) {
 			data := fmt.Appendf(nil, "%v", r.Value)
 			val, encErr := encryption.TryEncryptValue(storeName, data)
 			if encErr != nil {
-				statusCode, errMsg := a.stateErrorResponse(encErr)
-				apiResp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrStateSave, storeName, errMsg), errorcodes.StateSave, statusCode)
+				statusCode, grpcCode, errMsg := a.stateErrorResponse(encErr)
+				apiResp := apierrors.StateStore(storeName).SaveFailed(grpcCode, statusCode, errMsg)
 				respondWithError(w, apiResp)
 				log.Debug(apiResp)
 				return
@@ -1074,8 +1065,8 @@ func (a *api) onPostState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	diag.DefaultComponentMonitoring.StateInvoked(r.Context(), storeName, diag.Set, err == nil, elapsed)
 
 	if err != nil {
-		statusCode, errMsg := a.stateErrorResponse(err)
-		apiResp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrStateSave, storeName, errMsg), errorcodes.StateSave, statusCode)
+		statusCode, grpcCode, errMsg := a.stateErrorResponse(err)
+		apiResp := apierrors.StateStore(storeName).SaveFailed(grpcCode, statusCode, errMsg)
 		respondWithError(w, apiResp)
 		log.Debug(apiResp)
 		return
@@ -1084,21 +1075,40 @@ func (a *api) onPostState(w nethttp.ResponseWriter, r *nethttp.Request) {
 	respondWithEmpty(w)
 }
 
-// stateErrorResponse takes a state store error and returns a corresponding status code, error message and modified user error.
-func (a *api) stateErrorResponse(err error) (int, string) {
+// stateErrorResponse takes a state store error and returns the corresponding HTTP status code, gRPC code and error message.
+func (a *api) stateErrorResponse(err error) (int, codes.Code, string) {
 	etag, code, message := a.etagError(err)
 
 	if etag {
-		return code, message
+		if code == nethttp.StatusConflict {
+			return code, codes.Aborted, message
+		}
+		return code, codes.InvalidArgument, message
 	}
 	message = err.Error()
 
-	standardizedErr, ok := kiterrors.FromError(err)
-	if ok {
-		return standardizedErr.HTTPStatusCode(), standardizedErr.Error()
+	if standardizedErr, ok := kiterrors.FromError(err); ok {
+		message = standardizedErr.Error()
 	}
 
-	return nethttp.StatusInternalServerError, message
+	statusCode, grpcCode := storeErrorCodes(err)
+	return statusCode, grpcCode, message
+}
+
+// storeErrorCodes returns the HTTP status code and gRPC code of a standardized error returned by a state store,
+// or the codes for an internal error if err is not a standardized error.
+func storeErrorCodes(err error) (int, codes.Code) {
+	kerr, ok := kiterrors.FromError(err)
+	if !ok {
+		return nethttp.StatusInternalServerError, codes.Internal
+	}
+
+	statusCode := kerr.HTTPStatusCode()
+	if statusCode < 400 || statusCode > 599 {
+		// Pluggable components may not set a valid HTTP error code, and writing an invalid one panics.
+		statusCode = nethttp.StatusInternalServerError
+	}
+	return statusCode, kerr.GrpcStatusCode()
 }
 
 // etagError checks if the error from the state store is an etag error and returns a bool for indication,
@@ -1634,7 +1644,7 @@ func (a *api) onPostStateTransaction(w nethttp.ResponseWriter, r *nethttp.Reques
 
 			operations = append(operations, delReq)
 		default:
-			resp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrNotSupportedStateOperation, o.Operation), errorcodes.StateNotSupportedOperation, nethttp.StatusBadRequest)
+			resp := apierrors.StateStore(storeName).TransactionOperationNotSupported(nethttp.StatusBadRequest, o.Operation)
 			respondWithError(w, resp)
 			log.Debug(resp)
 			return
@@ -1658,7 +1668,7 @@ func (a *api) onPostStateTransaction(w nethttp.ResponseWriter, r *nethttp.Reques
 				data := fmt.Appendf(nil, "%v", req.Value)
 				val, err := encryption.TryEncryptValue(storeName, data)
 				if err != nil {
-					resp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrStateSave, storeName, err.Error()), errorcodes.StateSave, nethttp.StatusBadRequest)
+					resp := apierrors.StateStore(storeName).SaveFailed(codes.InvalidArgument, nethttp.StatusBadRequest, err.Error())
 					respondWithError(w, resp)
 					log.Debug(resp)
 					return
@@ -1701,7 +1711,7 @@ func (a *api) onPostStateTransaction(w nethttp.ResponseWriter, r *nethttp.Reques
 	diag.DefaultComponentMonitoring.StateInvoked(context.Background(), storeName, diag.StateTransaction, err == nil, elapsed)
 
 	if err != nil {
-		resp := messages.NewAPIErrorHTTP(fmt.Sprintf(messages.ErrStateTransaction, err.Error()), errorcodes.StateTransaction, nethttp.StatusInternalServerError)
+		resp := apierrors.StateStore(storeName).TransactionFailed(err.Error())
 		respondWithError(w, resp)
 		log.Debug(resp)
 	} else {

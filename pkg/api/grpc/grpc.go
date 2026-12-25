@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcMetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/dapr/components-contrib/bindings"
@@ -688,6 +689,8 @@ func (a *api) GetBulkState(ctx context.Context, in *runtimev1pb.GetBulkStateRequ
 	diag.DefaultComponentMonitoring.StateInvoked(ctx, in.GetStoreName(), diag.BulkGet, err == nil, elapsed)
 
 	if err != nil {
+		err = bulkGetError(in.GetStoreName(), err)
+		a.logger.Debug(err)
 		return bulkResp, err
 	}
 
@@ -725,6 +728,61 @@ func (a *api) GetBulkState(ctx context.Context, in *runtimev1pb.GetBulkStateRequ
 	return bulkResp, nil
 }
 
+// statusError is an error with its own gRPC status. The wrapped error is still
+// used for the error code metrics.
+type statusError struct {
+	error
+	status *status.Status
+}
+
+func (e *statusError) GRPCStatus() *status.Status { return e.status }
+
+func (e *statusError) Unwrap() error { return e.error }
+
+// bulkGetError returns the rich error for a failed bulk get. Errors which
+// already carry a specific gRPC code are returned as they are. For the others,
+// the error code and the details set by the component are kept.
+func bulkGetError(storeName string, err error) error {
+	st, ok := status.FromError(err)
+	kerr, isKitErr := kiterrors.FromError(err)
+	if isKitErr {
+		err, st, ok = kerr, kerr.GRPCStatus(), true
+	}
+
+	if ok && st.Code() != codes.Unknown {
+		return err
+	}
+	if !ok {
+		// Matches the code used by the gRPC server for context errors.
+		st = status.FromContextError(err)
+	}
+
+	code := st.Code()
+	if code == codes.Unknown {
+		code = codes.Internal
+	}
+
+	richErr := apierrors.StateStore(storeName).BulkGetFailed(code, http.StatusInternalServerError, st.Message())
+	statusProto := st.Proto()
+	if len(statusProto.GetDetails()) == 0 {
+		return richErr
+	}
+
+	// Add only the details the component did not set. The ones it did set are
+	// copied without decoding them, because Dapr may not know their types.
+	missing := slices.DeleteFunc(status.Convert(richErr).Proto().GetDetails(), func(detail *anypb.Any) bool {
+		return slices.ContainsFunc(statusProto.GetDetails(), func(existing *anypb.Any) bool {
+			return existing.MessageName() == detail.MessageName()
+		})
+	})
+	statusProto.Code = int32(code)
+	statusProto.Details = append(missing, statusProto.GetDetails()...)
+
+	if isKitErr {
+		richErr = kerr
+	}
+	return &statusError{error: richErr, status: status.FromProto(statusProto)}
+}
 func (a *api) GetState(ctx context.Context, in *runtimev1pb.GetStateRequest) (*runtimev1pb.GetStateResponse, error) {
 	store, err := a.GetStateStore(in.GetStoreName())
 	if err != nil {
@@ -755,11 +813,10 @@ func (a *api) GetState(ctx context.Context, in *runtimev1pb.GetStateRequest) (*r
 	diag.DefaultComponentMonitoring.StateInvoked(ctx, in.GetStoreName(), diag.Get, err == nil, elapsed)
 
 	if err != nil {
-		kerr, ok := kiterrors.FromError(err)
-		if ok {
-			err = kerr.GRPCStatus().Err()
+		if kerr, ok := kiterrors.FromError(err); ok {
+			err = kerr
 		} else {
-			err = apierrors.Basic(codes.Internal, http.StatusInternalServerError, errorcodes.StateGet, fmt.Sprintf(messages.ErrStateGet, in.GetKey(), in.GetStoreName(), err.Error()))
+			err = apierrors.StateStore(in.GetStoreName()).GetFailed(codes.Internal, http.StatusInternalServerError, in.GetKey(), err.Error())
 		}
 
 		a.logger.Debug(err)
@@ -772,7 +829,7 @@ func (a *api) GetState(ctx context.Context, in *runtimev1pb.GetStateRequest) (*r
 	if encryption.EncryptedStateStore(in.GetStoreName()) {
 		val, err := encryption.TryDecryptValue(in.GetStoreName(), getResponse.Data)
 		if err != nil {
-			err = apierrors.Basic(codes.Internal, http.StatusInternalServerError, errorcodes.StateGet, fmt.Sprintf(messages.ErrStateGet, in.GetKey(), in.GetStoreName(), err.Error()))
+			err = apierrors.StateStore(in.GetStoreName()).GetFailed(codes.Internal, http.StatusInternalServerError, in.GetKey(), err.Error())
 			a.logger.Debug(err)
 			return &runtimev1pb.GetStateResponse{}, err
 		}
@@ -822,6 +879,8 @@ func (a *api) SaveState(ctx context.Context, in *runtimev1pb.SaveStateRequest) (
 		if req.Metadata[contribMetadata.ContentType] == contenttype.JSONContentType {
 			err = json.Unmarshal(s.GetValue(), &req.Value)
 			if err != nil {
+				err = apierrors.StateStore(in.GetStoreName()).SaveFailed(codes.InvalidArgument, http.StatusBadRequest, err.Error())
+				a.logger.Debug(err)
 				return empty, err
 			}
 		} else {
@@ -840,6 +899,7 @@ func (a *api) SaveState(ctx context.Context, in *runtimev1pb.SaveStateRequest) (
 		if encryption.EncryptedStateStore(in.GetStoreName()) {
 			val, encErr := encryption.TryEncryptValue(in.GetStoreName(), s.GetValue())
 			if encErr != nil {
+				encErr = apierrors.StateStore(in.GetStoreName()).SaveFailed(codes.Internal, http.StatusInternalServerError, encErr.Error())
 				a.logger.Debug(encErr)
 				return empty, encErr
 			}
@@ -865,7 +925,7 @@ func (a *api) SaveState(ctx context.Context, in *runtimev1pb.SaveStateRequest) (
 		if kerr, ok := kiterrors.FromError(err); ok {
 			err = kerr
 		} else {
-			err = apierrors.Basic(a.getStateErrorCode(err), http.StatusInternalServerError, errorcodes.StateSave, fmt.Sprintf(messages.ErrStateSave, in.GetStoreName(), err.Error()))
+			err = apierrors.StateStore(in.GetStoreName()).SaveFailed(a.getStateErrorCode(err), http.StatusInternalServerError, err.Error())
 		}
 		a.logger.Debug(err)
 		return empty, err
@@ -930,7 +990,7 @@ func (a *api) DeleteState(ctx context.Context, in *runtimev1pb.DeleteStateReques
 		if kerr, ok := kiterrors.FromError(err); ok {
 			err = kerr
 		} else {
-			err = apierrors.Basic(a.getStateErrorCode(err), http.StatusInternalServerError, errorcodes.StateDelete, fmt.Sprintf(messages.ErrStateDelete, in.GetKey(), err.Error()))
+			err = apierrors.StateStore(in.GetStoreName()).DeleteFailed(a.getStateErrorCode(err), http.StatusInternalServerError, in.GetKey(), err.Error())
 		}
 		a.logger.Debug(err)
 		return empty, err
@@ -984,7 +1044,7 @@ func (a *api) DeleteBulkState(ctx context.Context, in *runtimev1pb.DeleteBulkSta
 		if kerr, ok := kiterrors.FromError(err); ok {
 			err = kerr
 		} else {
-			err = apierrors.Basic(a.getStateErrorCode(err), http.StatusInternalServerError, errorcodes.StateBulkDelete, fmt.Sprintf(messages.ErrStateDeleteBulk, in.GetStoreName(), err.Error()))
+			err = apierrors.StateStore(in.GetStoreName()).BulkDeleteFailed(a.getStateErrorCode(err), http.StatusInternalServerError, err.Error())
 		}
 		a.logger.Debug(err)
 		return empty, err
@@ -1065,7 +1125,7 @@ func (a *api) ExecuteStateTransaction(ctx context.Context, in *runtimev1pb.Execu
 			operations = append(operations, delReq)
 
 		default:
-			err = apierrors.Basic(codes.Unimplemented, http.StatusInternalServerError, errorcodes.StateNotSupportedOperation, fmt.Sprintf(messages.ErrNotSupportedStateOperation, inputReq.GetOperationType()))
+			err = apierrors.StateStore(in.GetStoreName()).TransactionOperationNotSupported(http.StatusInternalServerError, inputReq.GetOperationType())
 			apiServerLogger.Debug(err)
 			return &emptypb.Empty{}, err
 		}
@@ -1087,7 +1147,7 @@ func (a *api) ExecuteStateTransaction(ctx context.Context, in *runtimev1pb.Execu
 				data := fmt.Appendf(nil, "%v", req.Value)
 				val, err := encryption.TryEncryptValue(in.GetStoreName(), data)
 				if err != nil {
-					err = apierrors.Basic(codes.Internal, http.StatusInternalServerError, errorcodes.StateTransaction, fmt.Sprintf(messages.ErrStateTransaction, err.Error()))
+					err = apierrors.StateStore(in.GetStoreName()).TransactionFailed(err.Error())
 					apiServerLogger.Debug(err)
 					return &emptypb.Empty{}, err
 				}
@@ -1128,7 +1188,7 @@ func (a *api) ExecuteStateTransaction(ctx context.Context, in *runtimev1pb.Execu
 	diag.DefaultComponentMonitoring.StateInvoked(ctx, in.GetStoreName(), diag.StateTransaction, err == nil, elapsed)
 
 	if err != nil {
-		err = apierrors.Basic(codes.Internal, http.StatusInternalServerError, errorcodes.StateTransaction, fmt.Sprintf(messages.ErrStateTransaction, err.Error()))
+		err = apierrors.StateStore(in.GetStoreName()).TransactionFailed(err.Error())
 		apiServerLogger.Debug(err)
 		return &emptypb.Empty{}, err
 	}
