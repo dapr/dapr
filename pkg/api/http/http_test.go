@@ -5038,7 +5038,8 @@ func TestStateStoreErrors(t *testing.T) {
 	t.Run("non etag error", func(t *testing.T) {
 		a := &api{}
 		err := errors.New("error")
-		c, m := a.stateErrorResponse(err)
+		c, g, m := a.stateErrorResponse(err)
+		assert.Equal(t, codes.Internal, g)
 		apiResp := messages.NewAPIErrorHTTP(m, errorcodes.StateSave, c)
 
 		assert.Equal(t, 500, apiResp.HTTPCode())
@@ -5049,7 +5050,8 @@ func TestStateStoreErrors(t *testing.T) {
 	t.Run("etag mismatch error", func(t *testing.T) {
 		a := &api{}
 		err := state.NewETagError(state.ETagMismatch, errors.New("error"))
-		c, m := a.stateErrorResponse(err)
+		c, g, m := a.stateErrorResponse(err)
+		assert.Equal(t, codes.Aborted, g)
 		apiResp := messages.NewAPIErrorHTTP(m, errorcodes.StateSave, c)
 
 		assert.Equal(t, 409, apiResp.HTTPCode())
@@ -5060,7 +5062,8 @@ func TestStateStoreErrors(t *testing.T) {
 	t.Run("etag invalid error", func(t *testing.T) {
 		a := &api{}
 		err := state.NewETagError(state.ETagInvalid, errors.New("error"))
-		c, m := a.stateErrorResponse(err)
+		c, g, m := a.stateErrorResponse(err)
+		assert.Equal(t, codes.InvalidArgument, g)
 		apiResp := messages.NewAPIErrorHTTP(m, errorcodes.StateSave, c)
 
 		assert.Equal(t, 400, apiResp.HTTPCode())
@@ -5091,11 +5094,40 @@ func TestStateStoreErrors(t *testing.T) {
 	t.Run("standardized error", func(t *testing.T) {
 		a := &api{}
 		standardizedErr := daprerrors.NotFound("testName", "testComponent", nil, codes.InvalidArgument, nethttp.StatusNotFound, "", "testReason", "testCategory")
-		c, m := a.stateErrorResponse(standardizedErr)
+		c, g, m := a.stateErrorResponse(standardizedErr)
+		assert.Equal(t, codes.InvalidArgument, g)
 		apiResp := messages.NewAPIErrorHTTP(m, errorcodes.StateSave, c)
 		assert.Equal(t, 404, apiResp.HTTPCode())
 		assert.Equal(t, "api error: code = InvalidArgument desc = testComponent testName is not found", apiResp.Message())
 		assert.Equal(t, "ERR_STATE_SAVE", apiResp.Tag())
+	})
+}
+
+func TestStoreErrorCodes(t *testing.T) {
+	noHTTPCode := daprerrors.Basic(codes.Aborted, 0, errorcodes.StateGet, "error")
+
+	tests := map[string]struct {
+		err      error
+		httpCode int
+		grpcCode codes.Code
+	}{
+		"plain error":                 {errors.New("error"), 500, codes.Internal},
+		"etag error":                  {state.NewETagError(state.ETagMismatch, errors.New("error")), 500, codes.Internal},
+		"standardized error":          {daprerrors.Basic(codes.Aborted, 507, errorcodes.StateGet, "error"), 507, codes.Aborted},
+		"standardized error, no code": {noHTTPCode, 500, codes.Aborted},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			httpCode, grpcCode := storeErrorCodes(test.err)
+			assert.Equal(t, test.httpCode, httpCode)
+			assert.Equal(t, test.grpcCode, grpcCode)
+		})
+	}
+
+	t.Run("save without an HTTP code", func(t *testing.T) {
+		httpCode, _, _ := new(api).stateErrorResponse(noHTTPCode)
+		assert.Equal(t, 500, httpCode)
 	})
 }
 

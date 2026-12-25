@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/dapr/components-contrib/metadata"
+	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/messages/errorcodes"
 	"github.com/dapr/kit/errors"
 )
@@ -90,7 +91,68 @@ func (s *StateStoreError) InvalidKeyName(key string, msg string) error {
 	)
 }
 
+/**** Store operations ****/
+
+// GetFailed is returned when reading a key from the state store fails.
+func (s *StateStoreError) GetFailed(grpcCode codes.Code, httpCode int, key string, detail string) error {
+	return s.operationFailed(grpcCode, httpCode, errorcodes.StateGet,
+		fmt.Sprintf("fail to get %s from state store %s: %s", key, s.name, detail))
+}
+
+// BulkGetFailed is returned when reading multiple keys from the state store fails.
+func (s *StateStoreError) BulkGetFailed(grpcCode codes.Code, httpCode int, detail string) error {
+	return s.operationFailed(grpcCode, httpCode, errorcodes.StateBulkGet, detail)
+}
+
+// SaveFailed is returned when saving one or more keys in the state store fails.
+func (s *StateStoreError) SaveFailed(grpcCode codes.Code, httpCode int, detail string) error {
+	return s.operationFailed(grpcCode, httpCode, errorcodes.StateSave,
+		fmt.Sprintf("failed saving state in state store %s: %s", s.name, detail))
+}
+
+// DeleteFailed is returned when deleting a key from the state store fails.
+func (s *StateStoreError) DeleteFailed(grpcCode codes.Code, httpCode int, key string, detail string) error {
+	return s.operationFailed(grpcCode, httpCode, errorcodes.StateDelete,
+		fmt.Sprintf("failed deleting state with key %s: %s", key, detail))
+}
+
+// BulkDeleteFailed is returned when deleting multiple keys from the state store fails.
+func (s *StateStoreError) BulkDeleteFailed(grpcCode codes.Code, httpCode int, detail string) error {
+	return s.operationFailed(grpcCode, httpCode, errorcodes.StateBulkDelete,
+		fmt.Sprintf("failed deleting state in state store %s: %s", s.name, detail))
+}
+
+// operationFailed builds the error for a failed state store operation. These
+// errors already exposed their error code as the ErrorInfo reason over gRPC, so
+// it is kept as the reason to stay backwards compatible.
+func (s *StateStoreError) operationFailed(grpcCode codes.Code, httpCode int, errorCode errorcodes.ErrorCode, msg string) error {
+	return s.build(
+		errors.NewBuilder(
+			grpcCode,
+			httpCode,
+			msg,
+			errorCode.Code,
+			string(errorCode.Category),
+		),
+		errorCode.Code,
+		nil,
+	)
+}
+
 /**** Transactions ****/
+
+// TransactionFailed is returned when executing a state transaction fails.
+func (s *StateStoreError) TransactionFailed(detail string) error {
+	return s.operationFailed(codes.Internal, http.StatusInternalServerError, errorcodes.StateTransaction,
+		"error while executing state transaction: "+detail)
+}
+
+// TransactionOperationNotSupported is returned when a transaction contains an
+// unknown operation type.
+func (s *StateStoreError) TransactionOperationNotSupported(httpCode int, operationType string) error {
+	return s.operationFailed(codes.Unimplemented, httpCode, errorcodes.StateNotSupportedOperation,
+		fmt.Sprintf(messages.ErrNotSupportedStateOperation, operationType))
+}
 
 func (s *StateStoreError) TransactionsNotSupported() error {
 	return s.build(

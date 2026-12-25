@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -52,6 +53,7 @@ import (
 	"github.com/dapr/components-contrib/state"
 	"github.com/dapr/dapr/pkg/actors/fake"
 	"github.com/dapr/dapr/pkg/actors/router"
+	apierrors "github.com/dapr/dapr/pkg/api/errors"
 	"github.com/dapr/dapr/pkg/api/grpc/metadata"
 	"github.com/dapr/dapr/pkg/api/universal"
 	commonapi "github.com/dapr/dapr/pkg/apis/common"
@@ -65,6 +67,7 @@ import (
 	"github.com/dapr/dapr/pkg/encryption"
 	"github.com/dapr/dapr/pkg/expr"
 	"github.com/dapr/dapr/pkg/messages"
+	"github.com/dapr/dapr/pkg/messages/errorcodes"
 	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	outboxfake "github.com/dapr/dapr/pkg/outbox/fake"
 	commonv1pb "github.com/dapr/dapr/pkg/proto/common/v1"
@@ -2979,6 +2982,45 @@ func TestExecuteStateTransaction(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBulkGetError(t *testing.T) {
+	withDetails, err := status.New(codes.ResourceExhausted, "boom").WithDetails(&epb.QuotaFailure{})
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		err    error
+		code   codes.Code
+		msg    string
+		reason string
+	}{
+		"plain error":         {errors.New("boom"), codes.Internal, "boom", "ERR_STATE_BULK_GET"},
+		"unknown status":      {status.Error(codes.Unknown, "boom"), codes.Internal, "boom", "ERR_STATE_BULK_GET"},
+		"deadline exceeded":   {context.DeadlineExceeded, codes.DeadlineExceeded, context.DeadlineExceeded.Error(), "ERR_STATE_BULK_GET"},
+		"cancelled by caller": {context.Canceled, codes.Canceled, context.Canceled.Error(), "ERR_STATE_BULK_GET"},
+		"standardized error":  {apierrors.Basic(codes.Aborted, http.StatusConflict, errorcodes.StateGet, "boom"), codes.Aborted, "boom", "ERR_STATE_GET"},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			st, ok := status.FromError(bulkGetError("mystore", test.err))
+			require.True(t, ok)
+			assert.Equal(t, test.code, st.Code())
+			assert.Equal(t, test.msg, st.Message())
+
+			var reason string
+			for _, detail := range st.Details() {
+				if info, ok := detail.(*epb.ErrorInfo); ok {
+					reason = info.GetReason()
+				}
+			}
+			assert.Equal(t, test.reason, reason)
+		})
+	}
+
+	t.Run("specific status keeps the component's details", func(t *testing.T) {
+		assert.Equal(t, withDetails.Err(), bulkGetError("mystore", withDetails.Err()))
+	})
 }
 
 func TestStateStoreErrors(t *testing.T) {
