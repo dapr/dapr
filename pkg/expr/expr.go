@@ -31,6 +31,7 @@ func (e *Expr) DecodeString(value string) (err error) {
 		var iss *cel.Issues
 		ast, iss = env.Compile(value)
 		if iss.Err() != nil {
+			added := false
 			for _, e := range iss.Errors() {
 				if strings.HasPrefix(e.Message, missingVariableMessage) {
 					msg := e.Message[len(missingVariableMessage):]
@@ -40,9 +41,17 @@ func (e *Expr) DecodeString(value string) (err error) {
 					}
 					variables = append(variables, decls.NewVar(msg, decls.Any))
 					found[msg] = struct{}{}
+					added = true
 				} else {
 					return iss.Err()
 				}
+			}
+			// CEL reports an undeclared function, or a name with a leading dot
+			// such as `.foo`, with the same error as an undeclared variable.
+			// A variable declaration does not resolve these names, so stop when
+			// a pass declares no new variable.
+			if !added {
+				return iss.Err()
 			}
 		} else {
 			break
