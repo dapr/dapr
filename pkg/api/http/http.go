@@ -1404,10 +1404,7 @@ func (a *api) onBulkPublish(w nethttp.ResponseWriter, r *nethttp.Request) {
 	// BulkPublishResponse contains all failed entries from the request.
 	// If there are no errors, then an empty response is returned.
 	bulkRes := BulkPublishResponse{}
-	eventsPublished := int64(len(req.Entries))
-	if len(res.FailedEntries) != 0 {
-		eventsPublished -= int64(len(res.FailedEntries))
-	}
+	eventsPublished := diag.BulkPubsubPublishedEventCount(len(req.Entries), len(res.FailedEntries), err == nil)
 
 	diag.DefaultComponentMonitoring.BulkPubsubEgressEvent(context.Background(), pubsubName, topic, err == nil, eventsPublished, elapsed)
 

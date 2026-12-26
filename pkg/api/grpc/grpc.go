@@ -530,11 +530,7 @@ func (a *api) bulkPublishEvent(ctx context.Context, in *runtimev1pb.BulkPublishR
 	res, err := a.pubsubAdapter.BulkPublish(ctx, &req, runtimePubsub.TransportModeGRPC)
 
 	elapsed := diag.ElapsedSince(start)
-	eventsPublished := int64(len(req.Entries))
-
-	if len(res.FailedEntries) != 0 {
-		eventsPublished -= int64(len(res.FailedEntries))
-	}
+	eventsPublished := diag.BulkPubsubPublishedEventCount(len(req.Entries), len(res.FailedEntries), err == nil)
 	diag.DefaultComponentMonitoring.BulkPubsubEgressEvent(context.Background(), pubsubName, topic, err == nil, eventsPublished, elapsed)
 
 	// BulkPublishResponse contains all failed entries from the request.

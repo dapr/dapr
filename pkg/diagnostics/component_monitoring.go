@@ -308,6 +308,16 @@ func (c *componentMetrics) BulkPubsubIngressEventEntries(ctx context.Context, co
 	}
 }
 
+// BulkPubsubPublishedEventCount returns the number of confirmed publications
+// for a bulk request. An operation failure without entry results does not
+// confirm any successful publications.
+func BulkPubsubPublishedEventCount(entryCount, failedEntryCount int, success bool) int64 {
+	if !success && failedEntryCount == 0 {
+		return 0
+	}
+	return int64(max(entryCount-failedEntryCount, 0))
+}
+
 // BulkPubsubEgressEvent records the metris for a pub/sub egress event.
 // eventCount if greater than zero implies successful publish of few/all events in the bulk publish call
 func (c *componentMetrics) BulkPubsubEgressEvent(ctx context.Context, component, topic string, success bool, eventCount int64, elapsed float64) {
