@@ -5,6 +5,7 @@ package diagnostics
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -84,4 +85,53 @@ outerLoop:
 		}
 	}
 	require.False(t, found, fmt.Sprintf("found tag (%s) in rows:", wantedTag), rows)
+}
+
+// NewComponentMetricsTestMeter installs isolated component metrics for a non-parallel API test.
+func NewComponentMetricsTestMeter(t *testing.T) view.Meter {
+	t.Helper()
+	previous := DefaultComponentMonitoring
+	DefaultComponentMonitoring = newComponentMetrics()
+	meter := view.NewMeter()
+	meter.Start()
+	t.Cleanup(func() {
+		DefaultComponentMonitoring = previous
+		meter.Stop()
+	})
+	require.NoError(t, DefaultComponentMonitoring.Init(meter, "test", "default", view.Distribution(1, 10)))
+	return meter
+}
+
+// RequireBulkPubsubEgressMetrics checks a single bulk request's count, latency, and confirmed event count.
+func RequireBulkPubsubEgressMetrics(t *testing.T, meter view.Meter, component, topic string, success bool, eventCount float64) {
+	t.Helper()
+	batches, err := meter.RetrieveData("component/pubsub_egress/bulk/count")
+	require.NoError(t, err)
+	require.Len(t, batches, 1)
+	require.Equal(t, int64(1), batches[0].Data.(*view.CountData).Value)
+	RequireTagExist(t, batches, NewTag("component", component))
+	RequireTagExist(t, batches, NewTag("topic", topic))
+	RequireTagExist(t, batches, NewTag("success", strconv.FormatBool(success)))
+
+	latencies, err := meter.RetrieveData("component/pubsub_egress/bulk/latencies")
+	require.NoError(t, err)
+	require.Len(t, latencies, 1)
+	require.Equal(t, int64(1), latencies[0].Data.(*view.DistributionData).Count)
+	RequireTagExist(t, latencies, NewTag("success", strconv.FormatBool(success)))
+
+	single, err := meter.RetrieveData("component/pubsub_egress/count")
+	require.NoError(t, err)
+	require.Empty(t, single)
+
+	events, err := meter.RetrieveData("component/pubsub_egress/bulk/event_count")
+	require.NoError(t, err)
+	if eventCount == 0 {
+		require.Empty(t, events)
+		return
+	}
+	require.Len(t, events, 1)
+	require.InDelta(t, eventCount, events[0].Data.(*view.SumData).Value, 0)
+	RequireTagExist(t, events, NewTag("component", component))
+	RequireTagExist(t, events, NewTag("topic", topic))
+	RequireTagExist(t, events, NewTag("success", "true"))
 }

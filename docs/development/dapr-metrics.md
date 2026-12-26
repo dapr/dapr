@@ -250,7 +250,7 @@ Dapr leverages opencensus ocgrpc plugin to generate gRPC server and client metri
 * dapr_component_pubsub_ingress_bulk_event_count: The number of individual events inside incoming bulk requests
 * dapr_component_pubsub_ingress_bulk_latencies: The consuming app bulk event processing latency
 * dapr_component_pubsub_egress_bulk_count: The number of outgoing bulk requests published to the pub/sub component
-* dapr_component_pubsub_egress_bulk_event_count: The number of individual events inside outgoing bulk requests
+* dapr_component_pubsub_egress_bulk_event_count: The number of individual events successfully published inside outgoing bulk requests, including successful events in partially successful requests
 * dapr_component_pubsub_egress_bulk_latencies: The latency of the response to bulk publishes
 
 Ingress metrics are tagged with `process_status` and `status`; egress metrics are tagged with

@@ -98,6 +98,67 @@ func TestPubSub(t *testing.T) {
 	})
 }
 
+func TestBulkPubsubEgressEventCount(t *testing.T) {
+	c, meter := componentsMetrics()
+	t.Cleanup(meter.Stop)
+
+	ctx := t.Context()
+	c.BulkPubsubEgressEvent(ctx, componentName, "orders", true, 50, 1)
+	c.BulkPubsubEgressEvent(ctx, componentName, "orders", true, 9, 1)
+	c.BulkPubsubEgressEvent(ctx, componentName, "orders", false, 7, 1)
+	c.BulkPubsubEgressEvent(ctx, componentName, "orders", false, 0, 1)
+	c.BulkPubsubEgressEvent(ctx, componentName, "invoices", true, 3, 1)
+	c.BulkPubsubEgressEvent(ctx, "other", "orders", true, 11, 1)
+	c.BulkPubsubEgressEvent(ctx, componentName, "no-success", false, 0, 1)
+	c.PubsubEgressEvent(ctx, componentName, "orders", true, 1)
+
+	type labels struct {
+		component, topic, success string
+	}
+	readLabels := func(row *view.Row) labels {
+		t.Helper()
+		tags := make(map[string]string, len(row.Tags))
+		for _, tag := range row.Tags {
+			tags[tag.Key.Name()] = tag.Value
+		}
+		require.Equal(t, "test", tags["app_id"])
+		require.Equal(t, "default", tags["namespace"])
+		return labels{component: tags["component"], topic: tags["topic"], success: tags["success"]}
+	}
+
+	batches, err := meter.RetrieveData("component/pubsub_egress/bulk/count")
+	require.NoError(t, err)
+	batchCounts := make(map[labels]int64, len(batches))
+	for _, row := range batches {
+		batchCounts[readLabels(row)] = row.Data.(*view.CountData).Value
+	}
+	assert.Equal(t, map[labels]int64{
+		{componentName, "orders", "true"}:      2,
+		{componentName, "orders", "false"}:     2,
+		{componentName, "invoices", "true"}:    1,
+		{"other", "orders", "true"}:            1,
+		{componentName, "no-success", "false"}: 1,
+	}, batchCounts)
+
+	single, err := meter.RetrieveData("component/pubsub_egress/count")
+	require.NoError(t, err)
+	require.Len(t, single, 1)
+	assert.Equal(t, labels{componentName, "orders", "true"}, readLabels(single[0]))
+	assert.Equal(t, int64(1), single[0].Data.(*view.CountData).Value)
+
+	events, err := meter.RetrieveData("component/pubsub_egress/bulk/event_count")
+	require.NoError(t, err)
+	eventCounts := make(map[labels]float64, len(events))
+	for _, row := range events {
+		eventCounts[readLabels(row)] = row.Data.(*view.SumData).Value
+	}
+	assert.Equal(t, map[labels]float64{
+		{componentName, "orders", "true"}:   66,
+		{componentName, "invoices", "true"}: 3,
+		{"other", "orders", "true"}:         11,
+	}, eventCounts)
+}
+
 func TestBindings(t *testing.T) {
 	t.Run("record input binding count", func(t *testing.T) {
 		c, meter := componentsMetrics()
