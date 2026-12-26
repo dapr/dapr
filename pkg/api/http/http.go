@@ -1271,7 +1271,11 @@ func (a *api) onBulkPublish(w nethttp.ResponseWriter, r *nethttp.Request) {
 	span := diagUtils.SpanFromContext(r.Context())
 
 	incomingEntries := make([]bulkPublishMessageEntry, 0)
-	err := json.NewDecoder(r.Body).Decode(&incomingEntries)
+	dec := json.NewDecoder(r.Body)
+	// Keep JSON numbers as their literal text so large integers are not rounded
+	// through float64 when the entry is re-encoded below.
+	dec.UseNumber()
+	err := dec.Decode(&incomingEntries)
 	if err != nil {
 		nerr := apierrors.PubSub(pubsubName).WithAppError(
 			a.universal.AppID(), nil,
