@@ -483,6 +483,28 @@ func TestBulkPubSubEndpoints(t *testing.T) {
 		}
 	})
 
+	t.Run("Bulk Publish preserves large JSON integers - 204", func(t *testing.T) {
+		const eventBody = `{"pulseCount":9007199254740993}`
+		requestBody := []byte(`[{"entryId":"0","contentType":"application/json","event":` + eventBody + `}]`)
+		apiPath := apiVersionV1alpha1 + "/publish/bulk/metadatapubsub/topic"
+
+		t.Run("raw payload", func(t *testing.T) {
+			capturedEntries = nil
+			resp := fakeServer(t).DoRequest(nethttp.MethodPost, apiPath+"?metadata.rawPayload=true", requestBody, nil)
+			assert.Equal(t, 204, resp.StatusCode)
+			require.Len(t, capturedEntries, 1)
+			assert.Equal(t, eventBody, string(capturedEntries[0].Event))
+		})
+
+		t.Run("cloud event envelope", func(t *testing.T) {
+			capturedEntries = nil
+			resp := fakeServer(t).DoRequest(nethttp.MethodPost, apiPath, requestBody, nil)
+			assert.Equal(t, 204, resp.StatusCode)
+			require.Len(t, capturedEntries, 1)
+			assert.Contains(t, string(capturedEntries[0].Event), `"data":`+eventBody)
+		})
+	})
+
 	t.Run("Bulk Publish multi path successfully - 204", func(t *testing.T) {
 		apiPath := apiVersionV1alpha1 + "/publish/bulk/pubsubname/A/B/C"
 		testMethods := []string{"POST", "PUT"}
