@@ -37,17 +37,21 @@ func TestJSONMarshal(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestDecodeStringUndeclaredFunction(t *testing.T) {
-	tests := map[string]string{
-		"global function":    `foo(input.test)`,
-		"receiver function":  `input.test.startsWit("a")`,
-		"with variable list": `has(input.test) && bar(result)`,
+func TestDecodeStringUndeclaredReference(t *testing.T) {
+	tests := map[string]struct {
+		code string
+		name string
+	}{
+		"global function":        {code: `foo(input.test)`, name: "foo"},
+		"receiver function":      {code: `input.test.startsWit("a")`, name: "startsWit"},
+		"function and variables": {code: `has(input.test) && bar(result)`, name: "bar"},
+		"leading dot":            {code: `.foo == 1`, name: ".foo"},
 	}
-	for name, code := range tests {
+	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			var e expr.Expr
-			err := e.DecodeString(code)
-			require.ErrorContains(t, err, "undeclared reference to")
+			err := e.DecodeString(tc.code)
+			require.ErrorContains(t, err, "undeclared reference to '"+tc.name+"'")
 		})
 	}
 }

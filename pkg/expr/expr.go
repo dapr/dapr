@@ -46,8 +46,10 @@ func (e *Expr) DecodeString(value string) (err error) {
 					return iss.Err()
 				}
 			}
-			// An undeclared function reports the same error as an undeclared
-			// variable, but declaring a variable does not resolve it.
+			// CEL reports an undeclared function, or a name with a leading dot
+			// such as `.foo`, with the same error as an undeclared variable.
+			// A variable declaration does not resolve these names, so stop when
+			// a pass declares no new variable.
 			if !added {
 				return iss.Err()
 			}
