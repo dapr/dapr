@@ -505,6 +505,9 @@ func (c *Config) toInternal() (*internalConfig, error) {
 		intc.actorsPlacementStartupTimeout = DefaultActorsPlacementStartupTimeout
 	}
 
+	if intc.appConnectionConfig.MaxConcurrency < -1 {
+		return nil, fmt.Errorf("invalid value for 'app-max-concurrency': %d, must be -1 (no limit) or greater", intc.appConnectionConfig.MaxConcurrency)
+	}
 	if intc.appConnectionConfig.MaxConcurrency == -1 {
 		intc.appConnectionConfig.MaxConcurrency = 0
 	}

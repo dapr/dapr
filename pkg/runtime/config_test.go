@@ -208,3 +208,18 @@ func defaultTestConfig() Config {
 		Healthz:                      healthz.New(),
 	}
 }
+
+func Test_toInternalAppMaxConcurrency(t *testing.T) {
+	for _, val := range []int{-2, -10} {
+		cfg := defaultTestConfig()
+		cfg.AppMaxConcurrency = val
+		_, err := cfg.toInternal()
+		require.ErrorContains(t, err, "app-max-concurrency")
+	}
+
+	cfg := defaultTestConfig()
+	cfg.AppMaxConcurrency = -1
+	intc, err := cfg.toInternal()
+	require.NoError(t, err)
+	assert.Equal(t, 0, intc.appConnectionConfig.MaxConcurrency)
+}
