@@ -45,6 +45,7 @@ import (
 	"github.com/dapr/dapr/pkg/actors/targets/app"
 	"github.com/dapr/dapr/pkg/actors/timers"
 	"github.com/dapr/dapr/pkg/api/grpc/manager"
+	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
 	"github.com/dapr/dapr/pkg/healthz"
 	"github.com/dapr/dapr/pkg/messages"
 	"github.com/dapr/dapr/pkg/modes"
@@ -57,7 +58,13 @@ import (
 	"github.com/dapr/dapr/pkg/security"
 )
 
-var log = logger.NewLogger("dapr.runtime.actor")
+var (
+	log = logger.NewLogger("dapr.runtime.actor")
+
+	// ErrCallbackStreamWithHTTPActors is returned when an app attempts to mix
+	// HTTP-hosted actor types with an actor callback stream.
+	ErrCallbackStreamWithHTTPActors = errors.New("actor callback streaming cannot be used when HTTP actor types are hosted")
+)
 
 type Options struct {
 	AppID              string
@@ -167,6 +174,10 @@ type actors struct {
 
 	registerDoneCh   chan struct{}
 	registerDoneLock sync.RWMutex
+
+	hostedLock         sync.Mutex
+	channelHostedTypes map[string]struct{}
+	streamHostedTypes  map[string]int
 
 	// storeKickCh coalesces actor state store change notifications; the
 	// converge runner in Run drains it and reconciles hosting against the
@@ -552,6 +563,40 @@ func (a *actors) RegisterHosted(ctx context.Context, cfg hostconfig.Config) erro
 		return nil
 	}
 
+	_, isGRPCChannel := cfg.AppChannel.(*grpcchannel.Channel)
+	isHTTPChannel := cfg.AppChannel != nil && !isGRPCChannel
+	isStream := cfg.CallbackStream != nil
+
+	if isHTTPChannel {
+		a.hostedLock.Lock()
+		if isStream {
+			if len(a.channelHostedTypes) > 0 {
+				a.hostedLock.Unlock()
+				return ErrCallbackStreamWithHTTPActors
+			}
+			if len(cfg.HostedActorTypes) > 0 {
+				if a.streamHostedTypes == nil {
+					a.streamHostedTypes = make(map[string]int, len(cfg.HostedActorTypes))
+				}
+				for _, t := range cfg.HostedActorTypes {
+					a.streamHostedTypes[t]++
+				}
+			}
+		} else if len(cfg.HostedActorTypes) > 0 {
+			if len(a.streamHostedTypes) > 0 {
+				a.hostedLock.Unlock()
+				return ErrCallbackStreamWithHTTPActors
+			}
+			if a.channelHostedTypes == nil {
+				a.channelHostedTypes = make(map[string]struct{}, len(cfg.HostedActorTypes))
+			}
+			for _, t := range cfg.HostedActorTypes {
+				a.channelHostedTypes[t] = struct{}{}
+			}
+		}
+		a.hostedLock.Unlock()
+	}
+
 	if len(cfg.HostedActorTypes) == 0 {
 		return nil
 	}
@@ -669,6 +714,17 @@ func (a *actors) UnRegisterHosted(ctx context.Context, actorTypes ...string) err
 	}
 
 	a.table.UnRegisterActorTypes(actorTypes...)
+
+	a.hostedLock.Lock()
+	for _, t := range actorTypes {
+		delete(a.channelHostedTypes, t)
+		if count := a.streamHostedTypes[t]; count <= 1 {
+			delete(a.streamHostedTypes, t)
+		} else {
+			a.streamHostedTypes[t] = count - 1
+		}
+	}
+	a.hostedLock.Unlock()
 
 	a.registerDoneLock.Lock()
 	a.registerDoneCh = make(chan struct{})
