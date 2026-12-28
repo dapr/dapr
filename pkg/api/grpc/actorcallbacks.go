@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/dapr/dapr/pkg/actors"
 	"github.com/dapr/dapr/pkg/actors/callbackstream"
 	"github.com/dapr/dapr/pkg/actors/hostconfig"
 	grpcchannel "github.com/dapr/dapr/pkg/channel/grpc"
@@ -69,6 +70,9 @@ func (a *api) SubscribeActorEventsAlpha1(stream runtimev1pb.Dapr_SubscribeActorE
 		AppChannel:              a.channels.AppChannel(),
 		CallbackStream:          mgr,
 	}); err != nil {
+		if errors.Is(err, actors.ErrCallbackStreamWithHTTPActors) {
+			return status.Error(codes.FailedPrecondition, "actor callback streaming requires a gRPC app channel")
+		}
 		return status.Errorf(codes.Internal, "failed to register hosted actors: %v", err)
 	}
 	conn := mgr.Register(stream.Context(), cfg)
@@ -194,14 +198,10 @@ func (a *api) actorCallbackStream() *callbackstream.Manager {
 		return nil
 	}
 	ch := a.channels.AppChannel()
-	if ch == nil {
-		return a.channels.ActorCallbackStream()
+	if gc, ok := ch.(*grpcchannel.Channel); ok {
+		return gc.ActorCallbackStream()
 	}
-	gc, ok := ch.(*grpcchannel.Channel)
-	if !ok {
-		return nil
-	}
-	return gc.ActorCallbackStream()
+	return a.channels.ActorCallbackStream()
 }
 
 // initialToAppConfig translates the wire-level registration message into
