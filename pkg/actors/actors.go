@@ -713,22 +713,26 @@ func (a *actors) UnRegisterHosted(ctx context.Context, actorTypes ...string) err
 		return nil
 	}
 
-	a.table.UnRegisterActorTypes(actorTypes...)
-
 	a.hostedLock.Lock()
+	toUnregister := make([]string, 0, len(actorTypes))
 	for _, t := range actorTypes {
 		delete(a.channelHostedTypes, t)
 		if count := a.streamHostedTypes[t]; count <= 1 {
 			delete(a.streamHostedTypes, t)
+			toUnregister = append(toUnregister, t)
 		} else {
 			a.streamHostedTypes[t] = count - 1
 		}
 	}
 	a.hostedLock.Unlock()
 
-	a.registerDoneLock.Lock()
-	a.registerDoneCh = make(chan struct{})
-	a.registerDoneLock.Unlock()
+	if len(toUnregister) > 0 {
+		a.table.UnRegisterActorTypes(toUnregister...)
+
+		a.registerDoneLock.Lock()
+		a.registerDoneCh = make(chan struct{})
+		a.registerDoneLock.Unlock()
+	}
 
 	return nil
 }
