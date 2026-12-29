@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/util/homedir"
 
 	"github.com/dapr/dapr/pkg/metrics"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/logger"
 )
 
@@ -56,10 +57,12 @@ func New(origArgs []string) *Options {
 	fs := pflag.NewFlagSet("injector", pflag.ExitOnError)
 	fs.SortFlags = true
 
+	defaultListenAddress := utils.DefaultControlPlaneListenAddress()
+
 	fs.IntVar(&opts.HealthzPort, "healthz-port", 8080, "The port used for health checks")
-	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", "", "The listening address for the healthz server")
+	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", defaultListenAddress, "The listening address for the healthz server")
 	fs.IntVar(&opts.Port, "port", 4000, "The port used for the injector service")
-	fs.StringVar(&opts.ListenAddress, "listen-address", "", "The listen address for the injector service")
+	fs.StringVar(&opts.ListenAddress, "listen-address", defaultListenAddress, "The listen address for the injector service")
 	fs.BoolVar(&opts.SchedulerEnabled, "scheduler-enabled", true, "Marks if scheduler is enabled in the cluster, and address should be patched on sidecars.")
 
 	if home := homedir.HomeDir(); home != "" {
@@ -71,7 +74,7 @@ func New(origArgs []string) *Options {
 	opts.Logger = logger.DefaultOptions()
 	opts.Logger.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
-	opts.Metrics = metrics.DefaultFlagOptions()
+	opts.Metrics = metrics.DefaultFlagOptions().WithListenAddress(defaultListenAddress)
 	opts.Metrics.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
 	// Ignore errors; flagset is set for ExitOnError

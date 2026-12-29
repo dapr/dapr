@@ -16,7 +16,10 @@ package options
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dapr/dapr/utils"
 )
 
 func TestNew(t *testing.T) {
@@ -75,4 +78,39 @@ func TestNew(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, opts.PlacementEnabled)
 	})
+}
+
+func TestListenAddress(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env      string
+		args     []string
+		expected string
+	}{
+		"localhost by default": {
+			expected: "localhost",
+		},
+		"environment variable": {
+			env:      "0.0.0.0",
+			expected: "0.0.0.0",
+		},
+		"flags override the environment variable": {
+			env: "0.0.0.0",
+			args: []string{
+				"--listen-address=127.0.0.1",
+				"--healthz-listen-address=127.0.0.1",
+				"--metrics-listen-address=127.0.0.1",
+			},
+			expected: "127.0.0.1",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(utils.ControlPlaneListenAddrEnvVar, tc.env)
+
+			opts, err := New(tc.args)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, opts.ListenAddress)
+			assert.Equal(t, tc.expected, opts.HealthzListenAddress)
+			assert.Equal(t, tc.expected, opts.Metrics.ListenAddress())
+		})
+	}
 }

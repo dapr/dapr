@@ -26,6 +26,7 @@ import (
 	"github.com/dapr/dapr/pkg/placement/peers"
 	"github.com/dapr/dapr/pkg/security"
 	securityConsts "github.com/dapr/dapr/pkg/security/consts"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/logger"
 	kitstrings "github.com/dapr/kit/strings"
 )
@@ -109,14 +110,16 @@ func New(origArgs []string) (*Options, error) {
 	fs := pflag.NewFlagSet("placement", pflag.ExitOnError)
 	fs.SortFlags = true
 
+	defaultListenAddress := utils.DefaultControlPlaneListenAddress()
+
 	fs.StringVar(&opts.RaftID, "id", "dapr-placement-0", "Placement server ID")
 	fs.StringSliceVar(&opts.raftPeerFlag, "initial-cluster", []string{"dapr-placement-0=127.0.0.1:8201"}, "raft cluster peers")
 	fs.BoolVar(&opts.RaftInMemEnabled, "inmem-store-enabled", true, "Enable in-memory log and snapshot store unless --raft-logstore-path is set")
 	fs.StringVar(&opts.RaftLogStorePath, "raft-logstore-path", "", "raft log store path.")
 	fs.IntVar(&opts.PlacementPort, "port", defaultPlacementPort, "sets the gRPC port for the placement service")
-	fs.StringVar(&opts.PlacementListenAddress, "listen-address", "", "The listening address for the placement service")
+	fs.StringVar(&opts.PlacementListenAddress, "listen-address", defaultListenAddress, "The listening address for the placement service")
 	fs.IntVar(&opts.HealthzPort, "healthz-port", defaultHealthzPort, "sets the HTTP port for the healthz server")
-	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", "", "The listening address for the healthz server")
+	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", defaultListenAddress, "The listening address for the healthz server")
 	fs.BoolVar(&opts.TLSEnabled, "tls-enabled", false, "Should TLS be enabled for the placement gRPC server")
 	fs.BoolVar(&opts.MetadataEnabled, "metadata-enabled", opts.MetadataEnabled, "Expose the placement tables on the healthz server")
 	fs.IntVar(&opts.ReplicationFactor, "replicationFactor", defaultReplicationFactor, "sets the replication factor for actor distribution on virtual nodes")
@@ -140,7 +143,7 @@ func New(origArgs []string) (*Options, error) {
 	opts.Logger = logger.DefaultOptions()
 	opts.Logger.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
-	opts.Metrics = metrics.DefaultFlagOptions()
+	opts.Metrics = metrics.DefaultFlagOptions().WithListenAddress(defaultListenAddress)
 	opts.Metrics.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
 	// Ignore errors; flagset is set for ExitOnError

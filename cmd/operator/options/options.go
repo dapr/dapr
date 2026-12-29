@@ -22,6 +22,7 @@ import (
 
 	"github.com/dapr/dapr/pkg/metrics"
 	securityConsts "github.com/dapr/dapr/pkg/security/consts"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/logger"
 )
 
@@ -69,6 +70,8 @@ func New() *Options {
 	klog.InitFlags(klogFlags)
 	klogFlags.Set("logtostderr", "true")
 
+	defaultListenAddress := utils.DefaultControlPlaneListenAddress()
+
 	flag.StringVar(&opts.Config, "config", defaultDaprSystemConfigName, "Path to config file, or name of a configuration object")
 
 	flag.StringVar(&opts.watchdogIntervalStr, "watch-interval", defaultWatchInterval, "Interval for polling pods' state, e.g. '2m'. Set to '0' to disable, or 'once' to only run once when the operator starts")
@@ -83,17 +86,17 @@ func New() *Options {
 	flag.StringVar(&opts.TrustAnchorsFile, "trust-anchors-file", securityConsts.ControlPlaneDefaultTrustAnchorsPath, "Filepath to the trust anchors for the Dapr control plane")
 
 	flag.IntVar(&opts.APIPort, "port", 6500, "The port for the operator API server to listen on")
-	flag.StringVar(&opts.APIListenAddress, "listen-address", "", "The listening address for the operator API server")
+	flag.StringVar(&opts.APIListenAddress, "listen-address", defaultListenAddress, "The listening address for the operator API server")
 	flag.IntVar(&opts.HealthzPort, "healthz-port", 8080, "The port for the healthz server to listen on")
-	flag.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", "", "The listening address for the healthz server")
+	flag.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", defaultListenAddress, "The listening address for the healthz server")
 	flag.IntVar(&opts.WebhookServerPort, "webhook-server-port", 19443, "The port for the webhook server to listen on")
-	flag.StringVar(&opts.WebhookServerListenAddress, "webhook-server-listen-address", "", "The listening address for the webhook server")
+	flag.StringVar(&opts.WebhookServerListenAddress, "webhook-server-listen-address", defaultListenAddress, "The listening address for the webhook server")
 	flag.DurationVar(&opts.CacheSyncPeriod, "cache-sync-period", 0, "Resync period for the controller-runtime informer cache, e.g. '10h'. Zero uses the controller-runtime default")
 
 	opts.Logger = logger.DefaultOptions()
 	opts.Logger.AttachCmdFlags(flag.StringVar, flag.BoolVar)
 
-	opts.Metrics = metrics.DefaultFlagOptions()
+	opts.Metrics = metrics.DefaultFlagOptions().WithListenAddress(defaultListenAddress)
 	opts.Metrics.AttachCmdFlags(flag.StringVar, flag.BoolVar)
 
 	flag.Parse()

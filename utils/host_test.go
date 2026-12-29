@@ -22,6 +22,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDefaultControlPlaneListenAddress(t *testing.T) {
+	t.Setenv(ControlPlaneListenAddrEnvVar, "")
+	assert.Equal(t, "localhost", DefaultControlPlaneListenAddress())
+
+	t.Setenv(ControlPlaneListenAddrEnvVar, "0.0.0.0")
+	assert.Equal(t, "0.0.0.0", DefaultControlPlaneListenAddress())
+}
+
 func TestGetHostAdress(t *testing.T) {
 	t.Run("DAPR_HOST_IP present", func(t *testing.T) {
 		hostIP := "test.local"

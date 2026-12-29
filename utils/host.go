@@ -23,7 +23,21 @@ import (
 const (
 	// HostIPEnvVar is the environment variable to override host's chosen IP address.
 	HostIPEnvVar = "DAPR_HOST_IP"
+
+	// ControlPlaneListenAddrEnvVar is the environment variable to override the
+	// default listen address of the control plane services. The container images
+	// set it, because localhost is not reachable from outside of the container.
+	ControlPlaneListenAddrEnvVar = "DAPR_CONTROL_PLANE_LISTEN_ADDR"
 )
+
+// DefaultControlPlaneListenAddress returns the address on which the servers of
+// a control plane service listen if there is no flag for it.
+func DefaultControlPlaneListenAddress() string {
+	if addr := os.Getenv(ControlPlaneListenAddrEnvVar); addr != "" {
+		return addr
+	}
+	return "localhost"
+}
 
 // GetHostAddress selects a valid outbound IP address for the host.
 // It first tries a UDP dial to documentation addresses to discover the
