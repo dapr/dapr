@@ -111,7 +111,14 @@ func KubeAPI(t *testing.T, opts KubeAPIOptions) *prockube.Kubernetes {
 			assert.Equal(t, "POST", r.Method)
 			assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
 			var request *authapi.TokenReview
-			assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				// Sentry resets the stream of a token review whose sign request
+				// was cancelled, which cancels r's context before the read fails.
+				if r.Context().Err() == nil {
+					assert.NoError(t, err)
+				}
+				return
+			}
 			if !assert.Len(t, request.Spec.Audiences, 2) {
 				return
 			}

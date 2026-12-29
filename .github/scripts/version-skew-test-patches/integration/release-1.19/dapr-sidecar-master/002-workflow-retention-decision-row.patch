@@ -1,0 +1,85 @@
+diff --git a/tests/integration/suite/daprd/workflow/purge/retention/config/high.go b/tests/integration/suite/daprd/workflow/purge/retention/config/high.go
+index 149400ab0..6511a4550 100644
+--- a/tests/integration/suite/daprd/workflow/purge/retention/config/high.go
++++ b/tests/integration/suite/daprd/workflow/purge/retention/config/high.go
+@@ -81,9 +81,10 @@ func (h *high) Run(t *testing.T, ctx context.Context) {
+ 	db := h.workflow.DB().GetConnection(t)
+ 	tableName := h.workflow.DB().TableName()
+ 	// Signing mode stores one signature row per history save plus a sigcert row.
+-	retainedCount := 8
++	// A retained instance also stores its retention decision.
++	retainedCount := 9
+ 	if h.workflow.Signing() {
+-		retainedCount = 12
++		retainedCount = 13
+ 	}
+ 
+ 	var count int
+diff --git a/tests/integration/suite/daprd/workflow/purge/retention/config/match/completed.go b/tests/integration/suite/daprd/workflow/purge/retention/config/match/completed.go
+index 784a63add..bde105f69 100644
+--- a/tests/integration/suite/daprd/workflow/purge/retention/config/match/completed.go
++++ b/tests/integration/suite/daprd/workflow/purge/retention/config/match/completed.go
+@@ -82,9 +82,10 @@ func (e *completed) Run(t *testing.T, ctx context.Context) {
+ 	require.NoError(t, client.StartWorker(ctx, reg))
+ 
+ 	// Signing mode stores one signature row per history save plus a sigcert row.
+-	rowsRunning, rowsTerminal := 8, 11
++	// A terminal instance also stores its retention decision.
++	rowsRunning, rowsTerminal, rowsFailed := 8, 12, 9
+ 	if e.workflow.Signing() {
+-		rowsRunning, rowsTerminal = 12, 16
++		rowsRunning, rowsTerminal, rowsFailed = 12, 17, 13
+ 	}
+ 
+ 	t.Run("completed", func(t *testing.T) {
+@@ -158,14 +159,14 @@ func (e *completed) Run(t *testing.T, ctx context.Context) {
+ 			// and a timed-out tick may still be writing when the next starts.
+ 			var count int
+ 			require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tableName).Scan(&count))
+-			assert.Equal(c, rowsRunning, count)
++			assert.Equal(c, rowsFailed, count)
+ 		}, time.Second*10, time.Millisecond*10)
+ 
+ 		time.Sleep(time.Second * 3)
+ 
+ 		var count int
+ 		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tableName).Scan(&count))
+-		assert.Equal(t, rowsRunning, count)
++		assert.Equal(t, rowsFailed, count)
+ 
+ 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+ 			// count is closure-local: EventuallyWithT ticks run in goroutines
+diff --git a/tests/integration/suite/daprd/workflow/purge/retention/config/match/failed.go b/tests/integration/suite/daprd/workflow/purge/retention/config/match/failed.go
+index 5626891a2..18e73b345 100644
+--- a/tests/integration/suite/daprd/workflow/purge/retention/config/match/failed.go
++++ b/tests/integration/suite/daprd/workflow/purge/retention/config/match/failed.go
+@@ -78,9 +78,10 @@ func (f *failed) Run(t *testing.T, ctx context.Context) {
+ 	require.NoError(t, client.StartWorker(ctx, reg))
+ 
+ 	// Signing mode stores one signature row per history save plus a sigcert row.
+-	rowsRunning, rowsTerminal := 8, 11
++	// A terminal instance also stores its retention decision.
++	rowsRunning, rowsTerminal := 8, 12
+ 	if f.workflow.Signing() {
+-		rowsRunning, rowsTerminal = 12, 16
++		rowsRunning, rowsTerminal = 12, 17
+ 	}
+ 
+ 	t.Run("failed", func(t *testing.T) {
+diff --git a/tests/integration/suite/daprd/workflow/purge/retention/config/match/terminated.go b/tests/integration/suite/daprd/workflow/purge/retention/config/match/terminated.go
+index 01244e2a2..23506a819 100644
+--- a/tests/integration/suite/daprd/workflow/purge/retention/config/match/terminated.go
++++ b/tests/integration/suite/daprd/workflow/purge/retention/config/match/terminated.go
+@@ -81,9 +81,10 @@ func (e *terminated) Run(t *testing.T, ctx context.Context) {
+ 	require.NoError(t, client.StartWorker(ctx, reg))
+ 
+ 	// Signing mode stores one signature row per history save plus a sigcert row.
+-	rowsRunning, rowsTerminal := 8, 11
++	// A terminal instance also stores its retention decision.
++	rowsRunning, rowsTerminal := 8, 12
+ 	if e.workflow.Signing() {
+-		rowsRunning, rowsTerminal = 12, 16
++		rowsRunning, rowsTerminal = 12, 17
+ 	}
+ 
+ 	t.Run("terminated", func(t *testing.T) {

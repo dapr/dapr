@@ -52,6 +52,33 @@ func ActivityResultParentExecutionID(name string) string {
 // a string, so callers match it by suffix.
 var ErrSchedulingNotDurable = errors.New("the task's scheduling is not yet durable")
 
+// ErrResultForOtherExecution is the orchestrator's refusal of an activity
+// result dispatched under an execution other than the one it stores: a
+// straggler from an earlier generation, or the result of a ContinueAsNew
+// generation whose turn did not save. The activity actor must not keep the
+// call's success: the turn that runs again dispatches the task under the same
+// TaskExecutionId, and it must run again rather than follow the cached call.
+// It crosses the router as a string, so callers match it by suffix.
+var ErrResultForOtherExecution = errors.New("the activity result was dispatched under another execution of the workflow")
+
+// DefaultInflightCacheTTL is how long an activity actor keeps the cached
+// outcome of a finished activity: retries that arrive in that time follow it
+// rather than run the activity again.
+const DefaultInflightCacheTTL = 60 * time.Second
+
+// InflightCacheTTL resolves that time once per process. The env override
+// exists for integration tests that cannot wait a minute; it is not a
+// supported production knob.
+var InflightCacheTTL = sync.OnceValue(func() time.Duration {
+	return EnvDurationOr("DAPR_WORKFLOW_TEST_INFLIGHT_CACHE_TTL", DefaultInflightCacheTTL)
+})
+
+// IsResultForOtherExecution reports whether err is the orchestrator's refusal
+// of an activity result dispatched under another execution.
+func IsResultForOtherExecution(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), ErrResultForOtherExecution.Error())
+}
+
 // defaultSchedulingDurableWindow bounds how long a completion may keep being
 // refused while its scheduling is still committing. It is sized to the state
 // commit timeout: past that the save has either landed or failed, so a

@@ -15,7 +15,6 @@ package globalmaxconcurrent
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,64 +66,51 @@ spec:
 func (n *namedactivity) Run(t *testing.T, ctx context.Context) {
 	n.workflow.WaitUntilRunning(t, ctx)
 
-	var slowInside atomic.Int64
-	var fastInside atomic.Int64
-	slowDoneCh := make(chan struct{})
-	fastDoneCh := make(chan struct{})
+	slow := newInside()
+	fast := newInside()
+	defer slow.releaseAll()
+	defer fast.releaseAll()
 
 	for i := range 2 {
 		n.workflow.RegistryN(i).AddWorkflowN("named", func(ctx *task.WorkflowContext) (any, error) {
-			s1 := ctx.CallActivity("slow")
-			s2 := ctx.CallActivity("slow")
-			f1 := ctx.CallActivity("fast")
-			f2 := ctx.CallActivity("fast")
+			s1 := ctx.CallActivity("slow", task.WithActivityInput(activityKey(ctx, 1)))
+			s2 := ctx.CallActivity("slow", task.WithActivityInput(activityKey(ctx, 2)))
+			f1 := ctx.CallActivity("fast", task.WithActivityInput(activityKey(ctx, 3)))
+			f2 := ctx.CallActivity("fast", task.WithActivityInput(activityKey(ctx, 4)))
 			require.NoError(t, s1.Await(nil))
 			require.NoError(t, s2.Await(nil))
 			require.NoError(t, f1.Await(nil))
 			require.NoError(t, f2.Await(nil))
 			return nil, nil
 		})
-		n.workflow.RegistryN(i).AddActivityN("slow", func(ctx task.ActivityContext) (any, error) {
-			slowInside.Add(1)
-			<-slowDoneCh
-			return nil, nil
-		})
-		n.workflow.RegistryN(i).AddActivityN("fast", func(ctx task.ActivityContext) (any, error) {
-			fastInside.Add(1)
-			<-fastDoneCh
-			return nil, nil
-		})
+		n.workflow.RegistryN(i).AddActivityN("slow", enterActivity(slow))
+		n.workflow.RegistryN(i).AddActivityN("fast", enterActivity(fast))
 	}
 
-	client0 := n.workflow.BackendClientN(t, ctx, 0)
-	client1 := n.workflow.BackendClientN(t, ctx, 1)
+	clients := n.workflow.BackendClients(t, ctx)
 
-	_, err := client0.ScheduleNewWorkflow(ctx, "named", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "named", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
+	for _, cl := range clients {
+		_, err := cl.ScheduleNewWorkflow(ctx, "named", api.WithStartTime(time.Now()))
+		require.NoError(t, err)
+	}
 
 	// "fast" has no per-name limit, so all 4 fast activities should start.
 	// "fast" has no per-name limit so all 4 should start.
 	// "slow" is limited to 1 concurrent so only 1 should be running.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(4), fastInside.Load())
-		assert.Equal(c, int64(1), slowInside.Load())
+		assert.Equal(c, 4, fast.count())
+		assert.Equal(c, 1, slow.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(1), slowInside.Load())
+	assert.Equal(t, 1, slow.count())
 
 	// Release the one slow activity, verify the next starts.
-	slowDoneCh <- struct{}{}
+	slow.releaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(2), slowInside.Load())
+		assert.Equal(c, 2, slow.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(2), slowInside.Load())
-
-	// Release remaining slow activities.
-	close(slowDoneCh)
-	close(fastDoneCh)
+	assert.Equal(t, 2, slow.count())
 }

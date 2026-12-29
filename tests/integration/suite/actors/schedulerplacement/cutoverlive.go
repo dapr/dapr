@@ -199,15 +199,19 @@ func (c *cutoverlive) Run(t *testing.T, ctx context.Context) {
 	t.Cleanup(func() { restarted.Cleanup(t) })
 	restarted.WaitUntilRunning(t, ctx)
 
-	require.Never(t, func() bool {
+	// Check from this goroutine, not with require.Never: Never returns at its
+	// deadline without waiting for a check it has started, and that scrape
+	// then races the teardown that stops the scheduler.
+	deadline := time.Now().Add(time.Second * 5)
+	for time.Now().Before(deadline) {
 		var l float64
 		for k, v := range c.sched.Metrics(t, ctx).All() {
 			if strings.HasPrefix(k, "dapr_scheduler_placement_leader") {
 				l += v
 			}
 		}
-		return l == 0
-	}, time.Second*5, time.Millisecond*10,
-		"a sidecar restart must not flap the authority back to placement")
+		require.NotZero(t, l, "a sidecar restart must not flap the authority back to placement")
+		time.Sleep(time.Millisecond * 10)
+	}
 	invokeAll()
 }

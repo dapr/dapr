@@ -15,12 +15,16 @@ package orchestrator
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -120,6 +124,101 @@ func Test_classifyEvent_activityFromAnotherExecution(t *testing.T) {
 		a = h.orch.classifyEvent(result, h.orch.state, completionSender{}, canFold)
 		assert.Equal(t, admitInbox, a.outcome, "a sender that predates the stamp: canFold=%v", canFold)
 	}
+}
+
+// unsavedGenerationID returns the execution ID that a ContinueAsNew turn on
+// h's stored state gives its new generation: what pinGenerationExecutionID
+// pins when the turn's save is about to fail.
+func unsavedGenerationID(h *wakeHarness) string {
+	rs := &backend.WorkflowRuntimeState{NewEvents: []*protos.HistoryEvent{{
+		EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
+			WorkflowInstance: &protos.WorkflowInstance{InstanceId: h.orch.actorID},
+		}},
+	}}}
+	h.orch.state.Generation++
+	h.orch.pinGenerationExecutionID(h.orch.state, rs)
+	h.orch.state.Generation--
+	return rs.GetNewEvents()[0].GetExecutionStarted().GetWorkflowInstance().GetExecutionId().GetValue()
+}
+
+// Test_addWorkflowEvent_activityFromAnotherExecutionIsRefused: an activity
+// result of the generation a ContinueAsNew turn whose save failed started is
+// answered with ErrResultForOtherExecution, not acked, so the activity actor
+// does not keep its success and the turn that runs again runs the activity
+// again. A result of an execution the history moved past, one from a sender
+// that does not advertise the refusal, and a child's completion are still
+// acked.
+func Test_addWorkflowEvent_activityFromAnotherExecutionIsRefused(t *testing.T) {
+	t.Parallel()
+	const instanceID = "test-admit-other-execution-refused"
+	h := newWakeHarness(t, instanceID, true)
+	h.primeRunningWithExecID(t, instanceID, 7, "exec-B")
+	h.orch.getExecutionStartedEvent(h.orch.state).WorkflowInstance.ExecutionId = wrapperspb.String("gen-1")
+	h.saved = true
+	h.persist(t)
+	unsaved := unsavedGenerationID(h)
+	require.NotEmpty(t, unsaved)
+
+	err := h.orch.addWorkflowEvent(t.Context(), taskCompletedWithExecID(7, "exec-C"), completionSender{parentExecutionID: unsaved, acceptsRefusal: true})
+	require.Error(t, err)
+	assert.True(t, common.IsResultForOtherExecution(err), "err: %v", err)
+	assert.Empty(t, h.orch.state.Inbox, "a result of another execution must not be persisted")
+
+	require.NoError(t, h.orch.addWorkflowEvent(t.Context(), taskCompletedWithExecID(7, "exec-C"), completionSender{parentExecutionID: "gen-0", acceptsRefusal: true}),
+		"a result of an execution the history moved past is acked")
+	require.NoError(t, h.orch.addWorkflowEvent(t.Context(), taskCompletedWithExecID(7, "exec-C"), completionSender{parentExecutionID: unsaved}),
+		"a sender that does not advertise the refusal is acked")
+	require.NoError(t, h.orch.addWorkflowEvent(t.Context(), childCompletedEvent(7), completionSender{instanceID: "child", parentExecutionID: unsaved, acceptsRefusal: true}),
+		"a child's completion from another execution is acked")
+	assert.Empty(t, h.orch.state.Inbox)
+}
+
+// Test_handleReminder_resultOfUnsavedGeneration: an activity result that came
+// back through a result reminder, for the generation a ContinueAsNew turn
+// whose save failed started, is refused while it is young, so the reminder
+// fires again and is admitted once the turn that runs again has saved. Past
+// the window it is acked, as before.
+func Test_handleReminder_resultOfUnsavedGeneration(t *testing.T) {
+	t.Parallel()
+
+	const instanceID = "test-reminder-unsaved"
+	fire := func(t *testing.T, stamp time.Time) error {
+		t.Helper()
+		h := newWakeHarness(t, instanceID, true)
+		h.primeRunning(t, instanceID, 7)
+		h.orch.getExecutionStartedEvent(h.orch.state).WorkflowInstance.ExecutionId = wrapperspb.String("gen-1")
+		h.orch.actorState = fakeStoreServingState(t, 1, h.orch.state.History, nil)
+		ev := taskCompletedEvent(7)
+		ev.Timestamp = timestamppb.New(stamp)
+		data, err := anypb.New(ev)
+		require.NoError(t, err)
+		return h.orch.handleReminder(t.Context(), &actorapi.Reminder{
+			Name: "activity-result-unsaved." + unsavedGenerationID(h), ActorType: h.orch.actorType, ActorID: h.orch.actorID, Data: data,
+		})
+	}
+
+	// The activity actor keeps its success for common.InflightCacheTTL(), so a
+	// turn that runs again within that time follows the cached call and
+	// does not run the activity: the reminder is then the only copy of the
+	// result, and must still be refused, not acked, until that turn has
+	// saved. Past the cache time and the save's own bound it is acked.
+	for name, age := range map[string]time.Duration{
+		"a young result is refused":                      0,
+		"a result past the scheduling window is refused": common.SchedulingDurableWindow() + 15*time.Second,
+		"a result just inside the cache time is refused": common.InflightCacheTTL() + common.SchedulingDurableWindow() - 5*time.Second,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := fire(t, time.Now().Add(-age))
+			require.Error(t, err, "the reminder was acked while a retried turn could still follow the cached call")
+			assert.True(t, common.IsResultForOtherExecution(err), "%v", err)
+		})
+	}
+
+	t.Run("a result past the cache time and the save's bound is acked", func(t *testing.T) {
+		t.Parallel()
+		require.NoError(t, fire(t, time.Now().Add(-(common.InflightCacheTTL()+common.SchedulingDurableWindow()+5*time.Second))))
+	})
 }
 
 func Test_classifyEvent_provenStragglers(t *testing.T) {

@@ -126,6 +126,9 @@ func (d *disseminator) handleOrderV2(ctx context.Context, order *loops.StreamOrd
 		for t := range r.changed {
 			toUnlock = append(toUnlock, t)
 		}
+		for _, t := range toUnlock {
+			delete(d.awaitingRound, t)
+		}
 
 		log.Debugf("Dissemination round seq=%d complete (types %v), unlocking %s/%s",
 			seq, toUnlock, d.namespace, d.id)

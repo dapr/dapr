@@ -79,7 +79,11 @@ func runBasic(t *testing.T, ctx context.Context, w *workflow.Workflow) {
 		return string(id)
 	}
 
-	fast := run("fast")
+	// No completion wait for fast: a wait that reaches the actor after the
+	// 2s retention purged fast never returns.
+	fastID, err := cl.ScheduleNewWorkflow(ctx, "fast")
+	require.NoError(t, err)
+	fast := string(fastID)
 	other := run("other")
 	slow := run("slow")
 

@@ -16,6 +16,7 @@ package signing
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -115,6 +116,8 @@ func (s *signatureStripped) Run(tt *testing.T, ctx context.Context) {
 
 func (s *signatureStripped) scheduleAndComplete(t *testing.T, ctx context.Context) string {
 	t.Helper()
+	s.waitUntilNoWorkflowWorker(t, ctx)
+
 	reg := dworkflow.NewRegistry()
 	reg.AddWorkflowN("sign-stripped", func(ctx *dworkflow.WorkflowContext) (any, error) {
 		return "", nil
@@ -151,5 +154,35 @@ func (s *signatureStripped) assertLoadFails(t *testing.T, ctx context.Context, i
 // "operations on actor reminders are only possible on hosted actor types".
 func (s *signatureStripped) waitUntilWorkflowHosted(t *testing.T, ctx context.Context) {
 	t.Helper()
-	s.daprd.WaitUntilActorTypeHosted(t, ctx, "dapr.internal."+s.daprd.Namespace()+"."+s.daprd.AppID()+".workflow")
+	s.daprd.WaitUntilActorTypeHosted(t, ctx, s.workflowActorType())
+}
+
+// waitUntilNoWorkflowWorker waits until daprd has processed the disconnects
+// of the workers of the previous subtest, whose connections closed when it
+// ended: no worker connected, and the workflow actor type unregistered.
+// Until then the type is still hosted for those workers, so
+// waitUntilWorkflowHosted would pass before daprd has counted the new
+// worker's stream (StartWorker returns before it does), and daprd would
+// unregister the type under the workflow start that follows.
+func (s *signatureStripped) waitUntilNoWorkflowWorker(t *testing.T, ctx context.Context) {
+	t.Helper()
+	actorType := s.workflowActorType()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		md := s.daprd.GetMetadata(c, ctx)
+		if !assert.NotNil(c, md) {
+			return
+		}
+		if md.Workflows != nil {
+			assert.Zero(c, md.Workflows.ConnectedWorkers)
+		}
+		if md.ActorRuntime != nil {
+			for _, a := range md.ActorRuntime.ActiveActors {
+				assert.NotEqual(c, actorType, a.Type)
+			}
+		}
+	}, time.Second*20, time.Millisecond*10)
+}
+
+func (s *signatureStripped) workflowActorType() string {
+	return "dapr.internal." + s.daprd.Namespace() + "." + s.daprd.AppID() + ".workflow"
 }

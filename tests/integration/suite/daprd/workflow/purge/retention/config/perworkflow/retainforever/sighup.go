@@ -87,8 +87,6 @@ func (r *sighup) Run(t *testing.T, ctx context.Context) {
 
 	before, err := cl.ScheduleNewWorkflow(ctx, "keep")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, before)
-	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(before), "app-wide TTL did not purge before the entry existed")
 
 	os.WriteFileTo(t, r.configFile, retainForeverSighupAfter)
@@ -105,8 +103,6 @@ func (r *sighup) Run(t *testing.T, ctx context.Context) {
 	_, err = cl.WaitForWorkflowCompletion(ctx, after)
 	require.NoError(t, err)
 	other, err := cl.ScheduleNewWorkflow(ctx, "other")
-	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, other)
 	require.NoError(t, err)
 
 	fworkflow.WaitPurged(t, rows, string(other), "app-wide TTL did not purge other after the reload")

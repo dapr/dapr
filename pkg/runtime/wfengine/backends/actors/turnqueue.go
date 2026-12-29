@@ -87,6 +87,7 @@ func (q *turnQueue) wait(ctx context.Context, wi *backend.WorkflowWorkItem) erro
 	close(q.added)
 	q.added = make(chan struct{})
 	q.lock.Unlock()
+	log.Debugf("%s: turn queued for a workflow slot", wi.InstanceID)
 
 	select {
 	case <-t.taken:
@@ -96,7 +97,7 @@ func (q *turnQueue) wait(ctx context.Context, wi *backend.WorkflowWorkItem) erro
 		defer q.lock.Unlock()
 		select {
 		case <-t.taken:
-			// Taken as ctx ended: the engine runs it.
+			// Taken as ctx ended: the engine abandons it, as its Context ended.
 			return nil
 		default:
 		}

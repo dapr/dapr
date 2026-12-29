@@ -120,6 +120,14 @@ func TestValidate(t *testing.T) {
 		"zero repeats":         func(ws *protos.WorkflowSchedule) { ws.Repeats = ptr.Of(uint32(0)) },
 		"expired":              func(ws *protos.WorkflowSchedule) { ws.ExpirationTime = timestamppb.New(t0) },
 		"namespace no app":     func(ws *protos.WorkflowSchedule) { ws.TargetAppNamespace = ptr.Of("ns") },
+		"expires before the due time": func(ws *protos.WorkflowSchedule) {
+			ws.DueTime = timestamppb.New(t0.Add(2 * time.Hour))
+			ws.ExpirationTime = timestamppb.New(t0.Add(time.Hour))
+		},
+		"expires before the first match": func(ws *protos.WorkflowSchedule) {
+			// The first match is 02:00 the next day.
+			ws.ExpirationTime = timestamppb.New(t0.Add(time.Hour))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ws := valid()
@@ -127,6 +135,43 @@ func TestValidate(t *testing.T) {
 			assert.Error(t, validate(ws, t0))
 		})
 	}
+
+	for name, mutate := range map[string]func(*protos.WorkflowSchedule){
+		"expires after the first match": func(ws *protos.WorkflowSchedule) {
+			ws.ExpirationTime = timestamppb.New(t0.Add(48 * time.Hour))
+		},
+		"expires at the due time": func(ws *protos.WorkflowSchedule) {
+			ws.DueTime = timestamppb.New(t0.Add(time.Hour))
+			ws.ExpirationTime = timestamppb.New(t0.Add(time.Hour))
+		},
+		"due time in the past, expires in the future": func(ws *protos.WorkflowSchedule) {
+			ws.DueTime = timestamppb.New(t0.Add(-time.Hour))
+			ws.ExpirationTime = timestamppb.New(t0.Add(time.Hour))
+		},
+		"due time before the first match is the first run": func(ws *protos.WorkflowSchedule) {
+			ws.DueTime = timestamppb.New(t0.Add(30 * time.Minute))
+			ws.ExpirationTime = timestamppb.New(t0.Add(time.Hour))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ws := valid()
+			mutate(ws)
+			assert.NoError(t, validate(ws, t0))
+		})
+	}
+
+	t.Run("the expiration error names both times", func(t *testing.T) {
+		ws := valid()
+		ws.DueTime = timestamppb.New(t0.Add(2 * time.Hour))
+		ws.ExpirationTime = timestamppb.New(t0.Add(time.Hour))
+		require.EqualError(t, validate(ws, t0),
+			"expiration time 2026-10-29T11:00:00Z is before the due time 2026-10-29T12:00:00Z: the schedule would never start a run")
+
+		ws = valid()
+		ws.ExpirationTime = timestamppb.New(t0.Add(time.Hour))
+		assert.EqualError(t, validate(ws, t0),
+			`expiration time 2026-10-29T11:00:00Z is before the first time schedule "0 0 2 * * *" matches, 2026-10-30T02:00:00Z: the schedule would never start a run`)
+	})
 }
 
 func TestRunInstanceID(t *testing.T) {
@@ -158,6 +203,11 @@ func TestCreateRejectsBeforeTheBackend(t *testing.T) {
 	for name, req := range map[string]*protos.CreateWorkflowScheduleRequest{
 		"no schedule":     {},
 		"other namespace": {Schedule: func() *protos.WorkflowSchedule { ws.TargetAppNamespace = ptr.Of("other"); return ws }()},
+		"expires before the due time": {Schedule: &protos.WorkflowSchedule{
+			Name: "a", WorkflowName: "wf", Schedule: every1h,
+			DueTime:        timestamppb.New(time.Now().Add(2 * time.Hour)),
+			ExpirationTime: timestamppb.New(time.Now().Add(time.Hour)),
+		}},
 	} {
 		_, err := h.CreateWorkflowSchedule(t.Context(), req)
 		assert.Equal(t, codes.InvalidArgument, status.Code(err), name)

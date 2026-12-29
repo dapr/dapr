@@ -28,8 +28,10 @@ import (
 
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/inflight"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
+	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/backend"
 )
@@ -430,6 +432,79 @@ func Test_publish_notFoundIsNotCachedAsDelivered(t *testing.T) {
 		a := f.GetOrCreate("wf::3::0").(*activity)
 		require.NoError(t, a.executeActivity(t.Context(), testReminder(), testInvocation()))
 		assert.Empty(t, scheduled, "a follower must not dispatch a work item")
+	})
+}
+
+// Test_publish_otherExecutionIsNotCachedAsDelivered: the parent workflow
+// drops the result as dispatched under another of its executions, as when a
+// ContinueAsNew turn's save failed. The owner acks without caching the call as
+// delivered, so the turn that runs again, dispatching the task under the same
+// key, runs the activity again. A dispatch parked on the call fails rather
+// than acks, so its reminder fires again.
+func Test_publish_otherExecutionIsNotCachedAsDelivered(t *testing.T) {
+	t.Parallel()
+
+	key := inflight.Key("wf::3::0", testInvocation().GetHistoryEvent())
+
+	t.Run("the owner acks and the next arrival re-executes", func(t *testing.T) {
+		t.Parallel()
+		f, scheduled := newExecHarness(t)
+		var accepts atomic.Bool
+		f.router = routerfake.New().WithCallFn(func(_ context.Context, req *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			v := req.GetMetadata()[todo.MetadataAcceptsResultRefusal].GetValues()
+			accepts.Store(len(v) == 1 && v[0] == "true")
+			return nil, fmt.Errorf("rpc error: %w", common.ErrResultForOtherExecution)
+		})
+
+		a := f.GetOrCreate("wf::3::0").(*activity)
+		run := func() chan error {
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- a.executeActivity(t.Context(), testReminder(), testInvocation())
+			}()
+			return errCh
+		}
+
+		ownerErr := run()
+		wi := recvWorkItem(t, scheduled)
+		call, ok := f.inflight.Peek(key)
+		require.True(t, ok)
+
+		completeWorkItem(t, wi)
+		require.NoError(t, <-ownerErr, "a dropped result is acked, not published again")
+		require.True(t, accepts.Load(), "the publish must advertise that it understands the refusal")
+		require.True(t, call.Settled())
+		require.ErrorIs(t, call.Err(), errResultForOtherExecution)
+		_, ok = f.inflight.Peek(key)
+		require.False(t, ok, "a dropped result must not be cached as delivered")
+
+		retryErr := run()
+		completeWorkItem(t, recvWorkItem(t, scheduled))
+		require.NoError(t, <-retryErr)
+	})
+
+	t.Run("a follower of a dropped result fails, so its reminder retries", func(t *testing.T) {
+		t.Parallel()
+		f, scheduled := newExecHarness(t)
+
+		// Finished but not yet released: the instant inside settle at which a
+		// follower can still find the entry.
+		call, owner := f.inflight.Acquire(key)
+		require.True(t, owner)
+		call.Finish(errResultForOtherExecution)
+
+		a := f.GetOrCreate("wf::3::0").(*activity)
+		err := a.executeActivity(t.Context(), testReminder(), testInvocation())
+		require.ErrorIs(t, err, errResultForOtherExecution, "a follower must not ack a result the workflow dropped")
+		assert.Empty(t, scheduled, "a follower must not dispatch a work item")
+
+		f.inflight.Release(key, call)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- a.executeActivity(t.Context(), testReminder(), testInvocation())
+		}()
+		completeWorkItem(t, recvWorkItem(t, scheduled))
+		require.NoError(t, <-errCh)
 	})
 }
 

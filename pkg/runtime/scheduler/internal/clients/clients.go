@@ -66,6 +66,11 @@ func (c *Clients) Disable() {
 // left are closed asynchronously, which aborts any RPCs still hung against
 // dead schedulers. On dial failure the current (working) generation is
 // preserved.
+//
+// Reload must not be called concurrently: it reads the current generation
+// before it swaps in the new one, so two calls would take over connections
+// of the same generation, and one could close a connection the other kept.
+// Only WatchHosts.Run calls it, from one goroutine.
 func (c *Clients) Reload(ctx context.Context, addresses []string) error {
 	c.lock.RLock()
 	old := c.gen

@@ -36,6 +36,7 @@ import (
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/client"
 	"github.com/dapr/durabletask-go/task"
 )
@@ -348,6 +349,45 @@ func WaitStatus(t *testing.T, ctx context.Context, mgmt *client.TaskHubGrpcClien
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, exp, StatusOf(ctx, mgmt, id, opts...))
 	}, time.Second*30, time.Millisecond*100, id)
+}
+
+// TimerDue returns when the first timer of id comes due: the FireAt of its
+// TimerCreated event, which daprd gives the timer's reminder as its due time.
+func TimerDue(t *testing.T, ctx context.Context, mgmt *client.TaskHubGrpcClient, id api.InstanceID) time.Time {
+	t.Helper()
+
+	for _, e := range history(t, ctx, mgmt, id) {
+		if tc := e.GetTimerCreated(); tc != nil {
+			return tc.GetFireAt().AsTime()
+		}
+	}
+	require.Fail(t, "no TimerCreated event in the history", id)
+	return time.Time{}
+}
+
+// CompletedAt returns the time of the ExecutionCompleted event of id. daprd
+// makes the retention reminder of a completed instance due one retention
+// period after it.
+func CompletedAt(t *testing.T, ctx context.Context, mgmt *client.TaskHubGrpcClient, id api.InstanceID) time.Time {
+	t.Helper()
+
+	for _, e := range history(t, ctx, mgmt, id) {
+		if e.GetExecutionCompleted() != nil {
+			return e.GetTimestamp().AsTime()
+		}
+	}
+	require.Fail(t, "no ExecutionCompleted event in the history", id)
+	return time.Time{}
+}
+
+func history(t *testing.T, ctx context.Context, mgmt *client.TaskHubGrpcClient, id api.InstanceID) []*protos.HistoryEvent {
+	t.Helper()
+
+	hctx, cancel := context.WithTimeout(ctx, OpTimeout)
+	defer cancel()
+	hist, err := mgmt.GetInstanceHistory(hctx, id)
+	require.NoError(t, err)
+	return hist.GetEvents()
 }
 
 // Workflow names of AddWorkflows.

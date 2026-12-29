@@ -62,7 +62,14 @@ func (c *connleak) Run(t *testing.T, ctx context.Context) {
 	time.Sleep(time.Millisecond * 500)
 	base := goroutines()
 
-	assert.Never(t, func() bool {
-		return goroutines() > base+6
-	}, time.Second*2, time.Millisecond*100, "goroutines grew while placement is down, base %v", base)
+	// Check from this goroutine, not with assert.Never: Never returns at its
+	// deadline without waiting for a check it has started, and that scrape
+	// then races the teardown that stops daprd.
+	deadline := time.Now().Add(time.Second * 2)
+	for time.Now().Before(deadline) {
+		if !assert.LessOrEqual(t, goroutines(), base+6, "goroutines grew while placement is down, base %v", base) {
+			return
+		}
+		time.Sleep(time.Millisecond * 100)
+	}
 }

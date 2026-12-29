@@ -20,6 +20,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	wfschedule "github.com/dapr/dapr/pkg/runtime/wfengine/inprocess/schedule/v1"
 	"github.com/dapr/dapr/tests/integration/framework"
@@ -63,6 +65,17 @@ func (l *limits) Run(t *testing.T, ctx context.Context) {
 	_, err = client.CreateWorkflowSchedule(ctx, "due", "noop", "0 0 0 1 1 *", api.WithScheduleDueTime(due))
 	require.NoError(t, err)
 	assert.Empty(t, wf.ScheduleRuns(t, ctx, client, "due"), "no run before the due time")
+
+	// A schedule that expires before its first run would never start one.
+	_, err = client.CreateWorkflowSchedule(ctx, "never", "noop", "@every 1s",
+		api.WithScheduleDueTime(time.Now().Add(time.Hour)),
+		api.WithScheduleExpirationTime(time.Now().Add(time.Minute)))
+	assert.Equal(t, codes.InvalidArgument, status.Code(err), "expires before the due time")
+	_, err = client.CreateWorkflowSchedule(ctx, "never", "noop", "@every 1h",
+		api.WithScheduleExpirationTime(time.Now().Add(time.Minute)))
+	assert.Equal(t, codes.InvalidArgument, status.Code(err), "expires before the first match")
+	_, err = client.GetWorkflowSchedule(ctx, "never")
+	assert.Equal(t, codes.NotFound, status.Code(err), "a refused schedule is not created")
 
 	for _, name := range []string{"repeats", "expires"} {
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {

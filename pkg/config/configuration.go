@@ -113,6 +113,19 @@ const (
 	// which run workflows rather than of every app. Preview feature;
 	// disabled by default.
 	WorkflowsStagedOperations Feature = "WorkflowsStagedOperations"
+
+	// PubsubDeadLetterErrorDetails enables attaching app-returned error
+	// details when republishing a message to a dead-letter topic. When
+	// enabled, subscriptions must also set metadata
+	// deadLetterErrorDetails=true. Structured CloudEvents receive an
+	// errordetails extension; binary CloudEvents use ce_errordetails
+	// metadata; raw / non-CloudEvent payloads use an errordetails
+	// metadata/header value (printable ASCII via strconv.QuoteToASCII,
+	// without the outer quotes, so decode with
+	// strconv.Unquote("\"" + v + "\"")). Subscription max length is capped
+	// at 64 KiB (default 1024); metadata/header paths are further capped
+	// at 4 KiB. Preview feature; disabled by default.
+	PubsubDeadLetterErrorDetails Feature = "PubsubDeadLetterErrorDetails"
 )
 
 // end feature flags section

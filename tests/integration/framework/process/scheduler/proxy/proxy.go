@@ -95,6 +95,10 @@ type Proxy struct {
 	// watchHosts holds a channel per live WatchHosts stream, closed by
 	// DropWatchHosts. Guarded by mu.
 	watchHosts map[chan struct{}]struct{}
+
+	// scheduledFn, when set, sees every ScheduleJob request the scheduler
+	// accepted, before the response is forwarded to the sidecar.
+	scheduledFn func(context.Context, *schedulerv1pb.ScheduleJobRequest)
 }
 
 // armConfig captures the per-method failure injection state.
@@ -148,6 +152,14 @@ func WithWatchJobsRequestFn(fn func(*schedulerv1pb.WatchJobsRequest)) Option {
 // forwarded to the sidecar, so a test can alter the hosts the sidecar sees.
 func WithWatchHostsResponseFn(fn func(*schedulerv1pb.WatchHostsResponse)) Option {
 	return func(p *Proxy) { p.hostsFn = fn }
+}
+
+// WithScheduledJobFn calls fn on every ScheduleJob request the scheduler
+// accepted, before the response is forwarded to the sidecar. The response
+// waits for fn to return, so a test can hold a job that the scheduler has
+// already stored while its caller still waits. ctx is the sidecar's call.
+func WithScheduledJobFn(fn func(ctx context.Context, req *schedulerv1pb.ScheduleJobRequest)) Option {
+	return func(p *Proxy) { p.scheduledFn = fn }
 }
 
 // waitReady blocks until conn is Ready, returning false if the connection is
@@ -302,7 +314,11 @@ func (p *Proxy) ScheduleJob(ctx context.Context, req *schedulerv1pb.ScheduleJobR
 	if code, ok := p.takeFailure(MethodScheduleJob, req.GetName()); ok {
 		return nil, injected(MethodScheduleJob, code)
 	}
-	return p.client.ScheduleJob(ctx, req)
+	resp, err := p.client.ScheduleJob(ctx, req)
+	if err == nil && p.scheduledFn != nil {
+		p.scheduledFn(ctx, req)
+	}
+	return resp, err
 }
 
 func (p *Proxy) DeleteJob(ctx context.Context, req *schedulerv1pb.DeleteJobRequest) (*schedulerv1pb.DeleteJobResponse, error) {

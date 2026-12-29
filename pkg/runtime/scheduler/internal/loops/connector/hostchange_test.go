@@ -14,7 +14,10 @@ limitations under the License.
 package connector
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,11 +31,13 @@ import (
 	actorsfake "github.com/dapr/dapr/pkg/actors/fake"
 	"github.com/dapr/dapr/pkg/actors/router"
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
+	"github.com/dapr/dapr/pkg/config"
 	schedulerv1pb "github.com/dapr/dapr/pkg/proto/scheduler/v1"
 	clusterfake "github.com/dapr/dapr/pkg/runtime/scheduler/internal/cluster/fake"
 	"github.com/dapr/dapr/pkg/runtime/scheduler/internal/loops"
 	wfenginefake "github.com/dapr/dapr/pkg/runtime/wfengine/fake"
 	"github.com/dapr/kit/events/loop"
+	"github.com/dapr/kit/logger"
 )
 
 const (
@@ -296,4 +301,75 @@ func Test_Reconnect_restartsStreamsOfEveryHost(t *testing.T) {
 	for _, h := range hosts {
 		assert.True(t, h.closed.Load())
 	}
+}
+
+type syncBuffer struct {
+	lock sync.Mutex
+	buf  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return b.buf.String()
+}
+
+// Test_Connect_pullUnsupportedWarningNamesEverySchedulerOnce pins that the
+// warning that pull dispatch is off names every scheduler of the host list
+// once, in one line, now that each host has its own cluster. The cluster's
+// logger is captured as well, so that a warning from each host's cluster
+// would be counted.
+//
+//nolint:paralleltest // It replaces the output of package loggers.
+func Test_Connect_pullUnsupportedWarningNamesEverySchedulerOnce(t *testing.T) {
+	out := new(syncBuffer)
+	for _, l := range []logger.Logger{log, logger.NewLogger("dapr.runtime.scheduler.cluster")} {
+		l.SetOutput(out)
+		t.Cleanup(func() { l.SetOutput(os.Stdout) })
+	}
+
+	rtr := routerfake.New()
+	l := loop.New[loops.EventConn](1024).NewLoop(&connector{
+		actors: actorsfake.New().WithRouter(func(context.Context) (router.Interface, error) {
+			return rtr, nil
+		}),
+		wfEngine:     wfenginefake.New(),
+		workflowSpec: &config.WorkflowSpec{ActivityDispatchMode: new(config.ActivityDispatchModePull)},
+	})
+	errCh := make(chan error)
+	go func() { errCh <- l.Run(t.Context()) }()
+
+	l.Enqueue(&loops.Reconnect{ActorTypes: new([]string{testActorType})})
+
+	const sched2 = "sched-2"
+	hosts := map[string]*testHost{sched0: newTestHost(), sched1: newTestHost(), sched2: newTestHost()}
+	// Two streams to each scheduler, as the hosts loop dials them.
+	l.Enqueue(connectEvent(false, hosts, sched2, sched0, sched1, sched2, sched0, sched1))
+	for _, h := range hosts {
+		waitFor(t, h.opened, "the first stream")
+		waitFor(t, h.opened, "the second stream")
+	}
+
+	l.Close(new(loops.Close))
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(time.Second * 5):
+		require.Fail(t, "timeout waiting for loop to close")
+	}
+
+	var warnings []string
+	for line := range strings.SplitSeq(out.String(), "\n") {
+		if strings.Contains(line, "Pull activity dispatch is configured but not every scheduler") {
+			warnings = append(warnings, line)
+		}
+	}
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "[sched-0 sched-1 sched-2]")
 }

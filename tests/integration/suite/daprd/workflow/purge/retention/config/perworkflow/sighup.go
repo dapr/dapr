@@ -97,8 +97,6 @@ func (s *sighup) Run(t *testing.T, ctx context.Context) {
 
 	after, err := cl.ScheduleNewWorkflow(ctx, "fast")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, after)
-	require.NoError(t, err)
 	fworkflow.WaitPurged(t, rows, string(after), "the reloaded entry did not purge")
 	assert.Positive(t, rows(t, string(before)), "a reloaded policy must not apply retroactively")
 }

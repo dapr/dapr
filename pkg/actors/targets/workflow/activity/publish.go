@@ -17,6 +17,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +70,21 @@ var errPublishAbandoned = wferrors.NewRecoverable(errors.New(
 // live instance for InflightCacheTTL. A purged instance has no janitor left
 // to re-dispatch, so nothing re-executes for it.
 var errResultUndelivered = errors.New("activity result refused by the parent workflow as instance not found")
+
+// forceResultReminderForTest is a test-only fault injection: with
+// DAPR_WORKFLOW_TEST_FORCE_RESULT_REMINDER set, every result is published
+// through an activity-result reminder, as when the parent cannot be reached.
+// Not a supported production knob.
+var forceResultReminderForTest = sync.OnceValue(func() bool {
+	return os.Getenv("DAPR_WORKFLOW_TEST_FORCE_RESULT_REMINDER") != ""
+})
+
+// errResultForOtherExecution settles an execution whose result the parent
+// workflow refused as dispatched under another of its executions. Like
+// errResultUndelivered it is acked and not cached as delivered, so a turn
+// that runs again after a failed save, and dispatches the task under the same
+// key, runs the activity again.
+var errResultForOtherExecution = errors.New("activity result refused by the parent workflow as for another execution")
 
 // watchAndPublish hands an execution whose owner's ctx cancelled to the
 // factory's runtime-lifetime runner, so the WorkItem already in the
@@ -215,8 +232,9 @@ func (f *factory) publishAndSettle(base context.Context, ex *execution, complete
 	}
 	f.settleExecution(ex, execErr)
 	ex.unregister()
-	if errors.Is(execErr, errResultUndelivered) {
-		// Acked: retrying the publish into a purged instance cannot succeed.
+	if errors.Is(execErr, errResultUndelivered) || errors.Is(execErr, errResultForOtherExecution) {
+		// Acked: retrying the publish into a purged instance, or into an
+		// execution that dropped the result, cannot succeed.
 		return nil
 	}
 	return execErr
@@ -275,7 +293,7 @@ func (f *factory) publishResult(ctx context.Context, ex *execution, completed bo
 	var err error
 	// TODO: @joshvanl: remove `workflowsRemoteActivityReminder` check in later
 	// version.
-	if f.workflowsRemoteActivityReminder && f.actorNotReachable(ctx, wfActorType, ex.workflowID) {
+	if f.workflowsRemoteActivityReminder && (forceResultReminderForTest() || f.actorNotReachable(ctx, wfActorType, ex.workflowID)) {
 		err = f.createWorkflowResultReminder(ctx, wfActorType, ex.workflowID, ex.parentExecutionID, ex.wi.Result)
 	} else {
 		// publish the result back to the workflow actor as a new event to be processed
@@ -292,14 +310,20 @@ func (f *factory) publishResult(ctx context.Context, ex *execution, completed bo
 			WithActor(wfActorType, ex.workflowID).
 			WithData(resultData).
 			WithContentType(invokev1.ProtobufContentType)
+		md := map[string][]string{todo.MetadataAcceptsResultRefusal: {strconv.FormatBool(true)}}
 		if ex.parentExecutionID != "" {
-			req = req.WithMetadata(map[string][]string{todo.MetadataParentExecutionID: {ex.parentExecutionID}})
+			md[todo.MetadataParentExecutionID] = []string{ex.parentExecutionID}
 		}
+		req = req.WithMetadata(md)
 		_, err = f.router.Call(ctx, req)
 	}
 
 	switch {
 	case err != nil:
+		if common.IsResultForOtherExecution(err) {
+			log.Debugf("Activity actor '%s': workflow '%s' dropped the activity result as for another execution", ex.actorID, ex.wi.InstanceID)
+			return errResultForOtherExecution
+		}
 		if strings.HasSuffix(err.Error(), api.ErrInstanceNotFound.Error()) {
 			log.Errorf("Activity actor '%s': workflow actor instance not found when reporting activity result for workflow with instanceId '%s': %s", ex.actorID, ex.wi.InstanceID, err)
 			executionStatus = diag.StatusFailed

@@ -22,10 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/tests/integration/framework"
-	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/task"
 )
 
@@ -33,16 +33,16 @@ func init() {
 	suite.Register(new(largeactivityresult))
 }
 
+// largeactivityresult starts daprd without --max-body-size and runs a
+// workflow whose history holds a 6 MiB activity result. With the old 4 MiB
+// default, daprd refused the activity result with ResourceExhausted, and the
+// workflow never completed.
 type largeactivityresult struct {
 	workflow *workflow.Workflow
 }
 
 func (l *largeactivityresult) Setup(t *testing.T) []framework.Option {
-	l.workflow = workflow.New(t,
-		workflow.WithDaprdOptions(0,
-			daprd.WithMaxBodySize("10M"),
-		),
-	)
+	l.workflow = workflow.New(t)
 
 	return []framework.Option{
 		framework.WithProcesses(l.workflow),
@@ -52,14 +52,15 @@ func (l *largeactivityresult) Setup(t *testing.T) []framework.Option {
 func (l *largeactivityresult) Run(t *testing.T, ctx context.Context) {
 	l.workflow.WaitUntilRunning(t, ctx)
 
-	// Generate a payload larger than the default gRPC send limit of 4MB.
-	const payloadSize = 5 * 1024 * 1024 // 5MB
+	const payloadSize = 6 << 20
 	largePayload := strings.Repeat("x", payloadSize)
 
 	l.workflow.Registry().AddWorkflowN("large-result", func(ctx *task.WorkflowContext) (any, error) {
 		var result string
-		err := ctx.CallActivity("produce-large-result").Await(&result)
-		return result, err
+		if err := ctx.CallActivity("produce-large-result").Await(&result); err != nil {
+			return nil, err
+		}
+		return len(result), nil
 	})
 
 	l.workflow.Registry().AddActivityN("produce-large-result", func(ctx task.ActivityContext) (any, error) {
@@ -73,5 +74,6 @@ func (l *largeactivityresult) Run(t *testing.T, ctx context.Context) {
 
 	metadata, err := client.WaitForWorkflowCompletion(ctx, id, api.WithFetchPayloads(true))
 	require.NoError(t, err)
-	assert.True(t, api.WorkflowMetadataIsComplete(metadata))
+	assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, metadata.GetRuntimeStatus())
+	assert.Equal(t, "6291456", metadata.GetOutput().GetValue())
 }

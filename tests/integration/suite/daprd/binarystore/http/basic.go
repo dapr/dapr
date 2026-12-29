@@ -58,7 +58,8 @@ spec:
 `
 
 func (b *basic) Setup(t *testing.T) []framework.Option {
-	b.daprd = daprd.New(t, daprd.WithResourceFiles(componentYAML))
+	// The body limit subtests expect a 4 MiB limit.
+	b.daprd = daprd.New(t, daprd.WithResourceFiles(componentYAML), daprd.WithMaxBodySize("4Mi"))
 	return []framework.Option{
 		framework.WithProcesses(b.daprd),
 	}
@@ -165,7 +166,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		}
 	})
 
-	// Runs before "upload larger than default body limit succeeds" so the
+	// Runs before "upload larger than 4 MiB body limit succeeds" so the
 	// store still has enough total headroom to surface ErrFileTooLarge
 	// (per-file limit) rather than ErrStoreFull.
 	t.Run("upload exceeding component maxSize returns 413", func(t *testing.T) {
@@ -179,7 +180,7 @@ func (b *basic) Run(t *testing.T, ctx context.Context) {
 		assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
 	})
 
-	t.Run("upload larger than default body limit succeeds", func(t *testing.T) {
+	t.Run("upload larger than 4 MiB body limit succeeds", func(t *testing.T) {
 		payload := bytes.Repeat([]byte{0xAB}, 5<<20)
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/large.bin", bytes.NewReader(payload))

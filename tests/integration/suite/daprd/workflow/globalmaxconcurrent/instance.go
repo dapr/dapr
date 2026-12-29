@@ -15,7 +15,6 @@ package globalmaxconcurrent
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,41 +65,35 @@ spec:
 func (i *instance) Run(t *testing.T, ctx context.Context) {
 	i.workflow.WaitUntilRunning(t, ctx)
 
-	var inside atomic.Int64
-	doneCh := make(chan struct{})
-	defer close(doneCh)
+	in := newInside()
+	defer in.releaseAll()
 
 	for idx := range 3 {
 		i.workflow.RegistryN(idx).AddWorkflowN("globalmax", func(ctx *task.WorkflowContext) (any, error) {
-			inside.Add(1)
-			<-doneCh
+			in.enter(string(ctx.ID))
 			return nil, nil
 		})
 	}
 
-	client0 := i.workflow.BackendClientN(t, ctx, 0)
-	client1 := i.workflow.BackendClientN(t, ctx, 1)
-	client2 := i.workflow.BackendClientN(t, ctx, 2)
+	clients := i.workflow.BackendClients(t, ctx)
 
 	// Schedule 3 workflows across 3 instances - only 2 should run (the limit).
-	_, err := client0.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client2.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
+	for _, cl := range clients {
+		_, err := cl.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
+		require.NoError(t, err)
+	}
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(2), inside.Load())
+		assert.Equal(c, 2, in.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	// 3rd should be held back.
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(2), inside.Load())
+	assert.Equal(t, 2, in.count())
 
 	// Release one, verify 3rd starts.
-	doneCh <- struct{}{}
+	in.releaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(3), inside.Load())
+		assert.Equal(c, 3, in.count())
 	}, time.Second*10, time.Millisecond*10)
 }

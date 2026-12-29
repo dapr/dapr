@@ -84,8 +84,6 @@ func (r *status) Run(t *testing.T, ctx context.Context) {
 
 	other, err := cl.ScheduleNewWorkflow(ctx, "other")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, other)
-	require.NoError(t, err)
 
 	// other ended last, so the 1s app-wide TTL has elapsed for both keeps.
 	fworkflow.WaitPurged(t, rows, string(other), "app-wide anyTerminal TTL did not purge other")

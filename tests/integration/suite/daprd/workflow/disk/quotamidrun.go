@@ -38,33 +38,34 @@ func init() {
 }
 
 type quotamidrun struct {
-	wf     *workflow.Workflow
-	stepCh chan struct{}
+	wf      *workflow.Workflow
+	firedCh chan struct{}
 }
 
 func (m *quotamidrun) Setup(t *testing.T) []framework.Option {
-	m.stepCh = make(chan struct{}, 10)
+	m.firedCh = make(chan struct{}, 10)
 	m.wf = workflow.New(t,
 		workflow.WithSchedulerOptions(scheduler.WithEtcdSpaceQuota("16Mi")),
-		workflow.WithAddActivity(t, "step", func(ctx task.ActivityContext) (any, error) {
-			select {
-			case m.stepCh <- struct{}{}:
-			default:
-			}
-			return nil, nil
-		}),
 		workflow.WithAddOrchestrator(t, "multiTimerFlow", func(ctx *task.WorkflowContext) (any, error) {
-			// Enough iterations that timer jobs keep churning for the whole
-			// test: the healthz flip needs an armed timer job to straddle the
-			// quota-hit instant (its fire-side write is what the scheduler
-			// sees fail), and a workflow that completes before a slow fill
-			// finishes would leave healthz reporting 200 forever.
+			// Healthz flips only when a scheduler job fires after the quota
+			// is used up and the scheduler's own write for it is refused.
+			// Every turn here is a timer firing that creates the next timer,
+			// so wherever the quota-hit instant falls, either that create is
+			// refused (the timer's trigger fails, and recording the failed
+			// attempt is a refused write) or the next timer is already armed
+			// and fails the same way when it fires. No activities: an
+			// activity's result wakes the workflow through a reminder that
+			// daprd retries for as long as the quota is full, holding the
+			// activity's trigger open with no timer armed, so a quota hit in
+			// that window leaves nothing to fire and healthz at 200.
+			// Enough iterations that the workflow outlives a slow fill.
 			for range 300 {
 				if err := ctx.CreateTimer(time.Second).Await(nil); err != nil {
 					return nil, err
 				}
-				if err := ctx.CallActivity("step").Await(nil); err != nil {
-					return nil, err
+				select {
+				case m.firedCh <- struct{}{}:
+				default:
 				}
 			}
 			return nil, nil
@@ -83,22 +84,21 @@ func (m *quotamidrun) Run(t *testing.T, ctx context.Context) {
 		api.WithInstanceID("wf-quotamidrun"))
 	require.NoError(t, err)
 
-	stepCtx, cancelStep := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelStep()
+	firedCtx, cancelFired := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelFired()
 	select {
-	case <-m.stepCh:
-	case <-stepCtx.Done():
-		t.Fatalf("workflow did not progress past first step: %v", stepCtx.Err())
+	case <-m.firedCh:
+	case <-firedCtx.Done():
+		t.Fatalf("workflow did not progress past its first timer: %v", firedCtx.Err())
 	}
 
 	sched.FillQuota(t, ctx, "quota-mid/")
 
-	// Under WorkflowsFastPath the workflow drives activity and new-event
-	// wake-ups locally, so the scheduler carries no per-event job churn whose
-	// failing etcd writes would surface the exhausted quota on its healthz
-	// within the window. The kill below still applies in both modes: timers
-	// remain durable scheduler jobs, so the workflow cannot progress past its
-	// next timer once the scheduler is gone.
+	// The healthz assertion is not made under WorkflowsFastPath, where daprd
+	// drives some wake-ups locally instead of through scheduler jobs; the
+	// argument above has not been checked in that mode. The kill below still
+	// applies in both modes: timers remain durable scheduler jobs, so the
+	// workflow cannot progress past its next timer once the scheduler is gone.
 	if !m.wf.FastPath() {
 		httpClient := client.HTTP(t)
 		healthzURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", sched.HealthzPort())

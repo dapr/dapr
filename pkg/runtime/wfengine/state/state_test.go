@@ -883,7 +883,7 @@ func TestMarkAsTamperFailed_AppendsMarkerAndPersists(t *testing.T) {
 		},
 	)
 
-	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("chain broken"))
+	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("chain broken"), nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 
@@ -934,7 +934,7 @@ func TestMarkAsTamperFailed_Idempotent(t *testing.T) {
 		},
 	)
 
-	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("ignored"))
+	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), prior, errors.New("ignored"), nil)
 	require.NoError(t, err)
 	assert.Same(t, prior, got)
 	assert.Len(t, got.History, 2, "history must not grow when marker already present")
@@ -946,7 +946,7 @@ func TestMarkAsTamperFailed_NilPriorCreatesFreshState(t *testing.T) {
 
 	store := statefake.New()
 
-	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), nil, errors.New("no prior"))
+	got, err := MarkAsTamperFailed(t.Context(), store, "wf-1", testOpts(), nil, errors.New("no prior"), nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Len(t, got.History, 1)

@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/dapr/components-contrib/contenttype"
@@ -27,6 +28,7 @@ import (
 	"github.com/dapr/dapr/pkg/resiliency"
 	rtpubsub "github.com/dapr/dapr/pkg/runtime/pubsub"
 	"github.com/dapr/dapr/pkg/runtime/subscription/todo"
+	"github.com/dapr/dapr/utils"
 )
 
 // Major steps inside a bulk handler:
@@ -160,7 +162,7 @@ func (s *Subscription) bulkSubscribeTopic(ctx context.Context, policyDef *resili
 							Topic:       topic,
 							Metadata:    message.Metadata,
 							ContentType: &msg.Entries[i].ContentType,
-						}, route.DeadLetterTopic)
+						}, route.DeadLetterTopic, "")
 					}
 
 					bulkResponses[i].EntryId = message.EntryId
@@ -305,7 +307,7 @@ func (s *Subscription) getRouteIfProcessable(ctx context.Context, bulkSubCallDat
 				Topic:       bscData.Topic,
 				Metadata:    message.Metadata,
 				ContentType: &message.ContentType,
-			}, route.DeadLetterTopic)
+			}, route.DeadLetterTopic, "")
 		}
 
 		todo.SetBulkResponseEntry(bscData.BulkResponses, i, message.EntryId, nil)
@@ -334,6 +336,43 @@ func (s *Subscription) createEnvelopeAndInvokeSubscriber(ctx context.Context, bu
 		path, policyDef, rawPayload, envelope)
 
 	return e
+}
+
+// retryBulkDeadLetterWithoutDetails republishes, without error details, only
+// the entries the broker rejected in the first attempt. Entries that were
+// published are not sent again. The request is built from the pre-publish
+// snapshot so the topic is the logical dead-letter topic, not one the adapter
+// already rewrote.
+//
+// It returns an error when no entry can be retried, and when the retry itself
+// reports failed entries, so a partial batch is never treated as delivered.
+func (s *Subscription) retryBulkDeadLetterWithoutDetails(ctx context.Context, snapshot contribpubsub.BulkPublishRequest,
+	entries []contribpubsub.BulkMessageEntry, failed []contribpubsub.BulkPublishResponseFailedEntry,
+) error {
+	failedIDs := make(map[string]struct{}, len(failed))
+	for _, f := range failed {
+		failedIDs[f.EntryId] = struct{}{}
+	}
+
+	retry := snapshot
+	retry.Entries = utils.Filter(entries, func(e contribpubsub.BulkMessageEntry) bool {
+		_, ok := failedIDs[e.EntryId]
+		return ok
+	})
+	if len(retry.Entries) == 0 {
+		// The first attempt failed but reported no entry we can retry. Keep that
+		// failure visible rather than report the dead-letter publish as done.
+		return errors.New("bulk dead-letter publish failed and no failed entries matched the request")
+	}
+
+	resp, err := s.adapter.BulkPublish(ctx, &retry, rtpubsub.TransportModeGRPC)
+	if err != nil {
+		return err
+	}
+	if len(resp.FailedEntries) > 0 {
+		return fmt.Errorf("%d bulk dead-letter entries failed on retry without error details", len(resp.FailedEntries))
+	}
+	return nil
 }
 
 // sendBulkToDeadLetter sends the bulk message to deadletter topic.
@@ -368,6 +407,31 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 		bscData.BulkSubDiag.AddStatusCount(contribpubsub.Retry, -int64(len(data)))
 	}
 
+	// When enrichment is on, snapshot the request and entries before enrichment
+	// and before the first publish. Enrichment assigns new slices and maps to
+	// the copies, and the adapter can rewrite req.Topic in place for namespaced
+	// components, so the retry is built from this snapshot rather than from req.
+	var (
+		origReq     contribpubsub.BulkPublishRequest
+		origEntries []contribpubsub.BulkMessageEntry
+	)
+	enriched := false
+	if s.deadLetterErrorDetails.Enabled && !sendAllEntries {
+		origReq = contribpubsub.BulkPublishRequest{
+			PubsubName: bscData.PsName,
+			Topic:      deadLetterTopic,
+			Metadata:   msg.Metadata,
+		}
+		origEntries = append([]contribpubsub.BulkMessageEntry(nil), data...)
+		for i := range data {
+			entryID := (*bscData.EntryIdIndexMap)[data[i].EntryId]
+			details := rtpubsub.ErrorDetails((*bscData.BulkResponses)[entryID].Error)
+			if rtpubsub.EnrichDeadLetterBulkEntry(&data[i], details, s.deadLetterErrorDetails) {
+				enriched = true
+			}
+		}
+	}
+
 	req := &contribpubsub.BulkPublishRequest{
 		Entries:    data,
 		PubsubName: bscData.PsName,
@@ -386,7 +450,25 @@ func (s *Subscription) sendBulkToDeadLetter(ctx context.Context,
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterPublishTimeout)
 	defer cancel()
 
-	_, err := s.adapter.BulkPublish(pubCtx, req, rtpubsub.TransportModeGRPC)
+	// The enriched publish gets half of the publish deadline so that the retry
+	// without details keeps the other half. See rtpubsub.ShouldRetryWithoutDetails.
+	// When nothing was enriched, keep the full deadline so bulk dead-letter
+	// publishes with the feature off still have 30 s.
+	publishCtx, cancelPublish := pubCtx, context.CancelFunc(func() {})
+	if enriched {
+		publishCtx, cancelPublish = rtpubsub.EnrichedPublishContext(pubCtx)
+	}
+	resp, err := s.adapter.BulkPublish(publishCtx, req, rtpubsub.TransportModeGRPC)
+	if err == nil && len(resp.FailedEntries) > 0 {
+		// Pluggable components report rejected entries with a nil error.
+		err = fmt.Errorf("%d bulk dead-letter entries failed", len(resp.FailedEntries))
+	}
+	retry := enriched && err != nil && rtpubsub.ShouldRetryWithoutDetails(pubCtx, publishCtx, err)
+	cancelPublish()
+	if retry {
+		log.Warnf("failed to publish bulk dead-letter entries with error details, retrying the failed entries without details: %v", err)
+		err = s.retryBulkDeadLetterWithoutDetails(pubCtx, origReq, origEntries, resp.FailedEntries)
+	}
 	if err != nil {
 		log.Errorf("error sending message to dead letter, origin topic: %s dead letter topic %s err: %v", msg.Topic, deadLetterTopic, err)
 	}

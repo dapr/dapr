@@ -29,11 +29,12 @@ import (
 // actor's reminders so no further activations fire against the dead workflow.
 // The original (untrusted) history, inbox, signatures, and certs are left
 // intact for forensics. Returns the new (failed) state; the caller is
-// responsible for refreshing any cached views (state, rstate, ometa).
-func (s *Signing) Tombstone(ctx context.Context, actorState state.Interface, opts wfenginestate.Options, prior *wfenginestate.State, cause error) (*wfenginestate.State, error) {
+// responsible for refreshing any cached views (state, rstate, ometa). decide
+// runs before the marker is saved (see [wfenginestate.MarkAsTamperFailed]).
+func (s *Signing) Tombstone(ctx context.Context, actorState state.Interface, opts wfenginestate.Options, prior *wfenginestate.State, cause error, decide func(*wfenginestate.State)) (*wfenginestate.State, error) {
 	log.Warnf("Workflow actor '%s': tampering detected, marking workflow as FAILED: %s", s.ActorID, cause)
 
-	failed, err := wfenginestate.MarkAsTamperFailed(ctx, actorState, s.ActorID, opts, prior, cause)
+	failed, err := wfenginestate.MarkAsTamperFailed(ctx, actorState, s.ActorID, opts, prior, cause, decide)
 	if err != nil {
 		return nil, fmt.Errorf("failed to append tamper marker: %w", err)
 	}

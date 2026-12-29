@@ -163,8 +163,7 @@ func (r *router) call(ctx context.Context, req *internalv1pb.InternalInvokeReque
 	if !retries || r.resiliency.PolicyDefined(req.GetActor().GetActorType(), resiliency.ActorPolicy{}) {
 		res, err = r.callActor(ctx, req)
 	} else {
-		policyRunner := resiliency.NewRunner[*internalv1pb.InternalInvokeResponse](ctx, r.resiliency.BuiltInPolicy(resiliency.BuiltInActorNotFoundRetries))
-		res, err = policyRunner(func(ctx context.Context) (*internalv1pb.InternalInvokeResponse, error) {
+		res, err = runBuiltInPolicy(ctx, r, func(ctx context.Context) (*internalv1pb.InternalInvokeResponse, error) {
 			return r.callActor(ctx, req)
 		})
 	}
@@ -189,8 +188,7 @@ func (r *router) CallReminder(ctx context.Context, req *api.Reminder) error {
 	if r.resiliency.PolicyDefined(req.ActorType, resiliency.ActorPolicy{}) {
 		return r.callReminder(ctx, req)
 	} else {
-		policyRunner := resiliency.NewRunner[struct{}](ctx, r.resiliency.BuiltInPolicy(resiliency.BuiltInActorNotFoundRetries))
-		_, err := policyRunner(func(ctx context.Context) (struct{}, error) {
+		_, err := runBuiltInPolicy(ctx, r, func(ctx context.Context) (struct{}, error) {
 			return struct{}{}, r.callReminder(ctx, req)
 		})
 		return err
@@ -204,8 +202,7 @@ func (r *router) CallStream(ctx context.Context,
 	ctx, cancel := r.withContext(ctx)
 	defer cancel()
 
-	policyRunner := resiliency.NewRunner[struct{}](ctx, r.resiliency.BuiltInPolicy(resiliency.BuiltInActorNotFoundRetries))
-	_, err := policyRunner(func(ctx context.Context) (struct{}, error) {
+	_, err := runBuiltInPolicy(ctx, r, func(ctx context.Context) (struct{}, error) {
 		serr := r.callStream(ctx, req, stream)
 		// Suppress EOF errors as this simply means the stream is closing.
 		if errors.Is(serr, io.EOF) {
@@ -215,6 +212,34 @@ func (r *router) CallStream(ctx context.Context,
 	})
 
 	return closedError(ctx, err)
+}
+
+// runBuiltInPolicy runs fn with the built-in actor-not-found retry policy.
+// If a local actor is closed, fn runs again at once, one time, before the
+// policy waits for its next attempt. A workflow actor's Deactivate deletes
+// the actor from the table before it closes the actor, so the second call
+// gets the current actor. Without this, each call that gets a workflow actor
+// while it deactivates waits for the full policy interval.
+// Only a local actor returns a closed error: a remote error is a gRPC status.
+func runBuiltInPolicy[T any](ctx context.Context, r *router, fn func(context.Context) (T, error)) (T, error) {
+	var retriedClosed bool
+	policyRunner := resiliency.NewRunner[T](ctx, r.resiliency.BuiltInPolicy(resiliency.BuiltInActorNotFoundRetries))
+	return policyRunner(func(ctx context.Context) (T, error) {
+		res, err := fn(ctx)
+		if retriedClosed || !targetserrors.IsClosed(err) || ctx.Err() != nil {
+			return res, err
+		}
+		retriedClosed = true
+		log.Debugf("Actor was closed during the call, calling the current actor: %v", err)
+		rres, rerr := fn(ctx)
+		if errors.Is(rerr, actorerrors.ErrCreatingActor) {
+			// The type left the table when the actor closed, for example
+			// because its worker disconnected. Keep the closed error, so the
+			// policy waits for the type to come back to a host.
+			return res, err
+		}
+		return rres, rerr
+	})
 }
 
 func (r *router) callReminder(ctx context.Context, req *api.Reminder) error {
@@ -515,7 +540,7 @@ func (r *router) callRemoteActorStream(ctx context.Context,
 	ctx = diag.SpanContextToGRPCMetadata(ctx, span.SpanContext())
 	client := internalv1pb.NewServiceInvocationClient(conn)
 
-	rstream, err := client.CallActorStream(ctx, req)
+	rstream, err := client.CallActorStream(ctx, req, r.callOptions...)
 	if err != nil {
 		return err
 	}

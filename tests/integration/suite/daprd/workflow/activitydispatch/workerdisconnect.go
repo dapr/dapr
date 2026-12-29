@@ -24,6 +24,9 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
+	"github.com/dapr/dapr/tests/integration/framework/process/exec"
+	"github.com/dapr/dapr/tests/integration/framework/process/logline"
+	"github.com/dapr/dapr/tests/integration/framework/process/scheduler"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
@@ -39,8 +42,13 @@ func init() {
 // it offers no slots, so all work goes to the replica that still has a
 // worker instead of being delivered to a sidecar that cannot run it.
 type workerdisconnect struct {
+	logline  *logline.LogLine
 	workflow *workflow.Workflow
 }
+
+// workerdisconnectStreams is how many streams replica 1 opens to the
+// scheduler. It is a pull target until the last of them has closed.
+const workerdisconnectStreams = 3
 
 func (w *workerdisconnect) Setup(t *testing.T) []framework.Option {
 	const appID = "pull-workerdisconnect"
@@ -53,13 +61,22 @@ spec:
     maxConcurrentActivityInvocations: 1
     activityDispatchMode: pull
 `
+	w.logline = logline.New(t, logline.WithCaptureAll())
 	w.workflow = workflow.New(t,
 		workflow.WithDaprds(2),
 		workflow.WithDaprdOptions(0, daprd.WithConfigManifests(t, cfg), daprd.WithAppID(appID)),
-		workflow.WithDaprdOptions(1, daprd.WithConfigManifests(t, cfg), daprd.WithAppID(appID)),
+		workflow.WithDaprdOptions(1,
+			daprd.WithConfigManifests(t, cfg),
+			daprd.WithAppID(appID),
+			daprd.WithSchedulerJobStreams(workerdisconnectStreams),
+		),
+		workflow.WithSchedulerOptions(scheduler.WithExecOptions(
+			exec.WithStdout(w.logline.Stdout()),
+			exec.WithStderr(w.logline.Stderr()),
+		)),
 	)
 	return []framework.Option{
-		framework.WithProcesses(w.workflow),
+		framework.WithProcesses(w.logline, w.workflow),
 	}
 }
 
@@ -88,10 +105,22 @@ func (w *workerdisconnect) Run(t *testing.T, ctx context.Context) {
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	w.workflow.BackendClientN(t, workerCtx, 1)
 
+	// Every stream of replica 1 must have offered its slots first, or one
+	// still connecting could make it a pull target again after the others
+	// closed.
+	sidecar := "of sidecar " + w.workflow.DaprN(1).AppID() + "/" + w.workflow.DaprN(1).InternalGRPCAddress()
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.GreaterOrEqual(c, w.logline.Count(sidecar+" offers "), workerdisconnectStreams)
+	}, time.Second*20, time.Millisecond*10)
+
 	// Replica 1 loses its worker: its workflow actor types unregister and its
-	// scheduler stream reconnects without them.
+	// scheduler stream reconnects without them. The sidecar reports no worker
+	// before the scheduler has seen its streams close, and an activity
+	// delivered to them meanwhile waits the reattach window before it is
+	// delivered elsewhere, so wait until the scheduler has dropped replica 1.
 	stopWorker()
 	w.workflow.WaitForNoConnectedWorkersN(t, ctx, 1)
+	w.logline.EventuallyContains(t, sidecar+" closed: it no longer offers pull slots for actor type "+w.workflow.ActivityActorType(1)+" (", time.Second*20, time.Millisecond*10)
 
 	id, err := client0.ScheduleNewWorkflow(ctx, "pair", api.WithStartTime(time.Now()))
 	require.NoError(t, err)

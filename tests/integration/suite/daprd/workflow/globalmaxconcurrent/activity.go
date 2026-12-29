@@ -15,7 +15,6 @@ package globalmaxconcurrent
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,54 +63,48 @@ spec:
 func (a *activity) Run(t *testing.T, ctx context.Context) {
 	a.workflow.WaitUntilRunning(t, ctx)
 
-	var inside atomic.Int64
-	doneCh := make(chan struct{})
-	defer close(doneCh)
+	in := newInside()
+	defer in.releaseAll()
 
 	for i := range 2 {
 		a.workflow.RegistryN(i).AddWorkflowN("globalmax", func(ctx *task.WorkflowContext) (any, error) {
-			id1 := ctx.CallActivity("bar")
-			id2 := ctx.CallActivity("bar")
+			id1 := ctx.CallActivity("bar", task.WithActivityInput(activityKey(ctx, 1)))
+			id2 := ctx.CallActivity("bar", task.WithActivityInput(activityKey(ctx, 2)))
 			require.NoError(t, id1.Await(nil))
 			require.NoError(t, id2.Await(nil))
 			return nil, nil
 		})
-		a.workflow.RegistryN(i).AddActivityN("bar", func(ctx task.ActivityContext) (any, error) {
-			inside.Add(1)
-			<-doneCh
-			return nil, nil
-		})
+		a.workflow.RegistryN(i).AddActivityN("bar", enterActivity(in))
 	}
 
-	client0 := a.workflow.BackendClientN(t, ctx, 0)
-	client1 := a.workflow.BackendClientN(t, ctx, 1)
+	clients := a.workflow.BackendClients(t, ctx)
 
 	// Schedule workflows on both instances. Each calls 2 activities = 4 total.
-	_, err := client0.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
+	for _, cl := range clients {
+		_, err := cl.ScheduleNewWorkflow(ctx, "globalmax", api.WithStartTime(time.Now()))
+		require.NoError(t, err)
+	}
 
 	// Global limit is 2, so only 2 activities should run across both instances.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(2), inside.Load())
+		assert.Equal(c, 2, in.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(2), inside.Load())
+	assert.Equal(t, 2, in.count())
 
 	// Release one slot, verify next activity starts.
-	doneCh <- struct{}{}
+	in.releaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(3), inside.Load())
+		assert.Equal(c, 3, in.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(3), inside.Load())
+	assert.Equal(t, 3, in.count())
 
 	// Release another, verify last activity starts.
-	doneCh <- struct{}{}
+	in.releaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(4), inside.Load())
+		assert.Equal(c, 4, in.count())
 	}, time.Second*10, time.Millisecond*10)
 }

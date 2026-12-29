@@ -77,8 +77,6 @@ func (r *continueasnew) Run(t *testing.T, ctx context.Context) {
 	require.Equal(t, "3", meta.GetOutput().GetValue())
 	other, err := cl.ScheduleNewWorkflow(ctx, "other")
 	require.NoError(t, err)
-	_, err = cl.WaitForWorkflowCompletion(ctx, other)
-	require.NoError(t, err)
 
 	fworkflow.WaitPurged(t, rows, string(other), "app-wide completed TTL did not purge other")
 	assert.Positive(t, rows(t, string(id)), "a retainForever workflow must survive continue-as-new")

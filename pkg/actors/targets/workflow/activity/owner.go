@@ -21,6 +21,7 @@ import (
 
 	actorerrors "github.com/dapr/dapr/pkg/actors/errors"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/inflight"
+	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	diag "github.com/dapr/dapr/pkg/diagnostics"
 	wferrors "github.com/dapr/dapr/pkg/runtime/wfengine/errors"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
@@ -32,8 +33,9 @@ import (
 // InflightCacheTTL keeps the cached outcome of a finished activity around for
 // this long so cron retries that arrive after the owner has finished (or are
 // still in flight when the owner finishes) become followers and ack SUCCESS
-// without dispatching a duplicate WorkItem to the SDK.
-const InflightCacheTTL = 60 * time.Second
+// without dispatching a duplicate WorkItem to the SDK. The orchestrator refuses
+// a reminder-borne result of an unsaved generation for this long too.
+const InflightCacheTTL = common.DefaultInflightCacheTTL
 
 // execution is one activity execution in flight: the WorkItem handed to the
 // engine plus everything needed to publish its result and finalise its
@@ -72,7 +74,7 @@ type execution struct {
 func (f *factory) settle(key string, call *inflight.Call, err error) {
 	call.Finish(err)
 	if err == nil {
-		f.inflight.ReleaseAfter(key, call, InflightCacheTTL)
+		f.inflight.ReleaseAfter(key, call, common.InflightCacheTTL())
 		return
 	}
 	f.inflight.Release(key, call)

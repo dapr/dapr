@@ -25,6 +25,8 @@ import (
 
 	"github.com/dapr/dapr/tests/integration/framework"
 	"github.com/dapr/dapr/tests/integration/framework/process/daprd"
+	"github.com/dapr/dapr/tests/integration/framework/process/exec"
+	"github.com/dapr/dapr/tests/integration/framework/process/logline"
 	"github.com/dapr/dapr/tests/integration/framework/process/workflow"
 	"github.com/dapr/dapr/tests/integration/suite"
 	"github.com/dapr/durabletask-go/api"
@@ -39,11 +41,16 @@ func init() {
 // priority level, highest first, whatever order they arrived in.
 type level struct {
 	workflow *workflow.Workflow
+	logline  *logline.LogLine
 }
 
 func (l *level) Setup(t *testing.T) []framework.Option {
+	l.logline = logline.New(t, logline.WithCaptureAll())
 	l.workflow = workflow.New(t,
-		workflow.WithDaprdOptions(0, daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
+		workflow.WithDaprdOptions(0, daprd.WithExecOptions(
+			exec.WithStdout(l.logline.Stdout()),
+			exec.WithStderr(l.logline.Stderr()),
+		), daprd.WithConfigManifests(t, `apiVersion: dapr.io/v1alpha1
 kind: Configuration
 metadata:
   name: turnorderlevel
@@ -60,7 +67,7 @@ spec:
 	)
 
 	return []framework.Option{
-		framework.WithProcesses(l.workflow),
+		framework.WithProcesses(l.logline, l.workflow),
 	}
 }
 
@@ -73,6 +80,9 @@ func (l *level) Run(t *testing.T, ctx context.Context) {
 		holding = make(chan struct{})
 		release = make(chan struct{})
 	)
+	// A failed wait below must not leave hold blocked through teardown.
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
 	registry := l.workflow.Registry()
 	// hold takes the one workflow slot until released.
 	require.NoError(t, registry.AddWorkflowN("hold", func(ctx *task.WorkflowContext) (any, error) {
@@ -113,13 +123,12 @@ func (l *level) Run(t *testing.T, ctx context.Context) {
 
 	// Arrival order is the reverse of the order they must run in.
 	ids := []api.InstanceID{start("low", 0), start("low", 1), start("normal", 0), start("normal", 1), start("critical", 0), start("critical", 1)}
-	// Nothing signals that every start is waiting for the slot, so give them the time.
-	time.Sleep(time.Second * 2)
+	waitQueued(t, l.logline, ids...)
 	lock.Lock()
 	assert.Empty(t, order, "nothing runs while hold has the slot")
 	lock.Unlock()
 
-	close(release)
+	releaseOnce()
 	for range 7 {
 		select {
 		case err := <-errCh:

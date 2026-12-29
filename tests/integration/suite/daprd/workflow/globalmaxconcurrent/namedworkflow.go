@@ -15,7 +15,6 @@ package globalmaxconcurrent
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,56 +66,48 @@ spec:
 func (n *namedworkflow) Run(t *testing.T, ctx context.Context) {
 	n.workflow.WaitUntilRunning(t, ctx)
 
-	var slowInside atomic.Int64
-	var fastInside atomic.Int64
-	slowDoneCh := make(chan struct{})
-	fastDoneCh := make(chan struct{})
+	slow := newInside()
+	fast := newInside()
+	defer slow.releaseAll()
+	defer fast.releaseAll()
 
 	for i := range 2 {
 		n.workflow.RegistryN(i).AddWorkflowN("slow", func(ctx *task.WorkflowContext) (any, error) {
-			slowInside.Add(1)
-			<-slowDoneCh
+			slow.enter(string(ctx.ID))
 			return nil, nil
 		})
 		n.workflow.RegistryN(i).AddWorkflowN("fast", func(ctx *task.WorkflowContext) (any, error) {
-			fastInside.Add(1)
-			<-fastDoneCh
+			fast.enter(string(ctx.ID))
 			return nil, nil
 		})
 	}
 
-	client0 := n.workflow.BackendClientN(t, ctx, 0)
-	client1 := n.workflow.BackendClientN(t, ctx, 1)
+	clients := n.workflow.BackendClients(t, ctx)
 
 	// Schedule 2 slow and 2 fast workflows across both instances.
-	_, err := client0.ScheduleNewWorkflow(ctx, "slow", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "slow", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client0.ScheduleNewWorkflow(ctx, "fast", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
-	_, err = client1.ScheduleNewWorkflow(ctx, "fast", api.WithStartTime(time.Now()))
-	require.NoError(t, err)
+	for _, name := range []string{"slow", "fast"} {
+		for _, cl := range clients {
+			_, err := cl.ScheduleNewWorkflow(ctx, name, api.WithStartTime(time.Now()))
+			require.NoError(t, err)
+		}
+	}
 
 	// Both fast workflows should start (no per-name limit).
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(2), fastInside.Load())
+		assert.Equal(c, 2, fast.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	// Only 1 slow workflow should be running.
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(1), slowInside.Load())
+		assert.Equal(c, 1, slow.count())
 	}, time.Second*10, time.Millisecond*10)
 
 	time.Sleep(time.Second * 2)
-	assert.Equal(t, int64(1), slowInside.Load())
+	assert.Equal(t, 1, slow.count())
 
 	// Release the one slow workflow, verify the next starts.
-	slowDoneCh <- struct{}{}
+	slow.releaseOne(t)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, int64(2), slowInside.Load())
+		assert.Equal(c, 2, slow.count())
 	}, time.Second*10, time.Millisecond*10)
-
-	close(slowDoneCh)
-	close(fastDoneCh)
 }
