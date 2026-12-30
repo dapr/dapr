@@ -35,6 +35,7 @@ import (
 	scheme "github.com/dapr/dapr/pkg/client/clientset/versioned"
 	"github.com/dapr/dapr/pkg/healthz"
 	"github.com/dapr/dapr/pkg/injector/annotations"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/logger"
 )
 
@@ -91,7 +92,6 @@ type injector struct {
 	daprClient   scheme.Interface
 	authUIDs     []string
 
-	port                    int
 	controlPlaneNamespace   string
 	controlPlaneTrustDomain string
 	currentTrustAnchors     currentTrustAnchorsFn
@@ -145,7 +145,6 @@ func NewInjector(opts Options) (Injector, error) {
 
 	i := &injector{
 		config: opts.Config,
-		port:   opts.Port,
 		// Decode JSON only. The API server always sends admission reviews as
 		// JSON and the handler rejects any other Content-Type, but a universal
 		// deserializer would still sniff the body and fall back to YAML, whose
@@ -155,7 +154,7 @@ func NewInjector(opts Options) (Injector, error) {
 			jsonserializer.DefaultMetaFactory, emptyScheme, emptyScheme, jsonserializer.SerializerOptions{},
 		),
 		server: &http.Server{
-			Addr:              fmt.Sprintf("%s:%d", opts.ListenAddress, opts.Port),
+			Addr:              utils.JoinListenAddress(opts.ListenAddress, opts.Port),
 			Handler:           mux,
 			ReadHeaderTimeout: 10 * time.Second,
 			// Bound the time to receive the whole request so a stalled body
@@ -252,7 +251,7 @@ func (i *injector) Run(ctx context.Context, tlsConfig *tls.Config, sentryID spif
 	i.currentTrustAnchors = currentTrustAnchors
 	i.sentrySPIFFEID = sentryID
 
-	ln, err := tls.Listen("tcp", fmt.Sprintf(":%d", i.port), tlsConfig)
+	ln, err := tls.Listen("tcp", i.server.Addr, tlsConfig)
 	if err != nil {
 		return fmt.Errorf("error while starting injector: %w", err)
 	}

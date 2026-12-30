@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -34,9 +36,22 @@ const (
 // a control plane service listen if there is no flag for it.
 func DefaultControlPlaneListenAddress() string {
 	if addr := os.Getenv(ControlPlaneListenAddrEnvVar); addr != "" {
-		return addr
+		return trimBrackets(addr)
 	}
 	return "localhost"
+}
+
+// JoinListenAddress returns the address for a server to listen on. An IPv6
+// address can be given with or without brackets.
+func JoinListenAddress(host string, port int) string {
+	return net.JoinHostPort(trimBrackets(host), strconv.Itoa(port))
+}
+
+func trimBrackets(host string) string {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
 }
 
 // GetHostAddress selects a valid outbound IP address for the host.

@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/dapr/dapr/pkg/healthz"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/logger"
 )
 
@@ -98,7 +99,7 @@ func (e *exporter) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to create Prometheus exporter: %w", err)
 	}
 
-	addr := fmt.Sprintf("%s:%d", e.listenAddress, port)
+	addr := utils.JoinListenAddress(e.listenAddress, port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)

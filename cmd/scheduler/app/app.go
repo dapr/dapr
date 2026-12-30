@@ -63,7 +63,7 @@ func Run() {
 		Namespace:     metrics.DefaultMetricNamespace,
 		Port:          opts.Metrics.Port(),
 		Healthz:       healthz,
-		ListenAddress: opts.ListenAddress,
+		ListenAddress: opts.Metrics.ListenAddress(),
 		Handlers: map[string]http.Handler{
 			scaling.Path: scalingMetrics.Handler(),
 		},

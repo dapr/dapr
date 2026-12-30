@@ -309,7 +309,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 func (s *Server) runServer(ctx context.Context) error {
 	defer s.hzAPIServer.NotReady()
-	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", s.listenAddress, s.port))
+	listener, err := net.Listen("tcp", utils.JoinListenAddress(s.listenAddress, s.port))
 	if err != nil {
 		return fmt.Errorf("%w on port %d: %w", ErrListen, s.port, err)
 	}

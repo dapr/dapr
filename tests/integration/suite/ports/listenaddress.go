@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -38,7 +39,8 @@ func init() {
 }
 
 // listenaddress tests that control plane services without listen address flags
-// listen on localhost only, or on the address in the environment variable.
+// listen on localhost only, or on the address in the environment variable, and
+// that the metrics server uses its own flag.
 type listenaddress struct{}
 
 func (l *listenaddress) Setup(t *testing.T) []framework.Option {
@@ -92,9 +94,21 @@ metadata:
 	}
 
 	for service, serviceArgs := range services {
-		for name, listenAll := range map[string]bool{
-			"default":              false,
-			"environment variable": true,
+		for name, test := range map[string]struct {
+			envs []string
+			args []string
+			// public are the servers that other hosts can connect to.
+			public []string
+		}{
+			"default": {},
+			"environment variable": {
+				envs:   []string{utils.ControlPlaneListenAddrEnvVar, "0.0.0.0"},
+				public: []string{"port", "healthz-port", "metrics-port"},
+			},
+			"metrics flag": {
+				args:   []string{"--metrics-listen-address=0.0.0.0"},
+				public: []string{"metrics-port"},
+			},
 		} {
 			t.Run(service+"/"+name, func(t *testing.T) {
 				fp := ports.Reserve(t, 5)
@@ -104,16 +118,12 @@ metadata:
 					"metrics-port": fp.Port(t),
 				}
 
-				args := serviceArgs(t, fp)
+				args := append(serviceArgs(t, fp), test.args...)
 				for flag, port := range servicePorts {
 					args = append(args, "--"+flag+"="+strconv.Itoa(port))
 				}
 
-				envs := []string{"NAMESPACE", "default"}
-				if listenAll {
-					envs = append(envs, utils.ControlPlaneListenAddrEnvVar, "0.0.0.0")
-				}
-
+				envs := append([]string{"NAMESPACE", "default"}, test.envs...)
 				proc := exec.New(t, binary.EnvValue(service), args, exec.WithEnvVars(t, envs...))
 				fp.Free(t)
 				proc.Run(t, ctx)
@@ -126,7 +136,7 @@ metadata:
 				}
 
 				for flag, port := range servicePorts {
-					if listenAll {
+					if slices.Contains(test.public, flag) {
 						assert.NoError(t, dial(hostAddress, port), flag)
 					} else {
 						assert.Error(t, dial(hostAddress, port), flag)
