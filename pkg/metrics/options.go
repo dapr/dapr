@@ -57,9 +57,16 @@ type FlagOptions struct {
 
 func DefaultFlagOptions() *FlagOptions {
 	return &FlagOptions{
-		port:    defaultMetricsPort,
-		enabled: defaultMetricsEnabled,
+		port:          defaultMetricsPort,
+		listenAddress: defaultMetricsAddress,
+		enabled:       defaultMetricsEnabled,
 	}
+}
+
+// WithListenAddress sets the default of the metrics-listen-address flag.
+func (f *FlagOptions) WithListenAddress(address string) *FlagOptions {
+	f.listenAddress = address
+	return f
 }
 
 // MetricsListenAddress gets metrics listen address.
@@ -80,7 +87,7 @@ func (f *FlagOptions) AttachCmdFlags(
 	stringVar(
 		&f.listenAddress,
 		"metrics-listen-address",
-		defaultMetricsAddress,
+		f.listenAddress,
 		"The address for the metrics server")
 	boolVar(
 		&f.enabled,

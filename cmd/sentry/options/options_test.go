@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/crypto/spiffe"
 )
 
@@ -55,6 +56,40 @@ func TestCAKeyAlgorithm(t *testing.T) {
 		t.Run("invalid "+name, func(t *testing.T) {
 			opts := New([]string{"--ca-key-algorithm", name})
 			require.ErrorContains(t, opts.Validate(), "ca-key-algorithm")
+		})
+	}
+}
+
+func TestListenAddress(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env      string
+		args     []string
+		expected string
+	}{
+		"localhost by default": {
+			expected: "localhost",
+		},
+		"environment variable": {
+			env:      "0.0.0.0",
+			expected: "0.0.0.0",
+		},
+		"flags override the environment variable": {
+			env: "0.0.0.0",
+			args: []string{
+				"--listen-address=127.0.0.1",
+				"--healthz-listen-address=127.0.0.1",
+				"--metrics-listen-address=127.0.0.1",
+			},
+			expected: "127.0.0.1",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(utils.ControlPlaneListenAddrEnvVar, tc.env)
+
+			opts := New(tc.args)
+			assert.Equal(t, tc.expected, opts.ListenAddress)
+			assert.Equal(t, tc.expected, opts.HealthzListenAddress)
+			assert.Equal(t, tc.expected, opts.Metrics.ListenAddress())
 		})
 	}
 }

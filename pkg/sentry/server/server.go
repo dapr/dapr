@@ -42,6 +42,7 @@ import (
 	"github.com/dapr/dapr/pkg/sentry/server/ca"
 	"github.com/dapr/dapr/pkg/sentry/server/ca/jwt"
 	"github.com/dapr/dapr/pkg/sentry/server/validator"
+	"github.com/dapr/dapr/utils"
 	secpem "github.com/dapr/kit/crypto/pem"
 	"github.com/dapr/kit/logger"
 )
@@ -120,7 +121,7 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 
-	lis, err := net.Listen("tcp", fmt.Sprintf("%s:%d", s.listenAddress, s.port))
+	lis, err := net.Listen("tcp", utils.JoinListenAddress(s.listenAddress, s.port))
 	if err != nil {
 		return fmt.Errorf("could not listen on port %d: %w", s.port, err)
 	}

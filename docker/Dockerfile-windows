@@ -5,5 +5,8 @@ FROM ghcr.io/dapr/windows-base:$WINDOWS_VERSION
 ARG PKG_FILES
 WORKDIR /
 COPY /$PKG_FILES.exe /
+# The control plane services listen on localhost by default, which is not
+# reachable from outside of the container.
+ENV DAPR_CONTROL_PLANE_LISTEN_ADDR=0.0.0.0
 
 ENTRYPOINT [ "/setup-certificates.cmd", "&", "cmd", "/c" ]

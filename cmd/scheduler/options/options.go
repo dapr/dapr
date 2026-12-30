@@ -27,6 +27,7 @@ import (
 	"github.com/dapr/dapr/pkg/modes"
 	"github.com/dapr/dapr/pkg/security"
 	securityConsts "github.com/dapr/dapr/pkg/security/consts"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/logger"
 )
 
@@ -96,11 +97,13 @@ func New(origArgs []string) (*Options, error) {
 	fs := pflag.NewFlagSet("scheduler", pflag.ExitOnError)
 	fs.SortFlags = true
 
+	defaultListenAddress := utils.DefaultControlPlaneListenAddress()
+
 	fs.IntVar(&opts.Port, "port", 50006, "The port for the scheduler server to listen on")
 	fs.IntVar(&opts.HealthzPort, "healthz-port", 8080, "The port for the healthz server to listen on")
-	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", "", "The listening address for the healthz server")
+	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", defaultListenAddress, "The listening address for the healthz server")
 
-	fs.StringVar(&opts.ListenAddress, "listen-address", "", "The address for the Scheduler to listen on")
+	fs.StringVar(&opts.ListenAddress, "listen-address", defaultListenAddress, "The address for the Scheduler to listen on")
 	fs.StringVar(&opts.overrideBroadcastHostPort, "override-broadcast-host-port", "", "Override the address (host:port) which is broadcast by this scheduler host that daprd instances will use to connect to this scheduler. This option should only be set by the CLI when in standalone mode, or in exotic environments whereby the routable scheduler address (host:port) is different from its own understood routable address, i.e. in a layered or natted network.")
 	fs.BoolVar(&opts.TLSEnabled, "tls-enabled", false, "Should TLS be enabled for the scheduler gRPC server")
 	fs.StringVar(&opts.TrustDomain, "trust-domain", "localhost", "Trust domain for the Dapr control plane")
@@ -152,10 +155,16 @@ func New(origArgs []string) (*Options, error) {
 	opts.Logger = logger.DefaultOptions()
 	opts.Logger.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
-	opts.Metrics = metrics.DefaultFlagOptions()
+	opts.Metrics = metrics.DefaultFlagOptions().WithListenAddress(defaultListenAddress)
 	opts.Metrics.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
 	_ = fs.Parse(origArgs)
+
+	// Without its own flag, the metrics server listens on the same address as
+	// the service.
+	if !fs.Changed("metrics-listen-address") {
+		opts.Metrics.WithListenAddress(opts.ListenAddress)
+	}
 
 	if fs.Changed("trust-anchors-file") {
 		opts.TrustAnchorsFile = &opts.taFile

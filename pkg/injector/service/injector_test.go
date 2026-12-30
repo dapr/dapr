@@ -14,9 +14,15 @@ limitations under the License.
 package service
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"net"
+	"strconv"
 	"testing"
+	"time"
 
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -26,6 +32,7 @@ import (
 	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dapr/dapr/pkg/healthz"
+	"github.com/dapr/dapr/utils"
 )
 
 func TestConfigCorrectValues(t *testing.T) {
@@ -125,6 +132,56 @@ func TestNewInjectorBadPatternConfig(t *testing.T) {
 		Healthz: healthz.New(),
 	})
 	require.Error(t, err)
+}
+
+func TestRunListenAddress(t *testing.T) {
+	hostAddress, err := utils.GetHostAddress()
+	if err != nil || net.ParseIP(hostAddress).IsLoopback() {
+		t.Skip("needs an address other than localhost")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	inj, err := NewInjector(Options{
+		Config: Config{
+			SidecarImage: "c",
+			Namespace:    "e",
+		},
+		ListenAddress: "127.0.0.1",
+		Port:          port,
+		Healthz:       healthz.New(),
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() {
+		// The certificate is not used, the test only opens connections.
+		errCh <- inj.Run(ctx, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{{}},
+		}, spiffeid.ID{}, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-errCh)
+	})
+
+	dialer := net.Dialer{Timeout: time.Second * 5}
+	dial := func(host string) error {
+		conn, derr := dialer.DialContext(t.Context(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if derr != nil {
+			return derr
+		}
+		return conn.Close()
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, dial("127.0.0.1"))
+	}, time.Second*10, time.Millisecond*10)
+	require.Error(t, dial(hostAddress))
 }
 
 func TestGetAppIDFromRequest(t *testing.T) {

@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +35,7 @@ import (
 	"github.com/dapr/dapr/pkg/operator/api/informer"
 	operatorv1pb "github.com/dapr/dapr/pkg/proto/operator/v1"
 	"github.com/dapr/dapr/pkg/security"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/concurrency"
 	"github.com/dapr/kit/logger"
 )
@@ -72,7 +72,7 @@ type apiServer struct {
 	podReader     client.Reader
 	podAPIReader  client.Reader
 	sec           security.Provider
-	port          string
+	port          int
 	listenAddress string
 
 	compInformer       informer.Interface[componentsapi.Component]
@@ -123,7 +123,7 @@ func NewAPIServer(opts Options) Server {
 			Cache: opts.Cache,
 		}),
 		sec:           opts.Security,
-		port:          strconv.Itoa(opts.Port),
+		port:          opts.Port,
 		listenAddress: opts.ListenAddress,
 		readyCh:       make(chan struct{}),
 	}
@@ -135,7 +135,7 @@ func (a *apiServer) Run(ctx context.Context) error {
 		return errors.New("api server already running")
 	}
 
-	log.Infof("Starting gRPC server on %s:%s", a.listenAddress, a.port)
+	log.Infof("Starting gRPC server on %s", utils.JoinListenAddress(a.listenAddress, a.port))
 
 	sec, err := a.sec.Handler(ctx)
 	if err != nil {
@@ -145,7 +145,7 @@ func (a *apiServer) Run(ctx context.Context) error {
 	s := grpc.NewServer(sec.GRPCServerOptionMTLS())
 	operatorv1pb.RegisterOperatorServer(s, a)
 
-	lis, err := net.Listen("tcp", fmt.Sprintf("%s:%s", a.listenAddress, a.port))
+	lis, err := net.Listen("tcp", utils.JoinListenAddress(a.listenAddress, a.port))
 	if err != nil {
 		return fmt.Errorf("error starting tcp listener: %w", err)
 	}

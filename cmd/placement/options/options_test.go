@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/dapr/pkg/placement/peers"
+	"github.com/dapr/dapr/utils"
 )
 
 func TestAppFlag(t *testing.T) {
@@ -137,4 +138,52 @@ func TestValidateFlags(t *testing.T) {
 			require.Contains(t, err.Error(), "invalid value for "+tt.arg)
 		})
 	}
+}
+
+func TestListenAddress(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env      string
+		args     []string
+		expected string
+	}{
+		"localhost by default": {
+			expected: "localhost",
+		},
+		"environment variable": {
+			env:      "0.0.0.0",
+			expected: "0.0.0.0",
+		},
+		"flags override the environment variable": {
+			env: "0.0.0.0",
+			args: []string{
+				"--listen-address=127.0.0.1",
+				"--healthz-listen-address=127.0.0.1",
+				"--metrics-listen-address=127.0.0.1",
+			},
+			expected: "127.0.0.1",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(utils.ControlPlaneListenAddrEnvVar, tc.env)
+
+			opts, err := New(tc.args)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, opts.PlacementListenAddress)
+			assert.Equal(t, tc.expected, opts.HealthzListenAddress)
+			assert.Equal(t, tc.expected, opts.Metrics.ListenAddress())
+		})
+	}
+}
+
+func TestMetricsListenAddress(t *testing.T) {
+	t.Setenv(utils.ControlPlaneListenAddrEnvVar, "0.0.0.0")
+
+	opts, err := New([]string{"--listen-address=127.0.0.1"})
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1", opts.Metrics.ListenAddress())
+
+	opts, err = New([]string{"--listen-address=127.0.0.1", "--metrics-listen-address=0.0.0.0"})
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1", opts.PlacementListenAddress)
+	assert.Equal(t, "0.0.0.0", opts.Metrics.ListenAddress())
 }

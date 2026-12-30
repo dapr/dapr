@@ -26,6 +26,7 @@ import (
 	"github.com/dapr/dapr/pkg/modes"
 	"github.com/dapr/dapr/pkg/sentry/config"
 	"github.com/dapr/dapr/pkg/sentry/server/ca/bundle"
+	"github.com/dapr/dapr/utils"
 	"github.com/dapr/kit/crypto/spiffe"
 	"github.com/dapr/kit/logger"
 )
@@ -124,6 +125,8 @@ func New(origArgs []string) *Options {
 	fs := pflag.NewFlagSet("sentry", pflag.ExitOnError)
 	fs.SortFlags = true
 
+	defaultListenAddress := utils.DefaultControlPlaneListenAddress()
+
 	fs.StringVar(&opts.ConfigName, "config", defaultDaprSystemConfigName, "Path to config file, or name of a configuration object")
 	fs.StringVar(&opts.IssuerCredentialsPath, "issuer-credentials", defaultCredentialsPath, "Path to the credentials directory holding the issuer data")
 	fs.StringVar(&opts.X509.RootCAFilename, "issuer-ca-filename", config.DefaultRootCertFilename, "Certificate Authority certificate filename")
@@ -132,9 +135,9 @@ func New(origArgs []string) *Options {
 	fs.StringVar(&opts.TrustDomain, "trust-domain", "localhost", "The CA trust domain")
 	fs.StringVar(&opts.caKeyAlgorithm, "ca-key-algorithm", spiffe.DefaultKeyAlgorithm.String(), "Algorithm of the root and issuer keys generated when no CA exists yet: 'ed25519', 'ecdsa-p256', 'ecdsa-p384', 'rsa-2048', 'rsa-3072', 'rsa-4096', 'mldsa65' or 'mldsa87'. The ML-DSA (post-quantum) values need every Dapr sidecar and control plane service to be built with Go 1.27 or later. Has no effect on an existing CA")
 	fs.IntVar(&opts.Port, "port", config.DefaultPort, "The port for the sentry server to listen on")
-	fs.StringVar(&opts.ListenAddress, "listen-address", "", "The listen address for the sentry server")
+	fs.StringVar(&opts.ListenAddress, "listen-address", defaultListenAddress, "The listen address for the sentry server")
 	fs.IntVar(&opts.HealthzPort, "healthz-port", 8080, "The port for the healthz server to listen on")
-	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", "", "The listening address for the healthz server")
+	fs.StringVar(&opts.HealthzListenAddress, "healthz-listen-address", defaultListenAddress, "The listening address for the healthz server")
 	fs.StringVar(&opts.Mode, "mode", string(modes.StandaloneMode), "Runtime mode for Dapr Sentry")
 	fs.BoolVar(&opts.JWT.Enabled, "jwt-enabled", false, "Enable JWT token issuance by Sentry")
 	fs.StringVar(&opts.JWT.SigningKeyFilename, "jwt-key-filename", config.DefaultJWTSigningKeyFilename, "JWT signing key filename")
@@ -162,7 +165,7 @@ func New(origArgs []string) *Options {
 	opts.Logger = logger.DefaultOptions()
 	opts.Logger.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
-	opts.Metrics = metrics.DefaultFlagOptions()
+	opts.Metrics = metrics.DefaultFlagOptions().WithListenAddress(defaultListenAddress)
 	opts.Metrics.AttachCmdFlags(fs.StringVar, fs.BoolVar)
 
 	// Ignore errors; flagset is set for ExitOnError

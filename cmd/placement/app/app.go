@@ -55,7 +55,7 @@ func Run() {
 		Namespace:     metrics.DefaultMetricNamespace,
 		Port:          opts.Metrics.Port(),
 		Healthz:       healthz,
-		ListenAddress: opts.PlacementListenAddress,
+		ListenAddress: opts.Metrics.ListenAddress(),
 	})
 
 	if e := monitoring.InitMetrics(); e != nil {

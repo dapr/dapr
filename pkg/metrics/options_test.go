@@ -49,4 +49,18 @@ func TestOptions(t *testing.T) {
 		assert.True(t, metricsPortAsserted)
 		assert.True(t, metricsEnabledAsserted)
 	})
+
+	t.Run("metrics-listen-address flag", func(t *testing.T) {
+		for expected, o := range map[string]*FlagOptions{
+			"0.0.0.0":   DefaultFlagOptions(),
+			"localhost": DefaultFlagOptions().WithListenAddress("localhost"),
+		} {
+			o.AttachCmdFlags(func(p *string, name string, value string, usage string) {
+				if name == "metrics-listen-address" {
+					assert.Equal(t, expected, value)
+				}
+			}, func(p *bool, name string, value bool, usage string) {})
+			assert.Equal(t, expected, o.ListenAddress())
+		}
+	})
 }
