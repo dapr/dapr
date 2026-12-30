@@ -160,6 +160,12 @@ func New(origArgs []string) (*Options, error) {
 
 	_ = fs.Parse(origArgs)
 
+	// Without its own flag, the metrics server listens on the same address as
+	// the service.
+	if !fs.Changed("metrics-listen-address") {
+		opts.Metrics.WithListenAddress(opts.ListenAddress)
+	}
+
 	if fs.Changed("trust-anchors-file") {
 		opts.TrustAnchorsFile = &opts.taFile
 	}

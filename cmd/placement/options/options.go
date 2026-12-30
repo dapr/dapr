@@ -149,6 +149,12 @@ func New(origArgs []string) (*Options, error) {
 	// Ignore errors; flagset is set for ExitOnError
 	_ = fs.Parse(args)
 
+	// Without its own flag, the metrics server listens on the same address as
+	// the service.
+	if !fs.Changed("metrics-listen-address") {
+		opts.Metrics.WithListenAddress(opts.PlacementListenAddress)
+	}
+
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}

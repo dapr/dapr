@@ -174,3 +174,16 @@ func TestListenAddress(t *testing.T) {
 		})
 	}
 }
+
+func TestMetricsListenAddress(t *testing.T) {
+	t.Setenv(utils.ControlPlaneListenAddrEnvVar, "0.0.0.0")
+
+	opts, err := New([]string{"--listen-address=127.0.0.1"})
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1", opts.Metrics.ListenAddress())
+
+	opts, err = New([]string{"--listen-address=127.0.0.1", "--metrics-listen-address=0.0.0.0"})
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1", opts.PlacementListenAddress)
+	assert.Equal(t, "0.0.0.0", opts.Metrics.ListenAddress())
+}
