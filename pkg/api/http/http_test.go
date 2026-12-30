@@ -483,6 +483,16 @@ func TestBulkPubSubEndpoints(t *testing.T) {
 		}
 	})
 
+	t.Run("Bulk Publish preserves large JSON integer precision - 204", func(t *testing.T) {
+		apiPath := apiVersionV1 + "/publish/bulk/metadatapubsub/topic?metadata.rawPayload=true"
+		body := []byte(`[{"entryId":"0","contentType":"application/json","event":{"pulseCount":9007199254740993}}]`)
+		capturedEntries = nil
+		resp := fakeServer(t).DoRequest("POST", apiPath, body, nil)
+		assert.Equal(t, 204, resp.StatusCode)
+		require.Len(t, capturedEntries, 1)
+		assert.Contains(t, string(capturedEntries[0].Event), "9007199254740993")
+	})
+
 	t.Run("Bulk Publish multi path successfully - 204", func(t *testing.T) {
 		apiPath := apiVersionV1alpha1 + "/publish/bulk/pubsubname/A/B/C"
 		testMethods := []string{"POST", "PUT"}
