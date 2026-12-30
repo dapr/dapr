@@ -1271,7 +1271,9 @@ func (a *api) onBulkPublish(w nethttp.ResponseWriter, r *nethttp.Request) {
 	span := diagUtils.SpanFromContext(r.Context())
 
 	incomingEntries := make([]bulkPublishMessageEntry, 0)
-	err := json.NewDecoder(r.Body).Decode(&incomingEntries)
+	dec := json.NewDecoder(r.Body)
+	dec.UseNumber()
+	err := dec.Decode(&incomingEntries)
 	if err != nil {
 		nerr := apierrors.PubSub(pubsubName).WithAppError(
 			a.universal.AppID(), nil,
