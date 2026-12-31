@@ -262,7 +262,22 @@ func isOperationAllowedByAccessControlPolicy(spiffeID *spiffe.Parsed, inputOpera
 // operationAction returns the action of the rule in appPolicy that matches
 // operation, or action if no rule matches.
 func operationAction(appPolicy config.AccessControlListPolicySpec, operation string, httpVerb commonv1pb.HTTPExtension_Verb, isHTTP bool, action string) string {
-	operationPolicy := appPolicy.AppOperationActions.Search(operation)
+	operationPolicy := appPolicy.AppOperationActions.SearchWithPredicate(operation, func(rule *config.AccessControlListOperationAction) bool {
+		// Non-HTTP (gRPC) rules apply regardless of verbs, and a NONE verb
+		// preserves the previous behaviour below, where a matched rule
+		// resolves to the app default action.
+		if !isHTTP || httpVerb == commonv1pb.HTTPExtension_NONE {
+			return true
+		}
+		// An HTTP rule applies only when it covers the request verb, by
+		// name or through "*". A rule with an empty VerbAction therefore
+		// does not shadow a broader rule or the default action.
+		if _, found := rule.VerbAction[httpVerb.String()]; found {
+			return true
+		}
+		_, found := rule.VerbAction["*"]
+		return found
+	})
 
 	if operationPolicy != nil {
 		// Operation prefix and postfix match. Now check the operation specific policy

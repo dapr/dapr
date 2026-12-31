@@ -19,6 +19,116 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestTrieSearchWithPredicate(t *testing.T) {
+	type verbRule struct {
+		op     string
+		action string
+		verbs  []string
+	}
+
+	build := func(rules []verbRule) *Trie {
+		trie := NewTrie()
+		for _, rule := range rules {
+			verbAction := make(map[string]string, len(rule.verbs))
+			for _, verb := range rule.verbs {
+				verbAction[verb] = rule.action
+			}
+			trie.PutOperationAction(rule.op, &AccessControlListOperationAction{
+				OperationAction: rule.action,
+				VerbAction:      verbAction,
+			})
+		}
+		return trie
+	}
+	appliesTo := func(verb string) func(*AccessControlListOperationAction) bool {
+		return func(action *AccessControlListOperationAction) bool {
+			if _, found := action.VerbAction[verb]; found {
+				return true
+			}
+			_, found := action.VerbAction["*"]
+			return found
+		}
+	}
+
+	type testCase struct {
+		name      string
+		rules     []verbRule
+		operation string
+		verb      string
+		want      string
+	}
+
+	var cases []testCase
+	for _, broad := range []string{"/a", "/a/**", "/a/*"} {
+		for _, broadFirst := range []bool{true, false} {
+			rules := []verbRule{
+				{op: "/a/b", action: AllowAccess, verbs: []string{"GET"}},
+				{op: broad, action: DenyAccess, verbs: []string{"*"}},
+			}
+			order := "exact first"
+			if broadFirst {
+				rules[0], rules[1] = rules[1], rules[0]
+				order = "broad first"
+			}
+			cases = append(cases,
+				testCase{name: "broad deny " + broad + " " + order + " POST", rules: rules, operation: "/a/b", verb: "POST", want: DenyAccess},
+				testCase{name: "broad deny " + broad + " " + order + " GET", rules: rules, operation: "/a/b", verb: "GET", want: AllowAccess},
+			)
+		}
+	}
+
+	cases = append(cases,
+		testCase{name: "exact deny GET broad allow POST exact first POST", operation: "/a/b", verb: "POST", want: AllowAccess, rules: []verbRule{{op: "/a/b", action: DenyAccess, verbs: []string{"GET"}}, {op: "/a/**", action: AllowAccess, verbs: []string{"POST"}}}},
+		testCase{name: "exact deny GET broad allow POST broad first POST", operation: "/a/b", verb: "POST", want: AllowAccess, rules: []verbRule{{op: "/a/**", action: AllowAccess, verbs: []string{"POST"}}, {op: "/a/b", action: DenyAccess, verbs: []string{"GET"}}}},
+		testCase{name: "star exact allow broad deny POST", operation: "/a/b", verb: "POST", want: AllowAccess, rules: []verbRule{{op: "/a/**", action: DenyAccess, verbs: []string{"*"}}, {op: "/a/b", action: AllowAccess, verbs: []string{"*"}}}},
+		testCase{name: "broader allow applies to verb exact deny omits", operation: "/a/b", verb: "POST", want: AllowAccess, rules: []verbRule{{op: "/a/b", action: DenyAccess, verbs: []string{"GET"}}, {op: "/a", action: AllowAccess, verbs: []string{"*"}}}},
+		testCase{name: "empty VerbAction exact does not shadow broad deny", operation: "/a/b", verb: "GET", want: DenyAccess, rules: []verbRule{{op: "/a/b", action: AllowAccess}, {op: "/a", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "empty VerbAction exact alone matches nothing", operation: "/a/b", verb: "GET", want: "", rules: []verbRule{{op: "/a/b", action: AllowAccess}}},
+		testCase{name: "inapplicable wildcard skipped for next sibling POST", operation: "/a/b", verb: "POST", want: DenyAccess, rules: []verbRule{{op: "/a/*", action: AllowAccess, verbs: []string{"GET"}}, {op: "/a/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "applicable wildcard first wins GET", operation: "/a/b", verb: "GET", want: AllowAccess, rules: []verbRule{{op: "/a/*", action: AllowAccess, verbs: []string{"GET"}}, {op: "/a/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "applicable broad deny first is not reranked GET", operation: "/a/b", verb: "GET", want: DenyAccess, rules: []verbRule{{op: "/a/**", action: DenyAccess, verbs: []string{"*"}}, {op: "/a/*", action: AllowAccess, verbs: []string{"GET"}}}},
+		testCase{name: "inapplicable parent explores descendant POST", operation: "/a/b", verb: "POST", want: DenyAccess, rules: []verbRule{{op: "/a", action: AllowAccess, verbs: []string{"GET"}}, {op: "/a/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "applicable parent wins over descendant GET", operation: "/a/b", verb: "GET", want: AllowAccess, rules: []verbRule{{op: "/a", action: AllowAccess, verbs: []string{"GET"}}, {op: "/a/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "backtracks past inapplicable partial branch POST", operation: "/ax/b", verb: "POST", want: DenyAccess, rules: []verbRule{{op: "/a*/b", action: AllowAccess, verbs: []string{"GET"}}, {op: "/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "partial branch exact verb GET", operation: "/ax/b", verb: "GET", want: AllowAccess, rules: []verbRule{{op: "/a*/b", action: AllowAccess, verbs: []string{"GET"}}, {op: "/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "backtracks past dead-end branch", operation: "/ax/b", verb: "POST", want: DenyAccess, rules: []verbRule{{op: "/a*/x", action: AllowAccess, verbs: []string{"*"}}, {op: "/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "inapplicable single-stage child skipped for parent POST", operation: "/a", verb: "POST", want: DenyAccess, rules: []verbRule{{op: "/a/*", action: AllowAccess, verbs: []string{"GET"}}, {op: "/a/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "applicable single-stage child for parent GET", operation: "/a", verb: "GET", want: AllowAccess, rules: []verbRule{{op: "/a/*", action: AllowAccess, verbs: []string{"GET"}}, {op: "/a/**", action: DenyAccess, verbs: []string{"*"}}}},
+		testCase{name: "no applicable rule returns nil", operation: "/a/b", verb: "POST", want: "", rules: []verbRule{{op: "/a/b", action: AllowAccess, verbs: []string{"GET"}}, {op: "/a/**", action: DenyAccess, verbs: []string{"GET"}}}},
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := build(tc.rules).SearchWithPredicate(tc.operation, appliesTo(tc.verb))
+			if tc.want == "" {
+				assert.Nil(t, got)
+				return
+			}
+			if assert.NotNil(t, got) {
+				assert.Equal(t, tc.want, got.OperationAction)
+			}
+		})
+	}
+
+	t.Run("Search and nil predicate consider every rule applicable", func(t *testing.T) {
+		trie := build([]verbRule{
+			{op: "/a/**", action: DenyAccess, verbs: []string{"*"}},
+			{op: "/a/b", action: AllowAccess, verbs: []string{"GET"}},
+		})
+		assert.Equal(t, AllowAccess, trie.Search("/a/b").OperationAction)
+		assert.Equal(t, AllowAccess, trie.SearchWithPredicate("/a/b", nil).OperationAction)
+	})
+
+	t.Run("predicate is never called with nil data", func(t *testing.T) {
+		trie := build([]verbRule{{op: "/a/b", action: AllowAccess, verbs: []string{"GET"}}})
+		got := trie.SearchWithPredicate("/a/b", func(action *AccessControlListOperationAction) bool {
+			assert.NotNil(t, action)
+			return action != nil && len(action.VerbAction) > 0 && appliesTo("POST")(action)
+		})
+		assert.Nil(t, got)
+	})
+}
+
 func TestWildcardMatch(t *testing.T) {
 	t.Run("test wildcard in suffix", func(t *testing.T) {
 		assert.True(t, isMatch("/ABC", "/A*"))
