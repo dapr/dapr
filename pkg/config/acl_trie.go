@@ -47,7 +47,7 @@ func newTrieNode(char string, data *AccessControlListOperationAction) *trieNode 
 	return node
 }
 
-// Search returns the action for operation, considering every rule to
+// Search returns the action for operation, considering every rule
 // applicable. It is SearchWithPredicate with an always-true predicate.
 func (trie *Trie) Search(operation string) *AccessControlListOperationAction {
 	return trie.SearchWithPredicate(operation, func(*AccessControlListOperationAction) bool {
