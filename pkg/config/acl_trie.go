@@ -124,6 +124,15 @@ func findNodeWithWildcard(char string, nodes []*trieNode, isEnd bool) *trieNode 
 		return nil
 	}
 
+	// An exact rule is more specific than a wildcard rule, so it must win
+	// regardless of insertion order. Otherwise a wildcard allow inserted
+	// first would shadow an exact deny for the same operation.
+	for _, node := range nodes {
+		if node.Char == char && node.Data != nil {
+			return node
+		}
+	}
+
 	for _, node := range nodes {
 		if node.Char == char {
 			return node
