@@ -635,6 +635,7 @@ func Test_isOperationAllowedByAccessControlPolicyVerbLimitedExactRule(t *testing
 
 	type testCase struct {
 		name         string
+		operation    string
 		globalAction string
 		appAction    string
 		isHTTP       bool
@@ -708,6 +709,13 @@ func Test_isOperationAllowedByAccessControlPolicyVerbLimitedExactRule(t *testing
 		testCase{name: "grpc exact allow GET broad deny broad first allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: false, verb: common.HTTPExtension_NONE, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/**"), rule(config.AllowAccess, "/a/b", "GET")}},
 		testCase{name: "grpc exact deny GET broad allow broad first denied", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: false, verb: common.HTTPExtension_NONE, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a/**"), rule(config.DenyAccess, "/a/b", "GET")}},
 		testCase{name: "grpc empty verb exact allow broad deny allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: false, verb: common.HTTPExtension_NONE, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/**"), rule(config.AllowAccess, "/a/b")}},
+		// A literal * in the request path is not an exact rule: it resolves
+		// through the ordered wildcard walk.
+		testCase{name: "literal asterisk broad deny first denied", operation: "/a/*", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: false, operations: []config.AppOperation{rule(config.DenyAccess, "/a/**", "*"), rule(config.AllowAccess, "/a/*", "*")}},
+		testCase{name: "literal asterisk single-stage allow first allowed", operation: "/a/*", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.AllowAccess, "/a/*", "*"), rule(config.DenyAccess, "/a/**", "*")}},
+		// A branch that simply dead-ends preserves the previous greedy
+		// walk and therefore the default action.
+		testCase{name: "dead-end branch default deny preserved", operation: "/admin/settings", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.DenyAccess, "/admin/users", "*"), rule(config.AllowAccess, "/**", "*")}},
 	)
 
 	for _, tc := range cases {
@@ -725,7 +733,11 @@ func Test_isOperationAllowedByAccessControlPolicyVerbLimitedExactRule(t *testing
 			}, tc.isHTTP)
 			require.NoError(t, err)
 
-			allowed, _ := isOperationAllowedByAccessControlPolicy(spiffeID, "/a/b", tc.verb, tc.isHTTP, acl)
+			operation := tc.operation
+			if operation == "" {
+				operation = "/a/b"
+			}
+			allowed, _ := isOperationAllowedByAccessControlPolicy(spiffeID, operation, tc.verb, tc.isHTTP, acl)
 			assert.Equal(t, tc.allowed, allowed)
 		})
 	}
