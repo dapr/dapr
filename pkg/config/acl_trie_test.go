@@ -35,3 +35,46 @@ func TestWildcardMatch(t *testing.T) {
 		assert.True(t, isMatch("/ABC.a", "/AB*.a"))
 	})
 }
+
+func TestTrieSearchExactRuleWinsOverWildcard(t *testing.T) {
+	allow := &AccessControlListOperationAction{
+		OperationName:   "/*",
+		OperationAction: AllowAccess,
+	}
+	deny := &AccessControlListOperationAction{
+		OperationName:   "/admin",
+		OperationAction: DenyAccess,
+	}
+
+	t.Run("wildcard inserted before exact", func(t *testing.T) {
+		trie := NewTrie()
+		trie.PutOperationAction("/*", allow)
+		trie.PutOperationAction("/admin", deny)
+
+		result := trie.Search("/admin")
+		if assert.NotNil(t, result) {
+			assert.Equal(t, DenyAccess, result.OperationAction)
+		}
+	})
+
+	t.Run("exact inserted before wildcard", func(t *testing.T) {
+		trie := NewTrie()
+		trie.PutOperationAction("/admin", deny)
+		trie.PutOperationAction("/*", allow)
+
+		result := trie.Search("/admin")
+		if assert.NotNil(t, result) {
+			assert.Equal(t, DenyAccess, result.OperationAction)
+		}
+	})
+
+	t.Run("wildcard only still matches", func(t *testing.T) {
+		trie := NewTrie()
+		trie.PutOperationAction("/*", allow)
+
+		result := trie.Search("/other")
+		if assert.NotNil(t, result) {
+			assert.Equal(t, AllowAccess, result.OperationAction)
+		}
+	})
+}
