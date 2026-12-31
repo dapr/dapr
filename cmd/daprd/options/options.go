@@ -312,6 +312,14 @@ func New(origArgs []string) (*Options, error) {
 		return nil, fmt.Errorf("invalid value for 'actors-placement-startup-timeout' option: must be positive, got %s", opts.ActorsPlacementStartupTimeout)
 	}
 
+	if opts.HotReloadReconcileInterval < 0 {
+		return nil, fmt.Errorf("invalid value for 'hot-reload-reconcile-interval' option: must not be negative, got %s", opts.HotReloadReconcileInterval)
+	}
+
+	if opts.DaprBlockShutdownDuration != nil && *opts.DaprBlockShutdownDuration < 0 {
+		return nil, fmt.Errorf("invalid value for 'dapr-block-shutdown-duration' option: must not be negative, got %s", *opts.DaprBlockShutdownDuration)
+	}
+
 	return &opts, nil
 }
 
