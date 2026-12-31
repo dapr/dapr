@@ -78,3 +78,120 @@ func TestTrieSearchExactRuleWinsOverWildcard(t *testing.T) {
 		}
 	})
 }
+
+// TestTrieSearchExactTerminal pins down the interaction between an exact
+// rule for the complete operation and the (otherwise unchanged) wildcard
+// walk. A terminal exact rule wins regardless of insertion order; where
+// there is no terminal exact rule, the master wildcard semantics are
+// preserved, including the residual parent-versus-/** specificity.
+func TestTrieSearchExactTerminal(t *testing.T) {
+	type rule struct {
+		operation string
+		allow     bool
+	}
+
+	tests := []struct {
+		name      string
+		rules     []rule
+		operation string
+		allow     bool
+	}{
+		{
+			name:      "nested exact allow beats multi-stage wildcard deny, exact inserted first",
+			rules:     []rule{{"/a/b", true}, {"/a/**", false}},
+			operation: "/a/b",
+			allow:     true,
+		},
+		{
+			name:      "nested exact allow beats multi-stage wildcard deny, wildcard inserted first",
+			rules:     []rule{{"/a/**", false}, {"/a/b", true}},
+			operation: "/a/b",
+			allow:     true,
+		},
+		{
+			name:      "nested exact deny beats multi-stage wildcard allow, exact inserted first",
+			rules:     []rule{{"/a/b", false}, {"/a/**", true}},
+			operation: "/a/b",
+			allow:     false,
+		},
+		{
+			name:      "nested exact deny beats multi-stage wildcard allow, wildcard inserted first",
+			rules:     []rule{{"/a/**", true}, {"/a/b", false}},
+			operation: "/a/b",
+			allow:     false,
+		},
+		{
+			name:      "parent allow does not stop walk to nested exact deny",
+			rules:     []rule{{"/a", true}, {"/a/b", false}},
+			operation: "/a/b",
+			allow:     false,
+		},
+		{
+			name:      "parent deny does not stop walk to nested exact allow",
+			rules:     []rule{{"/a", false}, {"/a/b", true}},
+			operation: "/a/b",
+			allow:     true,
+		},
+		{
+			name:      "parent allow is not an exact rule for a descendant and multi-stage wildcard deny wins",
+			rules:     []rule{{"/**", false}, {"/public", true}},
+			operation: "/public/secret",
+			allow:     false,
+		},
+		{
+			name:      "multi-stage wildcard deny wins over single-stage wildcard allow for the parent itself",
+			rules:     []rule{{"/a/**", false}, {"/a/*", true}},
+			operation: "/a",
+			allow:     false,
+		},
+		{
+			name:      "exact allow beats partial wildcard deny, pattern inserted first",
+			rules:     []rule{{"/adm*", false}, {"/admin", true}},
+			operation: "/admin",
+			allow:     true,
+		},
+		{
+			name:      "exact allow beats partial wildcard deny, exact inserted first",
+			rules:     []rule{{"/admin", true}, {"/adm*", false}},
+			operation: "/admin",
+			allow:     true,
+		},
+		{
+			name:      "wildcard only: single-stage wildcard intermediate does not beat multi-stage wildcard deny",
+			rules:     []rule{{"/a/*/c", true}, {"/a/**", false}},
+			operation: "/a/b/c",
+			allow:     false,
+		},
+		{
+			name:      "parent only rule applies to a descendant",
+			rules:     []rule{{"/a", true}},
+			operation: "/a/b/c",
+			allow:     true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			trie := NewTrie()
+			for _, r := range test.rules {
+				action := DenyAccess
+				if r.allow {
+					action = AllowAccess
+				}
+				trie.PutOperationAction(r.operation, &AccessControlListOperationAction{
+					OperationName:   r.operation,
+					OperationAction: action,
+				})
+			}
+
+			result := trie.Search(test.operation)
+			if assert.NotNil(t, result) {
+				want := DenyAccess
+				if test.allow {
+					want = AllowAccess
+				}
+				assert.Equal(t, want, result.OperationAction)
+			}
+		})
+	}
+}
