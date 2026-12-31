@@ -31,10 +31,11 @@ import (
 )
 
 // InflightCacheTTL keeps the cached outcome of a finished activity around for
-// this long so cron retries that arrive after the owner has finished (or are
-// still in flight when the owner finishes) become followers and ack SUCCESS
+// up to this long so cron retries that arrive after the owner has finished (or
+// are still in flight when the owner finishes) become followers and ack SUCCESS
 // without dispatching a duplicate WorkItem to the SDK. The orchestrator refuses
-// a reminder-borne result of an unsaved generation for this long too.
+// a reminder-borne result of an unsaved turn until this long plus
+// common.SchedulingDurableWindow after the result's timestamp.
 const InflightCacheTTL = common.DefaultInflightCacheTTL
 
 // execution is one activity execution in flight: the WorkItem handed to the
@@ -58,6 +59,9 @@ type execution struct {
 	// workflow, or with the error that stopped the publish. The backend can
 	// wait for it before it answers the worker.
 	durable *todo.Durable
+	// inReminder is set once the result went into an activity-result
+	// reminder.
+	inReminder bool
 
 	// start anchors the execution-duration metric; set once the engine has
 	// accepted the WorkItem.
@@ -84,6 +88,13 @@ func (f *factory) settle(key string, call *inflight.Call, err error) {
 // the same outcome.
 func (f *factory) settleExecution(ex *execution, err error) {
 	f.settle(ex.key, ex.call, err)
+	if ex.inReminder {
+		// The parent workflow drops a refused reminder by the age of its
+		// result, however long the publish took. End the cache by that age
+		// too, or a turn that runs again after the drop still follows it.
+		age := time.Since(ex.wi.Result.GetTimestamp().AsTime())
+		f.inflight.ReleaseAfter(ex.key, ex.call, common.InflightCacheTTL()-age)
+	}
 	ex.durable.Settle(err)
 }
 

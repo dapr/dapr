@@ -33,7 +33,8 @@ import (
 // period re-checks). It MUST stay below the activity inflight cache TTL
 // (60s): a parked call that proceeds just after the execution completes
 // must land inside the cached-outcome window and become a follower, never a
-// fresh execution.
+// fresh execution. The exception is a result that took over 30s to reach a
+// reminder, as its cache ends early.
 const redispatchCallTimeout = 30 * time.Second
 
 // redispatchCallBound is the bound a janitor re-dispatch pass gets. A call
