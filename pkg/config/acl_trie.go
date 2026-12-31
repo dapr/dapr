@@ -165,7 +165,7 @@ func resolveSegment(node *trieNode, operation string, applies func(*AccessContro
 func searchSingleStageChild(node *trieNode, applies func(*AccessControlListOperationAction) bool) (*AccessControlListOperationAction, bool) {
 	skipped := false
 	for _, subNode := range node.SubNodes {
-		if subNode.Char != SingleStageWildcard && subNode.Char != MultiStageWildcard {
+		if !subNode.matchesSegment(SingleStageWildcard, true) {
 			continue
 		}
 		if subNode.Data == nil {
