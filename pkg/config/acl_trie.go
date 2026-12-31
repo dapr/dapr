@@ -49,8 +49,13 @@ func newTrieNode(char string, data *AccessControlListOperationAction) *trieNode 
 
 func (trie *Trie) Search(operation string) *AccessControlListOperationAction {
 	node := trie.root
-
 	operationParts := strings.Split(operation, Separation)
+
+	// An exact rule for the complete operation wins over any wildcard
+	// rule, regardless of the order in which the rules were inserted.
+	if action := trie.findExact(operationParts); action != nil {
+		return action
+	}
 
 	length := len(operationParts)
 	for index, char := range operationParts {
@@ -77,6 +82,25 @@ func (trie *Trie) Search(operation string) *AccessControlListOperationAction {
 		}
 	}
 	return nil
+}
+
+// findExact walks the literal segments of the complete operation and
+// returns the action only when the terminal node carries one. An
+// intermediate node never stops the walk, whether or not it carries an
+// action for a parent operation, so a nested exact rule is still found
+// beneath a parent rule or a nil-Data intermediate.
+func (trie *Trie) findExact(operationParts []string) *AccessControlListOperationAction {
+	node := trie.root
+	for index, char := range operationParts {
+		if index == 0 {
+			continue
+		}
+		node = findNode(Separation+char, node.SubNodes)
+		if node == nil {
+			return nil
+		}
+	}
+	return node.Data
 }
 
 func (node *trieNode) findSubNode(target string, isEnd bool) *trieNode {
@@ -122,15 +146,6 @@ func (trie *Trie) PutOperationAction(operation string, data *AccessControlListOp
 func findNodeWithWildcard(char string, nodes []*trieNode, isEnd bool) *trieNode {
 	if nil == nodes || len(nodes) < 1 {
 		return nil
-	}
-
-	// An exact rule is more specific than a wildcard rule, so it must win
-	// regardless of insertion order. Otherwise a wildcard allow inserted
-	// first would shadow an exact deny for the same operation.
-	for _, node := range nodes {
-		if node.Char == char && node.Data != nil {
-			return node
-		}
 	}
 
 	for _, node := range nodes {
