@@ -102,8 +102,17 @@ func (trie *Trie) findExact(operation string) *AccessControlListOperationAction 
 // because the predicate rejected it, which is the only circumstance in
 // which the caller may continue with the next sibling.
 func findNodeWithWildcard(node *trieNode, operation string, applies func(*AccessControlListOperationAction) bool) (*AccessControlListOperationAction, bool) {
+	operationSegment := operation
+	isEnd := true
+	if index := strings.Index(operation[1:], Separation); index != -1 {
+		operationSegment = operation[:index+1]
+		isEnd = false
+	}
 	skipped := false
 	for _, subNode := range node.SubNodes {
+		if !subNode.matchesSegment(operationSegment, isEnd) {
+			continue
+		}
 		action, branchSkipped := resolveSegment(subNode, operation, applies)
 		if action != nil {
 			return action, skipped
@@ -130,7 +139,7 @@ func resolveSegment(node *trieNode, operation string, applies func(*AccessContro
 		operationSegment = operation[:index+1]
 		isEnd = false
 	}
-	if !node.matchesSegment(operationSegment) {
+	if !node.matchesSegment(operationSegment, isEnd) {
 		return nil, false
 	}
 	if node.Data != nil && applies(node.Data) {
@@ -156,7 +165,7 @@ func resolveSegment(node *trieNode, operation string, applies func(*AccessContro
 func searchSingleStageChild(node *trieNode, applies func(*AccessControlListOperationAction) bool) (*AccessControlListOperationAction, bool) {
 	skipped := false
 	for _, subNode := range node.SubNodes {
-		if subNode.Char != SingleStageWildcard {
+		if subNode.Char != SingleStageWildcard && subNode.Char != MultiStageWildcard {
 			continue
 		}
 		if subNode.Data == nil {
@@ -173,8 +182,14 @@ func searchSingleStageChild(node *trieNode, applies func(*AccessControlListOpera
 // matchesSegment reports whether the node's segment matches the request
 // segment, either literally or as a wildcard pattern segment such as
 // "/v1/*" or "/**".
-func (node *trieNode) matchesSegment(operationSegment string) bool {
-	return node.Char == operationSegment || isMatch(operationSegment, node.Char)
+func (node *trieNode) matchesSegment(operationSegment string, isEnd bool) bool {
+	if node.Char == operationSegment {
+		return true
+	}
+	if node.Char == SingleStageWildcard {
+		return isEnd
+	}
+	return isMatch(operationSegment, node.Char)
 }
 
 func (trie *Trie) PutOperationAction(operation string, data *AccessControlListOperationAction) {
