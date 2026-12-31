@@ -624,6 +624,125 @@ func Test_isOperationAllowedByAccessControlPolicy(t *testing.T) {
 	})
 }
 
+func Test_isOperationAllowedByAccessControlPolicyVerbLimitedExactRule(t *testing.T) {
+	td := spiffeid.RequireTrustDomainFromString("public")
+	spiffeID, err := spiffe.FromStrings(td, "ns1", app1)
+	require.NoError(t, err)
+
+	rule := func(action, op string, verbs ...string) config.AppOperation {
+		return config.AppOperation{Action: action, HTTPVerb: verbs, Operation: op}
+	}
+
+	type testCase struct {
+		name         string
+		operation    string
+		globalAction string
+		appAction    string
+		isHTTP       bool
+		operations   []config.AppOperation
+		verb         common.HTTPExtension_Verb
+		allowed      bool
+	}
+
+	var cases []testCase
+	// A verb-limited exact allow must not bypass a broader deny for a verb
+	// it omits, whichever rule is listed first and however broad the deny
+	// is. The listed verb still resolves through the exact rule.
+	for _, broad := range []string{"/a", "/a/**", "/a/*"} {
+		for _, broadFirst := range []bool{true, false} {
+			operations := []config.AppOperation{
+				rule(config.AllowAccess, "/a/b", "GET"),
+				rule(config.DenyAccess, broad, "*"),
+			}
+			order := "exact first"
+			if broadFirst {
+				operations[0], operations[1] = operations[1], operations[0]
+				order = "broad first"
+			}
+			cases = append(cases,
+				testCase{
+					name: "broad deny " + broad + " " + order + " POST denied", globalAction: config.AllowAccess, appAction: config.AllowAccess,
+					isHTTP: true, operations: operations, verb: common.HTTPExtension_POST, allowed: false,
+				},
+				testCase{
+					name: "broad deny " + broad + " " + order + " GET allowed", globalAction: config.AllowAccess, appAction: config.AllowAccess,
+					isHTTP: true, operations: operations, verb: common.HTTPExtension_GET, allowed: true,
+				},
+			)
+		}
+	}
+
+	cases = append(cases,
+		// An exact deny for one verb does not block a broader allow that
+		// covers another verb, in either order.
+		testCase{name: "exact deny GET broad allow POST exact first POST allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/b", "GET"), rule(config.AllowAccess, "/a/**", "POST")}},
+		testCase{name: "exact deny GET broad allow POST broad first POST allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.AllowAccess, "/a/**", "POST"), rule(config.DenyAccess, "/a/b", "GET")}},
+		testCase{name: "exact deny GET broad allow POST exact first GET denied", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.DenyAccess, "/a/b", "GET"), rule(config.AllowAccess, "/a/**", "POST")}},
+		testCase{name: "exact deny GET broad allow POST broad first GET denied", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a/**", "POST"), rule(config.DenyAccess, "/a/b", "GET")}},
+		// A "*" exact rule covers every verb and still wins over a broader
+		// deny, in either order.
+		testCase{name: "star exact allow exact first POST allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.AllowAccess, "/a/b", "*"), rule(config.DenyAccess, "/a/**", "*")}},
+		testCase{name: "star exact allow broad first POST allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/**", "*"), rule(config.AllowAccess, "/a/b", "*")}},
+		// Mirror image under a default deny: a broader allow applies to a
+		// verb the exact deny omits, in either order.
+		testCase{name: "default deny broader allow exact first POST allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/b", "GET"), rule(config.AllowAccess, "/a", "*")}},
+		testCase{name: "default deny broader allow broad first POST allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.AllowAccess, "/a", "*"), rule(config.DenyAccess, "/a/b", "GET")}},
+		testCase{name: "default deny broader allow exact first GET denied", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.DenyAccess, "/a/b", "GET"), rule(config.AllowAccess, "/a", "*")}},
+		testCase{name: "default deny broader allow broad first GET denied", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a", "*"), rule(config.DenyAccess, "/a/b", "GET")}},
+		// Applicable broader rules keep their existing insertion order:
+		// they are not reranked when the exact rule does not apply.
+		testCase{name: "applicable broad deny before broad allow POST denied", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a/b", "GET"), rule(config.DenyAccess, "/a/**", "*"), rule(config.AllowAccess, "/a/*", "*")}},
+		testCase{name: "applicable broad allow before broad deny POST allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.AllowAccess, "/a/b", "GET"), rule(config.AllowAccess, "/a/*", "*"), rule(config.DenyAccess, "/a/**", "*")}},
+		// A rule with an empty VerbAction does not shadow a broader rule
+		// or the default action for HTTP requests.
+		testCase{name: "empty verb exact allow exact first GET denied by broad deny", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a/b"), rule(config.DenyAccess, "/a", "*")}},
+		testCase{name: "empty verb exact allow broad first POST denied by broad deny", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: false, operations: []config.AppOperation{rule(config.DenyAccess, "/a", "*"), rule(config.AllowAccess, "/a/b")}},
+		testCase{name: "empty verb exact allow alone default deny GET denied", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a/b")}},
+		testCase{name: "empty verb exact deny alone default allow GET allowed", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/b")}},
+		// NONE preserves the previous behaviour: a matched rule resolves
+		// to the app default action, distinct from the global default.
+		testCase{name: "NONE matched exact allow resolves to app default deny", globalAction: config.AllowAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_NONE, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a/b", "GET")}},
+		testCase{name: "NONE matched exact deny resolves to app default allow", globalAction: config.DenyAccess, appAction: config.AllowAccess, isHTTP: true, verb: common.HTTPExtension_NONE, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/b", "GET")}},
+		// gRPC is unchanged: verbs do not limit which rule applies, so
+		// the exact rule still wins in either order.
+		testCase{name: "grpc exact allow GET broad deny exact first allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: false, verb: common.HTTPExtension_NONE, allowed: true, operations: []config.AppOperation{rule(config.AllowAccess, "/a/b", "GET"), rule(config.DenyAccess, "/a/**")}},
+		testCase{name: "grpc exact allow GET broad deny broad first allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: false, verb: common.HTTPExtension_NONE, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/**"), rule(config.AllowAccess, "/a/b", "GET")}},
+		testCase{name: "grpc exact deny GET broad allow broad first denied", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: false, verb: common.HTTPExtension_NONE, allowed: false, operations: []config.AppOperation{rule(config.AllowAccess, "/a/**"), rule(config.DenyAccess, "/a/b", "GET")}},
+		testCase{name: "grpc empty verb exact allow broad deny allowed", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: false, verb: common.HTTPExtension_NONE, allowed: true, operations: []config.AppOperation{rule(config.DenyAccess, "/a/**"), rule(config.AllowAccess, "/a/b")}},
+		// A literal * in the request path is not an exact rule: it resolves
+		// through the ordered wildcard walk.
+		testCase{name: "literal asterisk broad deny first denied", operation: "/a/*", globalAction: config.AllowAccess, appAction: config.AllowAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: false, operations: []config.AppOperation{rule(config.DenyAccess, "/a/**", "*"), rule(config.AllowAccess, "/a/*", "*")}},
+		testCase{name: "literal asterisk single-stage allow first allowed", operation: "/a/*", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_POST, allowed: true, operations: []config.AppOperation{rule(config.AllowAccess, "/a/*", "*"), rule(config.DenyAccess, "/a/**", "*")}},
+		// A branch that simply dead-ends preserves the previous greedy
+		// walk and therefore the default action.
+		testCase{name: "dead-end branch default deny preserved", operation: "/admin/settings", globalAction: config.DenyAccess, appAction: config.DenyAccess, isHTTP: true, verb: common.HTTPExtension_GET, allowed: false, operations: []config.AppOperation{rule(config.DenyAccess, "/admin/users", "*"), rule(config.AllowAccess, "/**", "*")}},
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			acl, err := ParseAccessControlSpec(&config.AccessControlSpec{
+				DefaultAction: tc.globalAction,
+				TrustDomain:   "public",
+				AppPolicies: []config.AppPolicySpec{{
+					AppName:              app1,
+					DefaultAction:        tc.appAction,
+					TrustDomain:          "public",
+					Namespace:            "ns1",
+					AppOperationActions: tc.operations,
+				}},
+			}, tc.isHTTP)
+			require.NoError(t, err)
+
+			operation := tc.operation
+			if operation == "" {
+				operation = "/a/b"
+			}
+			allowed, _ := isOperationAllowedByAccessControlPolicy(spiffeID, operation, tc.verb, tc.isHTTP, acl)
+			assert.Equal(t, tc.allowed, allowed)
+		})
+	}
+}
+
 func Test_isOperationAllowedByAccessControlPolicyEncoded(t *testing.T) {
 	td := spiffeid.RequireTrustDomainFromString("public")
 	spiffeID, err := spiffe.FromStrings(td, "ns1", app1)

@@ -43,73 +43,158 @@ func newTrieNode(char string, data *AccessControlListOperationAction) *trieNode 
 		Data:     data,
 		SubNodes: nil,
 	}
-
 	return node
 }
 
+// Search returns the action for operation, considering every rule
+// applicable. It is SearchWithPredicate with an always-true predicate.
 func (trie *Trie) Search(operation string) *AccessControlListOperationAction {
+	return trie.SearchWithPredicate(operation, func(*AccessControlListOperationAction) bool {
+		return true
+	})
+}
+
+// SearchWithPredicate returns the first action for operation for which
+// applies reports true, or nil if no matching rule applies. A nil
+// predicate considers every rule applicable.
+//
+// An exact terminal rule wins over wildcard rules regardless of insertion
+// order, but only when it applies. When it does not, the wildcard walk
+// proceeds in insertion order, skipping rules that do not apply, without
+// re-ranking the applicable ones. Backtracking past a branch happens only
+// when that branch contained a matching rule rejected by the predicate;
+// a branch that simply dead-ends preserves the previous greedy result.
+func (trie *Trie) SearchWithPredicate(operation string, applies func(*AccessControlListOperationAction) bool) *AccessControlListOperationAction {
+	if applies == nil {
+		applies = func(*AccessControlListOperationAction) bool { return true }
+	}
+	if exact := trie.findExact(operation); exact != nil && applies(exact) {
+		return exact
+	}
+	action, _ := findNodeWithWildcard(trie.root, operation, applies)
+	return action
+}
+
+// findExact returns the action of the terminal node reached by following
+// literal segments only, or nil when there is no such rule. A request
+// segment containing '*' can never be a literal segment, because '*'
+// only appears in rules as part of a wildcard segment; such requests
+// resolve through the ordered wildcard walk instead.
+func (trie *Trie) findExact(operation string) *AccessControlListOperationAction {
 	node := trie.root
-
-	operationParts := strings.Split(operation, Separation)
-
-	length := len(operationParts)
-	for index, char := range operationParts {
+	for index, segment := range strings.Split(operation, Separation) {
 		if index == 0 {
 			continue
 		}
-		isEnd := index == length-1
-		char = Separation + char
-		node = node.findSubNode(char, isEnd)
+		if strings.Contains(segment, "*") {
+			return nil
+		}
+		node = node.getSubNode(Separation + segment)
 		if node == nil {
 			return nil
 		}
-
-		if node.Data != nil {
-			if !isEnd && strings.HasSuffix(node.Char, SingleStageWildcard) && !strings.HasSuffix(node.Char, MultiStageWildcard) {
-				continue
-			}
-			return node.Data
-		} else if isEnd {
-			node = node.findSubNode(SingleStageWildcard, isEnd)
-			if node != nil && node.Data != nil {
-				return node.Data
-			}
-		}
 	}
-	return nil
+	return node.Data
 }
 
-func (node *trieNode) findSubNode(target string, isEnd bool) *trieNode {
-	if nil == node.SubNodes {
-		return nil
+// findNodeWithWildcard walks node's children in insertion order. The
+// second return value reports whether a matching rule was skipped
+// because the predicate rejected it, which is the only circumstance in
+// which the caller may continue with the next sibling.
+func findNodeWithWildcard(node *trieNode, operation string, applies func(*AccessControlListOperationAction) bool) (*AccessControlListOperationAction, bool) {
+	skipped := false
+	for _, subNode := range node.SubNodes {
+		action, branchSkipped := resolveSegment(subNode, operation, applies)
+		if action != nil {
+			return action, skipped
+		}
+		if !branchSkipped {
+			// This branch dead-ended without the predicate rejecting
+			// anything in it, so the greedy walk stops here even if an
+			// earlier sibling was skipped.
+			return nil, false
+		}
+		// A matching rule in this branch did not apply, so the walk
+		// continues with the next sibling.
+		skipped = true
 	}
+	return nil, skipped
+}
 
-	return findNodeWithWildcard(target, node.SubNodes, isEnd)
+// resolveSegment matches one trie segment against the remaining
+// operation, recursing into children for the rest of the path.
+func resolveSegment(node *trieNode, operation string, applies func(*AccessControlListOperationAction) bool) (*AccessControlListOperationAction, bool) {
+	operationSegment := operation
+	isEnd := true
+	if index := strings.Index(operation[1:], Separation); index != -1 {
+		operationSegment = operation[:index+1]
+		isEnd = false
+	}
+	if !node.matchesSegment(operationSegment) {
+		return nil, false
+	}
+	if node.Data != nil && applies(node.Data) {
+		if isEnd || !strings.HasSuffix(node.Char, SingleStageWildcard) || strings.HasSuffix(node.Char, MultiStageWildcard) {
+			return node.Data, false
+		}
+	}
+	skipped := node.Data != nil && !applies(node.Data)
+	if isEnd {
+		action, childSkipped := searchSingleStageChild(node, applies)
+		return action, skipped || childSkipped
+	}
+	action, childSkipped := findNodeWithWildcard(node, operation[len(operationSegment):], applies)
+	return action, skipped || childSkipped
+}
+
+// searchSingleStageChild handles a request ending at a node whose own
+// rule is absent or inapplicable: a single-stage wildcard child still
+// matches the final segment. Children are considered in insertion order
+// and inapplicable rules are skipped. A nil-data single-stage child
+// dead-ends the walk, preserving the previous greedy result, even when
+// an earlier sibling was skipped.
+func searchSingleStageChild(node *trieNode, applies func(*AccessControlListOperationAction) bool) (*AccessControlListOperationAction, bool) {
+	skipped := false
+	for _, subNode := range node.SubNodes {
+		if subNode.Char != SingleStageWildcard {
+			continue
+		}
+		if subNode.Data == nil {
+			return nil, false
+		}
+		if applies(subNode.Data) {
+			return subNode.Data, skipped
+		}
+		skipped = true
+	}
+	return nil, skipped
+}
+
+// matchesSegment reports whether the node's segment matches the request
+// segment, either literally or as a wildcard pattern segment such as
+// "/v1/*" or "/**".
+func (node *trieNode) matchesSegment(operationSegment string) bool {
+	return node.Char == operationSegment || isMatch(operationSegment, node.Char)
 }
 
 func (trie *Trie) PutOperationAction(operation string, data *AccessControlListOperationAction) {
-	operationParts := strings.Split(operation, Separation)
-	length := len(operationParts)
-
 	node := trie.root
-	for index, char := range operationParts {
+	operations := strings.Split(operation, Separation)
+	for index, element := range operations {
 		if index == 0 {
 			continue
 		}
-		char = Separation + char
-
-		subNode := findNode(char, node.SubNodes)
-		var newNode *trieNode
-		if nil == subNode {
-			if index == length-1 {
-				newNode = newTrieNode(char, data)
+		subNode := node.getSubNode(Separation + element)
+		if subNode == nil {
+			var newNode *trieNode
+			if index == len(operations)-1 {
+				newNode = newTrieNode(Separation+element, data)
 			} else {
-				newNode = newTrieNode(char, nil)
+				newNode = newTrieNode(Separation+element, nil)
 			}
-
 			node.addSubNode(newNode)
 			node = newNode
-		} else if index == length-1 {
+		} else if index == len(operations)-1 {
 			if subNode.Data == nil {
 				subNode.Data = data
 			}
@@ -119,62 +204,23 @@ func (trie *Trie) PutOperationAction(operation string, data *AccessControlListOp
 	}
 }
 
-func findNodeWithWildcard(char string, nodes []*trieNode, isEnd bool) *trieNode {
-	if nil == nodes || len(nodes) < 1 {
-		return nil
-	}
-
-	for _, node := range nodes {
-		if node.Char == char {
-			return node
-		}
-
-		if node.Char == SingleStageWildcard {
-			if isEnd {
-				return node
-			}
-			continue
-		}
-		if node.Char == MultiStageWildcard {
-			return node
-		}
-
-		if isMatch(char, node.Char) {
-			return node
+func (node *trieNode) getSubNode(char string) *trieNode {
+	for _, subNode := range node.SubNodes {
+		if subNode.Char == char {
+			return subNode
 		}
 	}
-
 	return nil
 }
 
-func findNode(char string, nodes []*trieNode) *trieNode {
-	if nil == nodes || len(nodes) < 1 {
-		return nil
-	}
-
-	for _, node := range nodes {
-		if node.Char == char {
-			return node
-		}
-	}
-
-	return nil
+func (node *trieNode) addSubNode(subNode *trieNode) {
+	node.SubNodes = append(node.SubNodes, subNode)
 }
 
-func (node *trieNode) addSubNode(newNode *trieNode) {
-	if nil == node.SubNodes {
-		node.SubNodes = []*trieNode{newNode}
-	} else {
-		node.SubNodes = append(node.SubNodes, newNode)
-	}
-}
-
-// Ability to provide '*' wildcard matching
-// '*' can match any string, can be empty, i.e. match zero or any number of characters.
+// Ability to wildcard match using dynamic programming.
 func isMatch(target string, patten string) bool {
 	tl := len(target)
 	pl := len(patten)
-
 	matchResults := make([][]bool, tl+1)
 	for i := 0; i <= tl; i++ {
 		matchResults[i] = make([]bool, pl+1)
