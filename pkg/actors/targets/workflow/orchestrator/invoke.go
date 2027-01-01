@@ -234,11 +234,14 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 		if common.IsSchedulingNotDurable(err) || common.IsResultForOtherExecution(err) {
 			// This reminder IS the retry chain for the refusal, and it
 			// retries forever, so each fire drops the cache and reads again
-			// across the store's lag. Bounded, though: a completion whose
-			// scheduling is still committing resolves within the commit
-			// timeout, and one still refused past it is not ahead of its row
-			// but a straggler no history will ever admit. Unbounded, it is a
-			// permanent storm of full state loads under the turn lock.
+			// across the store's lag. Bounded, though: the activity actor
+			// caches the success until InflightCacheTTL after the result's
+			// timestamp. A turn that runs again before that follows the
+			// cached call and leaves this reminder as the result's only copy,
+			// so refuse it until that turn's save is past its own bound too.
+			// A turn that runs again later runs the activity again.
+			// Unbounded, it is a permanent storm of full state loads under
+			// the turn lock.
 			//
 			// The timestamp is stamped by the host that ran the activity, so
 			// it is read against another clock; at this granularity skew is
@@ -250,14 +253,7 @@ func (o *orchestrator) handleReminder(ctx context.Context, reminder *actorapi.Re
 			// than the window ahead of this clock is as expired as one more
 			// than the window behind it.
 			o.invalidateCachedState()
-			window := common.SchedulingDurableWindow()
-			if common.IsResultForOtherExecution(err) {
-				// The activity actor kept its success, so a turn that runs
-				// again within InflightCacheTTL follows the cached call and
-				// leaves this reminder as the result's only copy: refuse it
-				// until that turn's save is past its own bound too.
-				window += common.InflightCacheTTL()
-			}
+			window := common.SchedulingDurableWindow() + common.InflightCacheTTL()
 			if age := time.Since(ev.GetTimestamp().AsTime()); -window < age && age < window {
 				return err
 			}

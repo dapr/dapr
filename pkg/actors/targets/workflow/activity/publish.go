@@ -295,6 +295,7 @@ func (f *factory) publishResult(ctx context.Context, ex *execution, completed bo
 	// version.
 	if f.workflowsRemoteActivityReminder && (forceResultReminderForTest() || f.actorNotReachable(ctx, wfActorType, ex.workflowID)) {
 		err = f.createWorkflowResultReminder(ctx, wfActorType, ex.workflowID, ex.parentExecutionID, ex.wi.Result)
+		ex.inReminder = err == nil
 	} else {
 		// publish the result back to the workflow actor as a new event to be processed
 		var resultData []byte
@@ -332,6 +333,7 @@ func (f *factory) publishResult(ctx context.Context, ex *execution, completed bo
 
 		if f.workflowsRemoteActivityReminder {
 			if cerr := f.createWorkflowResultReminder(ctx, wfActorType, ex.workflowID, ex.parentExecutionID, ex.wi.Result); cerr == nil {
+				ex.inReminder = true
 				return nil
 			}
 		}

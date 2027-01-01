@@ -25,14 +25,19 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	actorapi "github.com/dapr/dapr/pkg/actors/api"
+	placementfake "github.com/dapr/dapr/pkg/actors/internal/placement/fake"
 	routerfake "github.com/dapr/dapr/pkg/actors/router/fake"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/activity/inflight"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common"
 	"github.com/dapr/dapr/pkg/actors/targets/workflow/common/detached"
+	"github.com/dapr/dapr/pkg/messages"
 	internalsv1pb "github.com/dapr/dapr/pkg/proto/internals/v1"
 	"github.com/dapr/dapr/pkg/runtime/wfengine/todo"
 	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
 )
 
@@ -505,6 +510,83 @@ func Test_publish_otherExecutionIsNotCachedAsDelivered(t *testing.T) {
 		}()
 		completeWorkItem(t, recvWorkItem(t, scheduled))
 		require.NoError(t, <-errCh)
+	})
+}
+
+// Test_publish_cacheEndsByTheAgeOfAResultInAReminder: the parent workflow
+// drops a refused result reminder by the age of the result, so the cached
+// success must end by that age too, or a turn that runs again after the drop
+// follows it and no copy of the result is left. A result that the workflow
+// confirmed keeps the full cache time, however long the publish waited: a late
+// retry of the run-activity reminder must not run the activity again.
+func Test_publish_cacheEndsByTheAgeOfAResultInAReminder(t *testing.T) {
+	t.Parallel()
+
+	key := inflight.Key("wf::3::0", testInvocation().GetHistoryEvent())
+
+	// publish runs one activity whose result is age old when it is published.
+	// callErr is the workflow's answer, lookupErr the placement's. cached
+	// reports whether the success is still cached.
+	publish := func(t *testing.T, age time.Duration, callErr, lookupErr error) (cached func() bool) {
+		t.Helper()
+		f, scheduled := newExecHarness(t)
+		f.router = routerfake.New().WithCallFn(func(context.Context, *internalsv1pb.InternalInvokeRequest) (*internalsv1pb.InternalInvokeResponse, error) {
+			return new(internalsv1pb.InternalInvokeResponse), callErr
+		})
+		f.workflowsRemoteActivityReminder = true
+		f.reminders = new(captureScheduler)
+		f.placement = placementfake.New().WithLookupActor(func(context.Context, *actorapi.LookupActorRequest) (*actorapi.LookupActorResponse, context.Context, context.CancelCauseFunc, error) {
+			return nil, nil, nil, lookupErr
+		})
+
+		a := f.GetOrCreate("wf::3::0").(*activity)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- a.executeActivity(t.Context(), testReminder(), testInvocation())
+		}()
+		wi := recvWorkItem(t, scheduled)
+		wi.Result = &backend.HistoryEvent{
+			EventId:   -1,
+			Timestamp: timestamppb.New(time.Now().Add(-age)),
+			EventType: &protos.HistoryEvent_TaskCompleted{
+				TaskCompleted: &protos.TaskCompletedEvent{TaskScheduledId: 3},
+			},
+		}
+		wi.Properties[todo.CallbackChannelProperty].(chan bool) <- true
+		require.NoError(t, <-errCh)
+		return func() bool {
+			_, ok := f.inflight.Peek(key)
+			return ok
+		}
+	}
+	uncached := func(t *testing.T, cached func() bool) {
+		t.Helper()
+		require.Eventually(t, func() bool { return !cached() }, time.Second*10, time.Millisecond*10,
+			"a turn that runs again after the workflow dropped the reminder still follows the cached success")
+	}
+
+	t.Run("a refused result older than the cache time is not cached", func(t *testing.T) {
+		t.Parallel()
+		uncached(t, publish(t, common.InflightCacheTTL()+time.Second, common.ErrSchedulingNotDurable, nil))
+	})
+
+	t.Run("nor is one published while the workflow has no host", func(t *testing.T) {
+		t.Parallel()
+		uncached(t, publish(t, common.InflightCacheTTL()+time.Second, nil, messages.ErrActorNoAddress))
+	})
+
+	t.Run("a refused result is cached for the rest of the cache time", func(t *testing.T) {
+		t.Parallel()
+		cached := publish(t, common.InflightCacheTTL()-3*time.Second, common.ErrSchedulingNotDurable, nil)
+		require.True(t, cached(), "a turn that runs again before the drop must follow the cached success")
+		uncached(t, cached)
+	})
+
+	t.Run("a result that the workflow took is cached, however old it is", func(t *testing.T) {
+		t.Parallel()
+		cached := publish(t, common.InflightCacheTTL()+time.Second, nil, nil)
+		require.Never(t, func() bool { return !cached() }, time.Millisecond*200, time.Millisecond*10,
+			"a late retry of the run-activity reminder runs the activity again")
 	})
 }
 

@@ -69,7 +69,10 @@ func (o *orphanreminder) Setup(t *testing.T) []framework.Option {
 			daprd.WithExecOptions(
 				exec.WithStdout(o.logline.Stdout()),
 				exec.WithStderr(o.logline.Stderr()),
-				exec.WithEnvVars(t, "DAPR_WORKFLOW_TEST_SCHEDULING_DURABLE_WINDOW", "2s"),
+				exec.WithEnvVars(t,
+					"DAPR_WORKFLOW_TEST_SCHEDULING_DURABLE_WINDOW", "2s",
+					"DAPR_WORKFLOW_TEST_INFLIGHT_CACHE_TTL", "2s",
+				),
 			),
 		),
 	)

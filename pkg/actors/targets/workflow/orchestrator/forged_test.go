@@ -234,6 +234,28 @@ func Test_handleReminder_crossAppResultAheadOfSchedulingRetryWindow(t *testing.T
 		assert.True(t, common.IsSchedulingNotDurable(err), "%v", err)
 	})
 
+	// Until then a turn that runs again may still follow the activity actor's
+	// cached success, and this reminder is the only copy of the result.
+	t.Run("a result just inside the cache time and the save's bound is retried", func(t *testing.T) {
+		t.Parallel()
+		err := fire(t, time.Now().Add(-(common.InflightCacheTTL() + common.SchedulingDurableWindow() - 5*time.Second)))
+		require.Error(t, err, "the reminder was acked while a retried turn could still follow the cached call")
+		assert.True(t, common.IsSchedulingNotDurable(err), "%v", err)
+	})
+
+	t.Run("a result past the cache time and the save's bound is dropped and acked", func(t *testing.T) {
+		t.Parallel()
+		require.NoError(t, fire(t, time.Now().Add(-(common.InflightCacheTTL()+common.SchedulingDurableWindow()+5*time.Second))))
+	})
+
+	// The host that ran the activity may have a clock ahead of this one.
+	t.Run("a stamp ahead by almost the cache time and the save's bound is retried", func(t *testing.T) {
+		t.Parallel()
+		err := fire(t, time.Now().Add(common.InflightCacheTTL()+common.SchedulingDurableWindow()-5*time.Second))
+		require.Error(t, err)
+		assert.True(t, common.IsSchedulingNotDurable(err), "%v", err)
+	})
+
 	t.Run("a stamp an hour ahead is dropped and acked", func(t *testing.T) {
 		t.Parallel()
 		require.NoError(t, fire(t, time.Now().Add(time.Hour)))
