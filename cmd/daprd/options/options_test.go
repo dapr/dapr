@@ -471,3 +471,26 @@ func TestWorkloadKeyAlgorithm(t *testing.T) {
 		assert.Equal(t, spiffe.KeyAlgorithmEd25519, *opts.WorkloadKeyAlgorithm)
 	})
 }
+
+func TestNegativeDurations(t *testing.T) {
+	for name, args := range map[string][]string{
+		"hot reload reconcile interval": {"--hot-reload-reconcile-interval=-30s"},
+		"block shutdown duration":       {"--dapr-block-shutdown-duration=-5s"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := New(args)
+			require.ErrorContains(t, err, "must not be negative")
+		})
+	}
+
+	t.Run("zero values keep their meaning", func(t *testing.T) {
+		opts, err := New([]string{
+			"--hot-reload-reconcile-interval", "0s",
+			"--dapr-block-shutdown-duration", "0s",
+		})
+		require.NoError(t, err)
+		assert.Zero(t, opts.HotReloadReconcileInterval)
+		require.NotNil(t, opts.DaprBlockShutdownDuration)
+		assert.Zero(t, *opts.DaprBlockShutdownDuration)
+	})
+}
