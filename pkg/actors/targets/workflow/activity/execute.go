@@ -214,7 +214,10 @@ func (a *activity) gate(ctx context.Context, key string, owned *inflight.Call) (
 		return true, nil
 	}
 	if owned != nil {
-		a.settle(key, owned, err)
+		// Released, not cached: the record itself answers later arrivals, and a
+		// success cached here would outlive it.
+		owned.Finish(err)
+		a.inflight.Release(key, owned)
 	}
 	return false, err
 }

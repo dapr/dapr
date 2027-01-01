@@ -763,6 +763,20 @@ func Test_executeActivity_recoveryGate(t *testing.T) {
 		}
 	})
 
+	t.Run("a follower of a deferred arrival reads the deferral", func(t *testing.T) {
+		t.Parallel()
+		f, store, _ := newClaimHarness(t)
+		store.set(t, actorID, claim.Record{TaskKey: key, HeartbeatMs: time.Now().UnixMilli()})
+
+		call, owner := f.inflight.Acquire(key)
+		require.True(t, owner)
+		proceed, err := f.GetOrCreate(actorID).(*activity).gate(t.Context(), key, call)
+		assert.False(t, proceed)
+		require.ErrorIs(t, err, claim.ErrHeldElsewhere)
+		require.True(t, call.Settled(), "followers must not stay parked")
+		require.ErrorIs(t, call.Err(), claim.ErrHeldElsewhere)
+	})
+
 	t.Run("completed record acks success without executing", func(t *testing.T) {
 		t.Parallel()
 		f, store, scheduled := newClaimHarness(t)
@@ -775,6 +789,25 @@ func Test_executeActivity_recoveryGate(t *testing.T) {
 			t.Fatal("a completed execution must not be re-run")
 		default:
 		}
+	})
+
+	t.Run("an arrival after the completed record is gone executes", func(t *testing.T) {
+		t.Parallel()
+		f, store, scheduled := newClaimHarness(t)
+		store.set(t, actorID, claim.Record{TaskKey: key, HeartbeatMs: time.Now().UnixMilli(), Completed: true})
+
+		a := f.GetOrCreate(actorID).(*activity)
+		require.NoError(t, a.executeActivity(t.Context(), testReminder(), testInvocation()))
+		require.Empty(t, scheduled, "a completed execution must not be re-run")
+
+		store.lock.Lock()
+		delete(store.data, actorID)
+		store.lock.Unlock()
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- a.executeActivity(t.Context(), testReminder(), testInvocation()) }()
+		completeWorkItem(t, recvWorkItem(t, scheduled))
+		require.NoError(t, <-errCh)
 	})
 
 	t.Run("stale record executes as a fresh owner", func(t *testing.T) {
