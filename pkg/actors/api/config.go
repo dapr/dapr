@@ -61,7 +61,7 @@ func TranslateEntityConfig(appConfig config.EntityConfig, disseminationTimeout t
 
 	if len(appConfig.ActorIdleTimeout) > 0 {
 		idleDuration, err := time.ParseDuration(appConfig.ActorIdleTimeout)
-		if err != nil {
+		if err != nil || idleDuration < 0 {
 			log.Warnf("Invalid actor idle timeout value %s, using default value %s", appConfig.ActorIdleTimeout, DefaultIdleTimeout)
 		} else {
 			domainConfig.ActorIdleTimeout = idleDuration
