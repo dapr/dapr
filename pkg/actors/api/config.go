@@ -61,7 +61,7 @@ func TranslateEntityConfig(appConfig config.EntityConfig, disseminationTimeout t
 
 	if len(appConfig.ActorIdleTimeout) > 0 {
 		idleDuration, err := time.ParseDuration(appConfig.ActorIdleTimeout)
-		if err != nil {
+		if err != nil || idleDuration < 0 {
 			log.Warnf("Invalid actor idle timeout value %s, using default value %s", appConfig.ActorIdleTimeout, DefaultIdleTimeout)
 		} else {
 			domainConfig.ActorIdleTimeout = idleDuration
@@ -70,7 +70,7 @@ func TranslateEntityConfig(appConfig config.EntityConfig, disseminationTimeout t
 
 	if len(appConfig.DrainOngoingCallTimeout) > 0 {
 		drainCallDuration, err := time.ParseDuration(appConfig.DrainOngoingCallTimeout)
-		if err != nil {
+		if err != nil || drainCallDuration < 0 {
 			log.Warnf("Invalid drain ongoing call timeout value %s, using default value %s", appConfig.DrainOngoingCallTimeout, DefaultOngoingCallTimeout)
 		} else {
 			clamped := ClampDrainOngoingCallTimeout(drainCallDuration, disseminationTimeout, "entities="+joinEntities(appConfig.Entities))
