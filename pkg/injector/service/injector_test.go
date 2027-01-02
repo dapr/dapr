@@ -220,4 +220,16 @@ func TestAllowedControllersServiceAccountUID(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, uids, 3)
 	})
+
+	t.Run("injector config has an allowed service account without a namespace separator", func(t *testing.T) {
+		uids, err := AllowedControllersServiceAccountUID(t.Context(), Config{AllowedServiceAccounts: "test"}, client)
+		require.NoError(t, err)
+		assert.Len(t, uids, 2)
+	})
+
+	t.Run("injector config has an allowed service account with extra separators", func(t *testing.T) {
+		uids, err := AllowedControllersServiceAccountUID(t.Context(), Config{AllowedServiceAccounts: "test:test:extra"}, client)
+		require.NoError(t, err)
+		assert.Len(t, uids, 2)
+	})
 }

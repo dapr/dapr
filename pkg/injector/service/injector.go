@@ -228,6 +228,10 @@ func getServiceAccount(ctx context.Context, kubeClient kubernetes.Interface, all
 
 	for _, allowedServiceInfo := range allowedServiceAccountInfos {
 		serviceAccountInfo := strings.Split(allowedServiceInfo, ":")
+		if len(serviceAccountInfo) != 2 {
+			log.Warnf("Ignoring malformed allowed service account %q, expected \"namespace:name\"", allowedServiceInfo)
+			continue
+		}
 		found := false
 		for _, sa := range serviceaccounts.Items {
 			if sa.Namespace == serviceAccountInfo[0] && sa.Name == serviceAccountInfo[1] {
