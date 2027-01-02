@@ -769,7 +769,6 @@ func (h *configurationEventHandler) updateEventHandler(ctx context.Context, e *c
 		if policyDef != nil {
 			req.WithReplay(policyDef.HasRetries())
 		}
-		defer req.Close()
 
 		policyRunner := resiliency.NewRunner[struct{}](ctx, policyDef)
 		_, err := policyRunner(func(ctx context.Context) (struct{}, error) {
@@ -786,6 +785,7 @@ func (h *configurationEventHandler) updateEventHandler(ctx context.Context, e *c
 			}
 			return struct{}{}, nil
 		})
+		_ = req.Close()
 		if err != nil {
 			log.Errorf("error sending configuration item to the app: %v", err)
 		}
