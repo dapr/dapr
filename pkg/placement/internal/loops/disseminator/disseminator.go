@@ -286,15 +286,20 @@ func (d *disseminator) startCoalesceTimer() {
 	if d.coalesceWindow <= 0 || d.coalesceTimer != nil {
 		return
 	}
+	loop := d.loop
+	d.wg.Add(1)
 	d.coalesceTimer = time.AfterFunc(d.coalesceWindow, func() {
-		d.loop.Enqueue(&loops.CoalesceFire{})
+		defer d.wg.Done()
+		loop.Enqueue(&loops.CoalesceFire{})
 	})
 }
 
 // stopCoalesceTimer cancels any pending coalesce timer.
 func (d *disseminator) stopCoalesceTimer() {
 	if d.coalesceTimer != nil {
-		d.coalesceTimer.Stop()
+		if d.coalesceTimer.Stop() {
+			d.wg.Done()
+		}
 		d.coalesceTimer = nil
 	}
 }
