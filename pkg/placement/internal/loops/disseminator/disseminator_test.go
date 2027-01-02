@@ -718,6 +718,31 @@ func TestHandle_Closing_CancelsQueuedConnAdd(t *testing.T) {
 	assert.ErrorIs(t, context.Cause(ctx), errShutdown)
 }
 
+// The coalesce timer can fire just as the last stream in a namespace closes.
+// Its callback must not keep using the disseminator afterwards: the
+// disseminator goes back to the pool and another namespace can take it and
+// reset its loop.
+func TestCoalesceTimerShutdownWithPoolReuse(t *testing.T) {
+	for range 100 {
+		d := newTestDisseminator(t)
+		d.coalesceWindow = time.Microsecond
+		d.startCoalesceTimer()
+
+		// Let the timer fire before the disseminator shuts down.
+		time.Sleep(time.Millisecond)
+		d.handleShutdown(&loops.Shutdown{})
+
+		// Another namespace reclaims the pooled disseminator.
+		New(Options{
+			NamespaceLoop:               fake.New[loops.EventNamespace](),
+			Namespace:                   "other",
+			ReplicationFactor:           1,
+			DisseminationTimeout:        time.Second,
+			DisseminationCoalesceWindow: time.Second,
+		})
+	}
+}
+
 // A table request which is still queued when the loop is closed has a
 // requester waiting for its answer.
 func TestHandle_Closing_AnswersTableRequest(t *testing.T) {

@@ -211,6 +211,7 @@ func (d *disseminator) processWaitingDisseminate(ctx context.Context, forceRound
 // every disconnect / new connection accumulated during the window.
 func (d *disseminator) handleCoalesceFire(ctx context.Context) {
 	d.coalesceTimer = nil
+	d.coalesceState = nil
 
 	// Mirror handleAdd's flow: apply queued deletions to the store BEFORE
 	// processing waiting-to-disseminate, so a single round emitted by
