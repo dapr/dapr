@@ -75,6 +75,29 @@ type streamConn struct {
 	receivingTable *uint64
 }
 
+// coalesceTimerState is shared between startCoalesceTimer and the timer
+// callback. The callback holds mu while enqueueing CoalesceFire and
+// stopCoalesceTimer takes mu after stopping the timer, so once
+// stopCoalesceTimer returns the callback has either finished or will drop
+// the event. The loop is captured when the timer is armed, because by the
+// time a late callback runs the disseminator may have been recycled by the
+// pool for another namespace.
+type coalesceTimerState struct {
+	mu      sync.Mutex
+	stopped bool
+	loop    loop.Interface[loops.EventDisseminator]
+}
+
+func (s *coalesceTimerState) fire() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.stopped {
+		return
+	}
+	s.loop.Enqueue(&loops.CoalesceFire{})
+}
+
 // disseminator is a control loop that creates and manages stream connections,
 // disseminating actor type updates with a 3 stage lock.
 type disseminator struct {
@@ -106,6 +129,9 @@ type disseminator struct {
 	// in REPORT state with no timer pending still triggers an immediate
 	// round so single-host churn stays responsive.
 	coalesceTimer *time.Timer
+	// coalesceState is set together with coalesceTimer and lets
+	// stopCoalesceTimer wait for a callback which has already fired.
+	coalesceState *coalesceTimerState
 
 	currentOperation     v1pb.HostOperation
 	currentVersion       uint64
@@ -130,6 +156,7 @@ func New(opts Options) loop.Interface[loops.EventDisseminator] {
 	diss.coalesceWindow = opts.DisseminationCoalesceWindow
 	diss.streamsInTargetState = 0
 	diss.coalesceTimer = nil
+	diss.coalesceState = nil
 	diss.closing = opts.Closing
 
 	diss.waitingToDisseminate = nil
@@ -286,17 +313,25 @@ func (d *disseminator) startCoalesceTimer() {
 	if d.coalesceWindow <= 0 || d.coalesceTimer != nil {
 		return
 	}
-	d.coalesceTimer = time.AfterFunc(d.coalesceWindow, func() {
-		d.loop.Enqueue(&loops.CoalesceFire{})
-	})
+	state := &coalesceTimerState{loop: d.loop}
+	d.coalesceState = state
+	d.coalesceTimer = time.AfterFunc(d.coalesceWindow, state.fire)
 }
 
-// stopCoalesceTimer cancels any pending coalesce timer.
+// stopCoalesceTimer cancels any pending coalesce timer and waits for a
+// callback which has already fired to finish before returning.
 func (d *disseminator) stopCoalesceTimer() {
-	if d.coalesceTimer != nil {
-		d.coalesceTimer.Stop()
-		d.coalesceTimer = nil
+	if d.coalesceTimer == nil {
+		return
 	}
+	d.coalesceTimer.Stop()
+	if d.coalesceState != nil {
+		d.coalesceState.mu.Lock()
+		d.coalesceState.stopped = true
+		d.coalesceState.mu.Unlock()
+		d.coalesceState = nil
+	}
+	d.coalesceTimer = nil
 }
 
 // shutdownStream closes the stream loop and returns it to the cache. The RPC is

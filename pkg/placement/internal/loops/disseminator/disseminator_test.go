@@ -16,6 +16,7 @@ package disseminator
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -716,6 +717,151 @@ func TestHandle_Closing_CancelsQueuedConnAdd(t *testing.T) {
 	errShutdown := errors.New("shutting down")
 	require.NoError(t, d.Handle(t.Context(), &loops.Shutdown{Error: errShutdown}))
 	assert.ErrorIs(t, context.Cause(ctx), errShutdown)
+}
+
+// A callback which has already fired must not enqueue its event once the
+// timer has been stopped through the production path.
+func TestCoalesceTimerStopDropsLateFire(t *testing.T) {
+	var enqueued atomic.Int32
+	events := make(chan loops.EventDisseminator, 2)
+
+	d := newTestDisseminator(t)
+	d.loop = fake.New[loops.EventDisseminator]().WithEnqueue(func(e loops.EventDisseminator) {
+		enqueued.Add(1)
+		events <- e
+	})
+	// Long window: the callback is driven by the test, not by the timer.
+	d.coalesceWindow = time.Hour
+	d.startCoalesceTimer()
+
+	state := d.coalesceState
+	require.NotNil(t, state)
+
+	state.fire()
+	require.Equal(t, int32(1), enqueued.Load(), "a fire before stop must enqueue")
+	require.IsType(t, &loops.CoalesceFire{}, <-events)
+
+	d.stopCoalesceTimer()
+
+	state.fire()
+	assert.Equal(t, int32(1), enqueued.Load(), "a fire after stop must be dropped")
+	assert.Nil(t, d.coalesceTimer)
+	assert.Nil(t, d.coalesceState)
+}
+
+// stopCoalesceTimer must not return while a callback which has already fired
+// is still enqueueing: the caller may hand the disseminator to another
+// namespace as soon as it returns.
+func TestStopCoalesceTimerWaitsForInFlightCallback(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enqueued atomic.Int32
+
+	d := newTestDisseminator(t)
+	d.loop = fake.New[loops.EventDisseminator]().WithEnqueue(func(loops.EventDisseminator) {
+		enqueued.Add(1)
+		close(entered)
+		<-release
+	})
+	d.coalesceWindow = time.Microsecond
+	d.startCoalesceTimer()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coalesce timer callback did not fire")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		d.stopCoalesceTimer()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("stopCoalesceTimer returned while the callback was still enqueueing")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopCoalesceTimer did not return after the callback finished")
+	}
+
+	assert.Equal(t, int32(1), enqueued.Load())
+	assert.Nil(t, d.coalesceTimer)
+	assert.Nil(t, d.coalesceState)
+}
+
+// The coalesce timer can fire just as the last stream in a namespace closes.
+// Shutdown must wait for a callback which is still running, and the callback
+// must not enqueue anything once it has returned: the disseminator goes back
+// to the pool and another namespace can take it and reset its loop.
+func TestCoalesceCallbackDoesNotOutliveShutdown(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enqueued atomic.Int32
+
+	var enteredOnce sync.Once
+
+	d := newTestDisseminator(t)
+	d.loop = fake.New[loops.EventDisseminator]().WithEnqueue(func(loops.EventDisseminator) {
+		enqueued.Add(1)
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+	})
+	d.coalesceWindow = time.Microsecond
+	d.startCoalesceTimer()
+
+	state := d.coalesceState
+	require.NotNil(t, state)
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coalesce timer callback did not fire")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		d.handleShutdown(&loops.Shutdown{})
+		close(shutdownDone)
+	}()
+
+	// The disseminator must not be returned to the pool while the callback
+	// still holds its reference to the old loop.
+	select {
+	case <-shutdownDone:
+		close(release)
+		t.Fatal("handleShutdown returned while the coalesce callback was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-shutdownDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleShutdown did not finish after the callback returned")
+	}
+
+	// Another namespace reclaims the pooled disseminator. A callback holding
+	// the old state must not enqueue anything after that.
+	before := enqueued.Load()
+	New(Options{
+		NamespaceLoop:               fake.New[loops.EventNamespace](),
+		Namespace:                   "other",
+		ReplicationFactor:           1,
+		DisseminationTimeout:        time.Second,
+		DisseminationCoalesceWindow: time.Second,
+	})
+	state.fire()
+	assert.Equal(t, before, enqueued.Load(), "a stale coalesce callback enqueued after shutdown")
 }
 
 // A table request which is still queued when the loop is closed has a
