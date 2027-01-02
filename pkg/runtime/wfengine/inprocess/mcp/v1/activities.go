@@ -144,15 +144,11 @@ func makeListToolsActivity(server mcpserverapi.MCPServer, holder *SessionHolder,
 			}
 
 			if result.NextCursor == "" {
-				break
+				return &mcp.ListToolsResult{Tools: tools}, nil
 			}
 			cursor = result.NextCursor
 		}
-		if cursor != "" {
-			return &mcp.ListToolsResult{}, fmt.Errorf("list-tools: MCPServer %q returned more than %d pages of tools", serverName, maxListToolsPages)
-		}
-
-		return &mcp.ListToolsResult{Tools: tools}, nil
+		return &mcp.ListToolsResult{}, fmt.Errorf("list-tools: MCPServer %q returned more than %d pages of tools", serverName, maxListToolsPages)
 	}
 }
 

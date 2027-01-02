@@ -16,7 +16,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"sort"
 	"sync"
 	"testing"
@@ -82,6 +85,79 @@ func TestMakeListToolsActivity_CachesToolSchema(t *testing.T) {
 	schema, ok := schemas.get("greet")
 	assert.True(t, ok, "expected greet tool schema to be cached after ListTools")
 	assert.NotNil(t, schema)
+}
+
+func newPaginatedMCPTestServer(t *testing.T, toolNames []string) *httptest.Server {
+	t.Helper()
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "paginated-server", Version: "v1"}, &mcp.ServerOptions{
+		PageSize: 1,
+	})
+	type emptyIn struct{}
+	type emptyOut struct{}
+	for _, name := range toolNames {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        name,
+			Description: "test tool " + name,
+		}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyIn) (*mcp.CallToolResult, emptyOut, error) {
+			return nil, emptyOut{}, nil
+		})
+	}
+
+	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+		return server
+	}, nil)
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func TestMakeListToolsActivity_EmptyCacheThenPaginatedTools(t *testing.T) {
+	ts := newPaginatedMCPTestServer(t, []string{"alpha", "beta", "gamma"})
+	holder := connectTestSession(t, ts.URL)
+
+	// Simulate RegisterMCPServer populating the cache with an empty slice (cache miss).
+	listCache := &toolListCache{}
+	listCache.store([]*mcp.Tool{})
+
+	server := namedServer("myserver", mcpserverapi.MCPServerSpec{
+		Endpoint: mcpserverapi.MCPEndpoint{
+			StreamableHTTP: &mcpserverapi.MCPStreamableHTTP{URL: ts.URL},
+		},
+	})
+
+	activity := makeListToolsActivity(server, holder, &toolSchemaCache{}, listCache)
+	result, err := activity(&fakeActivityContext{ctx: context.Background()})
+	require.NoError(t, err)
+
+	listResult, ok := result.(*mcp.ListToolsResult)
+	require.True(t, ok)
+	got := make([]string, 0, len(listResult.Tools))
+	for _, tool := range listResult.Tools {
+		got = append(got, tool.Name)
+	}
+	sort.Strings(got)
+	assert.Equal(t, []string{"alpha", "beta", "gamma"}, got)
+}
+
+func TestMakeListToolsActivity_ExceedsMaxPages(t *testing.T) {
+	names := make([]string, maxListToolsPages+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("tool-%03d", i)
+	}
+	ts := newPaginatedMCPTestServer(t, names)
+	holder := connectTestSession(t, ts.URL)
+
+	server := namedServer("myserver", mcpserverapi.MCPServerSpec{
+		Endpoint: mcpserverapi.MCPEndpoint{
+			StreamableHTTP: &mcpserverapi.MCPStreamableHTTP{URL: ts.URL},
+		},
+	})
+
+	activity := makeListToolsActivity(server, holder, &toolSchemaCache{}, &toolListCache{})
+	_, err := activity(&fakeActivityContext{ctx: context.Background()})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), fmt.Sprintf("returned more than %d pages of tools", maxListToolsPages))
 }
 
 func TestMakeCallToolActivity_RealServer(t *testing.T) {
