@@ -16,6 +16,7 @@ package pubsub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -282,6 +283,8 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 	o.lock.RLock()
 	defer o.lock.RUnlock()
 
+	var errs []error
+
 	for stateStore, c := range o.outboxStores {
 		outboxPubsub, ok := o.getPubsubFn(c.outboxPubsub)
 		if !ok {
@@ -289,8 +292,10 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 			continue
 		}
 
-		outboxPubsub.Subscribe(o.componentContext(ctx), contribPubsub.SubscribeRequest{
-			Topic: outboxTopic(appID, c.publishTopic, o.namespace),
+		topic := outboxTopic(appID, c.publishTopic, o.namespace)
+
+		if err := outboxPubsub.Subscribe(o.componentContext(ctx), contribPubsub.SubscribeRequest{
+			Topic: topic,
 		}, func(ctx context.Context, msg *contribPubsub.NewMessage) error {
 			// The per-message context originates from the pubsub component, so
 			// re-attach the workload's SPIFFE identity for the state operations
@@ -387,8 +392,10 @@ func (o *outboxImpl) SubscribeToInternalTopics(ctx context.Context, appID string
 			}, bo)
 
 			return err
-		})
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("failed to subscribe to internal outbox topic %s on pubsub %s for state store %s: %w", topic, c.outboxPubsub, stateStore, err))
+		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
