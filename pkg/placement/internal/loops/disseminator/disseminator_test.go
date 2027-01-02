@@ -734,3 +734,17 @@ func TestHandle_Closing_AnswersTableRequest(t *testing.T) {
 		assert.Len(t, got.GetHosts(), 1)
 	}
 }
+
+func TestStartCoalesceTimer_ShutdownReuseNoRace(t *testing.T) {
+	for range 50 {
+		d := newTestDisseminator(t)
+		d.loop = fake.New[loops.EventDisseminator]()
+		d.coalesceWindow = time.Millisecond
+		d.startCoalesceTimer()
+		time.Sleep(time.Millisecond)
+		d.handleShutdown(&loops.Shutdown{Error: errors.New("shutdown")})
+
+		// Simulate pool reuse: overwrite d.loop as New() does after dissCache.Get().
+		d.loop = fake.New[loops.EventDisseminator]()
+	}
+}
