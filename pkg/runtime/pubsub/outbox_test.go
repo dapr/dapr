@@ -1199,6 +1199,74 @@ func TestSubscribeToInternalTopics(t *testing.T) {
 		assert.Equal(t, contribPubsub.DefaultCloudEventDataContentType, *contentType)
 		assert.Equal(t, id, <-stateMock.deletedKey)
 	})
+
+	t.Run("subscription failure still attempts remaining stores and returns wrapped error", func(t *testing.T) {
+		failure := errors.New("broker refused subscription")
+		broker := &failingSubscriptionPubSub{
+			failures: map[string]error{
+				"appfailoutbox": failure,
+			},
+		}
+		o := newTestOutbox(nil).(*outboxImpl)
+		o.outboxStores = map[string]outboxConfig{
+			"failing-store":    {outboxPubsub: "broker", publishTopic: "fail"},
+			"successful-store": {outboxPubsub: "broker", publishTopic: "success"},
+		}
+		o.getPubsubFn = func(string) (contribPubsub.PubSub, bool) { return broker, true }
+
+		err := o.SubscribeToInternalTopics(t.Context(), "app")
+		require.ElementsMatch(t, []string{"appfailoutbox", "appsuccessoutbox"}, broker.topics)
+		require.ErrorIs(t, err, failure)
+		assert.Contains(t, err.Error(), "failing-store")
+		assert.Contains(t, err.Error(), "broker")
+		assert.Contains(t, err.Error(), "appfailoutbox")
+	})
+
+	t.Run("multiple subscription failures are all attempted and joined", func(t *testing.T) {
+		errOne := errors.New("broker one down")
+		errTwo := errors.New("broker two down")
+		broker := &failingSubscriptionPubSub{
+			failures: map[string]error{
+				"nsappfirstoutbox":  errOne,
+				"nsappsecondoutbox": errTwo,
+			},
+		}
+		o := newTestOutbox(nil).(*outboxImpl)
+		o.namespace = "ns"
+		o.outboxStores = map[string]outboxConfig{
+			"store-1": {outboxPubsub: "broker-1", publishTopic: "first"},
+			"store-2": {outboxPubsub: "broker-2", publishTopic: "second"},
+			"store-3": {outboxPubsub: "missing-broker", publishTopic: "third"},
+		}
+		o.getPubsubFn = func(name string) (contribPubsub.PubSub, bool) {
+			if name == "missing-broker" {
+				return nil, false
+			}
+			return broker, true
+		}
+
+		err := o.SubscribeToInternalTopics(t.Context(), "app")
+		require.ElementsMatch(t, []string{"nsappfirstoutbox", "nsappsecondoutbox"}, broker.topics)
+		require.ErrorIs(t, err, errOne)
+		require.ErrorIs(t, err, errTwo)
+		assert.Contains(t, err.Error(), "store-1")
+		assert.Contains(t, err.Error(), "broker-1")
+		assert.Contains(t, err.Error(), "nsappfirstoutbox")
+		assert.Contains(t, err.Error(), "store-2")
+		assert.Contains(t, err.Error(), "broker-2")
+		assert.Contains(t, err.Error(), "nsappsecondoutbox")
+	})
+}
+
+type failingSubscriptionPubSub struct {
+	contribPubsub.PubSub
+	topics   []string
+	failures map[string]error
+}
+
+func (p *failingSubscriptionPubSub) Subscribe(_ context.Context, req contribPubsub.SubscribeRequest, _ contribPubsub.Handler) error {
+	p.topics = append(p.topics, req.Topic)
+	return p.failures[req.Topic]
 }
 
 type outboxPubsubMock struct {
